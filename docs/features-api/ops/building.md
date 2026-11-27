@@ -8,11 +8,11 @@ That is what the scripts in `scripts/` are for. They locate the toolchain, check
 the versions this build is sensitive to, and hand off to cargo. They install
 nothing.
 
-| Route | Command |
-| --- | --- |
-| Linux / macOS | `scripts/build.sh` |
-| Windows | `powershell -ExecutionPolicy Bypass -File scripts\build.ps1` |
-| Container, no host toolchain | see [Dockerfile.build](../../../Dockerfile.build) |
+| Route                        | Command                                                      |
+| ---------------------------- | ------------------------------------------------------------ |
+| Linux / macOS                | `scripts/build.sh`                                           |
+| Windows                      | `powershell -ExecutionPolicy Bypass -File scripts\build.ps1` |
+| Container, no host toolchain | see [Dockerfile.build](../../../Dockerfile.build)            |
 
 `--check` / `-CheckOnly` reports the resolved toolchain and builds nothing.
 Output lands in `target/release/` (`.exe` on Windows).
@@ -40,11 +40,11 @@ tree. CMake 4 works: the one sub-3.5 declaration is in a re2 branch guarded by
 This is a toolset-version floor rather than a language-level one — the compilers
 below all accept `-std=c++20`:
 
-| | works | fails |
-| --- | --- | --- |
-| GCC | 13+ | 12 — `fatal error: format: No such file or directory` |
-| MSVC | 14.40+ | 14.37 — `C1001` internal compiler error ~848 files in |
-| Clang | Apple clang on macOS 15, arm64 and x64 | — |
+|       | works                                  | fails                                                 |
+| ----- | -------------------------------------- | ----------------------------------------------------- |
+| GCC   | 13+                                    | 12 — `fatal error: format: No such file or directory` |
+| MSVC  | 14.40+                                 | 14.37 — `C1001` internal compiler error ~848 files in |
+| Clang | Apple clang on macOS 15, arm64 and x64 | —                                                     |
 
 `build.sh` compiles a probe instead of parsing `--version`, since the gap is in
 the standard library rather than the compiler. The MSVC failure is a front-end
@@ -68,14 +68,14 @@ authoritative: an unusable one is an error rather than a fallback.
 
 Tested here:
 
-| Component | Good | Bad |
-| --- | --- | --- |
-| Rust | 1.98.0 | — |
-| CMake | 3.28.3, 3.31.12, 4.3.1, 4.4.0 | — |
-| GCC | 13.3, 14 | 12.4 |
-| MSVC | 14.44.35207, 14.51.36231 | 14.37 |
-| Ninja | 1.11.1, 1.13.2 | — |
-| Clang | Apple clang, macOS 15 arm64 and x64 | — |
+| Component | Good                                | Bad   |
+| --------- | ----------------------------------- | ----- |
+| Rust      | 1.98.0                              | —     |
+| CMake     | 3.28.3, 3.31.12, 4.3.1, 4.4.0       | —     |
+| GCC       | 13.3, 14                            | 12.4  |
+| MSVC      | 14.44.35207, 14.51.36231            | 14.37 |
+| Ninja     | 1.11.1, 1.13.2                      | —     |
+| Clang     | Apple clang, macOS 15 arm64 and x64 | —     |
 
 The Good column is what CI builds on every push and pull request, across four
 runners. The Bad column comes from local machines — CI has never been handed a
@@ -90,11 +90,11 @@ of memory; the file's header covers that and the named-volume setup.
 
 ## CI
 
-| Workflow | Trigger | Publishes |
-| --- | --- | --- |
-| `ci.yml` | push, PR | nothing — a `--release --locked` build on linux, windows, and macOS arm64, plus a version assertion (there is no macOS x64 runner: `ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
-| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease |
-| `release.yml` | `v*` tags | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64) |
+| Workflow      | Trigger        | Publishes                                                                                                                                                                                                                             |
+| ------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ci.yml`      | push, PR       | nothing — a `--release --locked` build on linux, windows, and macOS arm64, plus a version assertion (there is no macOS x64 runner: `ort` rc.13, pinned by `fastembed >= 5`, ships no prebuilt ONNX Runtime for `x86_64-apple-darwin`) |
+| `nightly.yml` | cron, dispatch | linux + windows amd64 → the `nightly` tag, prerelease                                                                                                                                                                                 |
+| `release.yml` | `v*` tags      | all four targets → that tag (linux amd64 + linux arm64, darwin arm64, windows amd64)                                                                                                                                                  |
 
 Both publishing workflows attach `SHA256SUMS`, and they target separate tags;
 the nightly archives also carry `nightly` in their filenames.
@@ -176,7 +176,7 @@ CMAKE_MAKE_PROGRAM is not set.
 On Windows, run it from a Developer PowerShell, or import the environment the
 way `scripts/build.ps1` does before calling cargo.
 
-**Stop the daemon first.** The running daemon *is* the binary being replaced, so
+**Stop the daemon first.** The running daemon _is_ the binary being replaced, so
 the install fails with `Access is denied. (os error 5)` while it is up -- and
 that error arrives after a successful compile, which makes it look like a build
 failure rather than a lock. `neurostrata-mcp shutdown` stops it and checkpoints;
@@ -203,13 +203,13 @@ one-way once data exists. The offer renders this warning verbatim:
 
 > This choice is permanent for this database: the store refuses any other model once data exists. Changing later requires a new database.
 
-| Model | Dimensions | Context limit | ONNX file size |
-| :--- | ---: | ---: | ---: |
-| `NomicEmbedTextV15Q` | 768 | 8,192 tokens | 137,296,292 bytes (130.9 MiB) |
-| `BGESmallENV15Q` | 384 | 512 tokens | 66,465,124 bytes (63.4 MiB) |
-| `SnowflakeArcticEmbedMQ` | 768 | 512 tokens | 110,084,023 bytes (105.0 MiB) |
-| `BGESmallENV15` | 384 | 512 tokens | 133,093,490 bytes (126.9 MiB) |
-| `BGEBaseENV15Q` | 768 | 512 tokens | 217,824,172 bytes (207.7 MiB) |
+| Model                    | Dimensions | Context limit |                ONNX file size |
+| :----------------------- | ---------: | ------------: | ----------------------------: |
+| `NomicEmbedTextV15Q`     |        768 |  8,192 tokens | 137,296,292 bytes (130.9 MiB) |
+| `BGESmallENV15Q`         |        384 |    512 tokens |   66,465,124 bytes (63.4 MiB) |
+| `SnowflakeArcticEmbedMQ` |        768 |    512 tokens | 110,084,023 bytes (105.0 MiB) |
+| `BGESmallENV15`          |        384 |    512 tokens | 133,093,490 bytes (126.9 MiB) |
+| `BGEBaseENV15Q`          |        768 |    512 tokens | 217,824,172 bytes (207.7 MiB) |
 
 `NomicEmbedTextV15Q` is the standard default's model, int8-quantized, with
 dimensions and context unchanged; `BGESmallENV15Q` is the smallest download.
@@ -283,6 +283,18 @@ identity, so a restored store opens under the same model it was backed up
 with.
 
 ---
+
+## Moving Worktrees to Disk
+
+OpenCode's `worktree.directory` setting controls where **new** worktrees are
+created. Setting it to `/var/tmp/opencode` keeps new build artifacts on disk
+instead of the `/tmp` tmpfs. Existing worktrees remain registered at their
+current paths; changing this setting does not move or delete them.
+
+Before reclaiming space in an existing worktree, confirm that its session and
+processes are idle, record the source checkout status, and remove only its
+generated `target` directory. Never remove the source checkout to reclaim
+build space.
 
 ## Windows quirks
 
