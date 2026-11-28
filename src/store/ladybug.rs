@@ -17368,7 +17368,7 @@ fn read_metadata_fallback_rows(
                 Value::Null
             }
         };
-        if is_archived(&metadata) || is_mesh_conflicting(&metadata) || is_registry_row(&metadata) {
+        if is_archived(&metadata) || is_mesh_conflicting(&metadata) {
             continue;
         }
         let declared_paths: Vec<String> = match metadata.get("governs") {
@@ -17382,9 +17382,10 @@ fn read_metadata_fallback_rows(
         let memory_type = format!("{}", row[2]);
         // Only written memories cite a file: with no type filter the query
         // also returns the ingested bulk, and a file node "cites" its own
-        // path.
+        // path. The namespace's registry row cites nothing.
         let cited_paths = if crate::graph_read::memories_for_file::DEFAULT_MEMORY_TYPES
             .contains(&memory_type.as_str())
+            && !is_registry_row(&metadata)
         {
             let location = match &row[4] {
                 lbug::Value::String(location) => location.as_str(),
@@ -25843,6 +25844,14 @@ eurostrata\src\daemon.rs",
             ),
             ("only-names-it", rule(json!({}))),
             (
+                "governs-and-cites-it",
+                rule(json!({ "governs": ["src/a.rs"], "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "governs-other-cites-it",
+                rule(json!({ "governs": ["src/b.rs"], "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
                 "retired-refs-it",
                 rule(json!({ "valid_to": 1, "refs": [{ "file": "src/a.rs" }] })),
             ),
@@ -25886,15 +25895,18 @@ eurostrata\src\daemon.rs",
         assert_eq!(
             found,
             vec![
+                // Its governs declaration formed an edge: linked, so reported once as linked.
+                ("governs-and-cites-it", GraphMatchKind::ExactFile),
                 ("governs-it", GraphMatchKind::MetadataFallback),
+                ("governs-other-cites-it", GraphMatchKind::CitesFile),
                 ("located-at-it", GraphMatchKind::CitesFile),
                 ("locations-it", GraphMatchKind::CitesFile),
                 ("refs-it", GraphMatchKind::CitesFile),
             ],
             "every hit: {hits:#?}"
         );
-        assert_eq!(hits[1].explanation, "cites src/a.rs");
-        assert_eq!(hits[2].explanation, "cites ./src/a.rs");
+        assert_eq!(hits[2].explanation, "cites src/a.rs");
+        assert_eq!(hits[4].explanation, "cites ./src/a.rs");
         assert!(
             hits.iter().all(|h| !h.content.is_empty()),
             "cited memories arrive whole"

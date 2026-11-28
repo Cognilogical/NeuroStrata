@@ -1069,6 +1069,11 @@ pub async fn execute_locate(
                 .await
             {
                 for hit in hits {
+                    // A citation is not governance: the scan below decides which
+                    // cited paths this tool reads as governed, as before.
+                    if !hit.match_kind.is_link() {
+                        continue;
+                    }
                     if let Some(row) = rows_by_id.get(&hit.id) {
                         if extract_failed_attempt(row).is_some() {
                             continue;
@@ -1415,6 +1420,26 @@ mod tests {
             .await
             .unwrap();
 
+        // 4b. A rule that only cites src/daemon.rs in refs: memories_for_file
+        // serves it as a citation, which is not governance.
+        store
+            .upsert(
+                ns,
+                "cites-daemon-only",
+                vec![0.1; 384],
+                MemoryPayload {
+                    content: "The daemon port is fixed at 34343.".to_string(),
+                    location: String::new(),
+                    location_lines: String::new(),
+                    memory_type: "rule".to_string(),
+                    metadata: json!({ "refs": [{ "file": "src/daemon.rs" }] }),
+                    user_id: "test".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+
         // 5. Failed attempt memory on src/daemon.rs
         store
             .upsert(
@@ -1498,6 +1523,11 @@ mod tests {
         assert!(top
             .governing_rule_ids
             .contains(&"neurostrata-p1ex".to_string()));
+        assert!(
+            !top.governing_rule_ids
+                .contains(&"cites-daemon-only".to_string()),
+            "a rule that only cites the file does not govern it"
+        );
         assert!(top.why.contains("check_caller_path"));
 
         assert!(resp

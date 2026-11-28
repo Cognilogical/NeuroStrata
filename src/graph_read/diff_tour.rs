@@ -1077,6 +1077,11 @@ pub async fn execute_diff_tour(
                 .await
             {
                 for hit in multi.hits {
+                    // A citation is not governance: the scan below decides which
+                    // cited paths this tool reads as governed, as before.
+                    if !hit.match_kind.is_link() {
+                        continue;
+                    }
                     if let Some(row) = rows_by_id.get(&hit.id) {
                         if extract_failed_attempt(row).is_some() {
                             continue;

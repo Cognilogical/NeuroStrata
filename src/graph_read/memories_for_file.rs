@@ -65,14 +65,30 @@ impl GraphMatchKind {
             GraphMatchKind::CitesFile => 6,
         }
     }
+
+    /// Whether the memory is linked to the target (an edge or a `governs`
+    /// declaration) rather than only citing it. Callers that report a hit as
+    /// governing a file (`locate`, `diff_tour`) skip hits that are not links.
+    pub fn is_link(self) -> bool {
+        self != GraphMatchKind::CitesFile
+    }
 }
 
 /// The file a `refs`/`locations` entry or a `location` column names, in the
 /// form the lookup compares: `\` as `/`, no leading `./`, no trailing `/`, no
-/// `namespace::` qualifier, and no `:lines` suffix.
+/// `namespace::` qualifier or `::symbol` suffix, and no `:lines` suffix.
 fn cited_path(raw: &str) -> String {
     let forward = raw.replace('\\', "/");
-    let unqualified = forward.rsplit("::").next().unwrap_or(&forward);
+    // `proj::src/a.rs`, `proj::3::src/a.rs` and `src/a.rs::Foo::bar` all name
+    // src/a.rs: the path is the first `::` segment that looks like one.
+    let segments: Vec<&str> = forward.split("::").collect();
+    let unqualified = segments
+        .iter()
+        .find(|s| s.contains('/'))
+        .or_else(|| segments.iter().find(|s| s.contains('.')))
+        .or(segments.last())
+        .copied()
+        .unwrap_or_default();
     let trimmed = unqualified.strip_prefix("./").unwrap_or(unqualified);
     let trimmed = trimmed.trim_end_matches('/');
     // `src/a.rs:12-20` names src/a.rs; a drive letter (`C:/...`) is kept.

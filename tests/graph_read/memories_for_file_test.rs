@@ -145,6 +145,8 @@ fn match_kind_priority_orders_best_first() {
 #[test]
 fn the_citation_match_kind_serializes_by_name() {
     assert_eq!(json!(GraphMatchKind::CitesFile), json!("cites_file"));
+    assert!(!GraphMatchKind::CitesFile.is_link());
+    assert!(GraphMatchKind::MetadataFallback.is_link());
 }
 
 #[test]
@@ -157,6 +159,7 @@ fn a_citation_names_the_file_in_any_spelling_the_writer_used() {
         "src/a.rs:7",
         "proj::src/a.rs",
         "proj::3::src/a.rs",
+        "src/a.rs::Foo::bar",
     ] {
         assert!(cites_path(raw, "src/a.rs"), "{raw} cites src/a.rs");
     }
