@@ -16904,14 +16904,52 @@ fn is_symbol_of(logical_path: &str, path: &str, symbol: &str) -> bool {
     name == symbol
 }
 
+/// The extractor the mention detector stamps on the `RELATES_TO` edges it
+/// writes from a memory's text.
+const MENTION_EXTRACTOR: &str = "mention-detector";
+
+/// Whether a memory that governs a file inside the folder `folder_id` is
+/// about that file rather than the whole folder. Then naming the folder in
+/// its text (an automatic mention link) must not serve it on every file the
+/// folder holds. Declared links are not judged here: the caller asks only
+/// for mention edges.
+fn governs_a_file_inside(folder_id: &str, metadata: &Value) -> bool {
+    let path = |id: &str| -> String {
+        let logical = crate::parser::generation::logical_path_of(id);
+        logical
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let folder = path(folder_id);
+    if folder.is_empty() {
+        return false;
+    }
+    let inside = format!("{folder}/");
+    metadata
+        .get("governs")
+        .and_then(Value::as_array)
+        .is_some_and(|governs| {
+            governs
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|g| path(g).starts_with(&inside))
+        })
+}
+
 /// Runs one edge query and turns its rows into hits. `kind_of` maps a returned
-/// target id to the match kind it represents; `edge_name` names the relation in
-/// the explanation (`governs` vs `relates to`).
+/// target id, the hit's metadata and the edge's extractor (the optional 11th
+/// column, empty when the query returns none) to the match kind it
+/// represents, or to `None` when that edge does not make the memory a match;
+/// `edge_name` names the relation in the explanation (`governs` vs
+/// `relates to`).
 fn edge_hits_from_rows(
     conn: &Connection,
     query: &str,
     memory_types: &[String],
-    kind_of: impl Fn(&str) -> GraphMatchKind,
+    kind_of: impl Fn(&str, &Value, &str) -> Option<GraphMatchKind>,
     edge_name: &str,
     census: &mut LinkedFilesCensus,
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
@@ -16971,6 +17009,13 @@ fn edge_hits_from_rows(
         {
             continue;
         }
+        let extractor = match row.get(10) {
+            Some(lbug::Value::String(s)) => s.as_str(),
+            _ => "",
+        };
+        let Some(match_kind) = kind_of(&target_id, &metadata, extractor) else {
+            continue;
+        };
         let access_count = metadata
             .get("access_count")
             .and_then(|v| v.as_i64())
@@ -16979,7 +17024,7 @@ fn edge_hits_from_rows(
             id,
             memory_type,
             content,
-            match_kind: kind_of(&target_id),
+            match_kind,
             access_count,
             explanation: format!("{} {}", edge_name, target_id),
             metadata,
@@ -17031,11 +17076,13 @@ fn graph_hits_from_edges(
             conn,
             &governs_query,
             memory_types,
-            |target| {
-                kind_by_id
-                    .get(target)
-                    .copied()
-                    .unwrap_or(GraphMatchKind::MetadataFallback)
+            |target, _, _| {
+                Some(
+                    kind_by_id
+                        .get(target)
+                        .copied()
+                        .unwrap_or(GraphMatchKind::MetadataFallback),
+                )
             },
             "governs",
             census,
@@ -17045,14 +17092,28 @@ fn graph_hits_from_edges(
         // RELATES_TO is undirected, so both orientations are queried explicitly
         // (the stored edge is still a directed row).
         let relates_out_query = format!(
-            "MATCH (m:Memory)-[:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+            "MATCH (m:Memory)-[r:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata, r.extractor",
             id_list, safe_ns
         );
+        // Only this orientation carries automatic mention links (the mention
+        // detector writes `memory -RELATES_TO-> target`). A mention link to a
+        // folder does not count when the memory governs a file inside it; a
+        // declared link to the same folder is its own row and still counts.
         hits.extend(edge_hits_from_rows(
             conn,
             &relates_out_query,
             memory_types,
-            |_| GraphMatchKind::Related,
+            |target, metadata, extractor| {
+                let folder = kind_by_id.get(target) == Some(&GraphMatchKind::AncestorDirectory);
+                if folder
+                    && extractor == MENTION_EXTRACTOR
+                    && governs_a_file_inside(target, metadata)
+                {
+                    None
+                } else {
+                    Some(GraphMatchKind::Related)
+                }
+            },
             "relates to",
             census,
             active_by_ns,
@@ -17065,7 +17126,7 @@ fn graph_hits_from_edges(
             conn,
             &relates_in_query,
             memory_types,
-            |_| GraphMatchKind::Related,
+            |_, _, _| Some(GraphMatchKind::Related),
             "relates to",
             census,
             active_by_ns,
@@ -17086,7 +17147,7 @@ fn graph_hits_from_edges(
             conn,
             &query,
             memory_types,
-            |_| GraphMatchKind::SymbolTwoHop,
+            |_, _, _| Some(GraphMatchKind::SymbolTwoHop),
             "governs",
             census,
             active_by_ns,
@@ -26064,6 +26125,139 @@ eurostrata\src\daemon.rs",
             "the registry row is not a file memory: {:?}",
             hits.iter().map(|h| &h.id).collect::<Vec<_>>()
         );
+    }
+
+    /// A memory that governs one file in a folder is about that file. When its
+    /// text also names the folder, the automatic mention link to the folder
+    /// must not serve it on every other file there. A memory that names the
+    /// folder and governs nothing inside it still reaches the folder's files.
+    #[tokio::test]
+    async fn a_folder_mention_does_not_spread_a_memory_past_the_file_it_governs() {
+        let store = retired_test_store().await;
+        let nodes = [
+            ("tests/cd", "directory"),
+            ("tests/cd/a.py", "file"),
+            ("tests/cd/b.py", "file"),
+        ];
+        for (path, kind) in nodes {
+            let mut payload = retired_test_payload(kind, "auto-ingestor", json!({}));
+            payload.location = path.to_string();
+            store
+                .upsert(
+                    "probe",
+                    &crate::parser::ingest::generation_scoped_id("probe", 1, path),
+                    vec![0.0; 4],
+                    payload,
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .publish_generation("probe", PROBE_SOURCE, 1)
+            .await
+            .unwrap();
+
+        let dir_id = crate::parser::ingest::generation_scoped_id("probe", 1, "tests/cd");
+        let mut governing = retired_test_payload(
+            "rule",
+            "agent",
+            json!({ "governs": ["probe::tests/cd/a.py"] }),
+        );
+        governing.content = "The fixture in a.py is shared by every test in tests/cd".into();
+        store
+            .upsert("probe", "governs-one-file", vec![0.0; 4], governing)
+            .await
+            .unwrap();
+        let mut folder_only = retired_test_payload("rule", "agent", json!({}));
+        folder_only.content = "Every test in tests/cd runs without network".into();
+        store
+            .upsert("probe", "names-the-folder", vec![0.0; 4], folder_only)
+            .await
+            .unwrap();
+        let mut declared = retired_test_payload(
+            "rule",
+            "agent",
+            json!({ "governs": ["probe::tests/cd/a.py"], "related_to": [dir_id.clone()] }),
+        );
+        declared.content = "Tests in tests/cd load the fixture from a.py".into();
+        store
+            .upsert("probe", "declares-the-folder", vec![0.0; 4], declared)
+            .await
+            .unwrap();
+        for id in ["governs-one-file", "names-the-folder"] {
+            let (_, payload) = store.get("probe", id).await.unwrap().unwrap();
+            assert!(
+                payload.metadata["mentions"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|v| v.as_str() == Some(dir_id.as_str()))),
+                "precondition: {id} mentions the folder: {:?}",
+                payload.metadata.get("mentions")
+            );
+        }
+
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "tests/cd/b.py",
+                None,
+                true,
+                &["rule".to_string()],
+                &[],
+                5,
+            )
+            .await
+            .expect("graph read succeeds");
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"governs-one-file"),
+            "a memory governing a.py is not served on b.py through its folder mention: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"names-the-folder"),
+            "a memory that only names the folder still reaches its files: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"declares-the-folder"),
+            "a declared link to the folder still counts: {ids:?}"
+        );
+
+        let on_governed_file = store
+            .memories_for_file(
+                "probe",
+                None,
+                "tests/cd/a.py",
+                None,
+                true,
+                &["rule".to_string()],
+                &[],
+                5,
+            )
+            .await
+            .expect("graph read succeeds");
+        assert!(
+            on_governed_file.iter().any(|h| h.id == "governs-one-file"),
+            "the memory is still served on the file it governs: {:?}",
+            on_governed_file.iter().map(|h| &h.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn governs_a_file_inside_checks_the_folder_path_only() {
+        let folder = "probe::3::tests/cd";
+        let inside = |metadata: Value| governs_a_file_inside(folder, &metadata);
+        // A file inside the folder, in any spelling the store keeps.
+        assert!(inside(json!({ "governs": ["probe::3::tests/cd/a.py"] })));
+        assert!(inside(json!({ "governs": ["probe::tests/cd/a.py"] })));
+        assert!(inside(
+            json!({ "governs": ["tests/cd/sub/a.py#functions:f"] })
+        ));
+        // Files elsewhere, a sibling folder sharing the prefix, the folder
+        // itself, or nothing governed.
+        assert!(!inside(json!({ "governs": ["probe::src/a.py"] })));
+        assert!(!inside(json!({ "governs": ["probe::tests/cdx/a.py"] })));
+        assert!(!inside(json!({ "governs": ["probe::tests/cd"] })));
+        assert!(!inside(json!({})));
     }
 
     /// The `related` traversal reaches a depth-2 neighbour through a real
