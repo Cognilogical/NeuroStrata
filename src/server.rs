@@ -27680,8 +27680,13 @@ mod context_plan_tests {
             let mut samples = Vec::new();
             for _ in 0..5 {
                 let start = std::time::Instant::now();
-                handle_context_plan(&args, embedder.clone(), store.clone()).await;
+                let reply = handle_context_plan(&args, embedder.clone(), store.clone()).await;
                 samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                let plan: serde_json::Value = serde_json::from_str(&reply).expect("plan json");
+                assert!(
+                    plan["items"].is_array(),
+                    "a failed plan is not a sample: {plan}"
+                );
             }
             let ms = median(samples);
             println!(
@@ -27693,7 +27698,8 @@ mod context_plan_tests {
 
     /// Per-file lookup and context_plan cost on a seeded store of 1,100
     /// memories: 5 files governed by 20 rules each, plus 1,000 facts. Run
-    /// with `--ignored --nocapture`.
+    /// with `cargo test context_plan_lookup_cost_seeded -- --ignored
+    /// --nocapture`.
     #[ignore]
     #[tokio::test(flavor = "multi_thread")]
     async fn context_plan_lookup_cost_seeded() {

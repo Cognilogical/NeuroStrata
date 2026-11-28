@@ -17768,8 +17768,8 @@ struct FileFormHits {
 type RawFileFormHits = (Vec<MemoryHit>, bool);
 
 /// Bridge enrichment's per-pass read cache: node id to its 1-hop neighbors
-/// as (id, memory_type), or `None` when the read failed.
-type BridgeNeighborCache = HashMap<String, Option<Vec<(String, String)>>>;
+/// as (id, memory_type).
+type BridgeNeighborCache = HashMap<String, Vec<(String, String)>>;
 
 fn rank_and_cap_file_form(mut form: FileFormHits, exclude_ids: &[String]) -> RawFileFormHits {
     // Drop exclusions before they can crowd out a live hit at either cap.
@@ -17868,11 +17868,11 @@ impl LadybugStore {
                         continue;
                     }
                     if !payloads.contains_key(target_id) {
-                        let payload = match self.get(namespace, target_id).await {
-                            Ok(Some((_, payload))) => Some(payload),
-                            _ => None,
+                        // A failed read is retried by the next hit, as before.
+                        let Ok(row) = self.get(namespace, target_id).await else {
+                            continue;
                         };
-                        payloads.insert(target_id.clone(), payload);
+                        payloads.insert(target_id.clone(), row.map(|(_, payload)| payload));
                     }
                     let Some(target_payload) = payloads.get(target_id).and_then(Option::as_ref)
                     else {
@@ -17920,7 +17920,8 @@ impl LadybugStore {
     }
 
     /// The 1-hop neighbors (id, memory_type) of `id` that bridge enrichment
-    /// walks, read once per enrichment pass. `None` when the read failed.
+    /// walks, read once per enrichment pass. `None` when the read failed; a
+    /// failed read is not cached, so the next hit retries it.
     async fn bridge_neighbors(
         &self,
         namespace: &str,
@@ -17929,7 +17930,7 @@ impl LadybugStore {
         cache: &mut BridgeNeighborCache,
     ) -> Option<Vec<(String, String)>> {
         if let Some(cached) = cache.get(id) {
-            return cached.clone();
+            return Some(cached.clone());
         }
         let nodes = self
             .related(
@@ -17944,16 +17945,13 @@ impl LadybugStore {
                 &crate::graph_read::traversal::CrossNamespacePolicy::default(),
             )
             .await
-            .ok()
-            .map(|related| {
-                related
-                    .nodes
-                    .into_iter()
-                    .map(|n| (n.id, n.memory_type))
-                    .collect::<Vec<_>>()
-            });
+            .ok()?
+            .nodes
+            .into_iter()
+            .map(|n| (n.id, n.memory_type))
+            .collect::<Vec<_>>();
         cache.insert(id.to_string(), nodes.clone());
-        nodes
+        Some(nodes)
     }
 
     /// Collect raw candidate hits for one normalized spelling, without applying
