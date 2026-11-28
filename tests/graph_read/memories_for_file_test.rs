@@ -9,9 +9,9 @@
 mod memories_for_file;
 
 use memories_for_file::{
-    fan_out_bucket, freshness_priority, memory_type_priority, query_failure_response, rank_hits,
-    recommended_next_actions, GraphMatchKind, MemoryHit, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
-    MAX_LIMIT,
+    cites_path, fan_out_bucket, freshness_priority, memory_type_priority, query_failure_response,
+    rank_hits, recommended_next_actions, GraphMatchKind, MemoryHit, DEFAULT_LIMIT,
+    DEFAULT_MEMORY_TYPES, MAX_LIMIT,
 };
 use serde_json::{json, Value};
 
@@ -139,6 +139,31 @@ fn match_kind_priority_orders_best_first() {
     assert!(GraphMatchKind::SymbolTwoHop.priority() < GraphMatchKind::AncestorDirectory.priority());
     assert!(GraphMatchKind::AncestorDirectory.priority() < GraphMatchKind::Related.priority());
     assert!(GraphMatchKind::Related.priority() < GraphMatchKind::MetadataFallback.priority());
+    assert!(GraphMatchKind::MetadataFallback.priority() < GraphMatchKind::CitesFile.priority());
+}
+
+#[test]
+fn the_citation_match_kind_serializes_by_name() {
+    assert_eq!(json!(GraphMatchKind::CitesFile), json!("cites_file"));
+}
+
+#[test]
+fn a_citation_names_the_file_in_any_spelling_the_writer_used() {
+    for raw in [
+        "src/a.rs",
+        "./src/a.rs",
+        "src\\a.rs",
+        "src/a.rs:12-20",
+        "src/a.rs:7",
+        "proj::src/a.rs",
+        "proj::3::src/a.rs",
+    ] {
+        assert!(cites_path(raw, "src/a.rs"), "{raw} cites src/a.rs");
+    }
+    for raw in ["", "src/b.rs", "a.rs", "src/a.rs.bak", "lib/src/a.rs"] {
+        assert!(!cites_path(raw, "src/a.rs"), "{raw} does not cite src/a.rs");
+    }
+    assert!(cites_path("C:/repo/src/a.rs", "C:/repo/src/a.rs"));
 }
 
 #[test]

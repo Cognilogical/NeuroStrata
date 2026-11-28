@@ -819,7 +819,9 @@ pub trait VectorStore: Send + Sync + AsAny {
 #[async_trait]
 pub trait GraphRead: Send + Sync {
     /// Deterministic, zero-embedding lookup of the active `rule`/`fact`/
-    /// `procedure` memories governing a file, symbol, or its ancestors.
+    /// `procedure` memories governing a file, symbol, or its ancestors; below
+    /// them, the memories that cite the file (`refs`, `locations` or their
+    /// `location`) without a link to it (`GraphMatchKind::CitesFile`).
     ///
     /// `source` (a source key) selects the active generation to resolve node
     /// ids against; `None` uses the most recently published generation.

@@ -17289,15 +17289,35 @@ struct MetadataFallbackRow {
     memory_type: String,
     metadata: Value,
     declared_paths: Vec<String>,
+    /// What the row cites without governing: `refs[].file`,
+    /// `locations[].path` and its own `location`, as written.
+    cited_paths: Vec<String>,
     access_count: i64,
 }
 
-/// Read the metadata declarations once. Their retirement is evaluated in each
-/// form's fallback stage, after that form's edge reads.
+/// The files a row cites: `refs[].file`, `locations[].path` and its
+/// `location` column.
+fn cited_paths_of(metadata: &Value, location: &str) -> Vec<String> {
+    let mut cited: Vec<String> = ["refs", "locations"]
+        .iter()
+        .zip(["file", "path"])
+        .filter_map(|(list, key)| Some((metadata.get(*list)?.as_array()?, key)))
+        .flat_map(|(entries, key)| entries.iter().filter_map(move |e| e.get(key)?.as_str()))
+        .map(str::to_string)
+        .collect();
+    if !location.is_empty() {
+        cited.push(location.to_string());
+    }
+    cited
+}
+
+/// Read the rows the fallback stages match against once. Their retirement is
+/// evaluated in each form's fallback stage, after that form's edge reads.
 ///
 /// The query is scoped to the memory types asked for (rules/facts/procedures
-/// by default), so the ingested AST bulk -- file/symbol/directory rows, which
-/// never carry a `governs` declaration -- is never scanned.
+/// by default), so the ingested AST bulk -- file/symbol/directory rows -- is
+/// never scanned. A row is kept when it declares `governs` or, as a rule,
+/// fact or procedure, cites a file (`GraphMatchKind::CitesFile`).
 fn read_metadata_fallback_rows(
     conn: &Connection,
     safe_ns: &str,
@@ -17314,7 +17334,7 @@ fn read_metadata_fallback_rows(
         None => format!("m.namespace = '{}'", safe_ns),
     };
     let query = format!(
-        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.memory_type, m.metadata",
+        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.memory_type, m.metadata, m.location",
         where_clause
     );
     #[cfg(test)]
@@ -17348,17 +17368,37 @@ fn read_metadata_fallback_rows(
                 Value::Null
             }
         };
-        if is_archived(&metadata) || is_mesh_conflicting(&metadata) {
+        if is_archived(&metadata) || is_mesh_conflicting(&metadata) || is_registry_row(&metadata) {
             continue;
         }
-        let Some(Value::Array(governs)) = metadata.get("governs") else {
-            continue;
+        let declared_paths: Vec<String> = match metadata.get("governs") {
+            Some(Value::Array(governs)) => governs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(crate::parser::ingest::normalize_node_path)
+                .collect(),
+            _ => Vec::new(),
         };
-        let declared_paths = governs
-            .iter()
-            .filter_map(Value::as_str)
-            .map(crate::parser::ingest::normalize_node_path)
-            .collect();
+        let memory_type = format!("{}", row[2]);
+        // Only written memories cite a file: with no type filter the query
+        // also returns the ingested bulk, and a file node "cites" its own
+        // path.
+        let cited_paths = if crate::graph_read::memories_for_file::DEFAULT_MEMORY_TYPES
+            .contains(&memory_type.as_str())
+        {
+            let location = match &row[4] {
+                lbug::Value::String(location) => location.as_str(),
+                _ => "",
+            };
+            cited_paths_of(&metadata, location)
+        } else {
+            Vec::new()
+        };
+        // Keep only what a fallback stage can match, so the rest is not held
+        // in memory.
+        if declared_paths.is_empty() && cited_paths.is_empty() {
+            continue;
+        }
         let access_count = metadata
             .get("access_count")
             .and_then(Value::as_i64)
@@ -17366,9 +17406,10 @@ fn read_metadata_fallback_rows(
         declarations.push(MetadataFallbackRow {
             id,
             content: format!("{}", row[1]),
-            memory_type: format!("{}", row[2]),
+            memory_type,
             metadata,
             declared_paths,
+            cited_paths,
             access_count,
         });
     }
@@ -17386,19 +17427,33 @@ fn add_metadata_fallback_hits(
         if is_retired_at(&row.metadata, now) {
             continue;
         }
-        let Some(declared) = row.declared_paths.iter().find(|declared| {
+        let declared = row.declared_paths.iter().find(|declared| {
             *declared == path || (include_ancestors && is_ancestor_of(declared, path))
-        }) else {
+        });
+        // A governs declaration wins over a citation of the file. Each has
+        // its own match kind so a caller can tell a link from a citation.
+        let (match_kind, explanation) = if let Some(declared) = declared {
+            form.fallback_ids.insert(row.id.clone());
+            (
+                GraphMatchKind::MetadataFallback,
+                format!("declares governs {declared}"),
+            )
+        } else if let Some(cited) = row
+            .cited_paths
+            .iter()
+            .find(|cited| crate::graph_read::memories_for_file::cites_path(cited, path))
+        {
+            (GraphMatchKind::CitesFile, format!("cites {cited}"))
+        } else {
             continue;
         };
-        form.fallback_ids.insert(row.id.clone());
         form.hits.push(MemoryHit {
             id: row.id.clone(),
             memory_type: row.memory_type.clone(),
             content: row.content.clone(),
-            match_kind: GraphMatchKind::MetadataFallback,
+            match_kind,
             access_count: row.access_count,
-            explanation: format!("declares governs {declared}"),
+            explanation,
             metadata: row.metadata.clone(),
             conceptual_bridges: Vec::new(),
             linked_files: 0,
@@ -25760,6 +25815,91 @@ eurostrata\src\daemon.rs",
         assert_eq!(hits[0].linked_files, 0, "no edge means no linked file");
     }
 
+    /// A memory that cites a file (refs, locations or its own location) but
+    /// has no governs link to it is still found for that file, below a
+    /// governs declaration and with its own match kind. Naming the file only
+    /// in the text is not a citation.
+    #[tokio::test]
+    async fn memories_that_cite_the_file_without_a_link_are_found_below_governs() {
+        let store = retired_test_store().await;
+        let rule = |metadata| retired_test_payload("rule", "agent", metadata);
+        let mut rows = vec![
+            (
+                "governs-it",
+                retired_test_payload("fact", "agent", json!({ "governs": ["src/a.rs"] })),
+            ),
+            (
+                "refs-it",
+                rule(json!({ "refs": [{ "file": "src/a.rs", "lines": "3-9" }] })),
+            ),
+            (
+                "locations-it",
+                rule(json!({ "locations": [{ "path": "./src/a.rs" }] })),
+            ),
+            ("located-at-it", rule(json!({}))),
+            (
+                "refs-another-a",
+                rule(json!({ "refs": [{ "file": "lib/src/a.rs" }] })),
+            ),
+            ("only-names-it", rule(json!({}))),
+            (
+                "retired-refs-it",
+                rule(json!({ "valid_to": 1, "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "archived-refs-it",
+                rule(json!({ "archived": true, "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "registry-refs-it",
+                retired_test_payload(
+                    "fact",
+                    "agent",
+                    json!({ "domain_registry": { "domains": [] }, "refs": [{ "file": "src/a.rs" }] }),
+                ),
+            ),
+        ];
+        rows[3].1.location = "src/a.rs".to_string();
+        rows[5].1.content = "Never block in src/a.rs while holding the lock.".to_string();
+        for (id, payload) in rows {
+            store
+                .upsert("probe", id, vec![0.0; 4], payload)
+                .await
+                .unwrap();
+        }
+
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "src/a.rs",
+                None,
+                true,
+                &["rule".to_string(), "fact".to_string()],
+                &[],
+                20,
+            )
+            .await
+            .expect("graph read succeeds");
+        let found: Vec<(&str, GraphMatchKind)> =
+            hits.iter().map(|h| (h.id.as_str(), h.match_kind)).collect();
+        assert_eq!(
+            found,
+            vec![
+                ("governs-it", GraphMatchKind::MetadataFallback),
+                ("located-at-it", GraphMatchKind::CitesFile),
+                ("locations-it", GraphMatchKind::CitesFile),
+                ("refs-it", GraphMatchKind::CitesFile),
+            ],
+            "every hit: {hits:#?}"
+        );
+        assert_eq!(hits[1].explanation, "cites src/a.rs");
+        assert_eq!(hits[2].explanation, "cites ./src/a.rs");
+        assert!(
+            hits.iter().all(|h| !h.content.is_empty()),
+            "cited memories arrive whole"
+        );
+    }
     /// The fallback's counts are the oracle's counts.
     ///
     /// The fallback's fan-out is read in one query now, but the count it
