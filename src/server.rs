@@ -28123,6 +28123,39 @@ mod context_plan_tests {
             "near section",
         )
         .await;
+        // Related to the file, not governing it: the file lookup returns it
+        // with the RELATES_TO match kind.
+        let related = serde_json::json!({"related_to": ["ns::src/one.rs"]});
+        seed_typed(
+            &store,
+            "fact:related",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "fact",
+            related,
+            "related fact",
+        )
+        .await;
+        let ls = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        let lookup = ls
+            .memories_for_file(
+                "ns",
+                None,
+                "src/one.rs",
+                None,
+                true,
+                &["fact".to_string()],
+                &[],
+                20,
+            )
+            .await
+            .expect("file lookup");
+        assert!(
+            lookup.iter().any(|hit| hit.id == "fact:related"
+                && hit.match_kind == crate::graph_read::memories_for_file::GraphMatchKind::Related),
+            "{lookup:?}"
+        );
         for query in [None, Some(""), Some("   ")] {
             let mut args = serde_json::json!({
                 "namespace": "ns",
@@ -28140,6 +28173,7 @@ mod context_plan_tests {
             );
             assert_eq!(item_ids(&plan), vec!["rule:mine"], "query={query:?} {plan}");
             assert!(has_item(&plan, "fact:mine"), "query={query:?} {plan}");
+            assert!(!has_item(&plan, "fact:related"), "query={query:?} {plan}");
             assert!(pointers(&plan).is_empty(), "query={query:?} {plan}");
         }
     }
@@ -28162,10 +28196,12 @@ mod context_plan_tests {
             "my rule",
         )
         .await;
+        // The fact is near the query but clearly farther than the code rows,
+        // so a search that let code rows in would rank them all above it.
         seed_typed(
             &store,
             "fact:near",
-            q.clone(),
+            vec![q[0], q[1], 0.0, 0.0],
             "fact",
             none.clone(),
             "parser fact",
@@ -28180,13 +28216,36 @@ mod context_plan_tests {
             "fn parser()",
         )
         .await;
-        seed_typed(&store, "doc:near", q, "doc_section", none, "parser section").await;
+        seed_typed(
+            &store,
+            "doc:near",
+            q.clone(),
+            "doc_section",
+            none.clone(),
+            "parser section",
+        )
+        .await;
+        // More code rows on the query than the plan has slots: filtered only
+        // after the search, they would take every search slot and keep the
+        // fact out. The include_code_ast run below shows that they do.
+        for i in 0..12 {
+            let id = format!("code:more:{i:02}");
+            seed_typed(
+                &store,
+                &id,
+                q.clone(),
+                "code_ast",
+                none.clone(),
+                "fn parse()",
+            )
+            .await;
+        }
         let args = |include: Option<bool>| {
             let mut args = serde_json::json!({
                 "namespace": "ns",
                 "query": query,
                 "files": ["src/one.rs"],
-                "max_items": 10,
+                "max_items": 4,
             });
             if let Some(include) = include {
                 args["include_code_ast"] = serde_json::json!(include);
@@ -28204,6 +28263,11 @@ mod context_plan_tests {
             assert!(has_item(&plan, "rule:mine"), "include={include:?} {plan}");
         }
         let plan = plan_for(&store, args(Some(true))).await;
+        assert!(item_types(&plan).iter().any(|t| t == "code_ast"), "{plan}");
+        assert!(!has_item(&plan, "fact:near"), "{plan}");
+        let mut roomy = args(Some(true));
+        roomy["max_items"] = serde_json::json!(20);
+        let plan = plan_for(&store, roomy).await;
         assert!(has_item(&plan, "code:near"), "{plan}");
         assert!(has_item(&plan, "doc:near"), "{plan}");
         assert!(has_item(&plan, "rule:mine"), "{plan}");
