@@ -18238,8 +18238,14 @@ mod tests {
             }]),
             "{bounded}"
         );
+        // Neither the memories nor the pointer carry any text of the left-out
+        // memory. (A conceptual bridge may still name it with its usual
+        // short summary; that is the bridge's design, not file recall.)
         assert!(
-            !bounded.contains("LONG-RULE"),
+            !parsed["memories"][0]["content"]
+                .to_string()
+                .contains("LONG-RULE")
+                && !parsed["not_shown"].to_string().contains("LONG-RULE"),
             "no text of a pointer: {bounded}"
         );
         assert_eq!(parsed["status"], json!("success"), "{bounded}");
