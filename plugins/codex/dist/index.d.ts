@@ -661,12 +661,12 @@ export declare function inspectCodeModeExecution(code: string): CodeModeInspecti
 export declare const PREFETCH_LRU_CAP = 128;
 /**
  * The max_chars sent with a file-touch lookup: the daemon returns memories
- * whole up to this size and the rest as pointers, never cut. Claude Code
- * replaces a hook string over 10,000 characters with a 2,000-character
- * preview; 7,000 leaves room for the heading, the pointer lines and the AST
- * line.
+ * whole, and pointers for the rest, within this size; nothing is cut. Claude
+ * Code replaces a hook string over 10,000 characters with a 2,000-character
+ * preview. 6,500 leaves room for the heading and the AST line, which reached
+ * 2,770 characters in the recall baseline.
  */
-export declare const PREFETCH_MAX_CHARS = 7000;
+export declare const PREFETCH_MAX_CHARS = 6500;
 export declare const prefetchedPaths: Map<string, number>;
 export declare const injectedMemoryIds: Set<string>;
 export interface FileMemoryHit {

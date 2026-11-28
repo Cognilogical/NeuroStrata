@@ -4352,30 +4352,31 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             )
             .await;
             let hits = retrieval.hits;
-            // `max_chars` bounds the text of the reply without cutting a
-            // memory: the ones that do not fit come back as pointers in
-            // `not_shown`. Without it every hit is sent whole, as before.
-            let max_chars = arguments
-                .get("max_chars")
-                .and_then(|v| v.as_u64())
-                .map(|n| n as usize);
-            let (shown, not_shown) = match max_chars {
-                Some(max) => {
-                    crate::graph_read::memories_for_file::split_whole_within(hits.clone(), max)
-                }
-                None => (hits.clone(), Vec::new()),
-            };
             // Capability C: attach the shared deprecation/boundary presentation
             // to every governed-memory row before it leaves this surface.
             // MemoryHit is a typed struct; decorate its serialized form so the
             // structured fields appear in the JSON answer without changing the
             // ranking struct.
-            let mut memory_values: Vec<serde_json::Value> = Vec::with_capacity(shown.len());
-            for hit in &shown {
+            let mut memory_values: Vec<serde_json::Value> = Vec::with_capacity(hits.len());
+            for hit in &hits {
                 let mut value = serde_json::to_value(hit).unwrap_or(serde_json::Value::Null);
                 crate::rdf::provenance::attach_presentation(&mut value, &hit.metadata, "content");
                 memory_values.push(value);
             }
+            // `max_chars` bounds the text of the reply without cutting a
+            // memory: the ones that do not fit, counted as sent (banner
+            // included), come back as pointers in `not_shown`. Without it
+            // every memory is sent whole, as before.
+            let max_chars = arguments
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let (memory_values, not_shown) = match max_chars {
+                Some(max) => {
+                    crate::graph_read::memories_for_file::split_whole_within(memory_values, max)
+                }
+                None => (memory_values, Vec::new()),
+            };
             let hit_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
             let mut response = serde_json::json!({
                 "memories": memory_values,

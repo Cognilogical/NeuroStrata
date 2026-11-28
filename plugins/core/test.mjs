@@ -1614,6 +1614,7 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
       tool: { hook: async () => {} },
       hooks: {}
     })
+    server.url = url
     return { server, calls }
   }
 
@@ -1669,6 +1670,64 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
       assert.ok(injectedMemoryIds.has('mem-long:'))
     } finally {
       server.close()
+      resetModuleState()
+    }
+  })
+
+  it('OpenCode execute.after forwards every recalled memory and pointer, in order', async () => {
+    const lines = [
+      ['mem-a', 'First rule.'],
+      ['mem-b', 'Second rule.'],
+      ['mem-c', `Third rule ${'q'.repeat(2500)} end of third.`]
+    ]
+    const { server } = await fileRecallDaemon({
+      'src/server.rs': {
+        memories: lines.map(([id, content]) => ({ id, memory_type: 'rule', content })),
+        not_shown: [{ ...pointer, path: 'src/server.rs' }]
+      }
+    })
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-whole-after-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    try {
+      let afterHandler = null
+      resetClientForTesting()
+      await initialize({
+        location: { directory: tmpDir, project: { root: tmpDir, canonical: tmpDir } },
+        session: { hook: () => {} },
+        tool: {
+          hook: (name, cb) => {
+            if (name === 'execute.after') afterHandler = cb
+          }
+        },
+        hooks: {},
+        config: {
+          namespace: 'whole-ns',
+          endpoint: server.url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000,
+          intentDetection: { enabled: false, injectReminder: false }
+        }
+      })
+      const evt = {
+        name: 'read',
+        callID: 'call-whole-after',
+        sessionID: 'ses-whole-after',
+        args: { path: 'src/server.rs' },
+        status: 'completed',
+        result: { content: 'file text', output: 'file text' }
+      }
+      await afterHandler(evt)
+      const expected = [
+        '[NeuroStrata File Context — src/server.rs]',
+        ...lines.map(([id, content]) => `[NeuroStrata rule ${id}] ${content}`),
+        `[NeuroStrata rule mem-long] ${pointer.note}`
+      ].join('\n')
+      assert.ok(evt.result.content.includes(expected), evt.result.content)
+      assert.ok(!evt.result.content.includes('GC Summary'))
+    } finally {
+      server.close()
+      rmSync(tmpDir, { recursive: true, force: true })
       resetModuleState()
     }
   })

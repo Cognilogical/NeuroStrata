@@ -261,37 +261,36 @@ pub const NOT_SHOWN_NOTE: &str =
     "Not shown: it does not fit in this reply. Fetch it with neurostrata_get_memory before relying on it.";
 
 /// Characters a harness counts for the line a plugin prints for one memory,
-/// `[NeuroStrata <type> <id>] <content>` plus its newline. Counted in UTF-16
+/// `[NeuroStrata <type> <id>] <text>` plus its newline. Counted in UTF-16
 /// code units, the unit of a JavaScript string's length.
-pub fn recall_line_chars(hit: &MemoryHit) -> usize {
+pub fn recall_line_chars(memory_type: &str, id: &str, text: &str) -> usize {
     let units = |s: &str| s.encode_utf16().count();
-    "[NeuroStrata ".len()
-        + units(&hit.memory_type)
-        + 1
-        + units(&hit.id)
-        + 2
-        + units(&hit.content)
-        + 1
+    "[NeuroStrata ".len() + units(memory_type) + 1 + units(id) + 2 + units(text) + 1
 }
 
-/// Split ranked hits into the ones sent whole within `max_chars` and the ones
-/// sent as pointers. A memory is never cut: in rank order, each one that fits
-/// in what is left goes whole; one that does not becomes a pointer, and a
-/// smaller one after it can still fit. Both lists keep the rank order.
-pub fn split_whole_within(
-    hits: Vec<MemoryHit>,
-    max_chars: usize,
-) -> (Vec<MemoryHit>, Vec<MemoryHit>) {
+fn row_str<'a>(row: &'a Value, key: &str) -> &'a str {
+    row.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Split ranked memory rows (as sent, after any banner was added to their
+/// `content`) into the ones sent whole within `max_chars` and the ones sent
+/// as pointers. A memory is never cut: in rank order, each one that fits in
+/// what is left goes whole; one that does not becomes a pointer, whose line
+/// is counted too, and a smaller memory after it can still fit. Both lists
+/// keep the rank order.
+pub fn split_whole_within(rows: Vec<Value>, max_chars: usize) -> (Vec<Value>, Vec<Value>) {
     let mut used = 0usize;
     let mut whole = Vec::new();
     let mut not_shown = Vec::new();
-    for hit in hits {
-        let cost = recall_line_chars(&hit);
+    for row in rows {
+        let (memory_type, id) = (row_str(&row, "memory_type"), row_str(&row, "id"));
+        let cost = recall_line_chars(memory_type, id, row_str(&row, "content"));
         if used + cost <= max_chars {
             used += cost;
-            whole.push(hit);
+            whole.push(row);
         } else {
-            not_shown.push(hit);
+            used += recall_line_chars(memory_type, id, NOT_SHOWN_NOTE);
+            not_shown.push(row);
         }
     }
     (whole, not_shown)
@@ -299,10 +298,10 @@ pub fn split_whole_within(
 
 /// The pointer for a memory left out by `split_whole_within`: its id, type,
 /// the file it was served for and how to fetch it. Never any of its text.
-pub fn not_shown_entry(hit: &MemoryHit, path: &str) -> Value {
+pub fn not_shown_entry(row: &Value, path: &str) -> Value {
     json!({
-        "id": hit.id,
-        "memory_type": hit.memory_type,
+        "id": row_str(row, "id"),
+        "memory_type": row_str(row, "memory_type"),
         "path": path,
         "note": NOT_SHOWN_NOTE,
     })
