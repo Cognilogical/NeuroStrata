@@ -9259,6 +9259,34 @@ impl LadybugStore {
             .remove_where(namespace, predicate);
     }
 
+    /// `VectorStore::search` with explicit `include_code_ast` gating: when it
+    /// is false, ingested code and document rows (`code_ast`, `doc_section`)
+    /// are left out before the candidate budget is spent, so they never take
+    /// a slot another memory could have filled.
+    pub async fn search_with_code_ast(
+        &self,
+        namespace: &str,
+        vector: Vec<f32>,
+        limit: usize,
+        include_code_ast: bool,
+    ) -> Result<Vec<SearchResult>> {
+        let outcome = search_inner(
+            self,
+            namespace,
+            vector,
+            limit,
+            false,
+            false,
+            include_code_ast,
+            HashSet::new(),
+            None,
+            true,
+            crate::traits::SearchMode::Default,
+        )
+        .await?;
+        Ok(outcome.results)
+    }
+
     /// Search with domain expansion, explicit `include_code_ast` gating, and
     /// configurable `SearchMode` (`Default` vs `Hybrid` RRF).
     pub async fn search_hybrid_with_domain(

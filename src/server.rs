@@ -1269,7 +1269,8 @@ async fn _with_watch(
                             "type": "object",
                             "properties": {
                                 "namespace": { "type": "string", "description": "Project namespace." },
-                                "query": { "type": "string", "description": "Optional search query." },
+                                "query": { "type": "string", "description": "Optional search query. Without one (absent or blank) no search runs: the plan holds the requested files' governing rules, facts and procedures only." },
+                                "include_code_ast": { "type": "boolean", "default": false, "description": "Let ingested code and document rows (code_ast, doc_section) fill the plan as search hits. Off by default; has no effect without a query." },
                                 "file_path": { "type": "string", "description": "Optional governed file path." },
                                 "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths." },
                                 "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
@@ -2706,29 +2707,66 @@ async fn handle_context_plan(
     let effective_ns = target_ns.unwrap_or(namespace);
 
     let mut had_backend_error = false;
-    let vector = match embedder.embed(query).await {
-        Ok(v) => v,
-        Err(e) => {
-            had_backend_error = true;
-            tracing::warn!("context_plan backend error: {e}");
-            vec![0.0f32; embedder.dimensions()]
-        }
-    };
+    // Ingested code and document rows (code_ast, doc_section) fill the plan
+    // only when the caller asks for them.
+    let include_code_ast = arguments
+        .get("include_code_ast")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     // The query's embedding, kept to rank each file's governing rules by
     // distance. Without a query (or when embedding failed) there is nothing
     // to rank by, and the fixed order alone decides.
-    let query_vector = (!query.trim().is_empty() && !had_backend_error).then(|| vector.clone());
-    let results = match store
-        .search(effective_ns, vector, max_items.max(1), false, false)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            had_backend_error = true;
-            tracing::warn!("context_plan backend error: {e}");
-            Vec::new()
+    let mut query_vector: Option<Vec<f32>> = None;
+    let mut results = Vec::new();
+    // A blank query names nothing to search for, and it embeds to the same
+    // vector on every call, so a search would hand every file the same
+    // nearest rows. Without a query the plan is only what governs the
+    // requested files.
+    if !query.trim().is_empty() {
+        match embedder.embed(query).await {
+            Ok(vector) => {
+                query_vector = Some(vector.clone());
+                let ladybug = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::LadybugStore>();
+                let found = match ladybug {
+                    Some(ls) => {
+                        ls.search_with_code_ast(
+                            effective_ns,
+                            vector,
+                            max_items.max(1),
+                            include_code_ast,
+                        )
+                        .await
+                    }
+                    None => store
+                        .search(effective_ns, vector, max_items.max(1), false, false)
+                        .await
+                        .map(|mut hits| {
+                            if !include_code_ast {
+                                hits.retain(|hit| {
+                                    !matches!(
+                                        hit.payload.memory_type.as_str(),
+                                        "code_ast" | "doc_section"
+                                    )
+                                });
+                            }
+                            hits
+                        }),
+                };
+                match found {
+                    Ok(hits) => results = hits,
+                    Err(e) => {
+                        had_backend_error = true;
+                        tracing::warn!("context_plan backend error: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                had_backend_error = true;
+                tracing::warn!("context_plan backend error: {e}");
+            }
         }
-    };
+    }
     let mut items: Vec<ContextItem> = Vec::new();
     let exclude_stale = arguments
         .get("exclude_stale")
@@ -2875,8 +2913,14 @@ async fn handle_context_plan(
                                 {
                                     continue;
                                 }
-                                let governs = governs_for(hit.match_kind)
-                                    .filter(|_| hit.memory_type == "rule");
+                                let match_governs = governs_for(hit.match_kind);
+                                // Without a query the plan holds only what
+                                // governs the file: a RELATES_TO match is
+                                // related to it, nothing more.
+                                if match_governs.is_none() && query.trim().is_empty() {
+                                    continue;
+                                }
+                                let governs = match_governs.filter(|_| hit.memory_type == "rule");
                                 let freshness = Some(freshness);
                                 let item = ContextItem {
                                     id: hit.id,
@@ -27983,6 +28027,188 @@ mod context_plan_tests {
         assert_eq!(plan["truncation"], false, "{plan}");
     }
 
+    /// Stores one memory of `memory_type` with `metadata`.
+    async fn seed_typed(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        vector: Vec<f32>,
+        memory_type: &str,
+        metadata: serde_json::Value,
+        content: &str,
+    ) {
+        store
+            .upsert(
+                "ns",
+                id,
+                vector,
+                crate::traits::MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: memory_type.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("upsert {id}: {e}"));
+    }
+
+    fn item_types(plan: &serde_json::Value) -> Vec<String> {
+        plan["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .filter_map(|it| it["memory_type"].as_str().map(String::from))
+            .collect()
+    }
+
+    fn has_item(plan: &serde_json::Value, id: &str) -> bool {
+        plan["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .any(|it| it["id"] == id)
+    }
+
+    /// A file touch carries no query, and an empty query embeds to the same
+    /// vector on every call, so a search would serve the same rows to every
+    /// file. Without a query the plan runs no search: it holds the file's
+    /// governing rules plus its governing facts, never ingested code or
+    /// document rows and never a rule that governs another file or none,
+    /// however near the empty query's vector they sit.
+    #[tokio::test]
+    async fn context_plan_without_a_query_holds_only_what_governs_the_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let empty = LocalStubEmbedder.embed("").await.expect("embed");
+        let far = vec![-1.0f32, 0.0, 0.0, 0.0];
+        seed_rule(&store, "rule:mine", far.clone(), "src/one.rs", "my rule").await;
+        seed_rule(
+            &store,
+            "rule:other",
+            empty.clone(),
+            "src/two.rs",
+            "other rule",
+        )
+        .await;
+        let none = serde_json::json!({});
+        let governs_one = serde_json::json!({"governs": ["src/one.rs"]});
+        seed_typed(
+            &store,
+            "rule:nowhere",
+            empty.clone(),
+            "rule",
+            none.clone(),
+            "loose rule",
+        )
+        .await;
+        seed_typed(&store, "fact:mine", far, "fact", governs_one, "my fact").await;
+        seed_typed(
+            &store,
+            "code:near",
+            empty.clone(),
+            "code_ast",
+            none.clone(),
+            "fn near()",
+        )
+        .await;
+        seed_typed(
+            &store,
+            "doc:near",
+            empty,
+            "doc_section",
+            none,
+            "near section",
+        )
+        .await;
+        for query in [None, Some(""), Some("   ")] {
+            let mut args = serde_json::json!({
+                "namespace": "ns",
+                "files": ["src/one.rs"],
+                "max_items": 10,
+            });
+            if let Some(query) = query {
+                args["query"] = serde_json::json!(query);
+            }
+            let plan = plan_for(&store, args).await;
+            let types = item_types(&plan);
+            assert!(
+                !types.iter().any(|t| t == "code_ast" || t == "doc_section"),
+                "query={query:?} {plan}"
+            );
+            assert_eq!(item_ids(&plan), vec!["rule:mine"], "query={query:?} {plan}");
+            assert!(has_item(&plan, "fact:mine"), "query={query:?} {plan}");
+            assert!(pointers(&plan).is_empty(), "query={query:?} {plan}");
+        }
+    }
+
+    /// With a query, search hits fill what the governing rules leave, but
+    /// ingested code and document rows only when the caller sets
+    /// `include_code_ast`.
+    #[tokio::test]
+    async fn context_plan_with_a_query_sends_code_and_doc_rows_only_when_asked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let query = "parser";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        let none = serde_json::json!({});
+        seed_rule(
+            &store,
+            "rule:mine",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "src/one.rs",
+            "my rule",
+        )
+        .await;
+        seed_typed(
+            &store,
+            "fact:near",
+            q.clone(),
+            "fact",
+            none.clone(),
+            "parser fact",
+        )
+        .await;
+        seed_typed(
+            &store,
+            "code:near",
+            q.clone(),
+            "code_ast",
+            none.clone(),
+            "fn parser()",
+        )
+        .await;
+        seed_typed(&store, "doc:near", q, "doc_section", none, "parser section").await;
+        let args = |include: Option<bool>| {
+            let mut args = serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 10,
+            });
+            if let Some(include) = include {
+                args["include_code_ast"] = serde_json::json!(include);
+            }
+            args
+        };
+        for include in [None, Some(false)] {
+            let plan = plan_for(&store, args(include)).await;
+            let types = item_types(&plan);
+            assert!(
+                !types.iter().any(|t| t == "code_ast" || t == "doc_section"),
+                "include={include:?} {plan}"
+            );
+            assert!(has_item(&plan, "fact:near"), "include={include:?} {plan}");
+            assert!(has_item(&plan, "rule:mine"), "include={include:?} {plan}");
+        }
+        let plan = plan_for(&store, args(Some(true))).await;
+        assert!(has_item(&plan, "code:near"), "{plan}");
+        assert!(has_item(&plan, "doc:near"), "{plan}");
+        assert!(has_item(&plan, "rule:mine"), "{plan}");
+    }
+
     /// Every governing rule is ranked by its distance to the query, not only
     /// the ones inside the plan's search hits. Here a fact takes the only
     /// search slot, yet the folder rule nearest the query is sent whole ahead
@@ -28888,14 +29114,14 @@ mod context_plan_tests {
         };
         // Legacy key names from the original schema.
         let legacy = handle_context_plan(
-            &serde_json::json!({"namespace":"test","turn_used": 1_000_000_000u64, "session_used": 1_000_000_000u64}),
+            &serde_json::json!({"namespace":"test","query":"alias seed memory","turn_used": 1_000_000_000u64, "session_used": 1_000_000_000u64}),
             embedder.clone(),
             store.clone(),
         )
         .await;
         // Token-named keys from the newer schema.
         let token_keys = handle_context_plan(
-            &serde_json::json!({"namespace":"test","turn_tokens_used": 1_000_000_000u64, "session_tokens_used": 1_000_000_000u64}),
+            &serde_json::json!({"namespace":"test","query":"alias seed memory","turn_tokens_used": 1_000_000_000u64, "session_tokens_used": 1_000_000_000u64}),
             embedder.clone(),
             store.clone(),
         )
