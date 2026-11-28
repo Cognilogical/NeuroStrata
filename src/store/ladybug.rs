@@ -17767,6 +17767,10 @@ struct FileFormHits {
 
 type RawFileFormHits = (Vec<MemoryHit>, bool);
 
+/// Bridge enrichment's per-pass read cache: node id to its 1-hop neighbors
+/// as (id, memory_type), or `None` when the read failed.
+type BridgeNeighborCache = HashMap<String, Option<Vec<(String, String)>>>;
+
 fn rank_and_cap_file_form(mut form: FileFormHits, exclude_ids: &[String]) -> RawFileFormHits {
     // Drop exclusions before they can crowd out a live hit at either cap.
     if !exclude_ids.is_empty() {
@@ -17805,145 +17809,151 @@ impl LadybugStore {
         // Populate conceptual_bridges: for each seed hit, find up to 2
         // 2-hop cross-domain bridges via 1-hop via nodes whose domain
         // is disjoint from the seed's domain. Target must be normative.
+        //
+        // Hits that govern the same file share their via node and its
+        // targets, so one pass reads each neighborhood and each target row
+        // once, not once per hit.
+        let relations_vec: Vec<String> = [
+            "GOVERNS",
+            "CONTAINS",
+            "RELATES_TO",
+            "EXTRACTED_FROM",
+            "DEPENDS_ON",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let is_normative =
+            |memory_type: &str| matches!(memory_type, "rule" | "fact" | "decision" | "procedure");
+        let mut neighbors: BridgeNeighborCache = HashMap::new();
+        let mut payloads: HashMap<String, Option<MemoryPayload>> = HashMap::new();
         for hit in hits.iter_mut() {
             let mut bridges: Vec<crate::graph_read::memories_for_file::ConceptualBridge> =
                 Vec::with_capacity(2);
             let mut seen_targets: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
-            let relations_vec: Vec<String> = [
-                "GOVERNS",
-                "CONTAINS",
-                "RELATES_TO",
-                "EXTRACTED_FROM",
-                "DEPENDS_ON",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-            if let Ok(related) = self
-                .related(
-                    namespace,
-                    &hit.id,
-                    &relations_vec,
-                    crate::graph_read::related::Direction::Both,
-                    1,
-                    &[],
-                    50,
-                    None,
-                    &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-                )
+            let Some(via_nodes) = self
+                .bridge_neighbors(namespace, &hit.id, &relations_vec, &mut neighbors)
                 .await
-            {
-                let via_ids: Vec<&str> = related
-                    .nodes
-                    .iter()
-                    .filter(|n| n.id != hit.id)
-                    .map(|n| n.id.as_str())
-                    .collect();
-                for via_id in &via_ids {
+            else {
+                hit.conceptual_bridges = bridges;
+                continue;
+            };
+            let mut seed_tokens: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
+            for (via_id, _) in via_nodes.iter().filter(|(id, _)| *id != hit.id) {
+                if bridges.len() >= 2 {
+                    break;
+                }
+                let Some(targets) = self
+                    .bridge_neighbors(namespace, via_id, &relations_vec, &mut neighbors)
+                    .await
+                else {
+                    continue;
+                };
+                for (target_id, target_type) in targets.iter() {
                     if bridges.len() >= 2 {
                         break;
                     }
-                    let relations_vec: Vec<String> = [
-                        "GOVERNS",
-                        "CONTAINS",
-                        "RELATES_TO",
-                        "EXTRACTED_FROM",
-                        "DEPENDS_ON",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-                    if let Ok(related2) = self
-                        .related(
-                            namespace,
-                            via_id,
-                            &relations_vec,
-                            crate::graph_read::related::Direction::Both,
-                            1,
-                            &[],
-                            50,
-                            None,
-                            &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-                        )
-                        .await
-                    {
-                        for target_node in &related2.nodes {
-                            if bridges.len() >= 2 {
-                                break;
-                            }
-                            if target_node.id == hit.id || target_node.id == *via_id {
-                                continue;
-                            }
-                            if seen_targets.contains(&target_node.id) {
-                                continue;
-                            }
-                            if let Ok(Some((_, target_payload))) =
-                                self.get(namespace, &target_node.id).await
-                            {
-                                let is_normative = matches!(
-                                    target_payload.memory_type.as_str(),
-                                    "rule" | "fact" | "decision" | "procedure"
-                                );
-                                if !is_normative {
-                                    continue;
-                                }
-                                // Cross-domain token sets for the jaccard < 0.35 filter.
-                                let target_domain =
-                                    crate::domain::domain_keys(&target_payload.metadata);
-                                let mut target_tokens: std::collections::HashSet<String> =
-                                    std::collections::HashSet::new();
-                                for d in &target_domain {
-                                    target_tokens.insert(d.clone());
-                                }
-                                target_tokens.extend(crate::task::feature_tokens(
-                                    &target_payload.metadata,
-                                    &target_payload.location,
-                                ));
-                                let mut seed_tokens: std::collections::HashSet<String> =
-                                    std::collections::HashSet::new();
-                                seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
-                                if !target_tokens.is_empty() {
-                                    let sim = crate::task::jaccard_similarity(
-                                        &seed_tokens,
-                                        &target_tokens,
-                                    );
-                                    if sim >= 0.35 {
-                                        continue;
-                                    }
-                                }
-                                seen_targets.insert(target_node.id.clone());
-                                let target_type = target_payload.memory_type.clone();
-                                let target_summary = if target_payload.content.chars().count() > 160
-                                {
-                                    target_payload.content.chars().take(160).collect::<String>()
-                                } else {
-                                    target_payload.content.clone()
-                                };
-                                bridges.push(
-                                    crate::graph_read::memories_for_file::ConceptualBridge {
-                                        source_id: hit.id.clone(),
-                                        via_id: via_id.to_string(),
-                                        target_id: target_node.id.clone(),
-                                        target_domain: target_domain
-                                            .first()
-                                            .cloned()
-                                            .unwrap_or_default(),
-                                        target_type,
-                                        target_summary,
-                                        path: format!(
-                                            "{} -> {} -> {}",
-                                            hit.id, via_id, target_node.id
-                                        ),
-                                    },
-                                );
-                            }
+                    if *target_id == hit.id || target_id == via_id {
+                        continue;
+                    }
+                    if seen_targets.contains(target_id) {
+                        continue;
+                    }
+                    // The traversal node carries the row's memory_type, so a
+                    // code or file node is ruled out without reading its row.
+                    if !is_normative(target_type) {
+                        continue;
+                    }
+                    if !payloads.contains_key(target_id) {
+                        let payload = match self.get(namespace, target_id).await {
+                            Ok(Some((_, payload))) => Some(payload),
+                            _ => None,
+                        };
+                        payloads.insert(target_id.clone(), payload);
+                    }
+                    let Some(target_payload) = payloads.get(target_id).and_then(Option::as_ref)
+                    else {
+                        continue;
+                    };
+                    if !is_normative(&target_payload.memory_type) {
+                        continue;
+                    }
+                    // Cross-domain token sets for the jaccard < 0.35 filter.
+                    let target_domain = crate::domain::domain_keys(&target_payload.metadata);
+                    let mut target_tokens: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for d in &target_domain {
+                        target_tokens.insert(d.clone());
+                    }
+                    target_tokens.extend(crate::task::feature_tokens(
+                        &target_payload.metadata,
+                        &target_payload.location,
+                    ));
+                    if !target_tokens.is_empty() {
+                        let sim = crate::task::jaccard_similarity(&seed_tokens, &target_tokens);
+                        if sim >= 0.35 {
+                            continue;
                         }
                     }
+                    seen_targets.insert(target_id.clone());
+                    let target_summary = if target_payload.content.chars().count() > 160 {
+                        target_payload.content.chars().take(160).collect::<String>()
+                    } else {
+                        target_payload.content.clone()
+                    };
+                    bridges.push(crate::graph_read::memories_for_file::ConceptualBridge {
+                        source_id: hit.id.clone(),
+                        via_id: via_id.clone(),
+                        target_id: target_id.clone(),
+                        target_domain: target_domain.first().cloned().unwrap_or_default(),
+                        target_type: target_payload.memory_type.clone(),
+                        target_summary,
+                        path: format!("{} -> {} -> {}", hit.id, via_id, target_id),
+                    });
                 }
             }
             hit.conceptual_bridges = bridges;
         }
+    }
+
+    /// The 1-hop neighbors (id, memory_type) of `id` that bridge enrichment
+    /// walks, read once per enrichment pass. `None` when the read failed.
+    async fn bridge_neighbors(
+        &self,
+        namespace: &str,
+        id: &str,
+        relations: &[String],
+        cache: &mut BridgeNeighborCache,
+    ) -> Option<Vec<(String, String)>> {
+        if let Some(cached) = cache.get(id) {
+            return cached.clone();
+        }
+        let nodes = self
+            .related(
+                namespace,
+                id,
+                relations,
+                crate::graph_read::related::Direction::Both,
+                1,
+                &[],
+                50,
+                None,
+                &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+            )
+            .await
+            .ok()
+            .map(|related| {
+                related
+                    .nodes
+                    .into_iter()
+                    .map(|n| (n.id, n.memory_type))
+                    .collect::<Vec<_>>()
+            });
+        cache.insert(id.to_string(), nodes.clone());
+        nodes
     }
 
     /// Collect raw candidate hits for one normalized spelling, without applying
@@ -18158,6 +18168,38 @@ impl LadybugStore {
         exclude_ids: &[String],
         limit: usize,
     ) -> Result<MultiFormMemoryRetrieval> {
+        let mut retrieval = self
+            .memories_for_file_forms_without_bridges(
+                namespace,
+                source,
+                forms,
+                symbol,
+                include_ancestors,
+                memory_types,
+                exclude_ids,
+                limit,
+            )
+            .await?;
+        // One enrichment pass over the final per-logical-file hit set.
+        self.enrich_conceptual_bridges(namespace, &mut retrieval.hits)
+            .await;
+        Ok(retrieval)
+    }
+
+    /// `memories_for_file_forms` without conceptual bridges, for callers that
+    /// never read them. Bridge enrichment is most of a lookup's time.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn memories_for_file_forms_without_bridges(
+        &self,
+        namespace: &str,
+        source: Option<&str>,
+        forms: &[String],
+        symbol: Option<&str>,
+        include_ancestors: bool,
+        memory_types: &[String],
+        exclude_ids: &[String],
+        limit: usize,
+    ) -> Result<MultiFormMemoryRetrieval> {
         // `_quarantine` rows are isolated for recovery; ordinary file reads
         // must not surface them to a caller who merely names that namespace.
         if namespace == QUARANTINE_NAMESPACE {
@@ -18249,9 +18291,6 @@ impl LadybugStore {
         hits.retain(|h| seen.insert(h.id.clone()));
         let effective_limit = limit.min(crate::graph_read::memories_for_file::MAX_LIMIT);
         hits.truncate(effective_limit);
-
-        // One enrichment pass over the final per-logical-file hit set.
-        self.enrich_conceptual_bridges(namespace, &mut hits).await;
 
         Ok(MultiFormMemoryRetrieval {
             hits,
@@ -21558,6 +21597,267 @@ eurostrata\src\daemon.rs",
         crate::store::ladybug::set_bridge_enrichment_test_active(false);
     }
 
+    /// The bridge loop before it cached reads per pass, kept as the oracle
+    /// for `enrich_conceptual_bridges`.
+    async fn bridges_without_cache(
+        store: &LadybugStore,
+        namespace: &str,
+        hits: &mut [crate::graph_read::memories_for_file::MemoryHit],
+    ) {
+        for hit in hits.iter_mut() {
+            let mut bridges: Vec<crate::graph_read::memories_for_file::ConceptualBridge> =
+                Vec::with_capacity(2);
+            let mut seen_targets: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let relations_vec: Vec<String> = [
+                "GOVERNS",
+                "CONTAINS",
+                "RELATES_TO",
+                "EXTRACTED_FROM",
+                "DEPENDS_ON",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            if let Ok(related) = store
+                .related(
+                    namespace,
+                    &hit.id,
+                    &relations_vec,
+                    crate::graph_read::related::Direction::Both,
+                    1,
+                    &[],
+                    50,
+                    None,
+                    &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                )
+                .await
+            {
+                let via_ids: Vec<&str> = related
+                    .nodes
+                    .iter()
+                    .filter(|n| n.id != hit.id)
+                    .map(|n| n.id.as_str())
+                    .collect();
+                for via_id in &via_ids {
+                    if bridges.len() >= 2 {
+                        break;
+                    }
+                    let relations_vec: Vec<String> = [
+                        "GOVERNS",
+                        "CONTAINS",
+                        "RELATES_TO",
+                        "EXTRACTED_FROM",
+                        "DEPENDS_ON",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                    if let Ok(related2) = store
+                        .related(
+                            namespace,
+                            via_id,
+                            &relations_vec,
+                            crate::graph_read::related::Direction::Both,
+                            1,
+                            &[],
+                            50,
+                            None,
+                            &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                        )
+                        .await
+                    {
+                        for target_node in &related2.nodes {
+                            if bridges.len() >= 2 {
+                                break;
+                            }
+                            if target_node.id == hit.id || target_node.id == *via_id {
+                                continue;
+                            }
+                            if seen_targets.contains(&target_node.id) {
+                                continue;
+                            }
+                            if let Ok(Some((_, target_payload))) =
+                                store.get(namespace, &target_node.id).await
+                            {
+                                let is_normative = matches!(
+                                    target_payload.memory_type.as_str(),
+                                    "rule" | "fact" | "decision" | "procedure"
+                                );
+                                if !is_normative {
+                                    continue;
+                                }
+                                // Cross-domain token sets for the jaccard < 0.35 filter.
+                                let target_domain =
+                                    crate::domain::domain_keys(&target_payload.metadata);
+                                let mut target_tokens: std::collections::HashSet<String> =
+                                    std::collections::HashSet::new();
+                                for d in &target_domain {
+                                    target_tokens.insert(d.clone());
+                                }
+                                target_tokens.extend(crate::task::feature_tokens(
+                                    &target_payload.metadata,
+                                    &target_payload.location,
+                                ));
+                                let mut seed_tokens: std::collections::HashSet<String> =
+                                    std::collections::HashSet::new();
+                                seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
+                                if !target_tokens.is_empty() {
+                                    let sim = crate::task::jaccard_similarity(
+                                        &seed_tokens,
+                                        &target_tokens,
+                                    );
+                                    if sim >= 0.35 {
+                                        continue;
+                                    }
+                                }
+                                seen_targets.insert(target_node.id.clone());
+                                let target_type = target_payload.memory_type.clone();
+                                let target_summary = if target_payload.content.chars().count() > 160
+                                {
+                                    target_payload.content.chars().take(160).collect::<String>()
+                                } else {
+                                    target_payload.content.clone()
+                                };
+                                bridges.push(
+                                    crate::graph_read::memories_for_file::ConceptualBridge {
+                                        source_id: hit.id.clone(),
+                                        via_id: via_id.to_string(),
+                                        target_id: target_node.id.clone(),
+                                        target_domain: target_domain
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                        target_type,
+                                        target_summary,
+                                        path: format!(
+                                            "{} -> {} -> {}",
+                                            hit.id, via_id, target_node.id
+                                        ),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            hit.conceptual_bridges = bridges;
+        }
+    }
+
+    /// Hits that share a file node share its neighborhood. Reading each
+    /// neighborhood and target row once per pass must find the same bridges
+    /// as reading them per hit: non-normative and same-domain targets are
+    /// skipped, cross-domain rules and procedures are kept, two per hit.
+    #[tokio::test]
+    async fn cached_bridge_enrichment_matches_per_hit_reads() {
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                let file = "probe::src/shared.rs";
+                create_form_scan_row(conn, file, "file", "src/shared.rs", json!({}))?;
+                create_form_scan_row(
+                    conn,
+                    "probe::src/shared.rs#function:entry@1",
+                    "symbol",
+                    "src/shared.rs",
+                    json!({}),
+                )?;
+                create_form_scan_edge(
+                    conn,
+                    file,
+                    "probe::src/shared.rs#function:entry@1",
+                    "CONTAINS",
+                )?;
+                for i in 0..8 {
+                    let id = format!("rule-{i}");
+                    create_form_scan_row(
+                        conn,
+                        &id,
+                        "rule",
+                        "",
+                        json!({"domain": ["store"], "governs": ["src/shared.rs"]}),
+                    )?;
+                    create_form_scan_edge(conn, &id, file, "GOVERNS")?;
+                }
+                for (id, kind, metadata) in [
+                    ("ui-fact", "fact", json!({"domain": ["ui"]})),
+                    (
+                        "runtime-procedure",
+                        "procedure",
+                        json!({"domain": ["runtime"]}),
+                    ),
+                    ("plain-context", "context", json!({"domain": ["ui"]})),
+                    ("via-note", "fact", json!({"domain": ["docs"]})),
+                    ("deploy-rule", "rule", json!({"domain": ["deploy"]})),
+                ] {
+                    create_form_scan_row(conn, id, kind, "", metadata)?;
+                }
+                for (from, to, edge) in [
+                    ("ui-fact", file, "GOVERNS"),
+                    ("runtime-procedure", file, "RELATES_TO"),
+                    ("plain-context", file, "RELATES_TO"),
+                    ("rule-0", "via-note", "RELATES_TO"),
+                    ("rule-3", "via-note", "RELATES_TO"),
+                    ("via-note", "deploy-rule", "RELATES_TO"),
+                ] {
+                    create_form_scan_edge(conn, from, to, edge)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let types = [
+            "rule".to_string(),
+            "fact".to_string(),
+            "procedure".to_string(),
+        ];
+        let cached = store
+            .memories_for_file_forms(
+                "probe",
+                None,
+                &["src/shared.rs".to_string()],
+                None,
+                true,
+                &types,
+                &[],
+                20,
+            )
+            .await
+            .unwrap()
+            .hits;
+        let mut reference = cached.clone();
+        for hit in &mut reference {
+            hit.conceptual_bridges.clear();
+        }
+        bridges_without_cache(&store, "probe", &mut reference).await;
+
+        let bridges = |hits: &[MemoryHit]| {
+            serde_json::to_string(
+                &hits
+                    .iter()
+                    .map(|hit| (&hit.id, &hit.conceptual_bridges))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert!(
+            cached.len() >= 9,
+            "rules and the fact are hits: {}",
+            bridges(&cached)
+        );
+        assert!(
+            cached
+                .iter()
+                .filter(|hit| !hit.conceptual_bridges.is_empty())
+                .count()
+                >= 2,
+            "the fixture must produce bridges: {}",
+            bridges(&cached)
+        );
+        assert_eq!(bridges(&cached), bridges(&reference));
+    }
     /// Composite Recommendation #11: the first embedding descriptor recorded
     /// per namespace is authoritative; an incompatible descriptor (different
     /// dimensions or model) follows with an Err, a compatible one with Ok.

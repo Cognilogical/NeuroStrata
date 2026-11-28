@@ -2872,6 +2872,8 @@ async fn handle_context_plan(
                     if !seen_logical_files.insert(logical_key) {
                         continue;
                     }
+                    // A plan item carries a hit's id, type and content only,
+                    // so the bridges, most of a lookup's time, are not read.
                     match memories_for_forms(
                         ls,
                         effective_ns,
@@ -2884,6 +2886,7 @@ async fn handle_context_plan(
                         // Every rule the store holds for the file, so the
                         // planner decides what fits, not this lookup.
                         crate::graph_read::memories_for_file::MAX_LIMIT,
+                        false,
                     )
                     .await
                     {
@@ -3753,7 +3756,8 @@ fn merge_spelling_results(
 
 /// `memories_for_file` over every spelling in `forms`, as one logical query:
 /// the store collects raw candidates per spelling, merges/ranks/dedups them
-/// globally, caps to `limit`, and enriches bridges exactly once.
+/// globally, caps to `limit`, and enriches bridges exactly once when
+/// `with_bridges` is set.
 #[allow(clippy::too_many_arguments)]
 async fn memories_for_forms(
     store: &crate::store::LadybugStore,
@@ -3765,19 +3769,35 @@ async fn memories_for_forms(
     memory_types: &[String],
     exclude_ids: &[String],
     limit: usize,
+    with_bridges: bool,
 ) -> anyhow::Result<crate::store::ladybug::MultiFormMemoryRetrieval> {
-    store
-        .memories_for_file_forms(
-            namespace,
-            source,
-            forms,
-            symbol,
-            include_ancestors,
-            memory_types,
-            exclude_ids,
-            limit,
-        )
-        .await
+    if with_bridges {
+        store
+            .memories_for_file_forms(
+                namespace,
+                source,
+                forms,
+                symbol,
+                include_ancestors,
+                memory_types,
+                exclude_ids,
+                limit,
+            )
+            .await
+    } else {
+        store
+            .memories_for_file_forms_without_bridges(
+                namespace,
+                source,
+                forms,
+                symbol,
+                include_ancestors,
+                memory_types,
+                exclude_ids,
+                limit,
+            )
+            .await
+    }
 }
 
 /// Union of AST neighborhood results across all equivalent path spellings.
@@ -4305,6 +4325,7 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
         &memory_types,
         &exclude_ids,
         limit,
+        true,
     )
     .await
     {
@@ -27595,6 +27616,167 @@ mod context_plan_tests {
         }
     }
 
+    fn median(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    }
+
+    /// Prints the time of one per-file lookup per file at limits 5, 10 and
+    /// 20, and of one context_plan over all the files.
+    async fn print_lookup_cost(
+        store: &Arc<dyn VectorStore>,
+        embedder: Arc<dyn Embedder>,
+        namespace: &str,
+        files: &[String],
+    ) {
+        let ls = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        let types: Vec<String> = crate::graph_read::memories_for_file::DEFAULT_MEMORY_TYPES
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        for with_bridges in [true, false] {
+            for limit in [5usize, 10, 20] {
+                let mut hits = 0;
+                let mut samples = Vec::new();
+                for _ in 0..5 {
+                    hits = 0;
+                    let start = std::time::Instant::now();
+                    for file in files {
+                        hits += memories_for_forms(
+                            ls,
+                            namespace,
+                            None,
+                            std::slice::from_ref(file),
+                            None,
+                            true,
+                            &types,
+                            &[],
+                            limit,
+                            with_bridges,
+                        )
+                        .await
+                        .expect("lookup")
+                        .hits
+                        .len();
+                    }
+                    samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+                println!(
+                    "{} file lookups, bridges {with_bridges}, limit {limit}: median {:.1} ms, {hits} hits",
+                    files.len(),
+                    median(samples)
+                );
+            }
+        }
+        for max_items in [10u64, 20] {
+            let args = serde_json::json!({
+                "namespace": namespace,
+                "query": "which rules govern these files",
+                "files": files,
+                "max_items": max_items,
+            });
+            let mut samples = Vec::new();
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                handle_context_plan(&args, embedder.clone(), store.clone()).await;
+                samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            let ms = median(samples);
+            println!(
+                "context_plan, {} files, max_items {max_items}: median {ms:.1} ms",
+                files.len()
+            );
+        }
+    }
+
+    /// Per-file lookup and context_plan cost on a seeded store of 1,100
+    /// memories: 5 files governed by 20 rules each, plus 1,000 facts. Run
+    /// with `--ignored --nocapture`.
+    #[ignore]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn context_plan_lookup_cost_seeded() {
+        use crate::traits::{MemoryPayload, VectorStore};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"),
+        );
+        store.init("ns").await.expect("init ns");
+        let files: Vec<String> = (0..5).map(|f| format!("src/f{f}.rs")).collect();
+        for (f, file) in files.iter().enumerate() {
+            for i in 0..20 {
+                let id = format!("rule:{f}:{i}");
+                store
+                    .upsert(
+                        "ns",
+                        &id,
+                        vec![f as f32 + 0.5, i as f32 + 0.25, 1.5, 2.5],
+                        MemoryPayload {
+                            content: format!("rule {i} for {file}"),
+                            user_id: "test".to_string(),
+                            memory_type: "rule".to_string(),
+                            agent_name: None,
+                            location: String::new(),
+                            location_lines: String::new(),
+                            metadata: serde_json::json!({"governs": [file]}),
+                        },
+                    )
+                    .await
+                    .expect("upsert rule");
+            }
+        }
+        for i in 0..1000 {
+            store
+                .upsert(
+                    "ns",
+                    &format!("fact:{i}"),
+                    vec![i as f32 + 0.5, 3.5, 0.25, 1.25],
+                    MemoryPayload {
+                        content: format!("background fact {i}"),
+                        user_id: "test".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({}),
+                    },
+                )
+                .await
+                .expect("upsert fact");
+        }
+        print_lookup_cost(&store, Arc::new(LocalStubEmbedder), "ns", &files).await;
+    }
+
+    /// The same measurement on a COPY of a real store, with the real
+    /// embedder. Set NEUROSTRATA_LOOKUP_STORE_COPY to the copied `ladybug.db`
+    /// (its `.wal`, `.tantivy` and `.store-state.json` beside it),
+    /// NEUROSTRATA_LOOKUP_NAMESPACE (default NeuroStrata) and
+    /// NEUROSTRATA_LOOKUP_FILES (comma-separated relative paths). Never point
+    /// it at a live daemon's database: the lookups record graph queries.
+    #[ignore = "needs a copied store: NEUROSTRATA_LOOKUP_STORE_COPY"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn context_plan_lookup_cost_on_a_store_copy() {
+        let db = std::env::var("NEUROSTRATA_LOOKUP_STORE_COPY")
+            .expect("set NEUROSTRATA_LOOKUP_STORE_COPY to a copied ladybug.db");
+        let ns =
+            std::env::var("NEUROSTRATA_LOOKUP_NAMESPACE").unwrap_or_else(|_| "NeuroStrata".into());
+        let files: Vec<String> = std::env::var("NEUROSTRATA_LOOKUP_FILES")
+            .unwrap_or_else(|_| {
+                "src/server.rs,src/store/ladybug.rs,src/task/mod.rs,plugins/core/index.ts,src/daemon.rs"
+                    .into()
+            })
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let embedder = crate::embed::build_embedder().expect("real embedder");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::new(&db, embedder.dimensions()).expect("open store copy"),
+        );
+        print_lookup_cost(&store, embedder, &ns, &files).await;
+    }
+
     #[tokio::test]
     async fn context_plan_hoists_registry_root_dedupes_equivalent_files_and_enriches_once_per_logical_file(
     ) {
@@ -27664,9 +27846,9 @@ mod context_plan_tests {
         assert_eq!(snap["registry_root_reads_per_request"], 1, "snap={snap}");
         // Absolute and relative spellings collapse to two logical files.
         assert_eq!(snap["logical_files_enriched_per_request"], 2, "snap={snap}");
-        // One enrichment pass per logical file's final merged hit set.
+        // A plan never carries conceptual bridges, so it reads none.
         assert_eq!(
-            snap["bridge_enrichment_passes_per_request"], 2,
+            snap["bridge_enrichment_passes_per_request"], 0,
             "snap={snap}"
         );
         // Two logical files × two distinct forms each (down from 8 before dedupe); no duplicate equivalent-file work.
@@ -29047,9 +29229,8 @@ mod context_plan_tests {
             assert!(counts["store_memory_multiform_ops_per_request"]
                 .as_u64()
                 .is_some_and(|count| count > 0));
-            assert!(counts["bridge_enrichment_passes_per_request"]
-                .as_u64()
-                .is_some_and(|count| count > 0));
+            // A plan never carries conceptual bridges, so it reads none.
+            assert_eq!(counts["bridge_enrichment_passes_per_request"], 0);
             if let Some(expected) = &expected_counts {
                 assert_eq!(&counts, expected, "invocation counts must be deterministic");
             } else {
