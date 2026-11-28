@@ -445,6 +445,7 @@ async fn _with_watch(
                                 "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
                                 "exclude_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional ids to exclude from the results." },
                                 "limit": { "type": "integer", "description": "Max results. Default 5, max 20." },
+                                "max_chars": { "type": "integer", "minimum": 0, "description": "Optional bound on the memories' text, in characters. Memories are never cut: in rank order each one that fits goes in memories whole, and each one that does not goes in not_shown as a pointer (id, memory_type, path, note) to fetch with neurostrata_get_memory. Absent means every memory comes back whole." },
                                 "include_ast_edges": { "type": "boolean", "description": "Also bundle 1-hop related memories (DEPENDS_ON/SUPERSEDES/RELATES_TO) and a compact AST neighborhood summary (symbols/callers/callees/imports/importers/blast_radius_count). Default true." },
                                 "staged_file_count": { "type": "integer", "minimum": 0, "default": 0, "description": "Optional count of files in the current edit scope. At 3 or more, adds a T_DIFF recommendation to neurostrata_diff_tour. Absent means no diff-tour trigger." },
                                 "diff_text": { "type": "string", "description": "Optional staged unified diff text supplied by the caller. When staged_file_count is 3 or more, this is the diff_text bound to the T_DIFF prescription for neurostrata_diff_tour; absent or empty means T_DIFF is withheld with a suppressed_reason rather than dispatching an empty diff." }
@@ -4351,13 +4352,26 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             )
             .await;
             let hits = retrieval.hits;
+            // `max_chars` bounds the text of the reply without cutting a
+            // memory: the ones that do not fit come back as pointers in
+            // `not_shown`. Without it every hit is sent whole, as before.
+            let max_chars = arguments
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let (shown, not_shown) = match max_chars {
+                Some(max) => {
+                    crate::graph_read::memories_for_file::split_whole_within(hits.clone(), max)
+                }
+                None => (hits.clone(), Vec::new()),
+            };
             // Capability C: attach the shared deprecation/boundary presentation
             // to every governed-memory row before it leaves this surface.
             // MemoryHit is a typed struct; decorate its serialized form so the
             // structured fields appear in the JSON answer without changing the
             // ranking struct.
-            let mut memory_values: Vec<serde_json::Value> = Vec::with_capacity(hits.len());
-            for hit in &hits {
+            let mut memory_values: Vec<serde_json::Value> = Vec::with_capacity(shown.len());
+            for hit in &shown {
                 let mut value = serde_json::to_value(hit).unwrap_or(serde_json::Value::Null);
                 crate::rdf::provenance::attach_presentation(&mut value, &hit.metadata, "content");
                 memory_values.push(value);
@@ -4368,6 +4382,19 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
                 "unsupported": false,
                 "path": original_path,
             });
+            if max_chars.is_some() {
+                response["not_shown"] = serde_json::Value::Array(
+                    not_shown
+                        .iter()
+                        .map(|hit| {
+                            crate::graph_read::memories_for_file::not_shown_entry(
+                                hit,
+                                original_path,
+                            )
+                        })
+                        .collect(),
+                );
+            }
             if retrieval.candidate_truncated {
                 response["candidate_truncated"] = serde_json::json!(true);
             }
@@ -18147,6 +18174,88 @@ mod tests {
             json!("does not apply to rootless podman sockets"),
             "memories_for_file must carry the structured boundary: {text}"
         );
+    }
+
+    /// max_chars bounds a file lookup without cutting a memory: one that does
+    /// not fit comes back in not_shown as a pointer, with none of its text,
+    /// and without max_chars the reply is the same as before.
+    #[tokio::test]
+    async fn memories_for_file_max_chars_sends_whole_or_pointer_never_cut() {
+        let namespace = "probe";
+        let dir = std::env::temp_dir().join(format!("ns-whole-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init(namespace).await.expect("create the schema");
+        let short = "short rule about podman".to_string();
+        let long = format!("LONG-RULE {}", "y".repeat(400));
+        for (id, content) in [("rule-short", short.clone()), ("rule-long", long.clone())] {
+            let vector = StubEmbedder.embed(&content).await.unwrap();
+            store
+                .upsert(namespace, id, vector, payload(&content))
+                .await
+                .expect("seed rule");
+        }
+        let lb = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        lb.with_conn(move |conn| {
+            conn.query(
+                "CREATE (m:Memory {id: 'src/lib.rs', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 'file', agent_name: 'a', location: 'src/lib.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]})"
+            )?;
+            for rule in ["rule-short", "rule-long"] {
+                conn.query(&format!(
+                    "MERGE (a:Memory {{id: '{rule}'}}), (b:Memory {{id: 'src/lib.rs'}}) MERGE (a)-[r:GOVERNS {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+                ))?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed file + edges");
+
+        let bounded = handle_memories_for_file(
+            json!({ "namespace": namespace, "path": "src/lib.rs", "include_ast_edges": false, "max_chars": 200 }),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&bounded).expect("valid JSON");
+        let memories = parsed["memories"].as_array().expect("memories");
+        assert_eq!(memories.len(), 1, "{bounded}");
+        assert_eq!(memories[0]["id"], json!("rule-short"));
+        assert_eq!(
+            memories[0]["content"],
+            json!(short),
+            "sent whole: {bounded}"
+        );
+        assert_eq!(
+            parsed["not_shown"],
+            json!([{
+                "id": "rule-long",
+                "memory_type": "rule",
+                "path": "src/lib.rs",
+                "note": crate::graph_read::memories_for_file::NOT_SHOWN_NOTE,
+            }]),
+            "{bounded}"
+        );
+        assert!(
+            !bounded.contains("LONG-RULE"),
+            "no text of a pointer: {bounded}"
+        );
+        assert_eq!(parsed["status"], json!("success"), "{bounded}");
+
+        let unbounded = handle_memories_for_file(
+            json!({ "namespace": namespace, "path": "src/lib.rs", "include_ast_edges": false }),
+            store,
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&unbounded).expect("valid JSON");
+        assert_eq!(
+            parsed["memories"].as_array().map(Vec::len),
+            Some(2),
+            "{unbounded}"
+        );
+        assert!(parsed.get("not_shown").is_none(), "{unbounded}");
+        assert!(unbounded.contains(&long), "{unbounded}");
     }
 
     #[tokio::test]

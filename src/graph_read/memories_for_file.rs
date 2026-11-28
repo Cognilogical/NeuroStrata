@@ -256,6 +256,58 @@ pub fn rank_hits(hits: &mut [MemoryHit]) {
     });
 }
 
+/// What a `not_shown` entry says in place of the memory's text.
+pub const NOT_SHOWN_NOTE: &str =
+    "Not shown: it does not fit in this reply. Fetch it with neurostrata_get_memory before relying on it.";
+
+/// Characters a harness counts for the line a plugin prints for one memory,
+/// `[NeuroStrata <type> <id>] <content>` plus its newline. Counted in UTF-16
+/// code units, the unit of a JavaScript string's length.
+pub fn recall_line_chars(hit: &MemoryHit) -> usize {
+    let units = |s: &str| s.encode_utf16().count();
+    "[NeuroStrata ".len()
+        + units(&hit.memory_type)
+        + 1
+        + units(&hit.id)
+        + 2
+        + units(&hit.content)
+        + 1
+}
+
+/// Split ranked hits into the ones sent whole within `max_chars` and the ones
+/// sent as pointers. A memory is never cut: in rank order, each one that fits
+/// in what is left goes whole; one that does not becomes a pointer, and a
+/// smaller one after it can still fit. Both lists keep the rank order.
+pub fn split_whole_within(
+    hits: Vec<MemoryHit>,
+    max_chars: usize,
+) -> (Vec<MemoryHit>, Vec<MemoryHit>) {
+    let mut used = 0usize;
+    let mut whole = Vec::new();
+    let mut not_shown = Vec::new();
+    for hit in hits {
+        let cost = recall_line_chars(&hit);
+        if used + cost <= max_chars {
+            used += cost;
+            whole.push(hit);
+        } else {
+            not_shown.push(hit);
+        }
+    }
+    (whole, not_shown)
+}
+
+/// The pointer for a memory left out by `split_whole_within`: its id, type,
+/// the file it was served for and how to fetch it. Never any of its text.
+pub fn not_shown_entry(hit: &MemoryHit, path: &str) -> Value {
+    json!({
+        "id": hit.id,
+        "memory_type": hit.memory_type,
+        "path": path,
+        "note": NOT_SHOWN_NOTE,
+    })
+}
+
 // --- Conditional escalation (Task 4) ---------------------------------------
 //
 // These thresholds and expected-decision strings mirror `crate::task::routing`

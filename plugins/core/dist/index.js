@@ -3725,9 +3725,10 @@ function wsRecallStub(state, block, memoryIds) {
     const allResident = ids.length > 0 && ids.every((id) => resident.has(`mem:${id}`));
     const duplicateText = ids.length === 0 &&
         state.evicted_stubs.some((stub) => stub.id === `text:${wsSha(normalized)}`);
-    if (Buffer.byteLength(normalized) <= TOOL_GC_INLINE_THRESHOLD_BYTES &&
-        !allResident &&
-        !duplicateText)
+    // A recall block is never cut for size: prefetchMemoriesForFile already
+    // sends each memory whole or as a pointer. It turns into pointers only when
+    // it repeats what the working set already holds.
+    if (!allResident && !duplicateText)
         return { text: block, changed: false };
     const pointers = [];
     const additions = [];
@@ -3772,18 +3773,7 @@ function wsRecallStub(state, block, memoryIds) {
             ...state.evicted_stubs.filter((entry) => entry.id !== stub.id),
             stub
         ];
-    const { head, tail } = wsOutputSummary(block);
-    return {
-        text: [
-            '[NeuroStrata GC Summary — head]',
-            head,
-            '[NeuroStrata GC Summary — tail]',
-            tail,
-            ...pointers,
-            ''
-        ].join('\n'),
-        changed: true
-    };
+    return { text: [...pointers, ''].join('\n'), changed: true };
 }
 function wsHeaderValue(value, maxBytes) {
     const text = typeof value === 'string' ? value : '';
@@ -5079,7 +5069,14 @@ export function inspectCodeModeExecution(code) {
 // File-touch prefetch (LRU dedup + injected-memory dedup)
 // ──────────────────────────────────────────────────────────────────────
 export const PREFETCH_LRU_CAP = 128;
-export const PREFETCH_MAX_CHARS = 2048;
+/**
+ * The max_chars sent with a file-touch lookup: the daemon returns memories
+ * whole up to this size and the rest as pointers, never cut. Claude Code
+ * replaces a hook string over 10,000 characters with a 2,000-character
+ * preview; 7,000 leaves room for the heading, the pointer lines and the AST
+ * line.
+ */
+export const PREFETCH_MAX_CHARS = 7000;
 export const prefetchedPaths = new Map();
 export const injectedMemoryIds = new Set();
 /**
@@ -5143,15 +5140,27 @@ function formatFileMemorySnippet(hit) {
     const where = hit.valid_from ? ` (valid_from ${hit.valid_from})` : '';
     return `[NeuroStrata ${hit.memory_type} ${hit.id}${where}] ${hit.content}`;
 }
-function capSnippets(snippets) {
-    let total = 0;
+/**
+ * The pointers the daemon sends for memories it left out to stay within
+ * max_chars. A pointer carries no text of the memory.
+ */
+function parseNotShownEntries(body) {
+    if (!Array.isArray(body.not_shown))
+        return [];
     const out = [];
-    for (const snippet of snippets) {
-        if (total >= PREFETCH_MAX_CHARS)
-            break;
-        const room = PREFETCH_MAX_CHARS - total;
-        out.push(snippet.length > room ? snippet.slice(0, room) : snippet);
-        total += Math.min(snippet.length, room) + 1;
+    for (const item of body.not_shown) {
+        const rec = asRecord(item);
+        const id = asString(rec.id);
+        if (!id)
+            continue;
+        const type = asString(rec.memory_type) ?? 'memory';
+        const note = asString(rec.note) ??
+            'Not shown. Fetch it with neurostrata_get_memory before relying on it.';
+        out.push({
+            dedupKey: `${id}:`,
+            snippet: `[NeuroStrata ${type} ${id}] ${note}`,
+            pointer: true
+        });
     }
     return out;
 }
@@ -5260,6 +5269,7 @@ function parseRawFileRecallEntries(text, normalized) {
             snippet: formatFileMemorySnippet(hit)
         });
     }
+    entries.push(...parseNotShownEntries(body));
     let astDetail = '';
     if (Array.isArray(body.related_memories) &&
         body.related_memories.length > 0) {
@@ -5325,7 +5335,8 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
         const text = await mcpClient.callTool('neurostrata_memories_for_file', {
             namespace,
             path: normalized,
-            limit: 5
+            limit: 5,
+            max_chars: PREFETCH_MAX_CHARS
         });
         recordPrefetchedPath(key);
         // Persist conceptual bridges from the hits into active_session.json so
@@ -5373,13 +5384,16 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
             if (entry.dedupKey) {
                 if (injectedMemoryIds.has(entry.dedupKey))
                     continue;
-                injectedMemoryIds.add(entry.dedupKey);
-                added.push(entry.dedupKey);
+                // A pointer is not the memory: a later touch may still send it whole.
+                if (!entry.pointer) {
+                    injectedMemoryIds.add(entry.dedupKey);
+                    added.push(entry.dedupKey);
+                }
             }
             out.push(entry.snippet);
         }
         pendingPrefetchDeliveries.set(key, added);
-        return capSnippets(out);
+        return out;
     }
     catch {
         return [];
@@ -5430,7 +5444,8 @@ async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) 
             const text = await mcpClient.callTool('neurostrata_memories_for_file', {
                 namespace,
                 path: normalized,
-                limit: 5
+                limit: 5,
+                max_chars: PREFETCH_MAX_CHARS
             });
             try {
                 recordLocalSessionQuery(namespace, 'neurostrata_memories_for_file', normalized);
@@ -5453,11 +5468,12 @@ async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) 
         if (entry.dedupKey) {
             if (seenInPrompt.has(entry.dedupKey))
                 continue;
-            seenInPrompt.add(entry.dedupKey);
+            if (!entry.pointer)
+                seenInPrompt.add(entry.dedupKey);
         }
         out.push(entry.snippet);
     }
-    return capSnippets(out);
+    return out;
 }
 export function formatFileTouchRecallBlock(filePath, snippets) {
     return `[NeuroStrata Governing Memories for ${filePath}]\n${snippets.join('\n')}`;
@@ -6499,7 +6515,7 @@ const executeAfterHandler = async (output, secondArg) => {
                 }
                 if (snippets.length > 0) {
                     confirmPrefetchDelivery(config.namespace, fp);
-                    let block = `[NeuroStrata File Context — ${normalizedPath}]\n${snippets.slice(0, 2).join('\n')}`;
+                    let block = `[NeuroStrata File Context — ${normalizedPath}]\n${snippets.join('\n')}`;
                     if (scope)
                         block = await dehydrateWorkingSetRecall(scope, block);
                     suffixParts.push(block);

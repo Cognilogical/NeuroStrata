@@ -9,9 +9,10 @@
 mod memories_for_file;
 
 use memories_for_file::{
-    cites_path, fan_out_bucket, freshness_priority, memory_type_priority, query_failure_response,
-    rank_hits, recommended_next_actions, GraphMatchKind, MemoryHit, DEFAULT_LIMIT,
-    DEFAULT_MEMORY_TYPES, MAX_LIMIT,
+    cites_path, fan_out_bucket, freshness_priority, memory_type_priority, not_shown_entry,
+    query_failure_response, rank_hits, recall_line_chars, recommended_next_actions,
+    split_whole_within, GraphMatchKind, MemoryHit, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES, MAX_LIMIT,
+    NOT_SHOWN_NOTE,
 };
 use serde_json::{json, Value};
 
@@ -427,4 +428,60 @@ fn query_failure_response_keeps_legacy_fields_and_adds_receipt_fields() {
             "field claims absence: {forbidden}"
         );
     }
+}
+
+fn hit_with_content(id: &str, content: &str) -> MemoryHit {
+    let mut h = hit(id, GraphMatchKind::ExactFile, "rule", 0, json!({}));
+    h.content = content.to_string();
+    h
+}
+
+#[test]
+fn recall_line_chars_counts_the_printed_line_in_utf16_units() {
+    // "[NeuroStrata rule r1] abc" is 25 units, plus the newline.
+    assert_eq!(recall_line_chars(&hit_with_content("r1", "abc")), 26);
+    // A character outside the BMP is two UTF-16 units, as a JS length counts it.
+    assert_eq!(recall_line_chars(&hit_with_content("r1", "\u{1F600}")), 25);
+}
+
+#[test]
+fn split_whole_within_never_cuts_and_keeps_rank_order() {
+    let long = "x".repeat(300);
+    let hits = vec![
+        hit_with_content("first", "short"),
+        hit_with_content("too-long", &long),
+        hit_with_content("third", "also short"),
+    ];
+    let budget = recall_line_chars(&hits[0]) + recall_line_chars(&hits[2]) + 10;
+    let (whole, not_shown) = split_whole_within(hits, budget);
+    let ids = |v: &[MemoryHit]| v.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+    // A later, smaller memory still fits after a long one is left out.
+    assert_eq!(ids(&whole), ["first", "third"]);
+    assert_eq!(ids(&not_shown), ["too-long"]);
+    // Whatever is sent is sent whole.
+    assert_eq!(whole[0].content, "short");
+    assert_eq!(whole[1].content, "also short");
+}
+
+#[test]
+fn split_whole_within_sends_everything_when_it_fits_and_nothing_when_zero() {
+    let hits = vec![hit_with_content("a", "one"), hit_with_content("b", "two")];
+    let (whole, not_shown) = split_whole_within(hits.clone(), usize::MAX);
+    assert_eq!(whole.len(), 2);
+    assert!(not_shown.is_empty());
+    let (whole, not_shown) = split_whole_within(hits, 0);
+    assert!(whole.is_empty());
+    assert_eq!(not_shown.len(), 2);
+}
+
+#[test]
+fn not_shown_entry_is_a_pointer_without_any_text_of_the_memory() {
+    let h = hit_with_content("rule-9", "SECRET BODY TEXT");
+    let entry = not_shown_entry(&h, "src/lib.rs");
+    assert_eq!(
+        entry,
+        json!({"id": "rule-9", "memory_type": "rule", "path": "src/lib.rs", "note": NOT_SHOWN_NOTE})
+    );
+    assert!(!entry.to_string().contains("SECRET"));
+    assert!(NOT_SHOWN_NOTE.contains("neurostrata_get_memory"));
 }
