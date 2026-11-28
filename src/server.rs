@@ -2603,7 +2603,8 @@ fn context_item_freshness(
 }
 
 /// What a governing rule hit is attached to, or `None` for a `RELATES_TO`
-/// match, which is related to the file but does not govern it.
+/// match, which is related to the file but does not govern it, and for a
+/// citation (`CitesFile`), which names the file without a link to it.
 fn governs_for(
     kind: crate::graph_read::memories_for_file::GraphMatchKind,
 ) -> Option<crate::context::model::Governs> {
@@ -2613,7 +2614,7 @@ fn governs_for(
         GraphMatchKind::ExactSymbol | GraphMatchKind::SymbolTwoHop => Some(Governs::Symbol),
         GraphMatchKind::ExactFile | GraphMatchKind::MetadataFallback => Some(Governs::File),
         GraphMatchKind::AncestorDirectory => Some(Governs::Folder),
-        GraphMatchKind::Related => None,
+        GraphMatchKind::Related | GraphMatchKind::CitesFile => None,
     }
 }
 
@@ -2919,8 +2920,13 @@ async fn handle_context_plan(
                                 let match_governs = governs_for(hit.match_kind);
                                 // Without a query the plan holds only what
                                 // governs the file: a RELATES_TO match is
-                                // related to it, nothing more.
-                                if match_governs.is_none() && query.trim().is_empty() {
+                                // related to it, nothing more. A citation of
+                                // the file stays, as a fill item, not a
+                                // governing rule.
+                                if hit.match_kind
+                                    == crate::graph_read::memories_for_file::GraphMatchKind::Related
+                                    && query.trim().is_empty()
+                                {
                                     continue;
                                 }
                                 let governs = match_governs.filter(|_| hit.memory_type == "rule");
@@ -28323,6 +28329,18 @@ mod context_plan_tests {
             "related fact",
         )
         .await;
+        // Cites the file without a link: a citation is not governance, but
+        // it is no RELATES_TO match either, so it stays as a fill item.
+        let cites_one = serde_json::json!({"refs": [{"file": "src/one.rs"}]});
+        seed_typed(
+            &store,
+            "fact:cites",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "fact",
+            cites_one,
+            "citing fact",
+        )
+        .await;
         let ls = crate::traits::VectorStore::as_any(store.as_ref())
             .downcast_ref::<crate::store::LadybugStore>()
             .expect("ladybug store");
@@ -28362,6 +28380,7 @@ mod context_plan_tests {
             assert_eq!(item_ids(&plan), vec!["rule:mine"], "query={query:?} {plan}");
             assert!(has_item(&plan, "fact:mine"), "query={query:?} {plan}");
             assert!(!has_item(&plan, "fact:related"), "query={query:?} {plan}");
+            assert!(has_item(&plan, "fact:cites"), "query={query:?} {plan}");
             assert!(pointers(&plan).is_empty(), "query={query:?} {plan}");
         }
     }
