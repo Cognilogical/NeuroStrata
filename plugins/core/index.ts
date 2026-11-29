@@ -21,10 +21,17 @@
 // ──────────────────────────────────────────────────────────────────────
 
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -33,7 +40,6 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
-import { spawnSync } from 'node:child_process'
 
 // ──────────────────────────────────────────────────────────────────────
 // Configuration
@@ -259,8 +265,10 @@ export function usableNamespace(raw: unknown): string | undefined {
   const trimmed = raw.trim()
   let start = 0
   let end = trimmed.length
-  while (start < end && (trimmed[start] === '"' || trimmed[start] === "'")) start++
-  while (end > start && (trimmed[end - 1] === '"' || trimmed[end - 1] === "'")) end--
+  while (start < end && (trimmed[start] === '"' || trimmed[start] === "'"))
+    start++
+  while (end > start && (trimmed[end - 1] === '"' || trimmed[end - 1] === "'"))
+    end--
   const ns = trimmed.slice(start, end)
   return NAMESPACE_PATTERN.test(ns) ? ns : undefined
 }
@@ -754,74 +762,800 @@ function safeProjectStateDir(
     } catch (err) {
       if ((err as { code?: string })?.code !== 'ENOENT') return false
     }
+    // The lock and break markers are written by this protocol only. A linked
+    // or non-regular entry would turn a lock into an arbitrary-file
+    // read/rename/unlink, so refuse it before any acquisition starts.
+    for (const suffix of ['.lock', '.lock.break']) {
+      try {
+        const st = lstatSync(`${sessionPath}${suffix}`)
+        if (st.isSymbolicLink() || !st.isFile()) return false
+      } catch (err) {
+        if ((err as { code?: string })?.code !== 'ENOENT') return false
+      }
+    }
     return true
   } catch {
     return false
   }
 }
 
-function writeSessionDirsWithLock(
-  sessionPath: string,
-  sessionId: string,
-  cwd: string
+/**
+ * The lock-file protocol shared with the Rust daemon: an exclusive create
+ * (`'wx'`) of `<session file>.lock` holding a small JSON payload, plus a
+ * short-lived `<session file>.lock.break` marker that serializes stale-lock
+ * breakers. A crashed writer **can** leave a lock file behind: `create_new`
+ * has no kernel cleanup. Kernel advisory locks (`flock`) are released on
+ * process death, but Node's built-ins expose no portable advisory locking
+ * without an external runtime or native addon, so both sides use a file and
+ * recover it by age or a provably dead PID.
+ */
+const SESSION_LOCK_TIMEOUT_MS = 2500
+/** A lock older than this is stale even when its holder cannot be checked. */
+const SESSION_LOCK_STALE_AGE_MS = 10_000
+/** A fresh lock may be broken only once a provably dead PID is this old. */
+const SESSION_LOCK_DEAD_PID_AGE_MS = 500
+/** Never honor a `.break` marker past the acquisition timeout (10s > 2.5s). */
+const SESSION_LOCK_BREAK_TTL_MS = SESSION_LOCK_STALE_AGE_MS
+const SESSION_LOCK_BACKOFF_MS = [5, 10, 20, 25] as const
+/** The same 4 KiB payload cap the Rust reader uses. */
+const SESSION_LOCK_PAYLOAD_CAP = 4096
+const SESSION_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
+const SESSION_LOCK_NO_FOLLOW = (() => {
+  const flags = constants as { O_NOFOLLOW?: number }
+  return typeof flags.O_NOFOLLOW === 'number' ? flags.O_NOFOLLOW : 0
+})()
+
+let sessionLockSeq = 0
+let atomicWriteSeq = 0
+
+/**
+ * Deadline clock for the lock protocol. `performance.now()` is monotonic, so
+ * a wall-clock jump can neither stretch a retry window nor time one out
+ * early. Payload `created_ms` stays wall clock: it is read by the Rust side
+ * and compared across processes.
+ */
+function sessionLockNow(): number {
+  return performance.now()
+}
+
+/** One lock warning per operation/path: a busy lock must not spam hooks. */
+const warnedSessionFileOps = new Set<string>()
+
+function warnSessionFile(key: string, message: string): void {
+  if (warnedSessionFileOps.has(key)) return
+  warnedSessionFileOps.add(key)
+  console.error(`[NeuroStrata] warning: ${message}`)
+}
+
+function sessionLockPath(sessionPath: string): string {
+  return `${sessionPath}.lock`
+}
+
+function sessionBreakPath(sessionPath: string): string {
+  return `${sessionLockPath(sessionPath)}.break`
+}
+
+/** `Atomics.wait` is the synchronous sleep a hook process can use. */
+function sleepSync(ms: number): void {
+  if (!(ms > 0)) return
+  Atomics.wait(SESSION_LOCK_SLEEP, 0, 0, ms)
+}
+
+interface LockSnapshot {
+  token: string | null
+  pid: number | null
+  dev: number | null
+  ino: number | null
+  mtimeMs: number
+  size: number
+}
+
+type LockEntry =
+  | { kind: 'missing' }
+  | { kind: 'unsafe'; reason: string }
+  | { kind: 'file'; snapshot: LockSnapshot }
+
+function errnoCode(err: unknown): string | undefined {
+  return (err as { code?: string })?.code
+}
+
+function safeUnlink(path: string): void {
+  try {
+    unlinkSync(path)
+  } catch {
+    // The entry is already gone (or was never ours to remove).
+  }
+}
+
+/**
+ * Read a lock/break entry without following a final symlink. `missing` is a
+ * normal state; `unsafe` is a symlink or non-regular entry the caller must
+ * reject fast instead of waiting on, renaming or unlinking.
+ */
+function readLockEntry(path: string): LockEntry {
+  let st
+  try {
+    st = lstatSync(path)
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return { kind: 'missing' }
+    return { kind: 'unsafe', reason: String((err as Error)?.message ?? err) }
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return {
+      kind: 'unsafe',
+      reason: st.isSymbolicLink() ? 'is a symlink' : 'is not a regular file'
+    }
+  }
+  let fd: number | null = null
+  try {
+    sessionLockTestHooks.beforeLockOpen?.({ path })
+    // `O_NOFOLLOW` closes the lstat/open race where the platform has it; on
+    // Windows the lstat check above is the regular-file gate.
+    fd = openSync(path, constants.O_RDONLY | SESSION_LOCK_NO_FOLLOW)
+    const fst = fstatSync(fd)
+    if (!fst.isFile()) {
+      return { kind: 'unsafe', reason: 'is not a regular file' }
+    }
+    // Match the Rust reader: a lock/break payload is tiny, and a capped read
+    // keeps a pathological file from being slurped whole. A payload whose JSON
+    // starts past the cap is treated as tokenless, like a corrupt one.
+    const buffer = Buffer.allocUnsafe(SESSION_LOCK_PAYLOAD_CAP)
+    const read = readSync(fd, buffer, 0, SESSION_LOCK_PAYLOAD_CAP, 0)
+    const text = buffer.toString('utf8', 0, read)
+    let parsed: unknown = null
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      parsed = null
+    }
+    const doc =
+      typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null
+    const token =
+      doc && typeof doc.token === 'string' && doc.token.length > 0
+        ? doc.token
+        : null
+    const pid =
+      doc &&
+      typeof doc.pid === 'number' &&
+      Number.isInteger(doc.pid) &&
+      doc.pid > 0
+        ? doc.pid
+        : null
+    return {
+      kind: 'file',
+      snapshot: {
+        token,
+        pid,
+        dev: typeof fst.dev === 'number' ? fst.dev : null,
+        ino: typeof fst.ino === 'number' ? fst.ino : null,
+        mtimeMs: fst.mtimeMs,
+        size: fst.size
+      }
+    }
+  } catch (err) {
+    const code = errnoCode(err)
+    if (code === 'ENOENT') return { kind: 'missing' }
+    return {
+      kind: 'unsafe',
+      reason:
+        code === 'ELOOP'
+          ? 'is a symlink'
+          : String((err as Error)?.message ?? err)
+    }
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // already closed
+      }
+    }
+  }
+}
+
+/**
+ * Whether `pid` is provably dead on this host. `EPERM` (and any platform
+ * limitation) counts as alive, so a lock is only broken early when the
+ * process demonstrably does not exist.
+ */
+function processIsProvablyDead(pid: number): boolean {
+  // The Rust side casts to `pid_t`, so anything above `i32::MAX` is not a
+  // process id there either. Keep the same range so both sides agree.
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (err) {
+    return (err as { code?: string })?.code === 'ESRCH'
+  }
+}
+
+function snapshotAgeMs(snapshot: LockSnapshot): number {
+  return Math.max(0, Date.now() - snapshot.mtimeMs)
+}
+
+/** Age alone is enough; a fresh entry is stale only for a dead PID. */
+function snapshotIsStale(snapshot: LockSnapshot, ttlMs: number): boolean {
+  const age = snapshotAgeMs(snapshot)
+  if (age > ttlMs) return true
+  if (age <= SESSION_LOCK_DEAD_PID_AGE_MS) return false
+  return snapshot.pid !== null && processIsProvablyDead(snapshot.pid)
+}
+
+/**
+ * Tokens decide identity when present: a token on only one side is a
+ * different entry, so a tokenless or corrupt read never matches a tokened
+ * one. Two tokenless snapshots need the untouched mtime/size and, where both
+ * expose dev/ino, the same inode as well.
+ */
+function sameLockIdentity(left: LockSnapshot, right: LockSnapshot): boolean {
+  if (left.token !== null || right.token !== null) {
+    return (
+      left.token !== null &&
+      right.token !== null &&
+      left.token === right.token
+    )
+  }
+  const sameMeta = left.mtimeMs === right.mtimeMs && left.size === right.size
+  if (
+    left.dev !== null &&
+    right.dev !== null &&
+    left.ino !== null &&
+    right.ino !== null
+  ) {
+    return left.dev === right.dev && left.ino === right.ino && sameMeta
+  }
+  return sameMeta
+}
+
+function sameLockOwner(
+  own: LockSnapshot,
+  current: LockSnapshot,
+  token: string
 ): boolean {
-  const script = [
-    'import json, os, sys, tempfile',
-    'try:',
-    '    import fcntl',
-    'except Exception:',
-    '    sys.exit(2)',
-    'path, session_id, cwd, keep = sys.argv[1:5]',
-    'keep = int(keep)',
-    'lock_path = path + ".lock"',
-    'os.makedirs(os.path.dirname(lock_path), exist_ok=True)',
-    'with open(lock_path, "a+") as lock:',
-    '    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)',
-    '    state = {}',
-    '    try:',
-    '        with open(path, "r", encoding="utf-8") as f:',
-    '            parsed = json.load(f)',
-    '        if isinstance(parsed, dict):',
-    '            state = parsed',
-    '        else:',
-    '            sys.exit(3)',
-    '    except FileNotFoundError:',
-    '        pass',
-    '    except Exception:',
-    '        sys.exit(3)',
-    '    dirs = state.get("claude_session_dirs")',
-    '    if not isinstance(dirs, dict):',
-    '        dirs = {}',
-    '    kept = [(k, v) for k, v in dirs.items() if k != session_id and isinstance(k, str) and isinstance(v, str)]',
-    '    kept.append((session_id, cwd))',
-    '    state["claude_session_dirs"] = dict(kept[-keep:])',
-    '    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".active_session.", suffix=".tmp")',
-    '    try:',
-    '        with os.fdopen(fd, "w", encoding="utf-8") as f:',
-    '            json.dump(state, f, indent=2)',
-    '            f.flush()',
-    '            os.fsync(f.fileno())',
-    '        os.replace(tmp, path)',
-    '    except Exception:',
-    '        try:',
-    '            os.unlink(tmp)',
-    '        except Exception:',
-    '            pass',
-    '        raise'
-  ].join('\n')
-  const res = spawnSync(
-    'python3',
-    [
-      '-c',
-      script,
-      sessionPath,
-      sessionId,
-      cwd,
-      String(CLAUDE_SESSION_DIRS_KEEP)
-    ],
-    { encoding: 'utf8' }
-  )
-  return res.status === 0
+  if (current.token !== token) return false
+  if (
+    own.dev !== null &&
+    current.dev !== null &&
+    own.ino !== null &&
+    current.ino !== null
+  ) {
+    return own.dev === current.dev && own.ino === current.ino
+  }
+  return true
+}
+
+/** Bounded jitter keeps waiters from retrying in lockstep. */
+function sessionLockBackoff(attempt: number): number {
+  const base =
+    SESSION_LOCK_BACKOFF_MS[
+      Math.min(attempt, SESSION_LOCK_BACKOFF_MS.length - 1)
+    ]
+  return base + Math.floor(Math.random() * (Math.floor(base / 2) + 1))
+}
+
+function sleepLockBackoff(deadline: number, attempt: number): void {
+  const now = sessionLockNow()
+  if (now >= deadline) return
+  sleepSync(Math.min(sessionLockBackoff(attempt), deadline - now))
+}
+
+function newSessionLockToken(): string {
+  return `${process.pid}-${Date.now()}-${sessionLockSeq++}-${Math.random()
+    .toString(36)
+    .slice(2)}`
+}
+
+/**
+ * Publish a lock/break payload. The preferred path is a unique temporary file
+ * plus `linkSync`, so the visible name never holds a 0-byte payload; on
+ * filesystems without hard links it falls back to `'wx'` at the final path.
+ * Ephemeral locks are not fsynced: power-loss durability is not needed, and a
+ * crash is recovered by age or a dead PID.
+ */
+function writeLockPayload(path: string, token: string): void {
+  const body = JSON.stringify({
+    pid: process.pid,
+    token,
+    created_ms: Date.now()
+  })
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${sessionLockSeq++}`
+  let tmpCreated = false
+  try {
+    const fd = openSync(tmp, 'wx', 0o600)
+    tmpCreated = true
+    try {
+      writeFileSync(fd, body)
+    } finally {
+      closeSync(fd)
+    }
+    try {
+      linkSync(tmp, path)
+      safeUnlink(tmp)
+      return
+    } catch (err) {
+      if (errnoCode(err) === 'EEXIST') throw err
+      // Hard links unsupported here: fall through to a direct create.
+    }
+  } catch (err) {
+    if (errnoCode(err) === 'EEXIST') {
+      if (tmpCreated) safeUnlink(tmp)
+      throw err
+    }
+    // Temp creation/write failed: fall through to a direct create.
+  }
+  if (tmpCreated) safeUnlink(tmp)
+
+  let fd: number | null = null
+  let created = false
+  try {
+    fd = openSync(path, 'wx', 0o600)
+    created = true
+    try {
+      writeFileSync(fd, body)
+    } finally {
+      // Close before removing: Windows cannot unlink an open file, and the
+      // Rust path drops the handle before `remove_file` for the same reason.
+      closeSync(fd)
+      fd = null
+    }
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // already closed
+      }
+    }
+    if (created) safeUnlink(path)
+    throw err
+  }
+}
+
+/**
+ * Remove an entry only while it still has this token and is still a regular
+ * file (not a symlink swapped in after the read). `true` also covers an
+ * already-absent entry.
+ */
+function releaseSessionEntry(path: string, token: string): boolean {
+  const entry = readLockEntry(path)
+  if (entry.kind === 'missing') return true
+  if (entry.kind !== 'file') return false
+  if (entry.snapshot.token !== token) return false
+  try {
+    const st = lstatSync(path)
+    if (st.isSymbolicLink() || !st.isFile()) return false
+  } catch (err) {
+    return errnoCode(err) === 'ENOENT'
+  }
+  try {
+    unlinkSync(path)
+    return true
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return true
+    warnSessionFile(
+      `unlock-error:${path}`,
+      `could not remove the session file lock ${path} (${String(
+        (err as Error)?.message ?? err
+      )})`
+    )
+    return false
+  }
+}
+
+/**
+ * Remove a stale `.break`, never across a link.
+ *
+ * A marker with a token is released through the token-verified path. A
+ * tokenless one (0-byte, truncated or corrupt: a crashed writer can leave all
+ * three) is re-verified as the same regular non-symlink entry and renamed to
+ * a unique `.stale` name before unlinking, exactly like
+ * `breakStaleSessionLock`. Leaving it behind would make every later
+ * acquisition wait out a marker no live breaker owns.
+ */
+function recoverStaleBreak(breakPath: string, observed: LockSnapshot): boolean {
+  const entry = readLockEntry(breakPath)
+  if (entry.kind !== 'file') return false
+  if (!snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS)) return false
+  if (!sameLockIdentity(observed, entry.snapshot)) return false
+  if (entry.snapshot.token !== null) {
+    return releaseSessionEntry(breakPath, entry.snapshot.token)
+  }
+  // No token to verify against: recheck that the marker is still stale and
+  // still tokenless as the same identity just observed, so a concurrent
+  // breaker's fresh live marker is never the one deleted. The regular,
+  // non-symlink gate runs after that recheck and immediately before the
+  // rename, closing the window in which a symlink could be swapped in.
+  sessionLockTestHooks.beforeBreakRecheck?.({ breakPath })
+  const recheck = readLockEntry(breakPath)
+  if (
+    recheck.kind !== 'file' ||
+    !snapshotIsStale(recheck.snapshot, SESSION_LOCK_BREAK_TTL_MS) ||
+    recheck.snapshot.token !== null ||
+    !sameLockIdentity(entry.snapshot, recheck.snapshot)
+  ) {
+    return false
+  }
+  sessionLockTestHooks.beforeBreakRename?.({ breakPath })
+  let st
+  try {
+    st = lstatSync(breakPath)
+  } catch (err) {
+    return errnoCode(err) === 'ENOENT'
+  }
+  if (st.isSymbolicLink() || !st.isFile()) return false
+  const stale = `${breakPath}.stale.${process.pid}.${Date.now()}.${sessionLockSeq++}`
+  try {
+    renameSync(breakPath, stale)
+  } catch (err) {
+    return errnoCode(err) === 'ENOENT'
+  }
+  safeUnlink(stale)
+  return true
+}
+
+interface SessionLockTestHooks {
+  afterLockCreated?: (info: {
+    lockPath: string
+    breakPath: string
+    token: string
+  }) => void
+  afterBreakAcquired?: (info: {
+    lockPath: string
+    breakPath: string
+    token: string
+  }) => void
+  beforeBreakRecheck?: (info: { breakPath: string }) => void
+  beforeBreakRename?: (info: { breakPath: string }) => void
+  beforeLockOpen?: (info: { path: string }) => void
+}
+
+let sessionLockTestHooks: SessionLockTestHooks = {}
+
+/**
+ * The Dekker barrier after creating `.lock`: wait out a `.break` that raced
+ * in, then verify the `.lock` path still names our token/inode. If a breaker
+ * renamed our lock, do not enter the critical section and never unlink the
+ * newer file.
+ */
+function postAcquireBarrier(
+  lockPath: string,
+  breakPath: string,
+  token: string,
+  own: LockSnapshot,
+  deadline: number,
+  wait: () => void
+): 'ok' | 'retry' | 'timeout' | 'unsafe' {
+  while (true) {
+    if (sessionLockNow() >= deadline) return 'timeout'
+    const entry = readLockEntry(breakPath)
+    if (entry.kind === 'unsafe') {
+      // The Rust side propagates the unsafe-path error from its barrier; do
+      // not mislabel a refused path as a timeout.
+      warnSessionFile(
+        `lock-unsafe:${breakPath}`,
+        `refusing the session lock break marker ${breakPath} because it ${entry.reason}; this update was skipped`
+      )
+      return 'unsafe'
+    }
+    if (entry.kind === 'file') {
+      if (
+        snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
+        recoverStaleBreak(breakPath, entry.snapshot)
+      ) {
+        continue
+      }
+      wait()
+      continue
+    }
+    break
+  }
+  const current = readLockEntry(lockPath)
+  if (current.kind === 'file' && sameLockOwner(own, current.snapshot, token)) {
+    return 'ok'
+  }
+  return 'retry'
+}
+
+/**
+ * Serialized stale-lock breaker. `observed` is the stale snapshot the
+ * acquirer saw; after taking `.break` this re-reads `.lock` and renames only
+ * the same entry. `true` means retry acquisition. `.break` is always released
+ * before returning, so acquisition never runs while holding it.
+ */
+function breakStaleSessionLock(
+  lockPath: string,
+  breakPath: string,
+  observed: LockSnapshot,
+  deadline: number
+): boolean {
+  if (sessionLockNow() >= deadline) return false
+  const token = newSessionLockToken()
+  try {
+    writeLockPayload(breakPath, token)
+  } catch (err) {
+    if (errnoCode(err) !== 'EEXIST') {
+      warnSessionFile(
+        `break-error:${breakPath}`,
+        `could not create the session lock break marker ${breakPath} (${String(
+          (err as Error)?.message ?? err
+        )})`
+      )
+      return false
+    }
+    const entry = readLockEntry(breakPath)
+    if (entry.kind !== 'file') return false
+    if (!snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS))
+      return false
+    if (!recoverStaleBreak(breakPath, entry.snapshot)) return false
+    if (sessionLockNow() >= deadline) return false
+    try {
+      writeLockPayload(breakPath, token)
+    } catch (err2) {
+      if (errnoCode(err2) !== 'EEXIST') {
+        warnSessionFile(
+          `break-error:${breakPath}`,
+          `could not create the session lock break marker ${breakPath} (${String(
+            (err2 as Error)?.message ?? err2
+          )})`
+        )
+      }
+      return false
+    }
+  }
+
+  sessionLockTestHooks.afterBreakAcquired?.({ lockPath, breakPath, token })
+  try {
+    const entry = readLockEntry(lockPath)
+    if (entry.kind === 'missing') return true
+    if (entry.kind !== 'file') return false
+    if (!snapshotIsStale(entry.snapshot, SESSION_LOCK_STALE_AGE_MS))
+      return false
+    if (!sameLockIdentity(observed, entry.snapshot)) return false
+    const stale = `${lockPath}.stale.${process.pid}.${Date.now()}.${sessionLockSeq++}`
+    try {
+      renameSync(lockPath, stale)
+    } catch (err) {
+      return errnoCode(err) === 'ENOENT'
+    }
+    safeUnlink(stale)
+    return true
+  } finally {
+    releaseSessionEntry(breakPath, token)
+  }
+}
+
+interface SessionFileLockHandle {
+  lockPath: string
+  breakPath: string
+  token: string
+}
+
+function acquireSessionFileLock(
+  sessionPath: string,
+  timeoutMs: number = SESSION_LOCK_TIMEOUT_MS
+): SessionFileLockHandle | null {
+  const lockPath = sessionLockPath(sessionPath)
+  const breakPath = sessionBreakPath(sessionPath)
+  const token = newSessionLockToken()
+  const deadline = sessionLockNow() + timeoutMs
+  let attempt = 0
+  while (true) {
+    // Every `continue` lands here, so no retry path can outlive the deadline.
+    if (sessionLockNow() >= deadline) {
+      warnSessionFile(
+        `lock-timeout:${sessionPath}`,
+        `timed out after ${timeoutMs}ms waiting for the session file lock ${lockPath}; this update was skipped`
+      )
+      return null
+    }
+
+    // A live breaker owns the stale-lock decision right now. Wait it out (or
+    // recover it when provably abandoned) before creating a lock that would
+    // race its re-read.
+    const breakEntry = readLockEntry(breakPath)
+    if (breakEntry.kind === 'unsafe') {
+      warnSessionFile(
+        `lock-unsafe:${breakPath}`,
+        `refusing the session lock break marker ${breakPath} because it ${breakEntry.reason}; this update was skipped`
+      )
+      return null
+    }
+    if (breakEntry.kind === 'file') {
+      if (
+        snapshotIsStale(breakEntry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
+        recoverStaleBreak(breakPath, breakEntry.snapshot)
+      ) {
+        continue
+      }
+      sleepLockBackoff(deadline, attempt)
+      attempt++
+      continue
+    }
+
+    try {
+      writeLockPayload(lockPath, token)
+    } catch (err) {
+      const code = errnoCode(err)
+      if (code === 'EINTR') continue
+      if (code !== 'EEXIST') {
+        warnSessionFile(
+          `lock-error:${sessionPath}`,
+          `could not create the session file lock ${lockPath} (${String(
+            (err as Error)?.message ?? err
+          )}); this update was skipped`
+        )
+        return null
+      }
+      const entry = readLockEntry(lockPath)
+      if (entry.kind === 'unsafe') {
+        warnSessionFile(
+          `lock-unsafe:${lockPath}`,
+          `refusing the session file lock ${lockPath} because it ${entry.reason}; this update was skipped`
+        )
+        return null
+      }
+      if (entry.kind === 'missing') continue
+      if (
+        snapshotIsStale(entry.snapshot, SESSION_LOCK_STALE_AGE_MS) &&
+        breakStaleSessionLock(lockPath, breakPath, entry.snapshot, deadline)
+      ) {
+        continue
+      }
+      sleepLockBackoff(deadline, attempt)
+      attempt++
+      continue
+    }
+
+    const ownEntry = readLockEntry(lockPath)
+    if (ownEntry.kind !== 'file' || ownEntry.snapshot.token !== token) {
+      // Already gone or replaced; it is not ours, so release only on a match.
+      releaseSessionEntry(lockPath, token)
+      continue
+    }
+    const own = ownEntry.snapshot
+    sessionLockTestHooks.afterLockCreated?.({ lockPath, breakPath, token })
+    const counter = { value: attempt }
+    const outcome = postAcquireBarrier(
+      lockPath,
+      breakPath,
+      token,
+      own,
+      deadline,
+      () => {
+        sleepLockBackoff(deadline, counter.value)
+        counter.value++
+      }
+    )
+    attempt = counter.value
+    if (outcome === 'ok') return { lockPath, breakPath, token }
+    if (outcome === 'unsafe') {
+      // The barrier already logged the refusal; release and skip, never wait.
+      releaseSessionEntry(lockPath, token)
+      return null
+    }
+    if (outcome === 'timeout') {
+      releaseSessionEntry(lockPath, token)
+      warnSessionFile(
+        `lock-timeout:${sessionPath}`,
+        `timed out after ${timeoutMs}ms waiting for the session file lock ${lockPath}; this update was skipped`
+      )
+      return null
+    }
+  }
+}
+
+/** Remove the lock only while it still carries this holder's token. */
+function releaseSessionFileLock(handle: SessionFileLockHandle): void {
+  releaseSessionEntry(handle.lockPath, handle.token)
+}
+
+export interface SessionFileLockTestHandle {
+  lockPath: string
+  breakPath: string
+  token: string
+}
+
+/**
+ * Internal seams for the deterministic race tests in `test.mjs`. Production
+ * callers never touch this.
+ */
+export const __sessionFileLockTest = {
+  acquire(
+    sessionPath: string,
+    timeoutMs?: number
+  ): SessionFileLockTestHandle | null {
+    return acquireSessionFileLock(sessionPath, timeoutMs)
+  },
+  release(handle: SessionFileLockTestHandle): void {
+    releaseSessionFileLock(handle)
+  },
+  /** Recover a stale marker using its current snapshot, for gate tests. */
+  recoverStaleBreak(breakPath: string): boolean {
+    const entry = readLockEntry(breakPath)
+    if (entry.kind !== 'file') return false
+    return recoverStaleBreak(breakPath, entry.snapshot)
+  },
+  setHooks(hooks: SessionLockTestHooks | null): void {
+    sessionLockTestHooks = hooks ?? {}
+  }
+}
+
+type SessionFileState = Record<string, unknown> | null
+
+/**
+ * Read-modify-write `active_session.json` under the shared create_new/wx
+ * lock. `mutator` receives the parsed object (`null` when the file is
+ * missing) and returns the object to write, or `undefined` to leave the file
+ * unchanged. An unparsable file is never overwritten. Returns whether the
+ * mutation ran (the write may still have failed, which is logged).
+ */
+export function mutateSessionFileLocked(
+  projectRoot: string,
+  sessionPath: string,
+  mutator: (current: SessionFileState) => SessionFileState | undefined
+): boolean {
+  const stateDir = dirname(sessionPath)
+  // Refuse a linked/non-project state directory before touching the file.
+  if (!safeProjectStateDir(projectRoot, stateDir, sessionPath)) return false
+  const lock = acquireSessionFileLock(sessionPath)
+  if (lock === null) return false
+  try {
+    let current: SessionFileState = null
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(sessionPath, 'utf8'))
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
+        warnSessionFile(
+          `unparsable:${sessionPath}`,
+          `${sessionPath} does not hold a JSON object; leaving it untouched`
+        )
+        return false
+      }
+      current = parsed as Record<string, unknown>
+    } catch (err) {
+      if ((err as { code?: string })?.code !== 'ENOENT') {
+        warnSessionFile(
+          `unparsable:${sessionPath}`,
+          `${sessionPath} could not be parsed (${String(
+            (err as Error)?.message ?? err
+          )}); leaving it untouched`
+        )
+        return false
+      }
+    }
+    const next = mutator(current)
+    if (next === undefined) return true
+    return writeJsonAtomically(sessionPath, next)
+  } finally {
+    releaseSessionFileLock(lock)
+  }
+}
+
+/**
+ * True when `root` is the user's home folder (or a markerless descendant of
+ * it) without a `.git`, mirroring the Rust session-file policy: such a folder
+ * is never a project.
+ */
+function isHomeWithoutGit(
+  root: string,
+  home: string | null = homedir()
+): boolean {
+  const homeResolved = home ? resolve(home) : null
+  let current = resolve(root)
+  while (true) {
+    if (existsSync(join(current, '.git'))) return false
+    if (homeResolved !== null && sameFolder(current, homeResolved)) return true
+    if (existsSync(join(current, '.NeuroStrata'))) return false
+    const next = dirname(current)
+    if (next === current) return false
+    current = next
+  }
 }
 
 /**
@@ -863,13 +1597,10 @@ export function resolveHookProjectDir(
   const readSessionState = (): {
     state: Record<string, unknown>
     unparsable: boolean
-    mtimeMs: number
   } => {
     let state: Record<string, unknown> = {}
     let unparsable = false
-    let mtimeMs = -1
     try {
-      mtimeMs = statSync(sessionPath).mtimeMs
       const parsed: unknown = JSON.parse(readFileSync(sessionPath, 'utf8'))
       if (
         typeof parsed === 'object' &&
@@ -883,84 +1614,80 @@ export function resolveHookProjectDir(
     } catch (err) {
       unparsable = (err as { code?: string })?.code !== 'ENOENT'
     }
-    return { state, unparsable, mtimeMs }
+    return { state, unparsable }
   }
-  let { state, unparsable, mtimeMs } = readSessionState()
+  const { state, unparsable } = readSessionState()
   const dirs = asRecord(state.claude_session_dirs)
   const recorded = asString(dirs[sessionId])
   if (asString(event?.hook_event_name) === 'SessionStart') {
     if (recorded) return recorded
     // Only where NeuroStrata state already lives; never create it here.
     if (!isDirectory(stateDir) || unparsable) return cwd
-    if (writeSessionDirsWithLock(sessionPath, sessionId, cwd)) {
-      return cwd
-    }
-    const mergeSessionDir = (
-      current: Record<string, unknown>
-    ): Record<string, unknown> => {
-      const currentDirs = asRecord(current.claude_session_dirs)
+    mutateSessionFileLocked(root, sessionPath, (current) => {
+      const merged = current ?? {}
+      const currentDirs = asRecord(merged.claude_session_dirs)
+      // A concurrent same-session SessionStart may have recorded a folder
+      // while this hook was waiting for the lock. First writer wins: rewriting
+      // it could later scope that session to a folder it never recorded.
+      if (asString(currentDirs[sessionId])) return undefined
       const kept = Object.entries(currentDirs).filter(
         ([id]) => id !== sessionId
       )
       kept.push([sessionId, cwd])
       return {
-        ...current,
+        ...merged,
         claude_session_dirs: Object.fromEntries(
           kept.slice(-CLAUDE_SESSION_DIRS_KEEP)
         )
       }
-    }
-    // Fallback when no python3/fcntl is available: re-read before write so a
-    // concurrent daemon update is less likely to be clobbered.
-    try {
-      const currentMtime = existsSync(sessionPath)
-        ? statSync(sessionPath).mtimeMs
-        : -1
-      if (currentMtime !== mtimeMs) {
-        const reread = readSessionState()
-        if (!reread.unparsable) {
-          state = reread.state
-          mtimeMs = reread.mtimeMs
-        }
-      }
-    } catch {
-      // best effort: write the merged state we have
-    }
-    writeJsonAtomically(sessionPath, mergeSessionDir(state))
-    try {
-      const afterMtime = existsSync(sessionPath)
-        ? statSync(sessionPath).mtimeMs
-        : -1
-      if (afterMtime !== mtimeMs) {
-        const reread = readSessionState()
-        if (!reread.unparsable) {
-          writeJsonAtomically(sessionPath, mergeSessionDir(reread.state))
-        }
-      }
-    } catch {
-      // best effort
-    }
+    })
     return cwd
   }
   return recorded ?? cwd
 }
 
 /**
- * Replaces `path` with `value` as JSON through a temporary file in the same
- * folder and a rename, so a reader never sees half a file. Best effort: on
- * failure the old file stays and the temporary one is removed.
+ * Replaces `path` with `value` as JSON through a uniquely named temporary
+ * file in the same folder (an exclusive create, so a planted symlink is not
+ * followed) and a rename, so a reader never sees half a file. Best effort:
+ * on failure the old file stays, the temporary file is removed, and the
+ * failure is logged.
  */
-function writeJsonAtomically(path: string, value: unknown): void {
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`
+function writeJsonAtomically(path: string, value: unknown): boolean {
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${atomicWriteSeq++}`
+  let fd: number | null = null
   try {
-    writeFileSync(tmp, JSON.stringify(value, null, 2))
+    fd = openSync(tmp, 'wx', 0o600)
+    writeFileSync(fd, JSON.stringify(value, null, 2))
+    try {
+      fsyncSync(fd)
+    } catch {
+      // The close below still publishes a complete small write.
+    }
+    closeSync(fd)
+    fd = null
     renameSync(tmp, path)
-  } catch {
+    return true
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // already closed
+      }
+    }
     try {
       unlinkSync(tmp)
     } catch {
       // nothing was written
     }
+    warnSessionFile(
+      `write-error:${path}`,
+      `could not write ${path} (${String(
+        (err as Error)?.message ?? err
+      )}); the previous file is unchanged`
+    )
+    return false
   }
 }
 
@@ -1391,10 +2118,7 @@ export function parseGuardValidate(text: string): GuardValidateResult {
 // ──────────────────────────────────────────────────────────────────────
 
 export type AdapterState =
-  | 'uninitialized'
-  | 'ready'
-  | 'degraded'
-  | 'unavailable'
+  'uninitialized' | 'ready' | 'degraded' | 'unavailable'
 
 export interface AdapterStatus {
   state: AdapterState
@@ -1674,34 +2398,57 @@ export function extractConceptualBridges(hits: unknown[]): ConceptualBridge[] {
  */
 export function persistConceptualBridges(
   projectRoot: string,
-  bridges: ConceptualBridge[]
+  bridges: ConceptualBridge[],
+  home: string = homedir()
 ): void {
-  const nsDir = join(projectRoot, '.NeuroStrata')
-  const sessionPath = join(nsDir, 'active_session.json')
-  let active: Record<string, unknown> = {}
-  if (existsSync(sessionPath)) {
-    try {
-      active = asRecord(JSON.parse(readFileSync(sessionPath, 'utf8')))
-    } catch {
-      active = {}
-    }
-  }
-  const existing = Array.isArray(active.conceptual_bridges)
-    ? (active.conceptual_bridges as ConceptualBridge[])
-    : []
-  const byId = new Map<string, ConceptualBridge>()
-  let seq = 0
-  const keyOf = (b: ConceptualBridge) =>
-    b.target_id ?? b.source_id ?? b.via_id ?? `bridge:${seq++}`
-  for (const b of existing) byId.set(keyOf(b), b)
-  for (const b of bridges) byId.set(keyOf(b), b) // newer wins on dup id
-  active.conceptual_bridges = Array.from(byId.values()).slice(0, 4)
+  const root = resolve(projectRoot)
+  // `~/.NeuroStrata` belongs to SynapticMesh, not to a project: never write
+  // session state into the home folder or a markerless descendant of it.
+  if (isHomeWithoutGit(root, home)) return
   try {
-    mkdirSync(nsDir, { recursive: true })
-    writeFileSync(sessionPath, JSON.stringify(active, null, 2))
+    if (lstatSync(root).isSymbolicLink() || !lstatSync(root).isDirectory())
+      return
   } catch {
-    // best-effort; bridge persistence never breaks a file touch
+    return
   }
+  const nsDir = join(root, '.NeuroStrata')
+  const sessionPath = join(nsDir, 'active_session.json')
+  let nsDirExists = false
+  try {
+    const st = lstatSync(nsDir)
+    if (st.isSymbolicLink() || !st.isDirectory()) return
+    nsDirExists = true
+  } catch (err) {
+    if ((err as { code?: string })?.code !== 'ENOENT') return
+  }
+  if (nsDirExists) {
+    if (!safeProjectStateDir(root, nsDir, sessionPath)) return
+  } else {
+    // The folder is created only after the home and link checks above, and
+    // then re-verified as a real `.NeuroStrata` inside the project.
+    try {
+      mkdirSync(nsDir)
+    } catch (err) {
+      if ((err as { code?: string })?.code !== 'EEXIST') return
+    }
+    if (!safeProjectStateDir(root, nsDir, sessionPath)) return
+  }
+  mutateSessionFileLocked(root, sessionPath, (current) => {
+    // An unparsable file never reaches here: the mutation reads it under the
+    // lock and bails instead of replacing it with `{}`.
+    const active: Record<string, unknown> = current ?? {}
+    const existing = Array.isArray(active.conceptual_bridges)
+      ? (active.conceptual_bridges as ConceptualBridge[])
+      : []
+    const byId = new Map<string, ConceptualBridge>()
+    let seq = 0
+    const keyOf = (b: ConceptualBridge) =>
+      b.target_id ?? b.source_id ?? b.via_id ?? `bridge:${seq++}`
+    for (const b of existing) byId.set(keyOf(b), b)
+    for (const b of bridges) byId.set(keyOf(b), b) // newer wins on dup id
+    active.conceptual_bridges = Array.from(byId.values()).slice(0, 4)
+    return active
+  })
 }
 
 // ──────────────────────────────────────────────────────────────────────
