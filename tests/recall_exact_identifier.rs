@@ -16,10 +16,10 @@
 
 #![allow(dead_code)]
 
-#[path = "../src/util.rs"]
-mod util;
 #[path = "../src/recall_metrics.rs"]
 mod recall_metrics;
+#[path = "../src/util.rs"]
+mod util;
 // The upgraded-search filter module is also deliberately `crate::`-free, so
 // the exact-identifier behavior below is exercised against the real shipped
 // code compiled from its source path — not a transcription.

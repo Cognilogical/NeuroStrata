@@ -7893,7 +7893,7 @@ fn norm_path(
         .collect()
 }
 
-fn escape_ladybug_string(s: &str) -> String {
+pub(crate) fn escape_ladybug_string(s: &str) -> String {
     s.replace("\\", "\\\\").replace("'", "\\'")
 }
 
@@ -10157,6 +10157,9 @@ mod fault_injection {
         AliasSnapshotRead,
         /// `abort_generation` cannot restore the generation pointer.
         AbortPointerRestore,
+        /// A staging marker appears after the pre-turn alias resolution but
+        /// before the writer turn (models a racing `begin_generation`).
+        StagingMarkerAfterAliasMatch,
         /// The rebuild ledger's existence probe fails with a real error.
         RebuildLedgerProbe,
     }
@@ -10987,6 +10990,21 @@ fn legacy_alias_in_conn(
         return Ok(Some(stored.clone()));
     }
     Ok(None)
+}
+
+/// Forget the alias for `requested_id`'s canonical identity. A write that
+/// finds the alias names no live row retires it here, so the next qualified
+/// write cannot be redirected onto — and recreate — a deleted legacy row.
+fn retire_legacy_alias(conn: &Connection, namespace: &str, requested_id: &str) -> Result<()> {
+    let canonical_id = crate::parser::ingest::qualified_id(
+        namespace,
+        logical_path_in_namespace(requested_id, namespace),
+    );
+    conn.query(&format!(
+        "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) DELETE a",
+        escape_ladybug_string(&canonical_id)
+    ))?;
+    Ok(())
 }
 
 /// A stable identity for one source row, built from every source property.
@@ -12987,6 +13005,79 @@ impl LadybugStore {
         self.get_row(QUARANTINE_NAMESPACE, id, true).await
     }
 
+    /// Update the non-key columns of a row an earlier release stored under an
+    /// id DR-2 now refuses (for example a data-pool registry row whose pool id
+    /// carries a slash).
+    ///
+    /// The strict upsert refuses the address and the engine refuses a `SET` on
+    /// a primary key, so the row keeps its legacy identity and is updated in
+    /// place. Its embedding slot, edges and lexical identity stay attached;
+    /// only the payload columns change. Returns `false` when no such row
+    /// exists, so a caller cannot mistake a vanished row for a committed write.
+    /// A new row is never minted under an invalid id: the caller writes the
+    /// hashed identity instead.
+    pub(crate) async fn put_legacy_row_in_place(
+        &self,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+    ) -> Result<bool> {
+        if namespace == QUARANTINE_NAMESPACE {
+            anyhow::bail!("namespace '{QUARANTINE_NAMESPACE}' is reserved for store migration");
+        }
+        crate::domain::validate_namespace(namespace)?;
+        if crate::domain::validate_id(id).is_ok() {
+            anyhow::bail!("refusing to bypass DR-2 for the valid id '{id}'");
+        }
+        // No namespace-prefix ownership check: a legacy composite is not a
+        // qualified id, and a pool id may itself contain `::`, which would
+        // misread a harmless segment as a foreign owner. The writer turn scopes
+        // the update to this exact namespace and id, so it cannot reach another
+        // tenant's row.
+        let namespace_owned = namespace.to_string();
+        let id_owned = id.to_string();
+        let content = payload.content.clone();
+        let user_id = payload.user_id.clone();
+        let memory_type = payload.memory_type.clone();
+        let agent_name = payload.agent_name.clone().unwrap_or_default();
+        let location = payload.location.clone();
+        let location_lines = payload.location_lines.clone();
+        let metadata = payload.metadata.to_string();
+        let updated = self
+            .write_with_deadline("updating a legacy row", move |conn| {
+                let safe_ns = escape_ladybug_string(&namespace_owned);
+                let safe_id = escape_ladybug_string(&id_owned);
+                let exists = conn
+                    .query(&format!(
+                        "MATCH (m:Memory) WHERE m.id = '{safe_id}' AND m.namespace = '{safe_ns}' RETURN m.id LIMIT 1"
+                    ))?
+                    .next()
+                    .is_some();
+                if !exists {
+                    return Ok(false);
+                }
+                conn.query(&format!(
+                    "MATCH (m:Memory) WHERE m.id = '{safe_id}' AND m.namespace = '{safe_ns}' \
+                     SET m.content = '{}', m.user_id = '{}', m.memory_type = '{}', \
+                     m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', \
+                     m.metadata = '{}'",
+                    escape_ladybug_string(&content),
+                    escape_ladybug_string(&user_id),
+                    escape_ladybug_string(&memory_type),
+                    escape_ladybug_string(&agent_name),
+                    escape_ladybug_string(&location),
+                    escape_ladybug_string(&location_lines),
+                    escape_ladybug_string(&metadata),
+                ))?;
+                Ok(true)
+            })
+            .await?;
+        if updated {
+            self.lexical_apply_doc(Self::lexical_doc(namespace, id, payload));
+        }
+        Ok(updated)
+    }
+
     async fn get_row(
         &self,
         namespace: &str,
@@ -13068,6 +13159,21 @@ impl LadybugStore {
         })
         .await
     }
+}
+
+/// Recheck a legacy-shaped address inside the write turn. The owner check can
+/// go stale when another caller deletes the row first; without this a write
+/// could recreate a row whose shape new writes refuse. The check is scoped to
+/// the namespace that asked: a same-id row owned elsewhere is a collision, not
+/// permission to update it.
+fn legacy_row_still_present(conn: &Connection, namespace: &str, id: &str) -> Result<bool> {
+    let query = format!(
+        "MATCH (m:Memory {{id: '{}', namespace: '{}'}}) RETURN m LIMIT 1",
+        escape_ladybug_string(id),
+        escape_ladybug_string(namespace)
+    );
+    let mut result = conn.query(&query)?;
+    Ok(result.next().is_some())
 }
 
 #[async_trait]
@@ -13564,11 +13670,39 @@ impl VectorStore for LadybugStore {
         // Fetch known symbol ids for this namespace and rewrite unqualified edge
         // targets in payload.metadata to their qualified (resolved) form when
         // unambiguous. Qualified targets are left untouched.
+        // DR-1/DR-2 before any store access: a malformed address is refused
+        // here even when a caller bypassed the server or task surface.
+        // A qualified id names its owner. A foreign prefix is never a legacy
+        // shape and must not be laundered by an existing row: without this,
+        // upsert could mutate another namespace's row through this one.
+        crate::domain::validate_id_for_namespace(id, namespace)?;
+        // Re-spell an owned prefix with the exact stored namespace before the
+        // id is used for the lexical doc, mentions, edges or the report. A
+        // differently-cased prefix is the same owner; the stored spelling is
+        // the one the row (and every future lookup) must carry.
+        let canonical_id = crate::domain::canonicalize_id_for_namespace(id, namespace)?;
+        let strict: Result<(), crate::domain::ValidationError> = (|| {
+            crate::domain::validate_namespace(namespace)?;
+            crate::domain::validate_id(&canonical_id)?;
+            Ok(())
+        })();
+        let legacy_refusal: Option<crate::domain::ValidationError> = match strict {
+            Ok(()) => None,
+            Err(reason) => {
+                // Legacy rows written before DR-1/DR-2 remain updatable
+                // (feedback, edits) only when the address has a legacy-valid
+                // shape. Whether the row actually exists is re-checked inside
+                // the write turn, not from a preflight read that can go stale.
+                if crate::domain::validate_namespace_legacy(namespace).is_err()
+                    || crate::domain::validate_id_for_read(&canonical_id).is_err()
+                {
+                    return Err(reason.into());
+                }
+                Some(reason)
+            }
+        };
+        let legacy_address = legacy_refusal.is_some();
         let namespace = namespace.to_string();
-        // R14: reject empty/whitespace namespaces before hitting the store.
-        if namespace.trim().is_empty() {
-            anyhow::bail!("namespace must be non-empty");
-        }
         // `#408`: `_quarantine` is reserved for rows the store moved out of
         // tenant scope. Ordinary writes must never be able to place a row there.
         if namespace == QUARANTINE_NAMESPACE {
@@ -13592,30 +13726,29 @@ impl VectorStore for LadybugStore {
         // the first write records the transition itself.
         let first_write_flip = self.first_write_flip();
 
-        // Every upsert is one sample of the MemoryCount series for the
-        // namespace; anomalies surface through the rolling detector.
-        self.metrics.record(
-            &namespace,
-            crate::telemetry::anomaly::MetricKind::MemoryCount,
-            "upsert",
-            chrono::Utc::now().timestamp(),
-            1.0,
-            std::collections::BTreeMap::new(),
-        );
-        let mut id = id.to_string();
-        let requested_id = id.clone();
-        // `#408`: a qualified id from a re-ingest must land on the row an
-        // older binary wrote as a bare id, not create a second row. The
-        // alias table is consulted before any read or `MERGE` below so the
-        // whole write path sees the legacy row's stored identity.
-        if let Some(stored_id) = self.resolve_legacy_alias(&namespace, &id).await? {
-            tracing::debug!(
-                "store-open migration resolved memory id '{}' to legacy row '{}'",
-                id,
+        // Every successful upsert is one sample of the MemoryCount series for
+        // the namespace; anomalies surface through the rolling detector. The
+        // sample is taken only after the write lands, so a refused legacy
+        // address is never counted as data.
+        let raw_id = id.to_string();
+        let id_was_canonicalized = raw_id != canonical_id;
+        // `#408`: a qualified id from a re-ingest must land on the row an older
+        // binary wrote as a bare id, not create a second row. Resolved before
+        // the lexical doc, mentions, edges and the report so the whole write
+        // path sees the legacy row's stored identity; the write turn re-resolves
+        // because a publication can repoint the alias after this read.
+        let requested_id = canonical_id.clone();
+        let id = match self.resolve_legacy_alias(&namespace, &requested_id).await? {
+            Some(stored_id) if stored_id != requested_id => {
+                tracing::debug!(
+                    "store-open migration resolved memory id '{}' to legacy row '{}'",
+                    requested_id,
+                    stored_id
+                );
                 stored_id
-            );
-            id = stored_id;
-        }
+            }
+            _ => requested_id.clone(),
+        };
         // Parse shape warnings from the ORIGINAL payload before the write.
         let mut payload = payload;
         // AC3: canonicalize resolvable (unqualified) edge targets at write time.
@@ -13857,7 +13990,10 @@ impl VectorStore for LadybugStore {
             let known = crate::store::ladybug::KnownIds::new(ids.iter().map(|s| s.as_str()));
             let mut mentions =
                 crate::mention::detect_mentions(&payload.content, &payload.location, &known);
-            mentions.retain(|m| m != &id);
+            // Exclude both spellings: a noncanonical row updated in place keeps
+            // its raw id, and a self-mention under either address must not
+            // create an edge to itself.
+            mentions.retain(|m| m != &id && m != &raw_id && m != &canonical_id);
             // Skip symbols already declared via related_to (declared intent wins).
             if let Some(arr) = payload
                 .metadata
@@ -13912,45 +14048,87 @@ impl VectorStore for LadybugStore {
         // Keep a payload copy: the lexical id must be the one the write turn
         // actually chose, which can differ from the id resolved before it.
         let lexical_payload = payload.clone();
-        let refresh_ont_after_upsert = payload.memory_type == "action_type"
-            || id == crate::registry::registry_row_id(&namespace);
+        let refresh_ont_after_upsert = payload.memory_type == "action_type";
+        let registry_id = crate::registry::registry_row_id(&namespace);
         let ns_for_post_refresh = namespace.clone();
-        // Composite Rec #14: memory ids are globally unique (PRIMARY KEY), so an
-        // upsert of an existing id into a DIFFERENT namespace would silently
-        // relocate the row. Read which namespace owns the id first and fail
-        // closed on a collision.
-        {
-            let check_id = id.clone();
-            let check_ns = namespace.clone();
-            let existing_ns: Option<String> = self
-                .with_conn(move |conn| {
-                    let query = format!(
-                        "MATCH (m:Memory {{id: '{}'}}) WHERE m.namespace <> '{}' RETURN m.namespace LIMIT 1",
-                        escape_ladybug_string(&check_id),
-                        escape_ladybug_string(&check_ns)
-                    );
-                    let mut result = conn.query(&query)?;
-                    let found = result.next().map(|row| format!("{}", row[0]));
-                    Ok(found)
-                })
-                .await?;
-            if let Some(existing_ns) = existing_ns {
-                anyhow::bail!(
-                    "cross-namespace id collision: memory '{}' belongs to namespace '{}', cannot upsert into '{}'",
-                    id,
-                    existing_ns,
-                    namespace
-                );
-            }
-        }
+        // Set only when the writer turn retired a stale alias; the in-memory
+        // alias cache must be dropped before its next lookup.
+        let retired_alias = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let retired_alias_in_turn = retired_alias.clone();
         let outcome = self.write_with_deadline("writing a memory", move |conn| {
-            // Recheck alias resolution and staging ownership together inside
-            // the write turn. A publication can repoint the alias, and a
-            // concurrent `begin_generation` can create a marker, after the
-            // earlier async lookup. An expired marker is not an in-flight
-            // generation: writing through its alias would mutate the live row.
-            let id = {
-                let mut write_id = id.clone();
+            // Composite Rec #14: memory ids are globally unique (PRIMARY KEY), so
+            // an upsert of an existing id into a DIFFERENT namespace would silently
+            // relocate the row. The owner check runs inside the write turn, once,
+            // so the preflight read cannot go stale before the write lands.
+            let owner_of = |conn: &Connection, candidate: &str| -> Result<Option<String>> {
+                let query = format!(
+                    "MATCH (m:Memory {{id: '{}'}}) RETURN m.namespace LIMIT 1",
+                    escape_ladybug_string(candidate)
+                );
+                let mut result = conn.query(&query)?;
+                Ok(result.next().map(|row| format!("{}", row[0])))
+            };
+            // Test-only: model a `begin_generation` that lands after the
+            // pre-turn alias resolution but before this writer turn, so the
+            // inner staging check has to re-decide freshness itself.
+            #[cfg(test)]
+            if fault_injected!(StagingMarkerAfterAliasMatch) {
+                if let Some((scoped_namespace, generation, _)) =
+                    crate::parser::generation::split_scoped_id(&requested_id)
+                {
+                    if scoped_namespace == namespace {
+                        conn.query(&format!(
+                            "MERGE (s:StagingGeneration {{id: '{}::race'}}) SET s.namespace = '{}', s.source_key = 'race', s.generation = {generation}, s.base_generation = 0, s.created_at = {}",
+                            escape_ladybug_string(&crate::parser::ingest::generation_key(
+                                &namespace, "race"
+                            )),
+                            escape_ladybug_string(&namespace),
+                            chrono::Utc::now().timestamp()
+                        ))?;
+                    }
+                }
+            }
+            // Ownership and the in-place decision read the caller's canonical
+            // identity and its raw spelling — never the alias resolved before
+            // this turn, which a publication may have repointed since.
+            let raw_owner = if id_was_canonicalized {
+                owner_of(conn, &raw_id)?
+            } else {
+                None
+            };
+            let canonical_owner = owner_of(conn, &canonical_id)?;
+            for (candidate, owner) in [(&raw_id, &raw_owner), (&canonical_id, &canonical_owner)] {
+                if let Some(existing_ns) = owner {
+                    if existing_ns != &namespace {
+                        anyhow::bail!(
+                            "cross-namespace id collision: memory '{}' belongs to namespace '{}', cannot upsert into '{}'",
+                            candidate,
+                            existing_ns,
+                            namespace
+                        );
+                    }
+                }
+            }
+            // A differently-spelled row that already lives in this namespace is
+            // updated in place: forking a second row under the new spelling
+            // would split one memory in two. Only the raw spelling can own that
+            // in-place update; an existing canonical row means the canonical
+            // write is the authoritative one.
+            let update_in_place =
+                id_was_canonicalized && raw_owner.is_some() && canonical_owner.is_none();
+            // Finalize the id this turn writes, in one place and one explicit
+            // precedence order: an in-place legacy spelling wins; otherwise a
+            // live staging marker pins the generation-scoped id; otherwise the
+            // alias as recorded now decides between the legacy row and a new
+            // write. An expired marker is not an in-flight generation: writing
+            // through its alias would mutate the live row.
+            let mut used_alias = false;
+            let mut write_id = if update_in_place {
+                raw_id.clone()
+            } else {
+                canonical_id.clone()
+            };
+            if !update_in_place {
                 if let Some((scoped_namespace, generation, _)) =
                     crate::parser::generation::split_scoped_id(&requested_id)
                 {
@@ -13978,6 +14156,7 @@ impl VectorStore for LadybugStore {
                                     legacy_alias_in_conn(conn, &namespace, &requested_id)?
                                 {
                                     write_id = stored;
+                                    used_alias = true;
                                 }
                             }
                         }
@@ -13985,15 +14164,55 @@ impl VectorStore for LadybugStore {
                         legacy_alias_in_conn(conn, &namespace, &requested_id)?
                     {
                         write_id = stored;
+                        used_alias = true;
                     }
                 } else if let Some(stored) =
                     legacy_alias_in_conn(conn, &namespace, &requested_id)?
                 {
                     write_id = stored;
+                    used_alias = true;
                 }
-                write_id
-            };
-
+            }
+            // One authoritative ownership read for the id that will actually be
+            // written. An alias that names a row in another namespace must not
+            // redirect this write, and a stale alias whose target is gone must
+            // not resurrect it.
+            let mut write_owner = owner_of(conn, &write_id)?;
+            if used_alias && write_owner.is_none() {
+                // The legacy row the alias named was deleted after the mapping
+                // was recorded. Ignore and retire the stale alias so a
+                // qualified re-ingest creates the canonical row instead of
+                // recreating a deleted bare identity.
+                retire_legacy_alias(conn, &namespace, &requested_id)?;
+                retired_alias_in_turn.store(true, std::sync::atomic::Ordering::Release);
+                write_id = canonical_id.clone();
+                write_owner = owner_of(conn, &write_id)?;
+            }
+            if let Some(existing_ns) = &write_owner {
+                if existing_ns != &namespace {
+                    anyhow::bail!(
+                        "cross-namespace id collision: memory '{}' belongs to namespace '{}', cannot upsert into '{}'",
+                        write_id,
+                        existing_ns,
+                        namespace
+                    );
+                }
+            }
+            let row_exists = write_owner.is_some();
+            let id = write_id;
+            // Legacy-shaped rows remain updatable only when they already
+            // exist: the recheck lives in this turn so a row deleted after the
+            // preflight read is not recreated by the write.
+            if legacy_address && !legacy_row_still_present(conn, &namespace, &id)? {
+                return Err(match &legacy_refusal {
+                    Some(reason) => reason.clone().into(),
+                    None => anyhow::anyhow!(
+                        "legacy-shaped memory '{}' is not present in namespace '{}'; refusing to create it",
+                        id,
+                        namespace
+                    ),
+                });
+            }
             let safe_id = escape_ladybug_string(&id);
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_content = escape_ladybug_string(&payload.content);
@@ -14021,17 +14240,25 @@ impl VectorStore for LadybugStore {
                 }).collect::<Vec<_>>().join(",")
             );
 
-            let insert_query = format!(
-                "MERGE (m:Memory {{id: '{}'}})
-                 ON CREATE SET m.namespace = '{}', m.content = '{}', m.user_id = '{}', m.memory_type = '{}', m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', m.metadata = '{}', m.embedding = {}
-                 ON MATCH SET m.content = '{}', m.user_id = '{}', m.memory_type = '{}', m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', m.metadata = '{}', m.embedding = {}",
-                safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str,
-                safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
-            );
+            if row_exists {
+                // Update only the row this namespace owns. A foreign row with
+                // the same id was refused above and is never touched.
+                let update_query = format!(
+                    "MATCH (m:Memory {{id: '{}', namespace: '{}'}}) SET m.content = '{}', m.user_id = '{}', m.memory_type = '{}', m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', m.metadata = '{}', m.embedding = {}",
+                    safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
+                );
+                conn.query(&update_query)?;
+            } else {
+                // Strict new write: no row exists for this id anywhere, so a
+                // plain CREATE lands exactly one row in the requested namespace.
+                let insert_query = format!(
+                    "CREATE (m:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '{}', location: '{}', location_lines: '{}', metadata: '{}', embedding: {}}})",
+                    safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
+                );
+                conn.query(&insert_query)?;
+            }
 
-            conn.query(&insert_query)?;
-
-            // The core MERGE has landed, so this write's data is in the
+            // The core row write has landed, so this write's data is in the
             // store: record the first-data transition here, in the
             // committing task, before the best-effort edge bookkeeping.
             // The caller may already have been released by the write
@@ -14374,10 +14601,26 @@ impl VectorStore for LadybugStore {
             })
         })
         .await;
+        // A retired alias must never survive in the in-memory map, even when
+        // the rest of the write was refused after the retirement.
+        if retired_alias.load(std::sync::atomic::Ordering::Acquire) {
+            self.invalidate_legacy_aliases();
+        }
         if let Ok(report) = &outcome {
+            self.metrics.record(
+                &ns_for_post_refresh,
+                crate::telemetry::anomaly::MetricKind::MemoryCount,
+                "upsert",
+                chrono::Utc::now().timestamp(),
+                1.0,
+                std::collections::BTreeMap::new(),
+            );
+            // The lexical doc must address the id the write turn actually
+            // chose: alias resolution or an in-place legacy row can differ
+            // from the spelling the caller asked for.
             let doc = Self::lexical_doc(&ns_for_post_refresh, &report.id, &lexical_payload);
             self.lexical_apply_doc(doc);
-            if refresh_ont_after_upsert {
+            if refresh_ont_after_upsert || report.id == registry_id {
                 self.refresh_ontology(&ns_for_post_refresh).await;
             }
             // No caller-side first-data flip: the committing task
@@ -14880,62 +15123,131 @@ impl VectorStore for LadybugStore {
         if namespace == QUARANTINE_NAMESPACE {
             anyhow::bail!("namespace '{QUARANTINE_NAMESPACE}' is reserved for store migration");
         }
+        // A namespace that no release would have written is refused before
+        // the write turn, so a malformed scope cannot reach a Cypher match.
+        crate::domain::validate_namespace_legacy(namespace)?;
+        // Reads must be able to address rows an earlier release wrote, but a
+        // malformed address is refused before the turn begins.
+        crate::domain::validate_id_for_read(id)?;
+        let ownership = crate::domain::validate_id_for_namespace(id, namespace);
+        // Keep the raw spelling and the exact spelling this namespace gives
+        // the id. The requested row is deleted first: when both spellings
+        // coexist, the caller asked for the raw one, not the canonical twin.
+        // A foreign-prefixed id that still lives here is a pre-DR-1 anomaly
+        // (e.g. a freshness flag); the delete stays scoped to this namespace
+        // and must be able to clean it up. It keeps the raw spelling for that
+        // fallback, and refuses with the ownership rule only when no such row
+        // exists here.
+        let canonical_id = match &ownership {
+            Ok(()) => crate::domain::canonicalize_id_for_namespace(id, namespace)?,
+            Err(_) => id.to_string(),
+        };
         let namespace = namespace.to_string();
-        let id = id.to_string();
+        let raw_id = id.to_string();
         // A qualified id for a row an older binary wrote bare must delete that
-        // stored row, not report the qualified id missing.
-        let stored_id = match self.resolve_legacy_alias(&namespace, &id).await {
-            Ok(Some(aliased)) => Some(aliased),
-            Ok(None) => None,
-            Err(error) => {
-                tracing::warn!("legacy alias lookup failed during delete: {error}");
-                None
+        // stored row, not report the qualified id missing. The lookup uses the
+        // canonical spelling so a differently-cased owned prefix still finds
+        // the same alias, and a foreign prefix is refused before it can be
+        // laundered through an alias that belongs to this namespace.
+        let stored_id = if ownership.is_ok() {
+            match self.resolve_legacy_alias(&namespace, &canonical_id).await {
+                Ok(Some(aliased)) => Some(aliased),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!("legacy alias lookup failed during delete: {error}");
+                    None
+                }
             }
+        } else {
+            None
         };
         let index_namespace = namespace.clone();
-        let index_id = id.clone();
         let outcome = self.write_with_deadline("deleting a memory", move |conn| {
             // Re-resolve inside the same writer turn as publication. The
             // outer lookup preserves staging-generation semantics; this
             // second lookup catches a repointed alias and refuses a protected
             // target instead of deleting or missing it through a stale id.
             let stored_id = if stored_id.is_some() {
-                match legacy_alias_in_conn(conn, &namespace, &id)? {
-                    Some(stored) => stored,
-                    None => id.clone(),
+                match legacy_alias_in_conn(conn, &namespace, &canonical_id)? {
+                    Some(stored) => Some(stored),
+                    None => Some(canonical_id.clone()),
                 }
             } else {
-                id.clone()
+                None
             };
             let safe_ns = escape_ladybug_string(&namespace);
-            let safe_id = escape_ladybug_string(&stored_id);
 
+            let exists = |candidate: &str| -> Result<bool> {
+                Ok(conn
+                    .query(&format!(
+                        "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.id LIMIT 1",
+                        escape_ladybug_string(candidate),
+                        safe_ns
+                    ))?
+                    .next()
+                    .is_some())
+            };
             // A silent no-op on a missing id reads as success to the caller
             // (the CLI then reports a deletion that never happened), so
-            // resolve the row first and fail loudly when it is absent.
-            let exists = conn
-                .query(&format!(
-                    "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.id LIMIT 1",
-                    safe_id, safe_ns
-                ))?
-                .next()
-                .is_some();
-            if !exists {
-                anyhow::bail!("No memory with id '{}' in namespace '{}'. Note: stored ids are namespace-qualified for ingested nodes.", id, namespace);
+            // resolve the row first and fail loudly when it is absent. The
+            // requested spelling wins, then the exact spelling this namespace
+            // gives the id, then the row an older binary wrote bare and the
+            // alias table still points at.
+            let mut candidates = vec![raw_id.clone()];
+            if canonical_id != raw_id {
+                candidates.push(canonical_id.clone());
             }
+            if let Some(stored) = stored_id.as_ref() {
+                if !candidates.contains(stored) {
+                    candidates.push(stored.clone());
+                }
+            }
+            let mut found = None;
+            for candidate in &candidates {
+                if exists(candidate)? {
+                    found = Some(candidate.clone());
+                    break;
+                }
+            }
+            let effective_id = match found {
+                Some(effective_id) => effective_id,
+                None => {
+                    // A foreign-prefixed id that still has a row here is a
+                    // pre-DR-1 anomaly; only then is the ownership rule the
+                    // reason the delete is refused.
+                    if let Err(reason) = &ownership {
+                        return Err(reason.clone().into());
+                    }
+                    anyhow::bail!("No memory with id '{}' in namespace '{}'. Note: stored ids are namespace-qualified for ingested nodes.", raw_id, namespace);
+                }
+            };
             conn.query(&format!(
                 "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' DETACH DELETE m",
-                safe_id, safe_ns
+                escape_ladybug_string(&effective_id),
+                safe_ns
             ))?;
-            Ok(stored_id)
+            // Retire any legacy identity that pointed at the row just removed.
+            // A surviving mapping would send the next qualified write back to
+            // this deleted bare id and recreate it.
+            if table_exists_checked(conn, "LegacyIdAlias")? {
+                conn.query(&format!(
+                    "MATCH (a:LegacyIdAlias) WHERE a.id = '{}' DELETE a",
+                    escape_ladybug_string(&effective_id)
+                ))?;
+            }
+            Ok(effective_id)
         })
         .await;
         match outcome {
-            Ok(stored_id) => {
-                self.lexical_remove_doc(&index_namespace, &index_id);
-                if stored_id != index_id {
-                    self.lexical_remove_doc(&index_namespace, &stored_id);
-                }
+            Ok(effective_id) => {
+                // Only the row that was actually deleted owns a lexical
+                // document. The raw and canonical spellings may be separate
+                // live rows (for example `Probe::row` and `probe::row`), and
+                // every write path keys the document by the stored id, so
+                // removing another spelling would erase a surviving row from
+                // search while leaving it in the graph.
+                self.lexical_remove_doc(&index_namespace, &effective_id);
+                self.invalidate_legacy_aliases();
                 self.refresh_ontology(&index_namespace).await;
                 Ok(())
             }
@@ -14944,26 +15256,64 @@ impl VectorStore for LadybugStore {
     }
 
     async fn relocate(&self, id: &str, from: &str, to: &str) -> Result<RelocateOutcome> {
-        if from == to {
+        // Source, destination and id are validated before the row is read or
+        // moved, so a malformed destination cannot half-apply a relocation.
+        // A bare file-path id written by an earlier release stays relocatable,
+        // but only when that row already exists: the legacy shape is a read
+        // compatibility gate, never a licence to create a new one.
+        crate::domain::validate_namespace(from)?;
+        crate::domain::validate_namespace(to)?;
+        crate::domain::validate_id_for_read(id)?;
+        crate::domain::validate_id_for_namespace(id, from)?;
+        // An owned prefix is re-spelled with the exact source namespace before
+        // the lookup; an older row may still sit under the raw spelling, so
+        // that spelling remains the fallback below.
+        let canonical_id = crate::domain::canonicalize_id_for_namespace(id, from)?;
+        let strict_id = crate::domain::validate_id(&canonical_id);
+        let legacy_source = strict_id.is_err();
+        if !legacy_source && from == to {
+            // A strict id in its own namespace is a no-op: no store read.
             return Ok(RelocateOutcome::SameNamespace);
         }
-        let payload = match self.get(from, id).await? {
-            Some((_, payload)) => payload,
-            None => return Ok(RelocateOutcome::NotFound),
+        let effective = match self.get(from, &canonical_id).await? {
+            Some((_, payload)) => Some((canonical_id.clone(), payload)),
+            None if canonical_id != id => self
+                .get(from, id)
+                .await?
+                .map(|(_, payload)| (id.to_string(), payload)),
+            None => None,
         };
+        let (effective_id, payload) = match effective {
+            Some(found) => found,
+            None => {
+                // A legacy-shaped id may only move if that row exists. The
+                // refusal keeps the DR-2 rule as its reason for both a
+                // same-namespace call and a cross-namespace move.
+                if legacy_source {
+                    return Err(strict_id
+                        .expect_err("legacy_source implies strict failure")
+                        .into());
+                }
+                return Ok(RelocateOutcome::NotFound);
+            }
+        };
+        if from == to {
+            // Existence proved for a legacy id; there is nowhere to move it.
+            return Ok(RelocateOutcome::SameNamespace);
+        }
         // An ingested node's id names the namespace that owns it, and the next
         // ingest of that namespace would MERGE onto the moved row and update it
         // where it now sits -- the cross-project theft qualified ids exist to stop.
         if payload.user_id == "auto-ingestor"
-            || id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+            || effective_id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
         {
             return Ok(RelocateOutcome::Ingested);
         }
 
-        let index_id = id.to_string();
+        let index_id = effective_id.clone();
         let index_from = from.to_string();
         let index_to = to.to_string();
-        let (id, from, to) = (id.to_string(), from.to_string(), to.to_string());
+        let (id, from, to) = (effective_id, from.to_string(), to.to_string());
         let outcome = self.write_with_deadline("moving a memory", move |conn| {
             // One statement, so there is no moment at which the memory exists in
             // neither namespace, and the row keeps its id, vector and edges.
@@ -19951,6 +20301,53 @@ mod tests {
     use crate::traits::memory_vocabulary;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn legacy_row_presence_is_rechecked_inside_the_write_turn() {
+        let store = retired_test_store().await;
+        store
+            .upsert(
+                "probe",
+                "mem-1",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .expect("seed row");
+        let present = store
+            .with_conn(|conn| legacy_row_still_present(conn, "probe", "mem-1"))
+            .await
+            .expect("presence check");
+        assert!(present, "seeded row must pass the atomic recheck");
+        store.delete("probe", "mem-1").await.expect("delete row");
+        let present = store
+            .with_conn(|conn| legacy_row_still_present(conn, "probe", "mem-1"))
+            .await
+            .expect("presence check");
+        assert!(
+            !present,
+            "a deleted row must not be recreated by the legacy path"
+        );
+        // A same-id row in another namespace is not this namespace's row.
+        store
+            .upsert(
+                "other",
+                "mem-2",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .expect("seed foreign row");
+        let present = store
+            .with_conn(|conn| legacy_row_still_present(conn, "probe", "mem-2"))
+            .await
+            .expect("presence check");
+        assert!(!present, "the recheck must be namespace-scoped");
+        assert!(store
+            .with_conn(|conn| legacy_row_still_present(conn, "other", "mem-2"))
+            .await
+            .expect("presence check"));
+    }
+
     /// The canonical source key used by the relink/publish seed helpers. A real
     /// ingest derives it from the directory path (`source_key_for`); the unit
     /// tests pin a stable literal so the source-scoped pointer is deterministic.
@@ -21179,6 +21576,36 @@ eurostrata\src\daemon.rs",
         }
     }
 
+    /// Seed a row whose qualified id names a foreign prefix, straight into the
+    /// engine. The strict write gate refuses that spelling through `upsert`
+    /// now, but the generation-scoping fixtures pin that aborts and deletes
+    /// stay robust against one anyway: a database opened from an older binary
+    /// can still hold such a row, and a namespace-scoped operation must not
+    /// touch it just because its id starts with this namespace's prefix.
+    async fn seed_foreign_prefixed_row(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(&payload.content),
+            escape_ladybug_string(&payload.user_id),
+            escape_ladybug_string(&payload.memory_type),
+            escape_ladybug_string(&payload.metadata.to_string()),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the foreign-prefixed row");
+    }
+
     /// Task 2: TaskStore and OntologyStore round-trip against a temporary
     /// LadybugStore, plus vocabulary acceptance for the new `data_pointer`
     /// memory type. `data_pointer` is private: it is never in
@@ -22107,6 +22534,201 @@ eurostrata\src\daemon.rs",
             .is_empty());
     }
 
+    /// Write one row straight into the engine under an exact id and payload,
+    /// the way a release that predates DR-2 left it behind.
+    async fn seed_legacy_row_with_payload(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '{}', location_lines: '', metadata: '{}'}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(&payload.content),
+            escape_ladybug_string(&payload.user_id),
+            escape_ladybug_string(&payload.memory_type),
+            escape_ladybug_string(&payload.location),
+            escape_ladybug_string(&payload.metadata.to_string()),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the legacy row");
+    }
+
+    async fn delete_row_raw(store: &LadybugStore, namespace: &str, id: &str) {
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' DELETE m",
+            escape_ladybug_string(id),
+            escape_ladybug_string(namespace),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("delete the seeded row");
+    }
+
+    /// The legacy in-place update reports whether it actually wrote: a row an
+    /// operator or a migration removed must never look like a committed
+    /// write-back to the caller.
+    #[tokio::test]
+    async fn put_legacy_row_in_place_reports_a_vanished_row() {
+        let store = retired_test_store().await;
+        let legacy_id = "__data_pool__:probe:memory_pool:alpha/one";
+        assert!(crate::domain::validate_id(legacy_id).is_err());
+        let payload = retired_test_payload("rule", "owner", json!({}));
+        seed_legacy_row_with_payload(&store, "probe", legacy_id, &payload).await;
+
+        assert!(
+            store
+                .put_legacy_row_in_place("probe", legacy_id, &payload)
+                .await
+                .expect("update an existing legacy row"),
+            "an existing row must be updated in place"
+        );
+
+        delete_row_raw(&store, "probe", legacy_id).await;
+        assert!(
+            !store
+                .put_legacy_row_in_place("probe", legacy_id, &payload)
+                .await
+                .expect("a missing row is a result, not an error"),
+            "a vanished legacy row must be reported, not silently re-minted"
+        );
+        assert!(
+            store
+                .get_row("probe", legacy_id, false)
+                .await
+                .expect("read the legacy id")
+                .is_none(),
+            "a refused in-place update must not create the row"
+        );
+    }
+
+    /// A valid DR-2 id is never updated through the legacy escape hatch: the
+    /// strict write path owns it, and bypassing it would skip every guard that
+    /// path applies.
+    #[tokio::test]
+    async fn put_legacy_row_in_place_refuses_a_valid_dr2_id() {
+        let store = retired_test_store().await;
+        let payload = retired_test_payload("rule", "owner", json!({}));
+        store
+            .upsert("probe", "valid-row", vec![0.0; 4], payload.clone())
+            .await
+            .unwrap();
+
+        let error = store
+            .put_legacy_row_in_place("probe", "valid-row", &payload)
+            .await
+            .expect_err("a valid id must go through the strict write path");
+        assert!(
+            format!("{error}").contains("DR-2"),
+            "the refusal must name DR-2: {error}"
+        );
+    }
+
+    /// `_quarantine` is reserved for rows the store moved out of tenant scope;
+    /// the legacy in-place path cannot be used to write into it.
+    #[tokio::test]
+    async fn put_legacy_row_in_place_refuses_the_quarantine_namespace() {
+        let store = retired_test_store().await;
+        let payload = retired_test_payload("rule", "owner", json!({}));
+        let error = store
+            .put_legacy_row_in_place(
+                QUARANTINE_NAMESPACE,
+                "__data_pool__:probe:memory_pool:alpha/one",
+                &payload,
+            )
+            .await
+            .expect_err("the quarantine namespace is reserved");
+        assert!(
+            format!("{error}").contains("reserved for store migration"),
+            "the refusal must match the standard quarantine guard: {error}"
+        );
+    }
+
+    /// An in-place legacy update changes only the payload columns: the lexical
+    /// document is refreshed from the new content and the edges already
+    /// attached to the row survive.
+    #[tokio::test]
+    async fn legacy_in_place_update_refreshes_lexical_doc_and_keeps_edges() {
+        let store = retired_test_store().await;
+        let legacy_id = "__data_pool__:probe:memory_pool:alpha/one";
+        assert!(crate::domain::validate_id(legacy_id).is_err());
+        let mut payload = retired_test_payload("rule", "owner", json!({"symbol": "legacyPool"}));
+        payload.content = "alpha term".to_string();
+        seed_legacy_row_with_payload(&store, "probe", legacy_id, &payload).await;
+
+        let mut target = retired_test_payload("rule", "owner", json!({}));
+        target.content = "edge target row".to_string();
+        store
+            .upsert("probe", "edge-target", vec![0.0; 4], target)
+            .await
+            .unwrap();
+        let (from, to) = (legacy_id.to_string(), "edge-target".to_string());
+        store
+            .with_conn(move |conn| create_form_scan_edge(conn, &from, &to, "RELATES_TO"))
+            .await
+            .expect("attach an edge to the legacy row");
+
+        // Load the lexical partition, then mutate the row behind its back.
+        assert_eq!(
+            store
+                .search_lexical("probe", "alpha", 10, false, false, &[], "admin", 2)
+                .await
+                .expect("lexical search before the update")
+                .results
+                .len(),
+            1
+        );
+
+        let mut updated = payload.clone();
+        updated.content = "beta term".to_string();
+        assert!(store
+            .put_legacy_row_in_place("probe", legacy_id, &updated)
+            .await
+            .expect("update the legacy row in place"));
+
+        assert!(
+            store
+                .search_lexical("probe", "alpha", 10, false, false, &[], "admin", 2)
+                .await
+                .expect("lexical search after the update")
+                .results
+                .is_empty(),
+            "the stale content must leave the lexical index"
+        );
+        let refreshed = store
+            .search_lexical("probe", "beta", 10, false, false, &[], "admin", 2)
+            .await
+            .expect("lexical search for the new content");
+        assert_eq!(refreshed.results.len(), 1);
+        assert_eq!(refreshed.results[0].id, legacy_id);
+
+        let (_, stored) = store
+            .get_row("probe", legacy_id, false)
+            .await
+            .expect("read the updated row")
+            .expect("the legacy row still exists");
+        assert_eq!(stored.content, "beta term");
+
+        let edges = store.list_edges("probe").await.expect("list edges");
+        assert!(
+            edges.iter().any(|(from, relation, to, _)| from == legacy_id
+                && relation == "RELATES_TO"
+                && to == "edge-target"),
+            "the update must not drop the row's edges: {edges:?}"
+        );
+    }
+
     #[tokio::test]
     async fn export_graph_resolves_each_node_by_its_source_identity() {
         let store = retired_test_store().await;
@@ -22501,6 +23123,1402 @@ eurostrata\src\daemon.rs",
         // The original row stays intact in ns-a.
         let original = store.get("ns-a", "shared-id").await.expect("read ns-a row");
         assert!(original.is_some(), "original row must remain untouched");
+    }
+
+    #[tokio::test]
+    async fn upsert_canonicalizes_an_owned_prefix_and_updates_the_old_spelling_in_place() {
+        let store = retired_test_store().await;
+        let seeded = retired_test_payload("fact", "agent", json!({"marker": "old"}));
+        // An earlier binary stored the row under a differently-cased prefix.
+        seed_foreign_prefixed_row(&store, "probe", "Probe::row-1", &seeded).await;
+
+        let report = store
+            .upsert(
+                "probe",
+                "Probe::row-1",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({"marker": "new"})),
+            )
+            .await
+            .expect("the owned raw spelling must stay updatable");
+        assert_eq!(report.id, "Probe::row-1", "the existing row keeps its id");
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_none(),
+            "the canonical spelling must not fork a second row"
+        );
+        let (_, payload) = store.get("probe", "Probe::row-1").await.unwrap().unwrap();
+        assert_eq!(payload.metadata["marker"], "new");
+
+        // A new write canonicalizes the prefix before it lands.
+        let created = store
+            .upsert(
+                "probe",
+                "Probe::row-2",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .expect("a new write with an owned prefix canonicalizes");
+        assert_eq!(created.id, "probe::row-2");
+        assert!(store.get("probe", "probe::row-2").await.unwrap().is_some());
+        assert!(store.get("probe", "Probe::row-2").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn upsert_updates_an_existing_legacy_path_row_but_never_creates_one() {
+        let store = retired_test_store().await;
+        let row = retired_test_payload("file", "agent", json!({"marker": "old"}));
+        seed_foreign_prefixed_row(&store, "probe", "src/a.rs", &row).await;
+        store
+            .upsert(
+                "probe",
+                "src/a.rs",
+                vec![0.0; 4],
+                retired_test_payload("file", "agent", json!({"marker": "new"})),
+            )
+            .await
+            .expect("an existing legacy path row stays updatable");
+        let (_, payload) = store.get("probe", "src/a.rs").await.unwrap().unwrap();
+        assert_eq!(payload.metadata["marker"], "new");
+
+        // The historical `file:<path>` spelling is readable and updatable only
+        // when the row exists.
+        let prefixed = retired_test_payload("file", "agent", json!({"marker": "old"}));
+        seed_foreign_prefixed_row(&store, "probe", "file:src/lib.rs", &prefixed).await;
+        store
+            .upsert(
+                "probe",
+                "file:src/lib.rs",
+                vec![0.0; 4],
+                retired_test_payload("file", "agent", json!({"marker": "new"})),
+            )
+            .await
+            .expect("an existing `file:` row stays updatable");
+
+        let err = store
+            .upsert(
+                "probe",
+                "src/new.rs",
+                vec![0.0; 4],
+                retired_test_payload("file", "agent", json!({})),
+            )
+            .await
+            .expect_err("a new legacy-shaped id must stay refused");
+        assert!(err.to_string().starts_with("ERROR [ID]"), "{err}");
+        assert!(store.get("probe", "src/new.rs").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn upsert_updates_an_existing_legacy_tilde_taxonomy_row_in_place() {
+        let store = retired_test_store().await;
+        let row = retired_test_payload(
+            "thesis",
+            "alice",
+            json!({"thesis_version": 1, "valid_from": 0}),
+        );
+        seed_foreign_prefixed_row(&store, "probe", "thesis-team~2eproj--v1", &row).await;
+        store
+            .upsert(
+                "probe",
+                "thesis-team~2eproj--v1",
+                vec![0.0; 4],
+                retired_test_payload(
+                    "thesis",
+                    "alice",
+                    json!({"thesis_version": 1, "valid_from": 0, "archived": true}),
+                ),
+            )
+            .await
+            .expect("an existing tilde taxonomy row stays updatable");
+        let (_, payload) = store
+            .get("probe", "thesis-team~2eproj--v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.metadata["archived"], true);
+
+        let err = store
+            .upsert(
+                "probe",
+                "thesis-team~2eproj--v2",
+                vec![0.0; 4],
+                retired_test_payload("thesis", "alice", json!({"thesis_version": 2})),
+            )
+            .await
+            .expect_err("a new tilde taxonomy id must stay refused");
+        assert!(err.to_string().starts_with("ERROR [ID]"), "{err}");
+        assert!(store
+            .get("probe", "thesis-team~2eproj--v2")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_deletes_the_requested_raw_spelling_when_both_coexist() {
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "Probe::row-1",
+            &retired_test_payload("fact", "agent", json!({"spelling": "raw"})),
+        )
+        .await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "probe::row-1",
+            &retired_test_payload("fact", "agent", json!({"spelling": "canonical"})),
+        )
+        .await;
+
+        store
+            .delete("probe", "Probe::row-1")
+            .await
+            .expect("the exact requested spelling is deleted first");
+        assert!(
+            store.get("probe", "Probe::row-1").await.unwrap().is_none(),
+            "the raw row the caller named must be gone"
+        );
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_some(),
+            "the canonical twin is a different row and must survive"
+        );
+
+        // Only the canonical spelling exists: the raw lookup misses and the
+        // canonical fallback is exercised.
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "probe::row-2",
+            &retired_test_payload("fact", "agent", json!({})),
+        )
+        .await;
+        store
+            .delete("probe", "Probe::row-2")
+            .await
+            .expect("the canonical fallback deletes the stored row");
+        assert!(store.get("probe", "Probe::row-2").await.unwrap().is_none());
+        assert!(store.get("probe", "probe::row-2").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_leaves_a_case_variant_survivor_in_the_lexical_index() {
+        let store = retired_test_store().await;
+        let mut raw = retired_test_payload("fact", "agent", json!({"spelling": "raw"}));
+        raw.content = "derawonlyneedle raw row".to_string();
+        seed_foreign_prefixed_row(&store, "probe", "Probe::row-1", &raw).await;
+        let mut canonical = retired_test_payload("fact", "agent", json!({"spelling": "canonical"}));
+        canonical.content = "decanonicalonlyneedle canonical row".to_string();
+        store
+            .upsert("probe", "probe::row-1", vec![0.0; 4], canonical)
+            .await
+            .expect("the canonical row is written through the normal path");
+
+        // Loading the namespace materializes both spellings as documents
+        // keyed by the id each row is actually stored under.
+        let warm = store
+            .search_lexical(
+                "probe",
+                "decanonicalonlyneedle",
+                10,
+                false,
+                false,
+                &[],
+                "admin",
+                0,
+            )
+            .await
+            .expect("lexical search");
+        assert_eq!(result_ids(&warm.results), vec!["probe::row-1".to_string()]);
+        let warm_raw = store
+            .search_lexical(
+                "probe",
+                "derawonlyneedle",
+                10,
+                false,
+                false,
+                &[],
+                "admin",
+                0,
+            )
+            .await
+            .expect("lexical search");
+        assert_eq!(
+            result_ids(&warm_raw.results),
+            vec!["Probe::row-1".to_string()]
+        );
+
+        store
+            .delete("probe", "Probe::row-1")
+            .await
+            .expect("the requested spelling is deleted");
+        assert!(store.get("probe", "Probe::row-1").await.unwrap().is_none());
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_some(),
+            "the case-variant row is a different row and must survive"
+        );
+
+        let deleted = store
+            .search_lexical(
+                "probe",
+                "derawonlyneedle",
+                10,
+                false,
+                false,
+                &[],
+                "admin",
+                0,
+            )
+            .await
+            .expect("lexical search");
+        assert!(
+            deleted.results.is_empty(),
+            "the deleted row's document must be gone, got: {:?}",
+            result_ids(&deleted.results)
+        );
+        let survivor = store
+            .search_lexical(
+                "probe",
+                "decanonicalonlyneedle",
+                10,
+                false,
+                false,
+                &[],
+                "admin",
+                0,
+            )
+            .await
+            .expect("lexical search");
+        assert_eq!(
+            result_ids(&survivor.results),
+            vec!["probe::row-1".to_string()],
+            "deleting one spelling must not remove the survivor's lexical document"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_cleans_up_an_in_namespace_foreign_prefixed_row() {
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "Other::row-1",
+            &retired_test_payload("fact", "agent", json!({})),
+        )
+        .await;
+        store
+            .delete("probe", "Other::row-1")
+            .await
+            .expect("a pre-DR-1 row stored in this namespace stays deletable");
+        assert!(store.get("probe", "Other::row-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_an_absent_foreign_prefixed_id_with_the_typed_rule() {
+        let store = retired_test_store().await;
+        let err = store
+            .delete("probe", "Other::row-9")
+            .await
+            .expect_err("an absent foreign-prefixed id must state the ownership rule");
+        assert!(err.to_string().starts_with("ERROR [ID]"), "{err}");
+        assert!(err.to_string().contains("names namespace"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_a_malformed_namespace_with_the_typed_rule() {
+        let store = retired_test_store().await;
+        let err = store
+            .delete("bad/ns", "row-1")
+            .await
+            .expect_err("a malformed namespace must be refused before the write turn");
+        assert!(err.to_string().starts_with("ERROR [NAMESPACE]"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_a_malformed_id_with_the_typed_rule() {
+        let store = retired_test_store().await;
+        let err = store
+            .delete("probe", "bad id")
+            .await
+            .expect_err("a malformed id must be refused");
+        assert!(err.to_string().starts_with("ERROR [ID]"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn upsert_refuses_an_illegal_namespace_before_any_write() {
+        let store = retired_test_store().await;
+        let err = store
+            .upsert(
+                "bad/ns",
+                "rule-1",
+                vec![0.0; 4],
+                retired_test_payload("rule", "agent", json!({})),
+            )
+            .await
+            .expect_err("an illegal namespace must be refused");
+        assert!(err.to_string().starts_with("ERROR [NAMESPACE]"), "{err}");
+        let namespaces = store.list_namespaces().await.unwrap();
+        assert!(
+            !namespaces.iter().any(|ns| ns == "bad/ns"),
+            "an illegal namespace must never be catalogued: {namespaces:?}"
+        );
+        assert!(
+            store.list("bad/ns", None, None).await.unwrap().is_empty(),
+            "an illegal namespace must hold no rows"
+        );
+        assert!(store.list("probe", None, None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upsert_refuses_an_illegal_id_before_any_write() {
+        let store = retired_test_store().await;
+        let err = store
+            .upsert(
+                "probe",
+                "bad row id",
+                vec![0.0; 4],
+                retired_test_payload("rule", "agent", json!({})),
+            )
+            .await
+            .expect_err("an illegal id must be refused");
+        assert!(err.to_string().starts_with("ERROR [ID]"), "{err}");
+        assert!(store.list("probe", None, None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn relocate_refuses_an_illegal_destination() {
+        let store = retired_test_store().await;
+        store
+            .upsert(
+                "probe",
+                "rule",
+                vec![0.0; 4],
+                retired_test_payload("rule", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        let err = store
+            .relocate("rule", "probe", "bad/ns")
+            .await
+            .expect_err("an illegal destination namespace must be refused");
+        assert!(err.to_string().starts_with("ERROR [NAMESPACE]"), "{err}");
+        assert!(
+            store.get("probe", "rule").await.unwrap().is_some(),
+            "the row stays where it was"
+        );
+    }
+
+    #[tokio::test]
+    async fn relocate_moves_an_existing_legacy_path_row() {
+        let store = retired_test_store().await;
+        let row = retired_test_payload("file", "agent", json!({}));
+        // Seed the pre-DR-2 spelling straight into the engine: the strict
+        // upsert gate would refuse this id today, but older databases hold it.
+        seed_foreign_prefixed_row(&store, "probe", "src/a.rs", &row).await;
+
+        assert_eq!(
+            store.relocate("src/a.rs", "probe", "other").await.unwrap(),
+            RelocateOutcome::Moved
+        );
+        assert!(
+            store.get("other", "src/a.rs").await.unwrap().is_some(),
+            "the legacy row moved to the destination"
+        );
+        assert!(
+            store.get("probe", "src/a.rs").await.unwrap().is_none(),
+            "and left the source"
+        );
+    }
+
+    #[tokio::test]
+    async fn relocate_refuses_a_nonexistent_legacy_path_id() {
+        let store = retired_test_store().await;
+        let err = store
+            .relocate("src/missing.rs", "probe", "other")
+            .await
+            .expect_err("a legacy-shaped id that names no row must be refused");
+        assert!(
+            err.to_string().starts_with("ERROR [ID]"),
+            "the DR-2 rule is the refusal reason: {err}"
+        );
+        assert!(
+            store
+                .get("probe", "src/missing.rs")
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing was written to the source"
+        );
+        assert!(
+            store
+                .get("other", "src/missing.rs")
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing was written to the destination"
+        );
+    }
+
+    #[tokio::test]
+    async fn relocate_refuses_a_nonexistent_legacy_id_even_within_one_namespace() {
+        let store = retired_test_store().await;
+        let err = store
+            .relocate("src/missing.rs", "probe", "probe")
+            .await
+            .expect_err("same-namespace must still prove the legacy row exists");
+        assert!(err.to_string().starts_with("ERROR [ID]"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn relocate_is_a_no_op_for_an_existing_legacy_id_in_one_namespace() {
+        let store = retired_test_store().await;
+        let row = retired_test_payload("file", "agent", json!({}));
+        seed_foreign_prefixed_row(&store, "probe", "src/a.rs", &row).await;
+
+        assert_eq!(
+            store.relocate("src/a.rs", "probe", "probe").await.unwrap(),
+            RelocateOutcome::SameNamespace
+        );
+        assert!(
+            store.get("probe", "src/a.rs").await.unwrap().is_some(),
+            "the legacy row stayed put"
+        );
+    }
+
+    #[tokio::test]
+    async fn relocate_refuses_a_truly_malformed_id_with_the_typed_rule() {
+        let store = retired_test_store().await;
+        let err = store
+            .relocate("bad id", "probe", "other")
+            .await
+            .expect_err("a malformed id must be refused");
+        assert!(err.to_string().starts_with("ERROR [ID]"), "{err}");
+        assert!(err.to_string().contains("disallowed character"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn relocate_refuses_a_foreign_prefix() {
+        let store = retired_test_store().await;
+        let row = retired_test_payload("file", "agent", json!({}));
+        // The store can hold a row whose id claims another namespace; the
+        // relocation address must not treat it as owned here.
+        seed_foreign_prefixed_row(&store, "probe", "other::src/a.rs", &row).await;
+
+        let err = store
+            .relocate("other::src/a.rs", "probe", "other")
+            .await
+            .expect_err("a foreign-prefixed id must not move out of probe");
+        assert!(err.to_string().starts_with("ERROR [ID]"), "{err}");
+        assert!(err.to_string().contains("names namespace"), "{err}");
+        assert!(
+            store
+                .get("probe", "other::src/a.rs")
+                .await
+                .unwrap()
+                .is_some(),
+            "the row stayed where it was"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_batch_refuses_an_illegal_row() {
+        let store = retired_test_store().await;
+        let err = store
+            .commit_action_batch(
+                "probe",
+                crate::rdf::action::ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![crate::rdf::action::StagedMemoryWrite {
+                        id: "bad row id".to_string(),
+                        vector: vec![0.0; 4],
+                        payload: retired_test_payload("rule", "agent", json!({})),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("an illegal row id must be refused");
+        assert!(
+            matches!(err, crate::rdf::action::ActionError::Storage(ref m) if m.starts_with("ERROR [ID]")),
+            "{err}"
+        );
+        assert!(store.list("probe", None, None).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn action_batch_canonicalizes_owned_prefixes() {
+        let store = retired_test_store().await;
+        store
+            .commit_action_batch(
+                "probe",
+                crate::rdf::action::ActionWriteSet {
+                    expected_heads: vec![crate::rdf::action::ExpectedHead::AbsentOrInactive {
+                        row_id: "Probe::row-1".to_string(),
+                    }],
+                    writes: vec![crate::rdf::action::StagedMemoryWrite {
+                        id: "Probe::row-1".to_string(),
+                        vector: vec![0.0; 4],
+                        payload: retired_test_payload("rule", "agent", json!({})),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("an owned prefix canonicalizes before the transaction");
+        assert!(store.get("probe", "probe::row-1").await.unwrap().is_some());
+        assert!(store.get("probe", "Probe::row-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn action_batch_updates_a_seeded_noncanonical_row_in_place() {
+        use crate::rdf::action::{
+            ActionWriteSet, EdgeDelta, EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
+        };
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "Probe::row-1",
+            &retired_test_payload("fact", "agent", json!({"marker": "seeded"})),
+        )
+        .await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "probe::row-2",
+            &retired_test_payload("fact", "agent", json!({})),
+        )
+        .await;
+
+        let (_, live) = store.get("probe", "Probe::row-1").await.unwrap().unwrap();
+        let now_ts = crate::rdf::action::current_action_timestamp();
+        let fingerprint = crate::rdf::scenario::fingerprint_live_row(Some(&live), now_ts);
+        let mut updated = retired_test_payload("fact", "agent", json!({"marker": "updated"}));
+        updated.content = "canonicalised in place".to_string();
+
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![
+                        ExpectedHead::RowFingerprint {
+                            row_id: "Probe::row-1".to_string(),
+                            expected_fingerprint: fingerprint,
+                        },
+                        // The canonical twin does not exist, so it must not be
+                        // created by the same transaction.
+                        ExpectedHead::AbsentOrInactive {
+                            row_id: "probe::row-1".to_string(),
+                        },
+                    ],
+                    writes: vec![StagedMemoryWrite {
+                        id: "Probe::row-1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: updated,
+                    }],
+                    edge_deltas: vec![EdgeDelta {
+                        source: "Probe::row-1".to_string(),
+                        relation: "RELATES_TO".to_string(),
+                        target: "probe::row-2".to_string(),
+                        existed_before: false,
+                        op: EdgeMutationOp::EnsurePresent,
+                    }],
+                },
+            )
+            .await
+            .expect("the seeded raw row is resolved and updated in place");
+
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_none(),
+            "the canonical spelling must not fork a second row"
+        );
+        let (_, payload) = store.get("probe", "Probe::row-1").await.unwrap().unwrap();
+        assert_eq!(payload.metadata["marker"], "updated");
+
+        let edge_present = store
+            .with_conn(|conn| {
+                Ok(conn
+                    .query("MATCH (a:Memory {id: 'Probe::row-1', namespace: 'probe'})-[r:RELATES_TO]->(b:Memory {id: 'probe::row-2', namespace: 'probe'}) RETURN a.id LIMIT 1")?
+                    .next()
+                    .is_some())
+            })
+            .await
+            .expect("edge lookup");
+        assert!(edge_present, "the edge resolves to the updated raw row");
+
+        let outcome = store
+            .search_lexical("probe", "canonicalised", 10, false, false, &[], "admin", 2)
+            .await
+            .expect("lexical search");
+        assert!(
+            outcome.results.iter().any(|r| r.id == "Probe::row-1"),
+            "the lexical doc is keyed by the resolved raw id: {:?}",
+            outcome.results.iter().map(|r| &r.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn action_batch_refuses_a_raw_spelling_owned_by_another_namespace() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "other",
+            "Probe::row-1",
+            &retired_test_payload("fact", "agent", json!({})),
+        )
+        .await;
+
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "Probe::row-1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a raw address owned elsewhere must be refused");
+        assert!(
+            err.to_string().contains("cross-namespace id collision"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            store.get("other", "Probe::row-1").await.unwrap().is_some(),
+            "the foreign owner's row stays intact"
+        );
+        assert!(store.get("probe", "probe::row-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn action_batch_allows_bare_foreign_owned_edge_references() {
+        use crate::rdf::action::{
+            ActionWriteSet, EdgeDelta, EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
+        };
+
+        let store = retired_test_store().await;
+        // A bare id carries no namespace prefix, so a row under that spelling
+        // is legitimately owned by another namespace. Referencing it as an edge
+        // endpoint (or expected edge state) must not be mistaken for a write
+        // collision.
+        seed_foreign_prefixed_row(
+            &store,
+            "other",
+            "foreign-row",
+            &retired_test_payload("fact", "agent", json!({})),
+        )
+        .await;
+
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![
+                        ExpectedHead::AbsentOrInactive {
+                            row_id: "probe::row-1".to_string(),
+                        },
+                        ExpectedHead::EdgeState {
+                            source: "probe::row-1".to_string(),
+                            relation: "RELATES_TO".to_string(),
+                            target: "foreign-row".to_string(),
+                            expected_exists: false,
+                        },
+                    ],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::row-1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: vec![EdgeDelta {
+                        source: "probe::row-1".to_string(),
+                        relation: "RELATES_TO".to_string(),
+                        target: "foreign-row".to_string(),
+                        existed_before: false,
+                        op: EdgeMutationOp::EnsurePresent,
+                    }],
+                },
+            )
+            .await
+            .expect("a bare reference owned elsewhere is a query key, not a collision");
+
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_some(),
+            "the namespace's own write still lands"
+        );
+        assert!(
+            store.get("other", "foreign-row").await.unwrap().is_some(),
+            "the foreign row is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_batch_accepts_a_qualified_foreign_edge_endpoint() {
+        use crate::rdf::action::{ActionWriteSet, EdgeDelta, EdgeMutationOp, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "other",
+            "other::row-1",
+            &retired_test_payload("fact", "agent", json!({})),
+        )
+        .await;
+
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::row-1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: vec![EdgeDelta {
+                        source: "probe::row-1".to_string(),
+                        relation: "RELATES_TO".to_string(),
+                        target: "other::row-1".to_string(),
+                        existed_before: false,
+                        op: EdgeMutationOp::EnsurePresent,
+                    }],
+                },
+            )
+            .await
+            .expect(
+                "a qualified foreign endpoint is declared, not resolved against this namespace",
+            );
+        assert!(
+            store.get("other", "other::row-1").await.unwrap().is_some(),
+            "the foreign row is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_batch_reads_a_legacy_bare_path_row_without_creating_one() {
+        use crate::rdf::action::{
+            ActionWriteSet, EdgeDelta, EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
+        };
+
+        let store = retired_test_store().await;
+        // A row an earlier release stored under a bare file path. It is a legal
+        // *read* address only: the batch may reference it, never mint it.
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "src/lib.rs",
+            &retired_test_payload("fact", "agent", json!({"marker": "legacy"})),
+        )
+        .await;
+
+        let (_, live) = store.get("probe", "src/lib.rs").await.unwrap().unwrap();
+        let now_ts = crate::rdf::action::current_action_timestamp();
+        let fingerprint = crate::rdf::scenario::fingerprint_live_row(Some(&live), now_ts);
+
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![
+                        ExpectedHead::ActiveRow {
+                            row_id: "src/lib.rs".to_string(),
+                            twin_id: None,
+                            expected_twin_version: None,
+                            expected_task_status: None,
+                            expected_updated_at: None,
+                        },
+                        ExpectedHead::RowFingerprint {
+                            row_id: "src/lib.rs".to_string(),
+                            expected_fingerprint: fingerprint,
+                        },
+                        ExpectedHead::EdgeState {
+                            source: "probe::row-1".to_string(),
+                            relation: "RELATES_TO".to_string(),
+                            target: "src/lib.rs".to_string(),
+                            expected_exists: false,
+                        },
+                    ],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::row-1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: vec![EdgeDelta {
+                        source: "probe::row-1".to_string(),
+                        relation: "RELATES_TO".to_string(),
+                        target: "src/lib.rs".to_string(),
+                        existed_before: false,
+                        op: EdgeMutationOp::EnsurePresent,
+                    }],
+                },
+            )
+            .await
+            .expect("existing-row query keys use the read gate");
+
+        assert!(
+            store
+                .has_edge("probe", "probe::row-1", "RELATES_TO", "src/lib.rs")
+                .await
+                .unwrap(),
+            "the edge lands on the legacy row"
+        );
+        let (legacy_rows, qualified_rows) = store
+            .with_conn(|conn| {
+                let count = |query: &str| -> Result<usize> {
+                    let mut res = conn.query(query)?;
+                    let mut count = 0usize;
+                    while res.next().is_some() {
+                        count += 1;
+                    }
+                    Ok(count)
+                };
+                Ok((
+                    count("MATCH (m:Memory {id: 'src/lib.rs'}) RETURN m.id")?,
+                    count("MATCH (m:Memory {id: 'probe::src/lib.rs'}) RETURN m.id")?,
+                ))
+            })
+            .await
+            .expect("count legacy spellings");
+        assert_eq!(legacy_rows, 1, "the legacy row was reused, not duplicated");
+        assert_eq!(qualified_rows, 0, "no qualified twin may be minted");
+
+        // The asymmetry that remains is deliberate: a *write* under a legacy
+        // spelling for a row that does not exist is still refused (existence
+        // is proved inside the transaction), and so is an AbsentOrInactive
+        // head that would assert the row is gone and later recreate it.
+        let write_err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "src/new.rs".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a legacy write to a nonexistent row stays refused");
+        assert!(
+            write_err.to_string().contains(
+                "legacy-shaped memory 'src/new.rs' is not present in namespace 'probe'; refusing to create it"
+            ),
+            "existence is the refusal reason: {write_err}"
+        );
+
+        let absent_err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::AbsentOrInactive {
+                        row_id: "src/lib.rs".to_string(),
+                    }],
+                    writes: Vec::new(),
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("AbsentOrInactive keeps the strict write id gate");
+        assert!(
+            absent_err.to_string().contains("ERROR [ID]"),
+            "unexpected error: {absent_err}"
+        );
+    }
+
+    #[test]
+    fn legacy_bridge_shapes_are_bare_and_canonicalize_to_themselves() {
+        // Eligibility for the batch legacy path is specified on the canonical
+        // spelling; for every bridge shape that spelling is the id itself, so
+        // a future canonicalization change cannot silently change eligibility.
+        for id in ["src/lib.rs", "file:src/lib.rs", "thesis-team~2eproj--v1"] {
+            assert!(
+                crate::domain::validate_id(id).is_err(),
+                "{id} must fail the strict gate"
+            );
+            assert!(
+                crate::domain::validate_id_for_read(id).is_ok(),
+                "{id} must pass the read bridge"
+            );
+            assert_eq!(
+                crate::domain::canonicalize_id_for_namespace(id, "probe").unwrap(),
+                id,
+                "{id} must canonicalize to itself"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn action_batch_updates_an_existing_legacy_file_path_row_in_place() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "src/lib.rs",
+            &retired_test_payload("fact", "agent", json!({"marker": "legacy"})),
+        )
+        .await;
+
+        let mut updated = retired_test_payload("fact", "agent", json!({"marker": "updated"}));
+        updated.content = "updated legacy row".to_string();
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "src/lib.rs".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: updated,
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("an existence-verified legacy write must land in place");
+
+        let (_, payload) = store.get("probe", "src/lib.rs").await.unwrap().unwrap();
+        assert_eq!(payload.content, "updated legacy row");
+        assert_eq!(payload.metadata["marker"], "updated");
+        let (legacy_rows, qualified_rows) = store
+            .with_conn(|conn| {
+                let count = |query: &str| -> Result<usize> {
+                    let mut res = conn.query(query)?;
+                    let mut count = 0usize;
+                    while res.next().is_some() {
+                        count += 1;
+                    }
+                    Ok(count)
+                };
+                Ok((
+                    count("MATCH (m:Memory {id: 'src/lib.rs'}) RETURN m.id")?,
+                    count("MATCH (m:Memory {id: 'probe::src/lib.rs'}) RETURN m.id")?,
+                ))
+            })
+            .await
+            .expect("count legacy spellings");
+        assert_eq!(legacy_rows, 1, "the legacy row was updated, not duplicated");
+        assert_eq!(qualified_rows, 0, "no qualified twin may be minted");
+    }
+
+    #[tokio::test]
+    async fn action_batch_updates_an_existing_historical_file_prefixed_row() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "file:src/lib.rs",
+            &retired_test_payload("fact", "agent", json!({"marker": "legacy"})),
+        )
+        .await;
+
+        let mut updated = retired_test_payload("fact", "agent", json!({"marker": "updated"}));
+        updated.content = "updated historical row".to_string();
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "file:src/lib.rs".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: updated,
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("an existence-verified historical write must land in place");
+
+        let (_, payload) = store
+            .get("probe", "file:src/lib.rs")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.content, "updated historical row");
+        assert_eq!(payload.metadata["marker"], "updated");
+    }
+
+    #[tokio::test]
+    async fn action_batch_refuses_a_legacy_write_to_a_nonexistent_row() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![
+                        StagedMemoryWrite {
+                            id: "src/new.rs".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                        StagedMemoryWrite {
+                            id: "probe::row-1".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                    ],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a legacy write to a nonexistent row must be refused");
+        assert!(
+            err.to_string().contains(
+                "legacy-shaped memory 'src/new.rs' is not present in namespace 'probe'; refusing to create it"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(
+            store.get("probe", "src/new.rs").await.unwrap().is_none(),
+            "no legacy row may be minted"
+        );
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_none(),
+            "the companion strict write must not land either (whole-batch refusal)"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_batch_legacy_write_cannot_satisfy_its_own_existence_check() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        // (a) A strict create in the same batch lands only in step 3, after
+        // step 1b has already judged the legacy write against pre-batch state.
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![
+                        StagedMemoryWrite {
+                            id: "probe::row-1".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                        StagedMemoryWrite {
+                            id: "src/lib.rs".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                    ],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a batch-mate create must not satisfy the existence check");
+        assert!(
+            err.to_string().contains(
+                "legacy-shaped memory 'src/lib.rs' is not present in namespace 'probe'; refusing to create it"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(store.get("probe", "probe::row-1").await.unwrap().is_none());
+
+        // (b) The same legacy id staged twice: the first write may not create
+        // the row the second write's existence check would then find.
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![
+                        StagedMemoryWrite {
+                            id: "src/lib.rs".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                        StagedMemoryWrite {
+                            id: "src/lib.rs".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                    ],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a duplicated legacy write must not satisfy its own check");
+        assert!(
+            err.to_string().contains(
+                "legacy-shaped memory 'src/lib.rs' is not present in namespace 'probe'; refusing to create it"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(store.get("probe", "src/lib.rs").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn action_batch_refuses_a_legacy_write_owned_by_another_namespace() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "hidden-owner-ns",
+            "src/lib.rs",
+            &retired_test_payload("fact", "agent", json!({"marker": "foreign"})),
+        )
+        .await;
+
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "src/lib.rs".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a legacy write into another namespace's row must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("cross-namespace id collision"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            !message.contains("hidden-owner-ns"),
+            "the refusal must not reveal the owner namespace: {message}"
+        );
+        let (_, foreign) = store
+            .get("hidden-owner-ns", "src/lib.rs")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            foreign.metadata["marker"], "foreign",
+            "the foreign row is untouched"
+        );
+        assert!(store.get("probe", "src/lib.rs").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn action_batch_taxonomy_legacy_rows_keep_existence_verified_writes() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "thesis-team~2eproj--v1",
+            &retired_test_payload(
+                "thesis",
+                "alice",
+                json!({"thesis_version": 1, "valid_from": 0}),
+            ),
+        )
+        .await;
+
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "thesis-team~2eproj--v1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload(
+                            "thesis",
+                            "alice",
+                            json!({"thesis_version": 1, "valid_from": 0, "archived": true}),
+                        ),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("a seeded taxonomy row stays writable in place");
+        let (_, payload) = store
+            .get("probe", "thesis-team~2eproj--v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.metadata["archived"], true);
+
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "thesis-team~2eproj--v2".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload(
+                            "thesis",
+                            "alice",
+                            json!({"thesis_version": 2}),
+                        ),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("an unseeded taxonomy id must be refused");
+        assert!(
+            err.to_string().contains(
+                "legacy taxonomy row 'thesis-team~2eproj--v2' is not present in namespace 'probe'; refusing to create it"
+            ),
+            "the taxonomy refusal wording is byte-preserved: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_batch_does_not_abort_on_a_foreign_owned_raw_reference() {
+        use crate::rdf::action::{ActionWriteSet, EdgeDelta, EdgeMutationOp, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        // An older release stored this raw spelling in another namespace even
+        // though its prefix names `probe`. A reference to it must neither abort
+        // the batch nor disclose which namespace owns it.
+        seed_foreign_prefixed_row(
+            &store,
+            "other",
+            "Probe::row-9",
+            &retired_test_payload("fact", "agent", json!({})),
+        )
+        .await;
+
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::row-1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: vec![EdgeDelta {
+                        source: "probe::row-1".to_string(),
+                        relation: "RELATES_TO".to_string(),
+                        target: "Probe::row-9".to_string(),
+                        existed_before: false,
+                        op: EdgeMutationOp::EnsurePresent,
+                    }],
+                },
+            )
+            .await
+            .expect("a non-write reference to a foreign-owned raw spelling must not abort");
+        assert!(
+            store.get("other", "Probe::row-9").await.unwrap().is_some(),
+            "the foreign row is untouched"
+        );
+        assert!(store.get("probe", "probe::row-9").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn action_batch_write_collision_error_hides_the_owner_namespace() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "hidden-owner-ns",
+            "Probe::row-1",
+            &retired_test_payload("fact", "agent", json!({})),
+        )
+        .await;
+
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "Probe::row-1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a write into another namespace's row is still refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("cross-namespace id collision"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            !message.contains("hidden-owner-ns"),
+            "the refusal must not reveal the owner namespace: {message}"
+        );
+        assert!(
+            store
+                .get("hidden-owner-ns", "Probe::row-1")
+                .await
+                .unwrap()
+                .is_some(),
+            "the foreign owner's row stays intact"
+        );
+        assert!(store.get("probe", "probe::row-1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn action_batch_prefers_the_canonical_twin_when_both_exist() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "Probe::row-1",
+            &retired_test_payload("fact", "agent", json!({"marker": "raw"})),
+        )
+        .await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "probe::row-1",
+            &retired_test_payload("fact", "agent", json!({"marker": "canonical"})),
+        )
+        .await;
+
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "Probe::row-1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload(
+                            "fact",
+                            "agent",
+                            json!({"marker": "updated"}),
+                        ),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("both spellings exist; the canonical one is the live row");
+
+        let (_, raw) = store.get("probe", "Probe::row-1").await.unwrap().unwrap();
+        assert_eq!(raw.metadata["marker"], "raw", "the raw twin is untouched");
+        let (_, canonical) = store.get("probe", "probe::row-1").await.unwrap().unwrap();
+        assert_eq!(canonical.metadata["marker"], "updated");
     }
 
     #[tokio::test]
@@ -36253,16 +38271,17 @@ eurostrata\src\daemon.rs",
         let root = tempfile::tempdir().unwrap();
         let store = LadybugStore::for_testing(root.path().join("abort.lbug"), 4).unwrap();
         store.init("gen").await.unwrap();
+        // The direct seed below does not create the namespace's table the
+        // way `upsert` does, so the fixture states it explicitly.
+        store.init("other").await.unwrap();
         let foreign_id = "gen::1::src/foreign.rs";
-        store
-            .upsert(
-                "other",
-                foreign_id,
-                vec![0.0; 4],
-                retired_test_payload("fact", "agent", json!({})),
-            )
-            .await
-            .unwrap();
+        seed_foreign_prefixed_row(
+            &store,
+            "other",
+            foreign_id,
+            &retired_test_payload("fact", "agent", json!({})),
+        )
+        .await;
 
         let generation = store.begin_generation("gen", "src").await.unwrap();
         let staged_id = crate::parser::ingest::generation_scoped_id("gen", generation, "src/a.rs");
@@ -36367,15 +38386,17 @@ eurostrata\src\daemon.rs",
 
         let foreign_id =
             crate::parser::ingest::generation_scoped_id("gen", first, "src/foreign.rs");
-        store
-            .upsert(
-                "other",
-                &foreign_id,
-                vec![0.0; 4],
-                retired_test_payload("fact", "agent", json!({})),
-            )
-            .await
-            .unwrap();
+        // Seeded directly: the id names "gen" while the row lives in "other",
+        // a historical spelling the public write gate refuses, and exactly
+        // the decoy the scoping assertion below needs to stay robust against.
+        store.init("other").await.unwrap();
+        seed_foreign_prefixed_row(
+            &store,
+            "other",
+            &foreign_id,
+            &retired_test_payload("fact", "agent", json!({})),
+        )
+        .await;
 
         let deleted = store.delete_generation("gen", first).await.unwrap();
         assert!(deleted > 0, "the superseded generation is deleted");
@@ -40196,12 +42217,117 @@ impl LadybugStore {
     ) -> std::result::Result<(), crate::rdf::action::ActionError> {
         use crate::rdf::action::{ActionError, EdgeMutationOp, ExpectedHead};
 
-        let ns = namespace.to_string();
-        if ns.trim().is_empty() {
-            return Err(ActionError::Storage(
-                "namespace must be non-empty".to_string(),
-            ));
+        // DR-1/DR-2 before any write turn: one illegal row refuses the whole
+        // batch, so a transaction never begins with a malformed address.
+        crate::domain::validate_namespace(namespace)
+            .map_err(|e| ActionError::Storage(e.to_string()))?;
+        // Validate ownership/syntax here and retain BOTH spellings: the one the
+        // caller used and the exact one this namespace canonicalizes to. The
+        // transaction resolves which spelling names a live row; rewriting the
+        // batch here would lose the raw address an older release persisted and
+        // could fork a second row under the canonical spelling. A foreign
+        // prefix is still refused for row addresses; edge endpoints that
+        // legitimately name another namespace are left as declared.
+        let mut id_pairs: Vec<ActionIdPair> = Vec::new();
+        for w in &batch.writes {
+            let canonical = crate::domain::canonicalize_id_for_namespace(&w.id, namespace)
+                .map_err(|e| ActionError::Storage(e.to_string()))?;
+            // Rows an earlier release wrote under a read-compatible legacy
+            // spelling (a bare file path, the historical `file:` spelling, or
+            // a tilde taxonomy row) may only be retired/updated in place,
+            // proved inside the transaction at step 1b; a new create under
+            // such a shape is never allowed, so only spellings the read gate
+            // accepts get a validation pass here. Creates stay strict: any
+            // other strict failure keeps the DR-2 error.
+            if let Err(err) = crate::domain::validate_id(&canonical) {
+                if crate::domain::validate_id_for_read(&canonical).is_err() {
+                    return Err(ActionError::Storage(err.to_string()));
+                }
+            }
+            id_pairs.push(ActionIdPair {
+                raw: w.id.clone(),
+                canonical,
+                is_write: true,
+            });
         }
+        // Expected heads and edge endpoints are query keys too. Validating
+        // only the staged row ids lets a malformed reference reach a Cypher
+        // query, and an unmatched EnsurePresent can commit row writes while
+        // silently skipping the requested edge. They are addressed with the
+        // read gate: a row an earlier release wrote under a legacy bare path
+        // stays linkable, while a malformed address is still refused. A new
+        // row is only ever staged write-side, where the strict gate applies.
+        for head in &batch.expected_heads {
+            match head {
+                ExpectedHead::ActiveRow { row_id, .. } => {
+                    crate::domain::validate_id_for_read(row_id)
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
+                    id_pairs.push(ActionIdPair {
+                        raw: row_id.clone(),
+                        canonical: crate::domain::canonicalize_id_for_namespace(row_id, namespace)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?,
+                        is_write: false,
+                    });
+                }
+                ExpectedHead::AbsentOrInactive { row_id } => {
+                    // Absent-or-inactive asserts no row is about to be
+                    // created under this address, so it keeps the write gate.
+                    crate::domain::validate_id(row_id)
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
+                    id_pairs.push(ActionIdPair {
+                        raw: row_id.clone(),
+                        canonical: crate::domain::canonicalize_id_for_namespace(row_id, namespace)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?,
+                        is_write: false,
+                    });
+                }
+                ExpectedHead::RowFingerprint { row_id, .. } => {
+                    crate::domain::validate_id_for_read(row_id)
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
+                    id_pairs.push(ActionIdPair {
+                        raw: row_id.clone(),
+                        canonical: crate::domain::canonicalize_id_for_namespace(row_id, namespace)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?,
+                        is_write: false,
+                    });
+                }
+                ExpectedHead::EdgeState { source, target, .. } => {
+                    for endpoint in [source, target] {
+                        crate::domain::validate_id_for_read(endpoint)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?;
+                        // Edge endpoints may legitimately name another
+                        // namespace; only an owned (or bare) address is
+                        // resolved against this transaction's owner map.
+                        if let Ok(canonical) =
+                            crate::domain::canonicalize_id_for_namespace(endpoint, namespace)
+                        {
+                            id_pairs.push(ActionIdPair {
+                                raw: endpoint.clone(),
+                                canonical,
+                                is_write: false,
+                            });
+                        }
+                    }
+                }
+                ExpectedHead::UniqueActionSlug { .. } => {}
+            }
+        }
+        for ed in &batch.edge_deltas {
+            for endpoint in [&ed.source, &ed.target] {
+                crate::domain::validate_id_for_read(endpoint)
+                    .map_err(|e| ActionError::Storage(e.to_string()))?;
+                if let Ok(canonical) =
+                    crate::domain::canonicalize_id_for_namespace(endpoint, namespace)
+                {
+                    id_pairs.push(ActionIdPair {
+                        raw: endpoint.clone(),
+                        canonical,
+                        is_write: false,
+                    });
+                }
+            }
+        }
+        let ns = namespace.to_string();
         self.guard_first_write()
             .map_err(|e| ActionError::Storage(e.to_string()))?;
         self.check_data_bearing_identity()
@@ -40215,7 +42341,7 @@ impl LadybugStore {
         let mut refresh_ont = false;
         let rid = crate::registry::registry_row_id(&ns);
 
-        for w in &mut batch.writes {
+        for (index, w) in batch.writes.iter_mut().enumerate() {
             if let Some(topology) = w.payload.metadata.get_mut("topology") {
                 crate::rdf::canonicalize_topology(topology, &ontology);
             }
@@ -40230,6 +42356,7 @@ impl LadybugStore {
                 || w.payload.memory_type == "thesis"
                 || w.payload.memory_type == "concept"
                 || w.id == rid
+                || id_pairs[index].canonical == rid
             {
                 refresh_ont = true;
             }
@@ -40246,24 +42373,167 @@ impl LadybugStore {
             .write_with_deadline("committing a kinetic action batch", move |conn| {
                 conn.query("BEGIN TRANSACTION")?;
 
-                let inner: std::result::Result<(), ActionError> = (|| {
+                let inner: std::result::Result<Vec<String>, ActionError> = (|| {
                     let safe_ns = escape_ladybug_string(&ns_for_tx);
 
-                    // 1. Cross-namespace ID collision check for every row in the write set.
-                    for w in &writes {
-                        let safe_id = escape_ladybug_string(&w.id);
+                    let owner_of = |conn: &Connection,
+                                    candidate: &str|
+                     -> std::result::Result<Option<String>, ActionError> {
                         let q = format!(
-                            "MATCH (m:Memory {{id: '{safe_id}'}}) WHERE m.namespace <> '{safe_ns}' RETURN m.namespace LIMIT 1"
+                            "MATCH (m:Memory {{id: '{}'}}) RETURN m.namespace LIMIT 1",
+                            escape_ladybug_string(candidate)
                         );
                         let mut res = conn
                             .query(&q)
                             .map_err(|e| ActionError::Storage(e.to_string()))?;
-                        if let Some(row) = res.next() {
-                            let existing_ns = format!("{}", row[0]);
-                            return Err(ActionError::Storage(format!(
-                                "cross-namespace id collision: memory '{}' belongs to namespace '{}', cannot write into '{}'",
-                                w.id, existing_ns, ns_for_tx
-                            )));
+                        Ok(res.next().map(|row| format!("{}", row[0])))
+                    };
+
+                    // 1. Resolve every distinct address against the transaction's
+                    // current state. Only a row *write* is authoritative: an owned
+                    // prefix has two spellings, and if either one names a live row
+                    // owned by another namespace, the write would steal that row,
+                    // so the batch is refused. Expected heads and edge endpoints
+                    // are query keys, not writes: they may legitimately reference a
+                    // row another namespace owns, so they must never abort the
+                    // batch, and a bare address has a single spelling that needs no
+                    // lookup at all.
+                    let mut resolved: std::collections::BTreeMap<String, String> =
+                        std::collections::BTreeMap::new();
+                    for pair in id_pairs.iter().filter(|pair| pair.is_write) {
+                        if resolved.contains_key(&pair.raw) {
+                            continue;
+                        }
+                        let raw_owner = if pair.raw != pair.canonical {
+                            owner_of(conn, &pair.raw)?
+                        } else {
+                            None
+                        };
+                        let canon_owner = owner_of(conn, &pair.canonical)?;
+                        for (candidate, owner) in
+                            [(&pair.raw, &raw_owner), (&pair.canonical, &canon_owner)]
+                        {
+                            if let Some(existing_ns) = owner {
+                                if *existing_ns != ns_for_tx {
+                                    // The owner's name is deliberately withheld:
+                                    // a caller must not learn which other
+                                    // namespace holds the row from this refusal.
+                                    return Err(ActionError::Storage(format!(
+                                        "cross-namespace id collision: memory '{}' is owned by another namespace, cannot write into '{}'",
+                                        candidate, ns_for_tx
+                                    )));
+                                }
+                            }
+                        }
+                        let effective = if pair.raw != pair.canonical
+                            && raw_owner.as_deref() == Some(ns_for_tx.as_str())
+                            && canon_owner.is_none()
+                        {
+                            pair.raw.clone()
+                        } else {
+                            pair.canonical.clone()
+                        };
+                        resolved.insert(pair.raw.clone(), effective);
+                    }
+                    for pair in id_pairs.iter().filter(|pair| !pair.is_write) {
+                        // A bare address equals its canonical spelling, so a row
+                        // under it may belong to any namespace without becoming a
+                        // collision. A write already resolved this key differently.
+                        if pair.raw == pair.canonical || resolved.contains_key(&pair.raw) {
+                            continue;
+                        }
+                        let raw_owner = owner_of(conn, &pair.raw)?;
+                        let canon_owner = owner_of(conn, &pair.canonical)?;
+                        // Resolve strictly inside this namespace: the raw spelling
+                        // wins only when this namespace owns it and the canonical
+                        // spelling is not ours. Ownership elsewhere is not an error
+                        // for a reference and is never named.
+                        let effective = if raw_owner.as_deref() == Some(ns_for_tx.as_str())
+                            && canon_owner.as_deref() != Some(ns_for_tx.as_str())
+                        {
+                            pair.raw.clone()
+                        } else {
+                            pair.canonical.clone()
+                        };
+                        resolved.insert(pair.raw.clone(), effective);
+                    }
+
+                    // Apply the resolution to every key the transaction uses,
+                    // so heads, writes and edges all address the same rows.
+                    // The closure is `Fn` (a write turn may be retried), so
+                    // work on clones rather than moving the captured sets.
+                    let mut writes = writes.clone();
+                    for w in &mut writes {
+                        if let Some(effective) = resolved.get(&w.id) {
+                            w.id = effective.clone();
+                        }
+                    }
+                    let mut expected_heads = expected_heads.clone();
+                    for head in &mut expected_heads {
+                        match head {
+                            ExpectedHead::ActiveRow { row_id, .. }
+                            | ExpectedHead::AbsentOrInactive { row_id }
+                            | ExpectedHead::RowFingerprint { row_id, .. } => {
+                                if let Some(effective) = resolved.get(row_id) {
+                                    *row_id = effective.clone();
+                                }
+                            }
+                            ExpectedHead::EdgeState { source, target, .. } => {
+                                if let Some(effective) = resolved.get(source) {
+                                    *source = effective.clone();
+                                }
+                                if let Some(effective) = resolved.get(target) {
+                                    *target = effective.clone();
+                                }
+                            }
+                            ExpectedHead::UniqueActionSlug { .. } => {}
+                        }
+                    }
+                    let mut edge_deltas = edge_deltas.clone();
+                    for ed in &mut edge_deltas {
+                        if let Some(effective) = resolved.get(&ed.source) {
+                            ed.source = effective.clone();
+                        }
+                        if let Some(effective) = resolved.get(&ed.target) {
+                            ed.target = effective.clone();
+                        }
+                    }
+                    let effective_write_ids: Vec<String> =
+                        writes.iter().map(|w| w.id.clone()).collect();
+
+                    // 1b. A read-compatible legacy row may only be retired or
+                    // updated where it already lives. The batch validator
+                    // admitted the shape for that purpose; prove existence in
+                    // this namespace, against the pre-batch state, so a
+                    // transaction can never create one.
+                    for w in &writes {
+                        if crate::domain::validate_id(&w.id).is_err()
+                            && crate::domain::validate_id_for_read(&w.id).is_ok()
+                        {
+                            let q = format!(
+                                "MATCH (m:Memory {{id: '{}', namespace: '{safe_ns}'}}) RETURN m.id LIMIT 1",
+                                escape_ladybug_string(&w.id)
+                            );
+                            let present = conn
+                                .query(&q)
+                                .map_err(|e| ActionError::Storage(e.to_string()))?
+                                .next()
+                                .is_some();
+                            if !present {
+                                let message = if crate::domain::is_legacy_taxonomy_row_id(&w.id)
+                                {
+                                    format!(
+                                        "legacy taxonomy row '{}' is not present in namespace '{}'; refusing to create it",
+                                        w.id, ns_for_tx
+                                    )
+                                } else {
+                                    format!(
+                                        "legacy-shaped memory '{}' is not present in namespace '{}'; refusing to create it",
+                                        w.id, ns_for_tx
+                                    )
+                                };
+                                return Err(ActionError::Storage(message));
+                            }
                         }
                     }
 
@@ -40564,6 +42834,18 @@ impl LadybugStore {
                         if w.payload.memory_type == "thesis" || w.payload.memory_type == "concept" {
                             touches_taxonomy = true;
                         }
+                        // Decide update-vs-create from the transaction's own
+                        // view: a same-id row owned by another namespace was
+                        // refused above, so this only asks whether this
+                        // namespace already owns the resolved address.
+                        let row_exists = conn
+                            .query(&format!(
+                                "MATCH (m:Memory {{id: '{}', namespace: '{safe_ns}'}}) RETURN m.id LIMIT 1",
+                                escape_ladybug_string(&w.id)
+                            ))
+                            .map_err(|e| ActionError::Storage(e.to_string()))?
+                            .next()
+                            .is_some();
                         conn_upsert_action_row(
                             conn,
                             &ns_for_tx,
@@ -40571,6 +42853,7 @@ impl LadybugStore {
                             &w.vector,
                             &w.payload,
                             now_ts,
+                            row_exists,
                         )
                         .map_err(|e| ActionError::Storage(e.to_string()))?;
                         writes_done += 1;
@@ -40698,11 +42981,11 @@ impl LadybugStore {
                         }
                     }
 
-                    Ok(())
+                    Ok(effective_write_ids)
                 })();
 
                 match inner {
-                    Ok(()) => {
+                    Ok(effective_write_ids) => {
                         if let Err(e) = conn.query("COMMIT") {
                             let _ = conn.query("ROLLBACK");
                             return Ok(Err(ActionError::Storage(format!(
@@ -40710,7 +42993,7 @@ impl LadybugStore {
                             ))));
                         }
                         first_write_flip.flip_store_state_to_data();
-                        Ok(Ok(()))
+                        Ok(Ok(effective_write_ids))
                     }
                     Err(action_err) => {
                         let _ = conn.query("ROLLBACK");
@@ -40721,15 +43004,23 @@ impl LadybugStore {
             .await
             .map_err(|e| ActionError::Storage(e.to_string()))?;
 
-        if tx_outcome.is_ok() {
-            for doc in lexical_docs {
+        if let Ok(effective_write_ids) = &tx_outcome {
+            // A pre-existing noncanonical row updated in place keeps its raw
+            // id: the lexical document must address the row that exists, not
+            // the spelling the caller asked for (or the canonical one that
+            // never landed).
+            for (doc, effective_id) in lexical_docs.into_iter().zip(effective_write_ids.iter()) {
+                let mut doc = doc;
+                if doc.id != *effective_id {
+                    doc.id = effective_id.clone();
+                }
                 self.lexical_apply_doc(doc);
             }
             if refresh_ont {
                 self.refresh_ontology(&ns).await;
             }
         }
-        tx_outcome
+        tx_outcome.map(|_| ())
     }
 }
 
@@ -40740,6 +43031,20 @@ fn action_batch_fail_map() -> &'static std::sync::Mutex<std::collections::HashMa
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// One row address as the caller spelled it and the exact spelling its owning
+/// namespace gives it. The action transaction resolves which spelling names a
+/// live row (see `LadybugStore::commit_action_batch`).
+///
+/// `is_write` separates an authoritative row write from a mere query key: only
+/// a write may be refused because another namespace owns the address, so a
+/// reference to a foreign row never aborts the batch.
+#[derive(Clone)]
+struct ActionIdPair {
+    raw: String,
+    canonical: String,
+    is_write: bool,
+}
+
 fn conn_upsert_action_row(
     conn: &Connection,
     namespace: &str,
@@ -40747,6 +43052,7 @@ fn conn_upsert_action_row(
     vector: &[f32],
     payload: &MemoryPayload,
     edge_now: i64,
+    row_exists: bool,
 ) -> Result<()> {
     let safe_id = escape_ladybug_string(id);
     let safe_ns = escape_ladybug_string(namespace);
@@ -40774,14 +43080,24 @@ fn conn_upsert_action_row(
             .join(",")
     );
 
-    let insert_query = format!(
-        "MERGE (m:Memory {{id: '{}'}})
-         ON CREATE SET m.namespace = '{}', m.content = '{}', m.user_id = '{}', m.memory_type = '{}', m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', m.metadata = '{}', m.embedding = {}
-         ON MATCH SET m.content = '{}', m.user_id = '{}', m.memory_type = '{}', m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', m.metadata = '{}', m.embedding = {}",
-        safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str,
-        safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
-    );
-    conn.query(&insert_query)?;
+    if row_exists {
+        // Update only the row this namespace owns. A foreign row with the same
+        // id was refused before this write, and the transaction's own view is
+        // authoritative, so no unscoped MERGE can relocate it.
+        let update_query = format!(
+            "MATCH (m:Memory {{id: '{}', namespace: '{}'}}) SET m.content = '{}', m.user_id = '{}', m.memory_type = '{}', m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', m.metadata = '{}', m.embedding = {}",
+            safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
+        );
+        conn.query(&update_query)?;
+    } else {
+        // No row exists for this address anywhere (step 1 refused a foreign
+        // owner), so a plain CREATE lands exactly one row here.
+        let insert_query = format!(
+            "CREATE (m:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '{}', location: '{}', location_lines: '{}', metadata: '{}', embedding: {}}})",
+            safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
+        );
+        conn.query(&insert_query)?;
+    }
 
     for edge in edge_specs(&payload.metadata) {
         if !is_valid_relation_name(edge.rel_type) {
@@ -40884,6 +43200,28 @@ mod store_migration {
             escape_ladybug_string(metadata),
             escape_ladybug_string(id),
         )
+    }
+
+    /// Seed a pre-existing bare legacy row after the store is already open.
+    /// `upsert` is a current-binary write and must never manufacture a legacy
+    /// fixture: the row here is exactly what an older binary left behind.
+    async fn seed_legacy_row(store: &LadybugStore, id: &str, namespace: &str) {
+        // A bare legacy row is written straight into the engine, exactly as an
+        // older binary left it: no embedding or name column, and the id stays
+        // unqualified inside its namespace.
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'content-{}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: '', location: '', location_lines: '', metadata: '{{}}'}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(id),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the legacy row");
     }
 
     fn open(path: &Path) -> LadybugStore {
@@ -41724,6 +44062,198 @@ mod store_migration {
         );
     }
 
+    /// Fix 2 (`#451`): a `begin_generation` that lands after the pre-turn alias
+    /// resolution must not let that stale alias divert a staged write onto the
+    /// live bare row. The writer turn re-reads the marker and pins the scoped
+    /// id.
+    #[tokio::test]
+    async fn a_staging_marker_appearing_after_alias_resolution_keeps_the_scoped_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("src/main.rs"),
+            "the pre-turn lookup resolves the legacy alias"
+        );
+
+        let generation = 1;
+        let staged_id =
+            crate::parser::ingest::generation_scoped_id("alpha", generation, "src/main.rs");
+        let _faults = FaultGuard::arm(
+            &store,
+            &[fault_injection::Fault::StagingMarkerAfterAliasMatch],
+        );
+        store
+            .upsert(
+                "alpha",
+                &staged_id,
+                vec![0.0; DIMS],
+                row_payload("staged after race"),
+            )
+            .await
+            .expect("the writer turn sees the fresh marker");
+
+        let (_, bare) = store
+            .get("alpha", "src/main.rs")
+            .await
+            .expect("bare lookup")
+            .expect("the legacy row still exists");
+        assert_eq!(
+            bare.content, "content-src/main.rs",
+            "a marker that appeared after the alias lookup must not let the write"
+        );
+        let (_, staged) = store
+            .get("alpha", &staged_id)
+            .await
+            .expect("staged lookup")
+            .expect("the staged row keeps its scoped id");
+        assert_eq!(staged.content, "staged after race");
+    }
+
+    /// Fix 2 (`#451`): a publication that repoints the alias after the caller
+    /// already read the old mapping must not send the write to the archived
+    /// bare row. The writer turn re-reads the alias and targets the new row.
+    #[tokio::test]
+    async fn a_publication_repointing_the_alias_mid_upsert_writes_to_the_new_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        let generation = store.begin_generation("alpha", "docs").await.unwrap();
+        let scoped_id =
+            crate::parser::ingest::generation_scoped_id("alpha", generation, "src/main.rs");
+        store
+            .upsert(
+                "alpha",
+                &scoped_id,
+                vec![0.0; DIMS],
+                row_payload("published"),
+            )
+            .await
+            .unwrap();
+        store
+            .publish_generation("alpha", "docs", generation)
+            .await
+            .unwrap();
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some(scoped_id.as_str()),
+            "the publication repoints the alias at its own row"
+        );
+
+        // Simulate the racing upsert having already read the pre-publication
+        // mapping (bare -> row) before its writer turn began.
+        store
+            .legacy_aliases
+            .write()
+            .unwrap()
+            .insert("alpha::src/main.rs".to_string(), "src/main.rs".to_string());
+        store.legacy_alias_epoch_loaded.store(
+            LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+            std::sync::atomic::Ordering::Release,
+        );
+        store
+            .legacy_aliases_loaded
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        store
+            .upsert(
+                "alpha",
+                "alpha::src/main.rs",
+                vec![0.0; DIMS],
+                row_payload("after race"),
+            )
+            .await
+            .expect("the write turn re-reads the repointed alias");
+        let (_, published) = store
+            .get("alpha", &scoped_id)
+            .await
+            .expect("published row lookup")
+            .expect("the published row is the new target");
+        assert_eq!(
+            published.content, "after race",
+            "the write must land on the repointed target, not the stale one"
+        );
+        assert_eq!(
+            count_memory(&store, "m.id = 'src/main.rs' AND m.namespace = 'alpha'").await,
+            0,
+            "the archived bare row is not recreated in the live namespace"
+        );
+    }
+
+    /// Fix 2 (`#451`): the finalized write id gets one authoritative ownership
+    /// check. An alias that points at another namespace's row must be refused
+    /// at write time even though neither the raw nor canonical spelling exists
+    /// here.
+    #[tokio::test]
+    async fn a_foreign_owned_alias_target_is_refused_at_write_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(dir.path().join("legacy.lbug"), DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+        // The foreign row is written straight into the engine after the store
+        // opened: a current-binary `upsert` refuses this spelling, and the
+        // post-init schema has no `embedding`/`name` columns for it.
+        seed_legacy_row(&store, "src/x.rs", "beta").await;
+        store
+            .with_conn(move |conn| {
+                // `init` only creates this table on the legacy-migration path
+                // (`migrate_legacy_store`), which a fresh store skips when it
+                // creates `Memory` itself, so the fixture owns the DDL here.
+                conn.query(
+                    "CREATE NODE TABLE LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))",
+                )?;
+                conn.query(
+                    "CREATE (:LegacyIdAlias {id: 'src/x.rs', namespace: 'alpha', canonical_id: 'alpha::src/x.rs'})",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store.invalidate_legacy_aliases();
+
+        let error = store
+            .upsert(
+                "alpha",
+                "alpha::src/x.rs",
+                vec![0.0; DIMS],
+                row_payload("foreign target"),
+            )
+            .await
+            .expect_err("an alias into another namespace must be refused");
+        assert!(
+            error.to_string().contains("belongs to namespace 'beta'"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            store
+                .get("alpha", "alpha::src/x.rs")
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused write must land nothing in this namespace"
+        );
+        let (_, beta) = store
+            .get("beta", "src/x.rs")
+            .await
+            .unwrap()
+            .expect("the foreign row is untouched");
+        assert_eq!(beta.content, "content-src/x.rs");
+    }
+
     /// A legacy identity bridge follows the generation that owns the path
     /// now: gen 1 archives the bare row and repoints the qualified id at
     /// itself, and a gen 2 re-ingest of the same path must repoint the
@@ -42429,6 +44959,158 @@ mod store_migration {
         assert_eq!(count_memory(&store, "true").await, 0);
     }
 
+    /// A differently-cased owned prefix is the same owner; the delete resolves
+    /// the alias through the canonical spelling, not the raw one.
+    #[tokio::test]
+    async fn a_case_variant_qualified_delete_removes_the_aliased_legacy_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("src/main.rs")
+        );
+        store
+            .delete("alpha", "ALPHA::src/main.rs")
+            .await
+            .expect("the canonical spelling resolves the alias");
+        assert_eq!(count_memory(&store, "true").await, 0);
+        assert!(
+            alias_target(&store, "alpha::src/main.rs").await.is_none(),
+            "delete retires the alias that pointed at the removed row"
+        );
+    }
+
+    /// The canonical-spelling delete must still refuse a protected alias
+    /// target: a case-variant request is not license to overwrite sovereignty.
+    #[tokio::test]
+    async fn a_case_variant_qualified_delete_refuses_a_protected_alias_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row(
+                "src/main.rs",
+                Some("alpha"),
+                r#"{"mesh":{"origin":"foreign"}}"#,
+            )],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        let error = store
+            .delete("alpha", "ALPHA::src/main.rs")
+            .await
+            .expect_err("a protected alias target must not be deleted");
+        assert!(error.to_string().contains("protected"), "{error}");
+        assert_eq!(
+            stored_namespace(&store, "src/main.rs").await.as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("src/main.rs")
+        );
+    }
+
+    /// A foreign prefix is refused before alias resolution: a same-path bare
+    /// row in this namespace must never be deleted through another's id.
+    #[tokio::test]
+    async fn a_foreign_prefixed_delete_is_refused_before_alias_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        let error = store
+            .delete("alpha", "beta::src/main.rs")
+            .await
+            .expect_err("a foreign-prefixed delete must state the ownership rule");
+        assert!(error.to_string().starts_with("ERROR [ID]"), "{error}");
+        assert!(error.to_string().contains("names namespace"), "{error}");
+        assert_eq!(
+            stored_namespace(&store, "src/main.rs").await.as_deref(),
+            Some("alpha"),
+            "the bare row the foreign id resembles is untouched"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("src/main.rs"),
+            "the refused delete leaves the alias in place"
+        );
+    }
+
+    /// A stale alias whose target row is gone must not recreate a deleted bare
+    /// legacy row. The writer turn retires the alias and writes the canonical
+    /// identity instead.
+    #[tokio::test]
+    async fn a_deleted_legacy_row_is_not_resurrected_through_a_stale_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        store
+            .delete("alpha", "alpha::src/main.rs")
+            .await
+            .expect("the qualified delete removes the legacy row");
+        assert_eq!(count_memory(&store, "true").await, 0);
+        // Recreate the mapping exactly as a crash between the row delete and
+        // the alias cleanup would leave it.
+        store
+            .with_conn(|conn| {
+                conn.query(
+                    "CREATE (:LegacyIdAlias {id: 'src/main.rs', namespace: 'alpha', canonical_id: 'alpha::src/main.rs'})",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store.invalidate_legacy_aliases();
+
+        store
+            .upsert(
+                "alpha",
+                "alpha::7::src/main.rs",
+                vec![0.0; DIMS],
+                row_payload("re-ingested"),
+            )
+            .await
+            .expect("the stale alias is ignored rather than resurrecting the row");
+        assert!(
+            store.get("alpha", "src/main.rs").await.unwrap().is_none(),
+            "the deleted bare row must not be recreated"
+        );
+        let (_, payload) = store
+            .get("alpha", "alpha::7::src/main.rs")
+            .await
+            .unwrap()
+            .expect("the write lands under the canonical identity");
+        assert_eq!(payload.content, "re-ingested");
+        assert!(
+            alias_target(&store, "alpha::src/main.rs").await.is_none(),
+            "the stale alias is retired by the writer turn"
+        );
+    }
+
     #[tokio::test]
     async fn get_many_returns_the_requested_id_for_an_aliased_row() {
         let dir = tempfile::tempdir().unwrap();
@@ -43032,15 +45714,7 @@ mod store_migration {
             .await
             .unwrap();
 
-        store
-            .upsert(
-                "alpha",
-                "src/keep.rs",
-                vec![0.0; DIMS],
-                row_payload("legacy keep"),
-            )
-            .await
-            .unwrap();
+        seed_legacy_row(&store, "src/keep.rs", "alpha").await;
         let second = store.begin_generation("alpha", source).await.unwrap();
         let second_row =
             crate::parser::ingest::generation_scoped_id("alpha", second, "src/keep.rs");
@@ -43150,15 +45824,7 @@ mod store_migration {
         // `src/c.rs` gets a legacy alias from the first publication, so the
         // failed second publication has an existing alias to restore.
         let first_c = crate::parser::ingest::generation_scoped_id("alpha", first, "src/c.rs");
-        store
-            .upsert(
-                "alpha",
-                "src/c.rs",
-                vec![0.0; DIMS],
-                row_payload("legacy c"),
-            )
-            .await
-            .unwrap();
+        seed_legacy_row(&store, "src/c.rs", "alpha").await;
         store
             .upsert(
                 "alpha",
@@ -43187,15 +45853,7 @@ mod store_migration {
         );
 
         // A legacy bare row the next publication will archive and alias.
-        store
-            .upsert(
-                "alpha",
-                "src/b.rs",
-                vec![0.0; DIMS],
-                row_payload("legacy bare"),
-            )
-            .await
-            .unwrap();
+        seed_legacy_row(&store, "src/b.rs", "alpha").await;
         let bare_metadata = stored_metadata(&store, "src/b.rs")
             .await
             .expect("the bare row keeps its enrichment metadata");
@@ -43374,15 +46032,7 @@ mod store_migration {
         let first = store.begin_generation("alpha", source).await.unwrap();
         let first_row = crate::parser::ingest::generation_scoped_id("alpha", first, "src/a.rs");
         let first_c = crate::parser::ingest::generation_scoped_id("alpha", first, "src/c.rs");
-        store
-            .upsert(
-                "alpha",
-                "src/c.rs",
-                vec![0.0; DIMS],
-                row_payload("legacy c"),
-            )
-            .await
-            .unwrap();
+        seed_legacy_row(&store, "src/c.rs", "alpha").await;
         store
             .upsert(
                 "alpha",
@@ -43405,15 +46055,7 @@ mod store_migration {
             .publish_generation("alpha", source, first)
             .await
             .unwrap();
-        store
-            .upsert(
-                "alpha",
-                "src/b.rs",
-                vec![0.0; DIMS],
-                row_payload("legacy bare"),
-            )
-            .await
-            .unwrap();
+        seed_legacy_row(&store, "src/b.rs", "alpha").await;
         let bare_metadata = stored_metadata(&store, "src/b.rs").await;
         let second = store.begin_generation("alpha", source).await.unwrap();
         let second_row = crate::parser::ingest::generation_scoped_id("alpha", second, "src/b.rs");
