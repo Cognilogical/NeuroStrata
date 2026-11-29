@@ -23989,16 +23989,17 @@ eurostrata\src\daemon.rs",
         assert_eq!(legacy_rows, 1, "the legacy row was reused, not duplicated");
         assert_eq!(qualified_rows, 0, "no qualified twin may be minted");
 
-        // The asymmetry is deliberate: a *write* under the legacy spelling is
-        // still refused, and so is an AbsentOrInactive head that would assert
-        // the row is gone and later recreate it.
+        // The asymmetry that remains is deliberate: a *write* under a legacy
+        // spelling for a row that does not exist is still refused (existence
+        // is proved inside the transaction), and so is an AbsentOrInactive
+        // head that would assert the row is gone and later recreate it.
         let write_err = store
             .commit_action_batch(
                 "probe",
                 ActionWriteSet {
                     expected_heads: Vec::new(),
                     writes: vec![StagedMemoryWrite {
-                        id: "src/lib.rs".to_string(),
+                        id: "src/new.rs".to_string(),
                         vector: vec![0.1; 4],
                         payload: retired_test_payload("fact", "agent", json!({})),
                     }],
@@ -24006,10 +24007,12 @@ eurostrata\src\daemon.rs",
                 },
             )
             .await
-            .expect_err("a legacy bare path stays a read-only address");
+            .expect_err("a legacy write to a nonexistent row stays refused");
         assert!(
-            write_err.to_string().contains("ERROR [ID]"),
-            "the DR-2 rule is the refusal reason: {write_err}"
+            write_err.to_string().contains(
+                "legacy-shaped memory 'src/new.rs' is not present in namespace 'probe'; refusing to create it"
+            ),
+            "existence is the refusal reason: {write_err}"
         );
 
         let absent_err = store
@@ -24028,6 +24031,355 @@ eurostrata\src\daemon.rs",
         assert!(
             absent_err.to_string().contains("ERROR [ID]"),
             "unexpected error: {absent_err}"
+        );
+    }
+
+    #[test]
+    fn legacy_bridge_shapes_are_bare_and_canonicalize_to_themselves() {
+        // Eligibility for the batch legacy path is specified on the canonical
+        // spelling; for every bridge shape that spelling is the id itself, so
+        // a future canonicalization change cannot silently change eligibility.
+        for id in ["src/lib.rs", "file:src/lib.rs", "thesis-team~2eproj--v1"] {
+            assert!(
+                crate::domain::validate_id(id).is_err(),
+                "{id} must fail the strict gate"
+            );
+            assert!(
+                crate::domain::validate_id_for_read(id).is_ok(),
+                "{id} must pass the read bridge"
+            );
+            assert_eq!(
+                crate::domain::canonicalize_id_for_namespace(id, "probe").unwrap(),
+                id,
+                "{id} must canonicalize to itself"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn action_batch_updates_an_existing_legacy_file_path_row_in_place() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "src/lib.rs",
+            &retired_test_payload("fact", "agent", json!({"marker": "legacy"})),
+        )
+        .await;
+
+        let mut updated = retired_test_payload("fact", "agent", json!({"marker": "updated"}));
+        updated.content = "updated legacy row".to_string();
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "src/lib.rs".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: updated,
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("an existence-verified legacy write must land in place");
+
+        let (_, payload) = store.get("probe", "src/lib.rs").await.unwrap().unwrap();
+        assert_eq!(payload.content, "updated legacy row");
+        assert_eq!(payload.metadata["marker"], "updated");
+        let (legacy_rows, qualified_rows) = store
+            .with_conn(|conn| {
+                let count = |query: &str| -> Result<usize> {
+                    let mut res = conn.query(query)?;
+                    let mut count = 0usize;
+                    while res.next().is_some() {
+                        count += 1;
+                    }
+                    Ok(count)
+                };
+                Ok((
+                    count("MATCH (m:Memory {id: 'src/lib.rs'}) RETURN m.id")?,
+                    count("MATCH (m:Memory {id: 'probe::src/lib.rs'}) RETURN m.id")?,
+                ))
+            })
+            .await
+            .expect("count legacy spellings");
+        assert_eq!(legacy_rows, 1, "the legacy row was updated, not duplicated");
+        assert_eq!(qualified_rows, 0, "no qualified twin may be minted");
+    }
+
+    #[tokio::test]
+    async fn action_batch_updates_an_existing_historical_file_prefixed_row() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "file:src/lib.rs",
+            &retired_test_payload("fact", "agent", json!({"marker": "legacy"})),
+        )
+        .await;
+
+        let mut updated = retired_test_payload("fact", "agent", json!({"marker": "updated"}));
+        updated.content = "updated historical row".to_string();
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "file:src/lib.rs".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: updated,
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("an existence-verified historical write must land in place");
+
+        let (_, payload) = store
+            .get("probe", "file:src/lib.rs")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.content, "updated historical row");
+        assert_eq!(payload.metadata["marker"], "updated");
+    }
+
+    #[tokio::test]
+    async fn action_batch_refuses_a_legacy_write_to_a_nonexistent_row() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![
+                        StagedMemoryWrite {
+                            id: "src/new.rs".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                        StagedMemoryWrite {
+                            id: "probe::row-1".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                    ],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a legacy write to a nonexistent row must be refused");
+        assert!(
+            err.to_string().contains(
+                "legacy-shaped memory 'src/new.rs' is not present in namespace 'probe'; refusing to create it"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(
+            store.get("probe", "src/new.rs").await.unwrap().is_none(),
+            "no legacy row may be minted"
+        );
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_none(),
+            "the companion strict write must not land either (whole-batch refusal)"
+        );
+    }
+
+    #[tokio::test]
+    async fn action_batch_legacy_write_cannot_satisfy_its_own_existence_check() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        // (a) A strict create in the same batch lands only in step 3, after
+        // step 1b has already judged the legacy write against pre-batch state.
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![
+                        StagedMemoryWrite {
+                            id: "probe::row-1".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                        StagedMemoryWrite {
+                            id: "src/lib.rs".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                    ],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a batch-mate create must not satisfy the existence check");
+        assert!(
+            err.to_string().contains(
+                "legacy-shaped memory 'src/lib.rs' is not present in namespace 'probe'; refusing to create it"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(store.get("probe", "probe::row-1").await.unwrap().is_none());
+
+        // (b) The same legacy id staged twice: the first write may not create
+        // the row the second write's existence check would then find.
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![
+                        StagedMemoryWrite {
+                            id: "src/lib.rs".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                        StagedMemoryWrite {
+                            id: "src/lib.rs".to_string(),
+                            vector: vec![0.1; 4],
+                            payload: retired_test_payload("fact", "agent", json!({})),
+                        },
+                    ],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a duplicated legacy write must not satisfy its own check");
+        assert!(
+            err.to_string().contains(
+                "legacy-shaped memory 'src/lib.rs' is not present in namespace 'probe'; refusing to create it"
+            ),
+            "unexpected error: {err}"
+        );
+        assert!(store.get("probe", "src/lib.rs").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn action_batch_refuses_a_legacy_write_owned_by_another_namespace() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "hidden-owner-ns",
+            "src/lib.rs",
+            &retired_test_payload("fact", "agent", json!({"marker": "foreign"})),
+        )
+        .await;
+
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "src/lib.rs".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a legacy write into another namespace's row must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("cross-namespace id collision"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            !message.contains("hidden-owner-ns"),
+            "the refusal must not reveal the owner namespace: {message}"
+        );
+        let (_, foreign) = store
+            .get("hidden-owner-ns", "src/lib.rs")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            foreign.metadata["marker"], "foreign",
+            "the foreign row is untouched"
+        );
+        assert!(store.get("probe", "src/lib.rs").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn action_batch_taxonomy_legacy_rows_keep_existence_verified_writes() {
+        use crate::rdf::action::{ActionWriteSet, StagedMemoryWrite};
+
+        let store = retired_test_store().await;
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "thesis-team~2eproj--v1",
+            &retired_test_payload(
+                "thesis",
+                "alice",
+                json!({"thesis_version": 1, "valid_from": 0}),
+            ),
+        )
+        .await;
+
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "thesis-team~2eproj--v1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload(
+                            "thesis",
+                            "alice",
+                            json!({"thesis_version": 1, "valid_from": 0, "archived": true}),
+                        ),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect("a seeded taxonomy row stays writable in place");
+        let (_, payload) = store
+            .get("probe", "thesis-team~2eproj--v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.metadata["archived"], true);
+
+        let err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "thesis-team~2eproj--v2".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload(
+                            "thesis",
+                            "alice",
+                            json!({"thesis_version": 2}),
+                        ),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("an unseeded taxonomy id must be refused");
+        assert!(
+            err.to_string().contains(
+                "legacy taxonomy row 'thesis-team~2eproj--v2' is not present in namespace 'probe'; refusing to create it"
+            ),
+            "the taxonomy refusal wording is byte-preserved: {err}"
         );
     }
 
@@ -41880,12 +42232,15 @@ impl LadybugStore {
         for w in &batch.writes {
             let canonical = crate::domain::canonicalize_id_for_namespace(&w.id, namespace)
                 .map_err(|e| ActionError::Storage(e.to_string()))?;
-            // Legacy tilde taxonomy rows were written before the token became
-            // DR-2 clean. They may only be retired/updated in place (checked
-            // inside the transaction); a new create under that shape is never
-            // allowed, so only this narrow spelling gets a validation pass.
+            // Rows an earlier release wrote under a read-compatible legacy
+            // spelling (a bare file path, the historical `file:` spelling, or
+            // a tilde taxonomy row) may only be retired/updated in place,
+            // proved inside the transaction at step 1b; a new create under
+            // such a shape is never allowed, so only spellings the read gate
+            // accepts get a validation pass here. Creates stay strict: any
+            // other strict failure keeps the DR-2 error.
             if let Err(err) = crate::domain::validate_id(&canonical) {
-                if !crate::domain::is_legacy_taxonomy_row_id(&w.id) {
+                if crate::domain::validate_id_for_read(&canonical).is_err() {
                     return Err(ActionError::Storage(err.to_string()));
                 }
             }
@@ -42146,12 +42501,15 @@ impl LadybugStore {
                     let effective_write_ids: Vec<String> =
                         writes.iter().map(|w| w.id.clone()).collect();
 
-                    // 1b. A legacy tilde taxonomy row may only be retired or
+                    // 1b. A read-compatible legacy row may only be retired or
                     // updated where it already lives. The batch validator
                     // admitted the shape for that purpose; prove existence in
-                    // this namespace so a transaction can never create one.
+                    // this namespace, against the pre-batch state, so a
+                    // transaction can never create one.
                     for w in &writes {
-                        if crate::domain::is_legacy_taxonomy_row_id(&w.id) {
+                        if crate::domain::validate_id(&w.id).is_err()
+                            && crate::domain::validate_id_for_read(&w.id).is_ok()
+                        {
                             let q = format!(
                                 "MATCH (m:Memory {{id: '{}', namespace: '{safe_ns}'}}) RETURN m.id LIMIT 1",
                                 escape_ladybug_string(&w.id)
@@ -42162,10 +42520,19 @@ impl LadybugStore {
                                 .next()
                                 .is_some();
                             if !present {
-                                return Err(ActionError::Storage(format!(
-                                    "legacy taxonomy row '{}' is not present in namespace '{}'; refusing to create it",
-                                    w.id, ns_for_tx
-                                )));
+                                let message = if crate::domain::is_legacy_taxonomy_row_id(&w.id)
+                                {
+                                    format!(
+                                        "legacy taxonomy row '{}' is not present in namespace '{}'; refusing to create it",
+                                        w.id, ns_for_tx
+                                    )
+                                } else {
+                                    format!(
+                                        "legacy-shaped memory '{}' is not present in namespace '{}'; refusing to create it",
+                                        w.id, ns_for_tx
+                                    )
+                                };
+                                return Err(ActionError::Storage(message));
                             }
                         }
                     }

@@ -6032,6 +6032,256 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[tokio::test]
+    async fn supersede_memory_applies_to_a_legacy_file_path_row() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-legacy-sup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-legacy-supersede";
+        store.init(ns).await.unwrap();
+
+        // Seed the legacy row straight into the engine, as an earlier
+        // release left it (copying the link-edge test's seed pattern).
+        let metadata = json!({"domain": "ops"}).to_string();
+        let seed = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: 'alice', memory_type: 'fact', agent_name: '', location: '{}', location_lines: '', metadata: '{}'}})",
+            crate::store::ladybug::escape_ladybug_string("src/lib.rs"),
+            crate::store::ladybug::escape_ladybug_string(ns),
+            crate::store::ladybug::escape_ladybug_string("Legacy file row"),
+            crate::store::ladybug::escape_ladybug_string("src/lib.rs"),
+            crate::store::ladybug::escape_ladybug_string(&metadata),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&seed)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the legacy bare-path row");
+
+        store
+            .upsert(
+                ns,
+                "act-supersede-legacy",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Action: supersede-legacy-file".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({
+                        "action_type": {
+                            "slug": "supersede-legacy-file",
+                            "title": "Supersede Legacy File",
+                            "description": "Supersedes a row an older release stored bare",
+                            "required_role": "editor",
+                            "parameters": {
+                                "file_id": { "param_type": "memory_id", "required": true, "target_memory_type": "fact" }
+                            },
+                            "submission_criteria": [],
+                            "effects": [
+                                {
+                                    "op": "supersede_memory",
+                                    "target_param": "file_id",
+                                    "new_content_template": "Replacement fact",
+                                    "metadata_patch": { "source": "action supersede-legacy-file" }
+                                }
+                            ]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let outcome = apply_action(
+            &store,
+            &ActionInvocation {
+                namespace: ns.to_string(),
+                slug: "supersede-legacy-file".to_string(),
+                security: ActionSecurityContext {
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: BTreeMap::from([("file_id".to_string(), json!("src/lib.rs"))]),
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("superseding a legacy bare-path row must apply");
+        assert!(
+            matches!(outcome, ActionApplyOutcome::Applied { .. }),
+            "expected Applied, got {outcome:?}"
+        );
+        let receipt = outcome.receipt().expect("applied receipt");
+        assert_eq!(receipt.superseded_pairs.len(), 1);
+        assert_eq!(receipt.superseded_pairs[0].before_id, "src/lib.rs");
+        let after_id = receipt.superseded_pairs[0].after_id.clone();
+        assert!(after_id.starts_with("act-sup-"), "after id: {after_id}");
+
+        let (_, retired) = store
+            .get(ns, "src/lib.rs")
+            .await
+            .unwrap()
+            .expect("the legacy row is retired in place");
+        assert_eq!(retired.metadata["superseded_by"], json!(after_id));
+        assert!(
+            retired.metadata.get("valid_to").is_some(),
+            "the legacy row is no longer active: {}",
+            retired.metadata
+        );
+        let (_, after) = store
+            .get(ns, &after_id)
+            .await
+            .unwrap()
+            .expect("the act-sup after-row exists");
+        assert_eq!(after.metadata["supersedes"], json!("src/lib.rs"));
+        let legacy_rows = store
+            .with_conn(|conn| {
+                let mut res = conn.query("MATCH (m:Memory {id: 'src/lib.rs'}) RETURN m.id")?;
+                let mut count = 0usize;
+                while res.next().is_some() {
+                    count += 1;
+                }
+                Ok(count)
+            })
+            .await
+            .expect("count legacy spellings");
+        assert_eq!(legacy_rows, 1, "exactly one row carries the legacy id");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn transition_task_applies_to_a_legacy_id_task_row() {
+        let tmp =
+            std::env::temp_dir().join(format!("ns-action-legacy-task-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-legacy-transition";
+        store.init(ns).await.unwrap();
+
+        let metadata = json!({
+            "task": {
+                "title": "Legacy task",
+                "status": "open",
+                "priority": 1,
+                "created_at": 1700000000,
+                "updated_at": 1700000000,
+                "history": []
+            }
+        })
+        .to_string();
+        let seed = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: 'alice', memory_type: 'task', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+            crate::store::ladybug::escape_ladybug_string("src/task-1.rs"),
+            crate::store::ladybug::escape_ladybug_string(ns),
+            crate::store::ladybug::escape_ladybug_string("Legacy task row"),
+            crate::store::ladybug::escape_ladybug_string(&metadata),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&seed)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the legacy task row");
+
+        store
+            .upsert(
+                ns,
+                "act-transition-legacy",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Action: transition-legacy-task".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({
+                        "action_type": {
+                            "slug": "transition-legacy-task",
+                            "title": "Transition Legacy Task",
+                            "description": "Transitions a task an older release stored bare",
+                            "required_role": "editor",
+                            "parameters": {
+                                "task_id": { "param_type": "memory_id", "required": true, "target_memory_type": "task" }
+                            },
+                            "submission_criteria": [],
+                            "effects": [
+                                {
+                                    "op": "transition_task",
+                                    "target_param": "task_id",
+                                    "new_status": "in_progress",
+                                    "note_template": "Started work"
+                                }
+                            ]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let outcome = apply_action(
+            &store,
+            &ActionInvocation {
+                namespace: ns.to_string(),
+                slug: "transition-legacy-task".to_string(),
+                security: ActionSecurityContext {
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: BTreeMap::from([("task_id".to_string(), json!("src/task-1.rs"))]),
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("transitioning a legacy task row must apply");
+        assert!(
+            matches!(outcome, ActionApplyOutcome::Applied { .. }),
+            "expected Applied, got {outcome:?}"
+        );
+
+        let (_, task) = store
+            .get(ns, "src/task-1.rs")
+            .await
+            .unwrap()
+            .expect("the task row stays under its legacy id");
+        assert_eq!(task.metadata["task"]["status"], json!("in_progress"));
+        let history = task.metadata["task"]["history"]
+            .as_array()
+            .expect("history array");
+        assert_eq!(history.len(), 1, "one history entry is appended");
+        let (legacy_rows, qualified_rows) = store
+            .with_conn(|conn| {
+                let count = |query: &str| -> anyhow::Result<usize> {
+                    let mut res = conn.query(query)?;
+                    let mut count = 0usize;
+                    while res.next().is_some() {
+                        count += 1;
+                    }
+                    Ok(count)
+                };
+                Ok((
+                    count("MATCH (m:Memory {id: 'src/task-1.rs'}) RETURN m.id")?,
+                    count(
+                        "MATCH (m:Memory {id: 'ns-legacy-transition::src/task-1.rs'}) RETURN m.id",
+                    )?,
+                ))
+            })
+            .await
+            .expect("count legacy spellings");
+        assert_eq!(legacy_rows, 1, "the task row was updated, not duplicated");
+        assert_eq!(
+            qualified_rows, 0,
+            "no row may be minted under another spelling"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn templates_preserve_whole_json_types_and_reject_bad_or_oversized_placeholders() {
         let mut params = BTreeMap::new();
