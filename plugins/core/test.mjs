@@ -202,6 +202,7 @@ import {
   WORKING_SET_SUMMARY_MAX_BYTES,
   WORKING_SET_FRAME_OPEN,
   WORKING_SET_FRAME_CLOSE,
+  WORKING_SET_STRIDE_MARKER,
   loadWorkingSet,
   persistWorkingSet,
   advanceWorkingSetTurn,
@@ -8265,6 +8266,9 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       assert.equal(first.messages.length, 2)
       assertOpenCodeMessages(first.messages)
       assert.equal(frameCount(first.messages), 1)
+      assert.ok(
+        first.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
+      )
 
       // A changed frame replaces the earlier one in place, in the same shape.
       const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
@@ -8279,6 +8283,11 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       assert.equal(changed.messages.length, 2)
       assertOpenCodeMessages(changed.messages)
       assert.equal(frameCount(changed.messages), 1)
+      assert.equal(changed.messages[0], first.messages[0])
+      assert.notEqual(changed.messages[1], first.messages[1])
+      assert.ok(
+        changed.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()
@@ -8297,6 +8306,14 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       )
       assert.equal(projected.quantizedFrontier, 8)
       assertOpenCodeMessages(projected.messages)
+      // The first eight messages become one marker; the tail stays in order.
+      assert.equal(projected.messages.length, 13)
+      assert.ok(
+        projected.messages[0].content[0].text.startsWith(
+          WORKING_SET_STRIDE_MARKER
+        )
+      )
+      assert.deepEqual(projected.messages.slice(1), messages.slice(8))
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
