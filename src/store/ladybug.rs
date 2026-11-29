@@ -13005,6 +13005,79 @@ impl LadybugStore {
         self.get_row(QUARANTINE_NAMESPACE, id, true).await
     }
 
+    /// Update the non-key columns of a row an earlier release stored under an
+    /// id DR-2 now refuses (for example a data-pool registry row whose pool id
+    /// carries a slash).
+    ///
+    /// The strict upsert refuses the address and the engine refuses a `SET` on
+    /// a primary key, so the row keeps its legacy identity and is updated in
+    /// place. Its embedding slot, edges and lexical identity stay attached;
+    /// only the payload columns change. Returns `false` when no such row
+    /// exists, so a caller cannot mistake a vanished row for a committed write.
+    /// A new row is never minted under an invalid id: the caller writes the
+    /// hashed identity instead.
+    pub(crate) async fn put_legacy_row_in_place(
+        &self,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+    ) -> Result<bool> {
+        if namespace == QUARANTINE_NAMESPACE {
+            anyhow::bail!("namespace '{QUARANTINE_NAMESPACE}' is reserved for store migration");
+        }
+        crate::domain::validate_namespace(namespace)?;
+        if crate::domain::validate_id(id).is_ok() {
+            anyhow::bail!("refusing to bypass DR-2 for the valid id '{id}'");
+        }
+        // No namespace-prefix ownership check: a legacy composite is not a
+        // qualified id, and a pool id may itself contain `::`, which would
+        // misread a harmless segment as a foreign owner. The writer turn scopes
+        // the update to this exact namespace and id, so it cannot reach another
+        // tenant's row.
+        let namespace_owned = namespace.to_string();
+        let id_owned = id.to_string();
+        let content = payload.content.clone();
+        let user_id = payload.user_id.clone();
+        let memory_type = payload.memory_type.clone();
+        let agent_name = payload.agent_name.clone().unwrap_or_default();
+        let location = payload.location.clone();
+        let location_lines = payload.location_lines.clone();
+        let metadata = payload.metadata.to_string();
+        let updated = self
+            .write_with_deadline("updating a legacy row", move |conn| {
+                let safe_ns = escape_ladybug_string(&namespace_owned);
+                let safe_id = escape_ladybug_string(&id_owned);
+                let exists = conn
+                    .query(&format!(
+                        "MATCH (m:Memory) WHERE m.id = '{safe_id}' AND m.namespace = '{safe_ns}' RETURN m.id LIMIT 1"
+                    ))?
+                    .next()
+                    .is_some();
+                if !exists {
+                    return Ok(false);
+                }
+                conn.query(&format!(
+                    "MATCH (m:Memory) WHERE m.id = '{safe_id}' AND m.namespace = '{safe_ns}' \
+                     SET m.content = '{}', m.user_id = '{}', m.memory_type = '{}', \
+                     m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', \
+                     m.metadata = '{}'",
+                    escape_ladybug_string(&content),
+                    escape_ladybug_string(&user_id),
+                    escape_ladybug_string(&memory_type),
+                    escape_ladybug_string(&agent_name),
+                    escape_ladybug_string(&location),
+                    escape_ladybug_string(&location_lines),
+                    escape_ladybug_string(&metadata),
+                ))?;
+                Ok(true)
+            })
+            .await?;
+        if updated {
+            self.lexical_apply_doc(Self::lexical_doc(namespace, id, payload));
+        }
+        Ok(updated)
+    }
+
     async fn get_row(
         &self,
         namespace: &str,
@@ -15071,8 +15144,6 @@ impl VectorStore for LadybugStore {
         };
         let namespace = namespace.to_string();
         let raw_id = id.to_string();
-        let index_id = raw_id.clone();
-        let index_canonical = canonical_id.clone();
         // A qualified id for a row an older binary wrote bare must delete that
         // stored row, not report the qualified id missing. The lookup uses the
         // canonical spelling so a differently-cased owned prefix still finds
@@ -15169,16 +15240,13 @@ impl VectorStore for LadybugStore {
         .await;
         match outcome {
             Ok(effective_id) => {
+                // Only the row that was actually deleted owns a lexical
+                // document. The raw and canonical spellings may be separate
+                // live rows (for example `Probe::row` and `probe::row`), and
+                // every write path keys the document by the stored id, so
+                // removing another spelling would erase a surviving row from
+                // search while leaving it in the graph.
                 self.lexical_remove_doc(&index_namespace, &effective_id);
-                if index_id != effective_id {
-                    self.lexical_remove_doc(&index_namespace, &index_id);
-                }
-                // The write turn may have stored the row under the canonical
-                // spelling; its lexical key must go too when neither id above
-                // named it.
-                if index_canonical != index_id && index_canonical != effective_id {
-                    self.lexical_remove_doc(&index_namespace, &index_canonical);
-                }
                 self.invalidate_legacy_aliases();
                 self.refresh_ontology(&index_namespace).await;
                 Ok(())
@@ -22466,6 +22534,201 @@ eurostrata\src\daemon.rs",
             .is_empty());
     }
 
+    /// Write one row straight into the engine under an exact id and payload,
+    /// the way a release that predates DR-2 left it behind.
+    async fn seed_legacy_row_with_payload(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '{}', location_lines: '', metadata: '{}'}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(&payload.content),
+            escape_ladybug_string(&payload.user_id),
+            escape_ladybug_string(&payload.memory_type),
+            escape_ladybug_string(&payload.location),
+            escape_ladybug_string(&payload.metadata.to_string()),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the legacy row");
+    }
+
+    async fn delete_row_raw(store: &LadybugStore, namespace: &str, id: &str) {
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' DELETE m",
+            escape_ladybug_string(id),
+            escape_ladybug_string(namespace),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("delete the seeded row");
+    }
+
+    /// The legacy in-place update reports whether it actually wrote: a row an
+    /// operator or a migration removed must never look like a committed
+    /// write-back to the caller.
+    #[tokio::test]
+    async fn put_legacy_row_in_place_reports_a_vanished_row() {
+        let store = retired_test_store().await;
+        let legacy_id = "__data_pool__:probe:memory_pool:alpha/one";
+        assert!(crate::domain::validate_id(legacy_id).is_err());
+        let payload = retired_test_payload("rule", "owner", json!({}));
+        seed_legacy_row_with_payload(&store, "probe", legacy_id, &payload).await;
+
+        assert!(
+            store
+                .put_legacy_row_in_place("probe", legacy_id, &payload)
+                .await
+                .expect("update an existing legacy row"),
+            "an existing row must be updated in place"
+        );
+
+        delete_row_raw(&store, "probe", legacy_id).await;
+        assert!(
+            !store
+                .put_legacy_row_in_place("probe", legacy_id, &payload)
+                .await
+                .expect("a missing row is a result, not an error"),
+            "a vanished legacy row must be reported, not silently re-minted"
+        );
+        assert!(
+            store
+                .get_row("probe", legacy_id, false)
+                .await
+                .expect("read the legacy id")
+                .is_none(),
+            "a refused in-place update must not create the row"
+        );
+    }
+
+    /// A valid DR-2 id is never updated through the legacy escape hatch: the
+    /// strict write path owns it, and bypassing it would skip every guard that
+    /// path applies.
+    #[tokio::test]
+    async fn put_legacy_row_in_place_refuses_a_valid_dr2_id() {
+        let store = retired_test_store().await;
+        let payload = retired_test_payload("rule", "owner", json!({}));
+        store
+            .upsert("probe", "valid-row", vec![0.0; 4], payload.clone())
+            .await
+            .unwrap();
+
+        let error = store
+            .put_legacy_row_in_place("probe", "valid-row", &payload)
+            .await
+            .expect_err("a valid id must go through the strict write path");
+        assert!(
+            format!("{error}").contains("DR-2"),
+            "the refusal must name DR-2: {error}"
+        );
+    }
+
+    /// `_quarantine` is reserved for rows the store moved out of tenant scope;
+    /// the legacy in-place path cannot be used to write into it.
+    #[tokio::test]
+    async fn put_legacy_row_in_place_refuses_the_quarantine_namespace() {
+        let store = retired_test_store().await;
+        let payload = retired_test_payload("rule", "owner", json!({}));
+        let error = store
+            .put_legacy_row_in_place(
+                QUARANTINE_NAMESPACE,
+                "__data_pool__:probe:memory_pool:alpha/one",
+                &payload,
+            )
+            .await
+            .expect_err("the quarantine namespace is reserved");
+        assert!(
+            format!("{error}").contains("reserved for store migration"),
+            "the refusal must match the standard quarantine guard: {error}"
+        );
+    }
+
+    /// An in-place legacy update changes only the payload columns: the lexical
+    /// document is refreshed from the new content and the edges already
+    /// attached to the row survive.
+    #[tokio::test]
+    async fn legacy_in_place_update_refreshes_lexical_doc_and_keeps_edges() {
+        let store = retired_test_store().await;
+        let legacy_id = "__data_pool__:probe:memory_pool:alpha/one";
+        assert!(crate::domain::validate_id(legacy_id).is_err());
+        let mut payload = retired_test_payload("rule", "owner", json!({"symbol": "legacyPool"}));
+        payload.content = "alpha term".to_string();
+        seed_legacy_row_with_payload(&store, "probe", legacy_id, &payload).await;
+
+        let mut target = retired_test_payload("rule", "owner", json!({}));
+        target.content = "edge target row".to_string();
+        store
+            .upsert("probe", "edge-target", vec![0.0; 4], target)
+            .await
+            .unwrap();
+        let (from, to) = (legacy_id.to_string(), "edge-target".to_string());
+        store
+            .with_conn(move |conn| create_form_scan_edge(conn, &from, &to, "RELATES_TO"))
+            .await
+            .expect("attach an edge to the legacy row");
+
+        // Load the lexical partition, then mutate the row behind its back.
+        assert_eq!(
+            store
+                .search_lexical("probe", "alpha", 10, false, false, &[], "admin", 2)
+                .await
+                .expect("lexical search before the update")
+                .results
+                .len(),
+            1
+        );
+
+        let mut updated = payload.clone();
+        updated.content = "beta term".to_string();
+        assert!(store
+            .put_legacy_row_in_place("probe", legacy_id, &updated)
+            .await
+            .expect("update the legacy row in place"));
+
+        assert!(
+            store
+                .search_lexical("probe", "alpha", 10, false, false, &[], "admin", 2)
+                .await
+                .expect("lexical search after the update")
+                .results
+                .is_empty(),
+            "the stale content must leave the lexical index"
+        );
+        let refreshed = store
+            .search_lexical("probe", "beta", 10, false, false, &[], "admin", 2)
+            .await
+            .expect("lexical search for the new content");
+        assert_eq!(refreshed.results.len(), 1);
+        assert_eq!(refreshed.results[0].id, legacy_id);
+
+        let (_, stored) = store
+            .get_row("probe", legacy_id, false)
+            .await
+            .expect("read the updated row")
+            .expect("the legacy row still exists");
+        assert_eq!(stored.content, "beta term");
+
+        let edges = store.list_edges("probe").await.expect("list edges");
+        assert!(
+            edges.iter().any(|(from, relation, to, _)| from == legacy_id
+                && relation == "RELATES_TO"
+                && to == "edge-target"),
+            "the update must not drop the row's edges: {edges:?}"
+        );
+    }
+
     #[tokio::test]
     async fn export_graph_resolves_each_node_by_its_source_identity() {
         let store = retired_test_store().await;
@@ -23037,6 +23300,101 @@ eurostrata\src\daemon.rs",
             .expect("the canonical fallback deletes the stored row");
         assert!(store.get("probe", "Probe::row-2").await.unwrap().is_none());
         assert!(store.get("probe", "probe::row-2").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_leaves_a_case_variant_survivor_in_the_lexical_index() {
+        let store = retired_test_store().await;
+        let mut raw = retired_test_payload("fact", "agent", json!({"spelling": "raw"}));
+        raw.content = "derawonlyneedle raw row".to_string();
+        seed_foreign_prefixed_row(&store, "probe", "Probe::row-1", &raw).await;
+        let mut canonical = retired_test_payload("fact", "agent", json!({"spelling": "canonical"}));
+        canonical.content = "decanonicalonlyneedle canonical row".to_string();
+        store
+            .upsert("probe", "probe::row-1", vec![0.0; 4], canonical)
+            .await
+            .expect("the canonical row is written through the normal path");
+
+        // Loading the namespace materializes both spellings as documents
+        // keyed by the id each row is actually stored under.
+        let warm = store
+            .search_lexical(
+                "probe",
+                "decanonicalonlyneedle",
+                10,
+                false,
+                false,
+                &[],
+                "admin",
+                0,
+            )
+            .await
+            .expect("lexical search");
+        assert_eq!(result_ids(&warm.results), vec!["probe::row-1".to_string()]);
+        let warm_raw = store
+            .search_lexical(
+                "probe",
+                "derawonlyneedle",
+                10,
+                false,
+                false,
+                &[],
+                "admin",
+                0,
+            )
+            .await
+            .expect("lexical search");
+        assert_eq!(
+            result_ids(&warm_raw.results),
+            vec!["Probe::row-1".to_string()]
+        );
+
+        store
+            .delete("probe", "Probe::row-1")
+            .await
+            .expect("the requested spelling is deleted");
+        assert!(store.get("probe", "Probe::row-1").await.unwrap().is_none());
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_some(),
+            "the case-variant row is a different row and must survive"
+        );
+
+        let deleted = store
+            .search_lexical(
+                "probe",
+                "derawonlyneedle",
+                10,
+                false,
+                false,
+                &[],
+                "admin",
+                0,
+            )
+            .await
+            .expect("lexical search");
+        assert!(
+            deleted.results.is_empty(),
+            "the deleted row's document must be gone, got: {:?}",
+            result_ids(&deleted.results)
+        );
+        let survivor = store
+            .search_lexical(
+                "probe",
+                "decanonicalonlyneedle",
+                10,
+                false,
+                false,
+                &[],
+                "admin",
+                0,
+            )
+            .await
+            .expect("lexical search");
+        assert_eq!(
+            result_ids(&survivor.results),
+            vec!["probe::row-1".to_string()],
+            "deleting one spelling must not remove the survivor's lexical document"
+        );
     }
 
     #[tokio::test]
