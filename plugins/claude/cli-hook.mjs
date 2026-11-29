@@ -115,9 +115,11 @@ function textResult(value) {
   return { rawText: null, outputIsText: false }
 }
 
+// Claude Code accepts hookSpecificOutput only on some events and rejects the
+// reply on others (SessionEnd, PreCompact); an empty one carries nothing.
 function noOpReply(name) {
   if (name === 'Stop' || name === 'SubagentStop') return { continue: true }
-  return { hookSpecificOutput: { hookEventName: name } }
+  return {}
 }
 
 async function contextReply(scope, name, nativeId) {

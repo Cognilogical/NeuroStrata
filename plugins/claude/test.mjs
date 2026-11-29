@@ -944,6 +944,25 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
   }
 })
 
+test('working-set GC SessionEnd and PreCompact reply without hookSpecificOutput', () => {
+  // Claude Code rejects hookSpecificOutput on these events ("hookEventName:
+  // expected one of ..."), so their no-op reply must be empty.
+  const root = canonicalTempDir('ns-claude-ws-noop-')
+  try {
+    writeClaudeWorkingSetParent(root)
+    for (const name of ['SessionEnd', 'PreCompact']) {
+      const reply = runClaudeReply(
+        { hook_event_name: name, session_id: 'ses-claude-gc', cwd: root },
+        root
+      )
+      assert.deepEqual(reply, {}, name)
+    }
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('UserPromptSubmit activates typed-edge neighbors before the model call', () => {
   const root = canonicalTempDir('ns-claude-ws-prompt-')
   try {
