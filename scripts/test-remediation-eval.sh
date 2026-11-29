@@ -239,4 +239,21 @@ if (cd "$tmp/clone" && EVAL_REGISTRY="$tmp/moving-registry.json" EVAL_ALLOW_DIRT
   fail "a run that changed HEAD still published a verdict"
 fi
 
+# F1: a linked worktree's shared common git directory is protected too, not
+# just the per-worktree git directory. Fresh fixture, built last so that
+# corrupting its common HEAD cannot pollute earlier fixtures.
+git clone -q --no-hardlinks "$root" "$tmp/f1-clone" || fail "cannot clone F1 fixture"
+git -C "$tmp/f1-clone" worktree add -q --detach "$tmp/f1-linked" || fail "cannot add F1 linked worktree"
+f1_common=$(git -C "$tmp/f1-linked" rev-parse --git-common-dir)
+case $f1_common in
+  /*) ;;
+  *) f1_common="$tmp/f1-linked/$f1_common" ;;
+esac
+cp -f "$f1_common/HEAD" "$tmp/f1-head.before"
+f1_status=0
+(cd "$tmp/f1-linked" && EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$f1_common/HEAD" >/dev/null 2>&1) || f1_status=$?
+[ "$f1_status" -eq 2 ] || fail "F1: --json naming the common git directory was not refused (exit $f1_status)"
+cmp -s "$f1_common/HEAD" "$tmp/f1-head.before" || fail "F1: common git HEAD was modified"
+
 echo "remediation-eval self-test: PASS"

@@ -93,6 +93,17 @@ case $git_dir in
   *) git_dir_abs=$(abspath "$root/$git_dir") ;;
 esac
 
+# The shared common directory of a linked worktree holds the main
+# worktree's HEAD, config, refs and objects; protect it as well.
+common_dir=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null || true)
+common_dir_abs=""
+if [ -n "$common_dir" ]; then
+  case $common_dir in
+    /*) common_dir_abs=$(abspath "$common_dir") ;;
+    *) common_dir_abs=$(abspath "$root/$common_dir") ;;
+  esac
+fi
+
 lock_timeout=${REMEDIATION_EVAL_LOCK_TIMEOUT:-30}
 case $lock_timeout in
   ''|*[!0-9]*) echo "invalid lock timeout: $lock_timeout" >&2; exit 2 ;;
@@ -157,6 +168,11 @@ if [ -n "$out" ]; then
     "$root_abs"|"$root_abs/.git"|"$root_abs/.git"/*) reject_output "repository metadata" ;;
     "$git_dir_abs"|"$git_dir_abs"/*) reject_output "worktree git directory" ;;
   esac
+  if [ -n "$common_dir_abs" ]; then
+    case "$out_abs" in
+      "$common_dir_abs"|"$common_dir_abs"/*) reject_output "worktree common git directory" ;;
+    esac
+  fi
   if [ -d "$out_abs" ]; then
     reject_output "directory"
   fi
