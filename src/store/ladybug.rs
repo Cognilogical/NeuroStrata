@@ -23902,6 +23902,136 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    async fn action_batch_reads_a_legacy_bare_path_row_without_creating_one() {
+        use crate::rdf::action::{
+            ActionWriteSet, EdgeDelta, EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
+        };
+
+        let store = retired_test_store().await;
+        // A row an earlier release stored under a bare file path. It is a legal
+        // *read* address only: the batch may reference it, never mint it.
+        seed_foreign_prefixed_row(
+            &store,
+            "probe",
+            "src/lib.rs",
+            &retired_test_payload("fact", "agent", json!({"marker": "legacy"})),
+        )
+        .await;
+
+        let (_, live) = store.get("probe", "src/lib.rs").await.unwrap().unwrap();
+        let now_ts = crate::rdf::action::current_action_timestamp();
+        let fingerprint = crate::rdf::scenario::fingerprint_live_row(Some(&live), now_ts);
+
+        store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![
+                        ExpectedHead::ActiveRow {
+                            row_id: "src/lib.rs".to_string(),
+                            twin_id: None,
+                            expected_twin_version: None,
+                            expected_task_status: None,
+                            expected_updated_at: None,
+                        },
+                        ExpectedHead::RowFingerprint {
+                            row_id: "src/lib.rs".to_string(),
+                            expected_fingerprint: fingerprint,
+                        },
+                        ExpectedHead::EdgeState {
+                            source: "probe::row-1".to_string(),
+                            relation: "RELATES_TO".to_string(),
+                            target: "src/lib.rs".to_string(),
+                            expected_exists: false,
+                        },
+                    ],
+                    writes: vec![StagedMemoryWrite {
+                        id: "probe::row-1".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: vec![EdgeDelta {
+                        source: "probe::row-1".to_string(),
+                        relation: "RELATES_TO".to_string(),
+                        target: "src/lib.rs".to_string(),
+                        existed_before: false,
+                        op: EdgeMutationOp::EnsurePresent,
+                    }],
+                },
+            )
+            .await
+            .expect("existing-row query keys use the read gate");
+
+        assert!(
+            store
+                .has_edge("probe", "probe::row-1", "RELATES_TO", "src/lib.rs")
+                .await
+                .unwrap(),
+            "the edge lands on the legacy row"
+        );
+        let (legacy_rows, qualified_rows) = store
+            .with_conn(|conn| {
+                let count = |query: &str| -> Result<usize> {
+                    let mut res = conn.query(query)?;
+                    let mut count = 0usize;
+                    while res.next().is_some() {
+                        count += 1;
+                    }
+                    Ok(count)
+                };
+                Ok((
+                    count("MATCH (m:Memory {id: 'src/lib.rs'}) RETURN m.id")?,
+                    count("MATCH (m:Memory {id: 'probe::src/lib.rs'}) RETURN m.id")?,
+                ))
+            })
+            .await
+            .expect("count legacy spellings");
+        assert_eq!(legacy_rows, 1, "the legacy row was reused, not duplicated");
+        assert_eq!(qualified_rows, 0, "no qualified twin may be minted");
+
+        // The asymmetry is deliberate: a *write* under the legacy spelling is
+        // still refused, and so is an AbsentOrInactive head that would assert
+        // the row is gone and later recreate it.
+        let write_err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: vec![StagedMemoryWrite {
+                        id: "src/lib.rs".to_string(),
+                        vector: vec![0.1; 4],
+                        payload: retired_test_payload("fact", "agent", json!({})),
+                    }],
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a legacy bare path stays a read-only address");
+        assert!(
+            write_err.to_string().contains("ERROR [ID]"),
+            "the DR-2 rule is the refusal reason: {write_err}"
+        );
+
+        let absent_err = store
+            .commit_action_batch(
+                "probe",
+                ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::AbsentOrInactive {
+                        row_id: "src/lib.rs".to_string(),
+                    }],
+                    writes: Vec::new(),
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("AbsentOrInactive keeps the strict write id gate");
+        assert!(
+            absent_err.to_string().contains("ERROR [ID]"),
+            "unexpected error: {absent_err}"
+        );
+    }
+
+    #[tokio::test]
     async fn action_batch_does_not_abort_on_a_foreign_owned_raw_reference() {
         use crate::rdf::action::{ActionWriteSet, EdgeDelta, EdgeMutationOp, StagedMemoryWrite};
 
@@ -41768,11 +41898,25 @@ impl LadybugStore {
         // Expected heads and edge endpoints are query keys too. Validating
         // only the staged row ids lets a malformed reference reach a Cypher
         // query, and an unmatched EnsurePresent can commit row writes while
-        // silently skipping the requested edge.
+        // silently skipping the requested edge. They are addressed with the
+        // read gate: a row an earlier release wrote under a legacy bare path
+        // stays linkable, while a malformed address is still refused. A new
+        // row is only ever staged write-side, where the strict gate applies.
         for head in &batch.expected_heads {
             match head {
-                ExpectedHead::ActiveRow { row_id, .. }
-                | ExpectedHead::AbsentOrInactive { row_id } => {
+                ExpectedHead::ActiveRow { row_id, .. } => {
+                    crate::domain::validate_id_for_read(row_id)
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
+                    id_pairs.push(ActionIdPair {
+                        raw: row_id.clone(),
+                        canonical: crate::domain::canonicalize_id_for_namespace(row_id, namespace)
+                            .map_err(|e| ActionError::Storage(e.to_string()))?,
+                        is_write: false,
+                    });
+                }
+                ExpectedHead::AbsentOrInactive { row_id } => {
+                    // Absent-or-inactive asserts no row is about to be
+                    // created under this address, so it keeps the write gate.
                     crate::domain::validate_id(row_id)
                         .map_err(|e| ActionError::Storage(e.to_string()))?;
                     id_pairs.push(ActionIdPair {
@@ -41783,13 +41927,8 @@ impl LadybugStore {
                     });
                 }
                 ExpectedHead::RowFingerprint { row_id, .. } => {
-                    // A legacy tilde row can be fingerprinted for retirement,
-                    // but the write that follows must prove it exists.
-                    if let Err(err) = crate::domain::validate_id(row_id) {
-                        if !crate::domain::is_legacy_taxonomy_row_id(row_id) {
-                            return Err(ActionError::Storage(err.to_string()));
-                        }
-                    }
+                    crate::domain::validate_id_for_read(row_id)
+                        .map_err(|e| ActionError::Storage(e.to_string()))?;
                     id_pairs.push(ActionIdPair {
                         raw: row_id.clone(),
                         canonical: crate::domain::canonicalize_id_for_namespace(row_id, namespace)
@@ -41799,7 +41938,7 @@ impl LadybugStore {
                 }
                 ExpectedHead::EdgeState { source, target, .. } => {
                     for endpoint in [source, target] {
-                        crate::domain::validate_id(endpoint)
+                        crate::domain::validate_id_for_read(endpoint)
                             .map_err(|e| ActionError::Storage(e.to_string()))?;
                         // Edge endpoints may legitimately name another
                         // namespace; only an owned (or bare) address is
@@ -41820,7 +41959,7 @@ impl LadybugStore {
         }
         for ed in &batch.edge_deltas {
             for endpoint in [&ed.source, &ed.target] {
-                crate::domain::validate_id(endpoint)
+                crate::domain::validate_id_for_read(endpoint)
                     .map_err(|e| ActionError::Storage(e.to_string()))?;
                 if let Ok(canonical) =
                     crate::domain::canonicalize_id_for_namespace(endpoint, namespace)

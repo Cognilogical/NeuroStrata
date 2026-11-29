@@ -3975,7 +3975,21 @@ pub async fn define_action(
         .embed(&content)
         .await
         .map_err(|e| ActionError::Storage(format!("embedding failed: {e}")))?;
-    let row_id = format!("action-type-{}-{}", definition.slug, uuid::Uuid::new_v4());
+    // A valid 80-character kebab slug pushes the readable spelling past DR-2's
+    // 128-character cap, so compose the id through `generated_id`: a raw id
+    // that is already a legal bare id stays byte-identical (existing rows keep
+    // their identity), while an overlong one is hashed from the logical tuple.
+    let suffix = uuid::Uuid::new_v4().to_string();
+    let raw_row_id = format!("action-type-{}-{}", definition.slug, suffix);
+    let row_id = crate::domain::generated_id(
+        &raw_row_id,
+        &[
+            "action_type",
+            namespace,
+            definition.slug.as_str(),
+            suffix.as_str(),
+        ],
+    );
 
     store
         .init(namespace)
@@ -5866,6 +5880,158 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[tokio::test]
+    async fn link_edge_applies_to_a_legacy_bare_path_row_without_minting_a_new_one() {
+        let tmp =
+            std::env::temp_dir().join(format!("ns-action-legacy-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-legacy-edge";
+        store.init(ns).await.unwrap();
+
+        // An earlier release stored this row under a bare file path. `upsert`
+        // refuses that spelling now, so seed it exactly as that release left
+        // it: straight into the engine.
+        let metadata = json!({"domain": "ops"}).to_string();
+        let seed = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: 'alice', memory_type: 'fact', agent_name: '', location: '{}', location_lines: '', metadata: '{}'}})",
+            crate::store::ladybug::escape_ladybug_string("src/lib.rs"),
+            crate::store::ladybug::escape_ladybug_string(ns),
+            crate::store::ladybug::escape_ladybug_string("Legacy file row"),
+            crate::store::ladybug::escape_ladybug_string("src/lib.rs"),
+            crate::store::ladybug::escape_ladybug_string(&metadata),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&seed)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the legacy bare-path row");
+
+        store
+            .upsert(
+                ns,
+                "rule-1",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Rule 1".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({"domain": "ops", "source": "owner 2026-10-01"}),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                ns,
+                "act-link-legacy-file",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Action: link-legacy-file".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({
+                        "action_type": {
+                            "slug": "link-legacy-file",
+                            "title": "Link Legacy File",
+                            "description": "Links a row an older release stored bare",
+                            "required_role": "editor",
+                            "parameters": {
+                                "rule_id": { "param_type": "memory_id", "required": true, "target_memory_type": "rule" },
+                                "file_id": { "param_type": "memory_id", "required": true, "target_memory_type": "fact" }
+                            },
+                            "submission_criteria": [],
+                            "effects": [
+                                {
+                                    "op": "link_edge",
+                                    "source_param": "rule_id",
+                                    "relation": "GOVERNS",
+                                    "target_param": "file_id"
+                                }
+                            ]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        // The batch validation sees this row only as an ExpectedHead::ActiveRow,
+        // an EdgeState endpoint and an edge_delta endpoint. Those are reads of an
+        // address that already exists, so the legacy spelling stays usable.
+        let outcome = apply_action(
+            &store,
+            &ActionInvocation {
+                namespace: ns.to_string(),
+                slug: "link-legacy-file".to_string(),
+                security: ActionSecurityContext {
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: BTreeMap::from([
+                    ("rule_id".to_string(), json!("rule-1")),
+                    ("file_id".to_string(), json!("src/lib.rs")),
+                ]),
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("linking a legacy bare-path row must apply");
+        assert!(
+            matches!(outcome, ActionApplyOutcome::Applied { .. }),
+            "expected Applied, got {outcome:?}"
+        );
+
+        assert!(
+            store
+                .has_edge(ns, "rule-1", "GOVERNS", "src/lib.rs")
+                .await
+                .unwrap(),
+            "the edge lands on the legacy row"
+        );
+        let (legacy_rows, qualified_rows) = store
+            .with_conn(|conn| {
+                let count = |query: &str| -> anyhow::Result<usize> {
+                    let mut res = conn.query(query)?;
+                    let mut count = 0usize;
+                    while res.next().is_some() {
+                        count += 1;
+                    }
+                    Ok(count)
+                };
+                Ok((
+                    count("MATCH (m:Memory {id: 'src/lib.rs'}) RETURN m.id")?,
+                    count("MATCH (m:Memory {id: 'ns-legacy-edge::src/lib.rs'}) RETURN m.id")?,
+                ))
+            })
+            .await
+            .expect("count legacy spellings");
+        assert_eq!(legacy_rows, 1, "the legacy row was reused, not duplicated");
+        assert_eq!(
+            qualified_rows, 0,
+            "no qualified twin may be minted for a legacy read"
+        );
+        assert_eq!(
+            store
+                .get(ns, "src/lib.rs")
+                .await
+                .unwrap()
+                .expect("the legacy row survives")
+                .1
+                .content,
+            "Legacy file row"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn templates_preserve_whole_json_types_and_reject_bad_or_oversized_placeholders() {
         let mut params = BTreeMap::new();
@@ -7723,6 +7889,85 @@ mod tests {
             rows.len(),
             1,
             "store must contain exactly one active action_type row"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn define_action_bounds_the_stored_id_for_an_eighty_character_slug() {
+        let tmp =
+            std::env::temp_dir().join(format!("ns-action-bounded-slug-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        store.init("ns-bounded-slug").await.unwrap();
+
+        // 80 kebab characters is still a legal slug, but the readable
+        // "action-type-<slug>-<uuid>" spelling lands at 129 characters, one
+        // past DR-2's cap. The id must be bounded without losing the slug.
+        let slug = "a".repeat(80);
+        assert!(
+            is_canonical_kebab_slug(&slug),
+            "the fixture slug must be legal"
+        );
+        let readable_len = format!("action-type-{slug}-{}", uuid::Uuid::new_v4())
+            .chars()
+            .count();
+        assert!(
+            readable_len > crate::domain::MAX_ID_CHARS,
+            "the fixture must exercise the overlong spelling: {readable_len}"
+        );
+
+        let definition = json!({
+            "slug": slug,
+            "title": "Eighty Character Slug",
+            "description": "Proves the stored id stays inside the DR-2 cap",
+            "required_role": "editor",
+            "parameters": {},
+            "submission_criteria": [],
+            "effects": [
+                {
+                    "op": "upsert_memory",
+                    "memory_type": "fact",
+                    "content_template": "ok",
+                    "metadata_template": { "domain": "ops" }
+                }
+            ]
+        });
+        let outcome = define_action(
+            &store,
+            "ns-bounded-slug",
+            &ActionSecurityContext {
+                authenticated_principal: "alice".to_string(),
+                requested_principal: None,
+            },
+            &definition,
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("an 80-character slug is a legal definition");
+
+        assert_eq!(outcome.slug, slug, "the logical slug is unchanged");
+        assert!(
+            !outcome.id.contains(&slug),
+            "an overlong readable spelling must be hashed: {}",
+            outcome.id
+        );
+        crate::domain::validate_id(&outcome.id).expect("the stored id is DR-2 valid");
+        assert!(
+            outcome.id.chars().count() <= crate::domain::MAX_ID_CHARS,
+            "the stored id is bounded: {}",
+            outcome.id
+        );
+
+        let (_, payload) = store
+            .get("ns-bounded-slug", &outcome.id)
+            .await
+            .unwrap()
+            .expect("the definition row is stored under the returned id");
+        assert_eq!(
+            payload.metadata["action_type"]["slug"],
+            json!(slug),
+            "the stored row keeps the full slug"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
