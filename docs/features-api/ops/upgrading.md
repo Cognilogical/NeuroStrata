@@ -79,7 +79,12 @@ current binary can open them; no #68 schema or lifecycle change is assumed.
   cannot copy every row or edge, or cannot represent an endpoint, fails loudly
   and leaves the source tables untouched.
 - **NULL namespaces.** Recovery runs in two passes. Pass 1 recovers rows whose
-  own id carries a generation-scoped owner (`namespace::generation::path`).
+  own id carries a generation-scoped owner (`namespace::generation::path`), but
+  a well-formed scoped id is not ownership evidence by itself: it is recovered
+  only when independent structural evidence corroborates that owner — an
+  incident edge already pinned to the same tenant, or exactly one qualified
+  sibling that owns the same logical path. An uncorroborated forged scoped id
+  is **quarantined**, never assigned to the tenant it names.
   Pass 2 then resolves the remaining bare rows from structural evidence: the
   unique qualified row that shares the logical path in exactly one namespace, a
   known two-segment namespace prefix, and the tenant namespaces already
@@ -96,11 +101,15 @@ current binary can open them; no #68 schema or lifecycle change is assumed.
   from durable evidence, never from the mere absence of rows: it applies only
   when the store holds **no** pre-existing non-NULL namespace (the reserved
   quarantine namespace counts as evidence of a modern write, not as absence),
-  **no** generation-scoped (`namespace::generation::path`) row was recovered or
-  quarantined in the same migration, and **no** `IngestGeneration` or
-  `LegacyIdAlias` entry exists. Any of those requires structural corroboration;
-  otherwise the uncorroborated claim is **quarantined** instead of trusted, so a
-  forged `metadata.namespace` can never surface a row under another tenant.
+  and **no** `IngestGeneration` or `LegacyIdAlias` entry exists. Pass 2 also
+  treats **no** generation-scoped (`namespace::generation::path`) row recovered
+  or quarantined in the same migration as a disqualifying signal. Any of those
+  requires structural corroboration; otherwise the uncorroborated claim is
+  **quarantined** instead of trusted, so a forged `metadata.namespace` can
+  never surface a row under another tenant. Pass 1 grants the same bounded
+  exception only on such a pristine store, and only when the `namespace` column
+  did not exist yet or the row's own metadata names exactly the scoped tenant,
+  so a forged scoped id gains nothing from it.
   A row with no recoverable owner moves to the reserved
   `__neurostrata_migration_quarantine_408_b76e9591` namespace with
   `metadata.quarantine` recorded; it is still there, just out of ordinary
@@ -133,7 +142,12 @@ current binary can open them; no #68 schema or lifecycle change is assumed.
   incomplete `LegacyIdAlias` behind for later opens to trust. The ledger is
   marked `in_progress` before the first alias write and `complete` only after
   the last one; any other state, or a missing ledger, makes the next load
-  rebuild the map instead of serving it. A `skipped_reason` of
+  rebuild the map instead of serving it. The ledger also records durable
+  ownership metadata — its exact three-column schema plus a sentinel row
+  carrying a migration owner token — and refuses to read or overwrite any table
+  that collides on the name without that proof. A user table is therefore left
+  untouched even when its columns and sentinel id happen to match. A
+  `skipped_reason` of
   `alias_recording_failed:` or `namespace_recovery_failed:` therefore fails
   closed: the open still succeeds and keeps serving unrelated work, but a later
   qualified write first retries the pass, and a retry that fails again refuses
