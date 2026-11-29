@@ -1292,8 +1292,12 @@ mod tests {
         let elapsed = started.elapsed();
         let msg = format!("{err:#}");
 
+        // Worst legitimate path: 1s configured bound + 1s reap grace +
+        // 2 x 1s per-stream drain grace = 4s; 5s leaves 1s of scheduling
+        // margin while still failing a deadline that overruns the
+        // configured bound by several seconds.
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_secs(5),
             "NEUROSTRATA_GIT_TIMEOUT_SECS=1 must bound the call, took {elapsed:?}"
         );
         assert!(

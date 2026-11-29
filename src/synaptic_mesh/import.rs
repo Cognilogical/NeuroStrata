@@ -7370,8 +7370,11 @@ mod tests {
         let elapsed = started.elapsed();
         let msg = format!("{err:#}");
 
+        // Worst legitimate path through the shared funnel: 1s configured
+        // bound + 1s reap grace + 2 x 1s per-stream drain grace = 4s; 5s
+        // leaves 1s of scheduling margin.
         assert!(
-            elapsed < Duration::from_secs(10),
+            elapsed < Duration::from_secs(5),
             "the bound must fire fast, took {elapsed:?}"
         );
         assert!(
