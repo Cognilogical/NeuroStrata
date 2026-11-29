@@ -256,4 +256,41 @@ f1_status=0
 [ "$f1_status" -eq 2 ] || fail "F1: --json naming the common git directory was not refused (exit $f1_status)"
 cmp -s "$f1_common/HEAD" "$tmp/f1-head.before" || fail "F1: common git HEAD was modified"
 
+# F2: a tracked edit made during the run must discard the verdict, even
+# though HEAD never moves. Dedicated fixture repo with a clean tree.
+f2_repo="$tmp/f2-repo"
+mkdir -p "$f2_repo"
+git -C "$f2_repo" init -q
+printf 'tracked\n' > "$f2_repo/tracked.txt"
+git -C "$f2_repo" add tracked.txt
+git -C "$f2_repo" -c user.name=t -c user.email=t@t commit -q -m init
+cat > "$tmp/f2-registry.json" <<'JSON'
+{
+  "version": 1,
+  "suites": {
+    "clean-pass": {
+      "commands": ["printf 'test t1 ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'"],
+      "tests": ["t1"],
+      "thresholds": {"ignored": 0}
+    },
+    "dirtying-pass": {
+      "commands": ["printf 'dirty\\n' >> tracked.txt && printf 'test t1 ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'"],
+      "tests": ["t1"],
+      "thresholds": {"ignored": 0}
+    }
+  }
+}
+JSON
+# Positive control: the same fixture runs a clean suite successfully with
+# no EVAL_ALLOW_DIRTY, so the only variable below is the mid-run edit.
+(cd "$f2_repo" && EVAL_REGISTRY="$tmp/f2-registry.json" \
+  bash "$root/scripts/remediation-eval.sh" clean-pass --json "$tmp/f2-clean.json" >/dev/null 2>&1) \
+  || fail "F2: clean fixture run failed"
+jq -e '.verdict == "PASS"' "$tmp/f2-clean.json" >/dev/null || fail "F2: clean fixture run did not publish a PASS verdict"
+f2_status=0
+(cd "$f2_repo" && EVAL_REGISTRY="$tmp/f2-registry.json" \
+  bash "$root/scripts/remediation-eval.sh" dirtying-pass --json "$tmp/f2-dirty.json" >/dev/null 2>&1) || f2_status=$?
+[ "$f2_status" -eq 1 ] || fail "F2: a mid-run tracked edit did not discard the verdict (exit $f2_status)"
+[ ! -e "$tmp/f2-dirty.json" ] || fail "F2: a verdict file was published despite the mid-run edit"
+
 echo "remediation-eval self-test: PASS"

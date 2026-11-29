@@ -304,6 +304,15 @@ if [ "$final_commit" != "$commit" ]; then
   exit 1
 fi
 
+# Cargo compiles tracked inputs from the worktree, so a tree that became
+# dirty during the run invalidates the verdict just as a moved HEAD does.
+if [ "${EVAL_ALLOW_DIRTY:-0}" != "1" ]; then
+  if ! git -C "$root" diff --quiet || ! git -C "$root" diff --cached --quiet; then
+    echo "tracked tree became dirty during the run; verdict discarded" >&2
+    exit 1
+  fi
+fi
+
 for name in "${expected[@]}"; do
   if ! grep -Fq "test $name ... ok" "$log"; then
     echo "expected test did not pass: $name" >&2
