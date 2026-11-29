@@ -1110,42 +1110,12 @@ mod tests {
             .expect("remove the seeded rule");
     }
 
-    /// Collects the log lines written while `f` runs, so a test can tell a
-    /// silent skip from a logged drop.
-    #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = CapturedLogs;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
+    /// Runs `f` and returns its warnings, so a test can tell a silent skip
+    /// from a logged drop.
     fn with_captured_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .finish();
-        let out = tracing::subscriber::with_default(subscriber, f);
-        let text =
-            String::from_utf8_lossy(&logs.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
-        (out, text)
+        let logs = crate::util::CapturedLogs::default();
+        let out = tracing::dispatcher::with_default(&logs.warn_dispatch(), f);
+        (out, logs.text())
     }
 
     /// Ordinary `rule` memories carry none of the guard fields. They are not
