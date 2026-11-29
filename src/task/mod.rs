@@ -1371,15 +1371,16 @@ struct LockSnapshot {
 }
 
 /// Open an entry without following a final symlink. On Unix `O_NOFOLLOW`
-/// closes the check/open race; elsewhere an `lstat` regular-file check runs
-/// immediately before the open.
+/// closes the check/open race, and `O_NONBLOCK` keeps a FIFO swapped in after
+/// the `lstat` from blocking inside `open` before `metadata` can refuse it.
+/// Elsewhere an `lstat` regular-file check runs immediately before the open.
 fn open_session_entry(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(not(unix))]
     match std::fs::symlink_metadata(path) {
