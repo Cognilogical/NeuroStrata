@@ -2068,6 +2068,64 @@ mod tests {
         ));
     }
 
+    /// G1: the shipped root-config schema is documentation-only, but it
+    /// claims to state the same namespace rule the code enforces (DR-1).
+    /// Its `pattern` plus `minLength`/`maxLength` must agree with
+    /// `validate_namespace` in both directions on every probe.
+    #[test]
+    fn root_config_schema_namespace_pattern_agrees_with_dr1() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("schemas/root-config.schema.json"))
+                .expect("the shipped root-config schema parses");
+        let namespace = &schema["properties"]["namespace"];
+        assert_eq!(
+            namespace["minLength"],
+            serde_json::json!(1),
+            "the length half of DR-1 lives in minLength"
+        );
+        assert_eq!(
+            namespace["maxLength"],
+            serde_json::json!(64),
+            "the length half of DR-1 lives in maxLength"
+        );
+        let pattern = namespace["pattern"]
+            .as_str()
+            .expect("the namespace property carries a pattern");
+        let re = regex::Regex::new(pattern).expect("the schema pattern compiles");
+
+        let mut probes: Vec<String> = Vec::new();
+        // First characters: alone, and prefixed to a valid body.
+        for c in ['.', ':', '/', ' ', '-', '_', 'a', '0', 'é'] {
+            probes.push(c.to_string());
+            probes.push(format!("{c}a"));
+        }
+        // Body violations in position >= 2.
+        for bad in ["a:b", "a/b", "a b", "aé", "a$b"] {
+            probes.push(bad.to_string());
+        }
+        // Legal punctuation placement.
+        for ok in ["a.b", "a.", "A1_b.c-d", "-abc", "_abc", "--help"] {
+            probes.push(ok.to_string());
+        }
+        // Length edges (exercising the maxLength half of the predicate).
+        probes.push(String::new());
+        probes.push("n".repeat(64));
+        probes.push("n".repeat(65));
+        // The verdict's counterexamples.
+        for bad in [":foo", "/foo", " foo", "éfoo"] {
+            probes.push(bad.to_string());
+        }
+
+        for s in &probes {
+            let schema_accepts = (1..=64).contains(&s.chars().count()) && re.is_match(s);
+            let dr1_accepts = crate::domain::validate_namespace(s).is_ok();
+            assert_eq!(
+                schema_accepts, dr1_accepts,
+                "probe {s:?}: schema accepts={schema_accepts}, DR-1 accepts={dr1_accepts}"
+            );
+        }
+    }
+
     #[test]
     fn namespace_charset() {
         for ok in ["example-project", "a", "A1_b.c-d", "global", "-x", "_x"] {
