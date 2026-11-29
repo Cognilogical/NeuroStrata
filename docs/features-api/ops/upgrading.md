@@ -102,14 +102,48 @@ current binary can open them; no #68 schema or lifecycle change is assumed.
   when the store holds **no** pre-existing non-NULL namespace (the reserved
   quarantine namespace counts as evidence of a modern write, not as absence),
   and **no** `IngestGeneration` or `LegacyIdAlias` entry exists. Pass 2 also
-  treats **no** generation-scoped (`namespace::generation::path`) row recovered
-  or quarantined in the same migration as a disqualifying signal. Any of those
+  treats a generation-scoped (`namespace::generation::path`) row that was
+  pending when the pass began — whether the pass went on to recover or
+  quarantine it — as the same disqualifying signal. Any of those
   requires structural corroboration; otherwise the uncorroborated claim is
   **quarantined** instead of trusted, so a forged `metadata.namespace` can
   never surface a row under another tenant. Pass 1 grants the same bounded
   exception only on such a pristine store, and only when the `namespace` column
   did not exist yet or the row's own metadata names exactly the scoped tenant,
   so a forged scoped id gains nothing from it.
+  That eligibility is itself durable. Before it adds a column or mutates a row,
+  the pass records the evidence it decided from in a
+  `LegacyNamespaceRecoveryState` ledger: the original `namespace`-column
+  presence, the pristine verdict, whether a generation-scoped row was pending,
+  and the ids pending at that moment. Recovery would otherwise destroy its own
+  evidence — the first recovered row gives the store a non-NULL namespace — so
+  an interrupted pass
+  used to read "not pristine" on retry and quarantine metadata-only rows that
+  an uninterrupted pass recovers. The open still stays non-blocking and reports
+  the leg as retryable (`namespace_recovery_failed:`); the retry restores the
+  recorded evidence and finishes the original rows with zero quarantine.
+  Restored evidence applies **only** to the ids that were pending when it was
+  recorded: a `NULL` row inserted between attempts gets the ordinary structural
+  rules and is quarantined rather than exposed. A completed pass marks the
+  ledger `complete` and later passes recompute from the store. The ledger is
+  created under a scratch name, given its ownership sentinel there, and
+  published with one atomic rename, exactly like the alias ledger; a table that
+  collides on the name without the exact four-column schema, that sentinel and
+  an owner token on every row is refused untouched and the recovery leg fails
+  closed.
+  The persisted evidence is bounded per statement, so a large store cannot fail
+  recovery on a string or statement limit. The sentinel row carries only the
+  three verdicts; the pending ids are split across ordered
+  `…::chunk::<index>` rows under the same ledger, each a JSON array whose
+  escaped literal stays at or below 4 KiB (an id longer than that gets a row to
+  itself). A gap, a non-contiguous index sequence or an unreadable chunk refuses
+  the leg rather than retrying on a narrowed id set, and a `complete` ledger
+  carries no ids at all — its chunk rows are dropped once the pass settles.
+  The ledger also settles a stranded retry: if a crash lands after the last row
+  mutation but before the ledger is marked `complete`, the next open sees no
+  pending row and still marks that `in_progress` ledger `complete` (reporting
+  zero recovered and zero quarantined), so the store does not stay permanently
+  "retryable" over work that is already done.
   A row with no recoverable owner moves to the reserved
   `__neurostrata_migration_quarantine_408_b76e9591` namespace with
   `metadata.quarantine` recorded; it is still there, just out of ordinary
