@@ -10341,6 +10341,12 @@ mod fault_injection {
         /// The alias leg fails after recording its first alias, leaving a real
         /// but incomplete `LegacyIdAlias` table behind (`#17`).
         AliasRecordingAfterFirstInsert,
+        /// Staged alias-ledger initialization fails after the scratch table is
+        /// created but before its ownership sentinel row is committed (`#16`).
+        AliasLedgerInitBeforeSentinel,
+        /// Staged alias-ledger initialization fails after the sentinel row is
+        /// committed but before the publish rename (`#16`).
+        AliasLedgerPublishRename,
         /// The rebuild ledger's existence probe fails with a real error.
         RebuildLedgerProbe,
         /// An incident edge table's `table_info` probe fails while reading the
@@ -11447,6 +11453,11 @@ fn validate_alias_migration_state_table(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Initialization attempts for the alias ledger, so each staged table name is
+/// unique within one process even when several stores initialize at once
+/// (`#16`).
+static ALIAS_LEDGER_INIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Record the alias leg's durable state (`in_progress` / `complete`) (`#17`).
 ///
 /// The write is idempotent: the ledger table is created if absent and the one
@@ -11454,26 +11465,67 @@ fn validate_alias_migration_state_table(conn: &Connection) -> Result<()> {
 /// always leaves a single owned row. An existing table is validated first
 /// (`#5`), including one a concurrent creator won the race to create, so a
 /// user-owned table is never merged into.
+///
+/// Initial creation is staged (`#16`). Engine DDL is auto-commit, so a bare
+/// `CREATE` and a following crash would leave an empty, unowned table under the
+/// ledger name that every retry refuses, blocking the alias leg forever.
+/// Instead the table is created under an unoccupied scratch name, its ownership
+/// sentinel row is committed there, and one atomic `ALTER TABLE ... RENAME TO`
+/// publishes it — so an interrupted first open leaves no ledger behind and the
+/// retry simply stages again.
 fn set_alias_migration_state(conn: &Connection, state: &str) -> Result<()> {
-    let create = format!(
-        "CREATE NODE TABLE {ALIAS_MIGRATION_STATE_TABLE} (id STRING, state STRING, owner STRING, PRIMARY KEY (id))"
-    );
-    if !table_exists_checked(conn, ALIAS_MIGRATION_STATE_TABLE)? {
-        if let Err(error) = conn.query(&create) {
-            if !format!("{error}").to_lowercase().contains("already exists") {
-                return Err(error.into());
-            }
-            // A concurrent creator made the table; validate what it made.
-            validate_alias_migration_state_table(conn)?;
-        }
-    } else {
-        validate_alias_migration_state_table(conn)?;
-    }
     let sentinel = escape_ladybug_string(ALIAS_MIGRATION_SENTINEL_ID);
-    let state = escape_ladybug_string(state);
+    let state_escaped = escape_ladybug_string(state);
     let owner = escape_ladybug_string(ALIAS_MIGRATION_OWNER_TOKEN);
+    if !table_exists_checked(conn, ALIAS_MIGRATION_STATE_TABLE)? {
+        // Re-check against one catalog snapshot: a concurrent creator that
+        // published between the probe and the snapshot is validated below.
+        let present = catalog_tables(conn)?;
+        if !present.contains_key(ALIAS_MIGRATION_STATE_TABLE) {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let pid = std::process::id();
+            let seq = ALIAS_LEDGER_INIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut staging = format!("{ALIAS_MIGRATION_STATE_TABLE}__init408_{stamp}_{pid}_{seq}");
+            let mut suffix = 0u64;
+            // Never stage onto a name the catalog already owns.
+            while present.contains_key(&staging) {
+                suffix += 1;
+                staging =
+                    format!("{ALIAS_MIGRATION_STATE_TABLE}__init408_{stamp}_{pid}_{seq}_{suffix}");
+            }
+            conn.query(&format!(
+                "CREATE NODE TABLE {staging} (id STRING, state STRING, owner STRING, PRIMARY KEY (id))"
+            ))?;
+            if fault_injected!(AliasLedgerInitBeforeSentinel) {
+                anyhow::bail!("injected fault before alias ledger sentinel insert");
+            }
+            conn.query(&format!(
+                "CREATE (:{staging} {{id: '{sentinel}', state: '{state_escaped}', owner: '{owner}'}})"
+            ))?;
+            if fault_injected!(AliasLedgerPublishRename) {
+                anyhow::bail!("injected fault before alias ledger publish rename");
+            }
+            match conn.query(&format!(
+                "ALTER TABLE {staging} RENAME TO {ALIAS_MIGRATION_STATE_TABLE}"
+            )) {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    // A concurrent creator may have published the ledger first;
+                    // then this pass validates and merges into what the winner
+                    // wrote instead of failing the leg.
+                    if !table_exists_checked(conn, ALIAS_MIGRATION_STATE_TABLE)? {
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+    }
+    validate_alias_migration_state_table(conn)?;
     conn.query(&format!(
-        "MERGE (s:{ALIAS_MIGRATION_STATE_TABLE} {{id: '{sentinel}'}}) ON CREATE SET s.state = '{state}', s.owner = '{owner}' ON MATCH SET s.state = '{state}', s.owner = '{owner}'"
+        "MERGE (s:{ALIAS_MIGRATION_STATE_TABLE} {{id: '{sentinel}'}}) ON CREATE SET s.state = '{state_escaped}', s.owner = '{owner}' ON MATCH SET s.state = '{state_escaped}', s.owner = '{owner}'"
     ))?;
     Ok(())
 }
@@ -51874,6 +51926,198 @@ mod store_migration {
             .await,
             1,
             "the 2-column user sentinel is untouched"
+        );
+    }
+
+    /// The single owned, `complete` sentinel the alias ledger must hold after a
+    /// successful pass (`#16`).
+    async fn assert_single_owned_complete_ledger(store: &LadybugStore) {
+        let sentinel = escape_ladybug_string(ALIAS_MIGRATION_SENTINEL_ID);
+        let owner = escape_ladybug_string(ALIAS_MIGRATION_OWNER_TOKEN);
+        assert_eq!(
+            query_count(
+                store,
+                format!(
+                    "MATCH (s:{ALIAS_MIGRATION_STATE_TABLE}) WHERE s.id = '{sentinel}' \
+                     AND s.state = 'complete' AND s.owner = '{owner}' RETURN count(s)"
+                ),
+            )
+            .await,
+            1,
+            "the ledger holds exactly one owned complete sentinel"
+        );
+        assert_eq!(
+            query_count(
+                store,
+                format!("MATCH (s:{ALIAS_MIGRATION_STATE_TABLE}) RETURN count(s)"),
+            )
+            .await,
+            1,
+            "the ledger holds no other rows"
+        );
+    }
+
+    /// An interrupted first ledger initialization must leave neither a ledger
+    /// nor an alias table, and must still report the failed leg (`#16`).
+    async fn assert_interrupted_alias_ledger_init_leaves_nothing(store: &LadybugStore) {
+        let report = store.last_migration_report().expect("migration report");
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("alias_recording_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            !table_exists(store, ALIAS_MIGRATION_STATE_TABLE).await,
+            "an interrupted staging pass publishes no ledger"
+        );
+        assert!(
+            !table_exists(store, "LegacyIdAlias").await,
+            "the failed leg never creates the alias table"
+        );
+    }
+
+    /// A qualified write over the recovered alias updates the legacy bare row in
+    /// place rather than inserting a duplicate (`#16`).
+    async fn assert_qualified_write_updates_bare_row(store: &LadybugStore) {
+        store
+            .upsert(
+                "alpha",
+                "alpha::src/a.rs",
+                vec![0.0; DIMS],
+                row_payload("updated"),
+            )
+            .await
+            .expect("the qualified write lands through the recovered alias");
+        assert_eq!(
+            count_memory(store, "m.namespace = 'alpha'").await,
+            1,
+            "the qualified write created no duplicate"
+        );
+        let (_, row) = store
+            .get("alpha", "alpha::src/a.rs")
+            .await
+            .expect("lookup")
+            .expect("the bare row still exists");
+        assert_eq!(row.content, "updated", "the bare row was updated in place");
+    }
+
+    /// `#16`: engine DDL is auto-commit, so initializing the alias ledger with a
+    /// bare `CREATE` could leave an empty, unowned table under the ledger name if
+    /// the open died before its sentinel row — and every later retry would then
+    /// refuse that table, blocking the alias leg forever. Initialization is
+    /// staged instead: create a scratch table, commit the sentinel row there, and
+    /// publish it with one atomic rename. An interrupt before the sentinel or
+    /// before the rename must leave no ledger at all, the retry must complete
+    /// with one owned sentinel, and the recovered alias must still let a
+    /// qualified write update the legacy bare row in place.
+    #[tokio::test]
+    async fn an_interrupted_alias_ledger_initialization_recovers_cleanly_on_retry() {
+        // Subcase A: the failure lands after the scratch `CREATE NODE TABLE` and
+        // before the sentinel row is inserted.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
+        seed(&db, &memory_ddl("id"), &[legacy_row.as_str()]);
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::AliasLedgerInitBeforeSentinel],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted ledger stage never blocks the open");
+            assert_interrupted_alias_ledger_init_leaves_nothing(&store).await;
+        }
+
+        store.init("alpha").await.expect("the retry stages again");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(
+            report.skipped_reason, None,
+            "the retried open completes every leg"
+        );
+        assert!(
+            report.aliases_recorded >= 1,
+            "the retry records the missing alias: {report:?}"
+        );
+        assert_single_owned_complete_ledger(&store).await;
+        assert_qualified_write_updates_bare_row(&store).await;
+
+        // Subcase B: the failure lands after the sentinel row is committed to
+        // the staging table and before the publish rename.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
+        seed(&db, &memory_ddl("id"), &[legacy_row.as_str()]);
+
+        let store = open(&db);
+        {
+            let _faults =
+                FaultGuard::arm(&store, &[fault_injection::Fault::AliasLedgerPublishRename]);
+            store
+                .init("alpha")
+                .await
+                .expect("an unpublished ledger stage never blocks the open");
+            assert_interrupted_alias_ledger_init_leaves_nothing(&store).await;
+        }
+
+        store.init("alpha").await.expect("the retry stages again");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(
+            report.skipped_reason, None,
+            "the retried open completes every leg"
+        );
+        assert!(
+            report.aliases_recorded >= 1,
+            "the retry records the missing alias: {report:?}"
+        );
+        assert_single_owned_complete_ledger(&store).await;
+        assert_qualified_write_updates_bare_row(&store).await;
+
+        // Subcase C: a pre-existing, empty 3-column table under the ledger name
+        // is still a foreign table — staged creation is only for a name the
+        // catalog does not already own, so the open refuses it untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, state STRING, owner STRING, PRIMARY KEY (id))",
+                legacy_row.as_str(),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        let reason = report.skipped_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("alias_recording_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            reason.contains("incompatible schema"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            !table_exists(&store, "LegacyIdAlias").await,
+            "the refused leg never creates the alias table"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                format!("MATCH (s:{ALIAS_MIGRATION_STATE_TABLE}) RETURN count(s)"),
+            )
+            .await,
+            0,
+            "the pre-existing empty table is left untouched"
         );
     }
 

@@ -111,8 +111,13 @@ current binary can open them; no #68 schema or lifecycle change is assumed.
   ownership metadata — its exact three-column schema plus a sentinel row
   carrying a migration owner token — and refuses to read or overwrite any table
   that collides on the name without that proof. A user table is therefore left
-  untouched even when its columns and sentinel id happen to match. A
-  `skipped_reason` of
+  untouched even when its columns and sentinel id happen to match. The table's
+  first creation is staged as well: it is created under a scratch name, its
+  ownership sentinel row is committed there first, and the table is then
+  renamed to `LegacyAliasMigrationState` in one atomic step — so an interrupted
+  first open never leaves an empty unowned ledger blocking retries, while any
+  pre-existing empty or foreign table under that name is still rejected
+  untouched. A `skipped_reason` of
   `alias_recording_failed:` or `namespace_recovery_failed:` therefore fails
   closed: the open still succeeds and keeps serving unrelated work, but a later
   qualified write first retries the pass, and a retry that fails again refuses
