@@ -313,6 +313,17 @@ fn is_live_rule_row(metadata: &serde_json::Value, now: i64) -> bool {
         && !crate::registry::is_registry_row(metadata)
 }
 
+/// The metadata fields every guard rule carries; `try_parse_rule_row` needs
+/// all of them.
+const GUARD_FIELDS: [&str; 6] = [
+    "id",
+    "version",
+    "rule_class",
+    "trigger_pattern",
+    "hit_count",
+    "status",
+];
+
 /// Turn listed rows into guard rules, dropping every row that cannot prove it
 /// is a rule: wrong memory type, or missing any of the guard fields. A pure
 /// pass over the rows so the filtering is testable without a store.
@@ -320,16 +331,28 @@ pub(crate) fn rules_from_rows(rows: Vec<SearchResult>) -> Vec<BehavioralRule> {
     rows.into_iter()
         .filter(|result| RULE_MEMORY_TYPES.contains(&result.payload.memory_type.as_str()))
         .filter_map(|result| {
-            // A rule row whose metadata is incomplete is not a rule: it is
-            // dropped, and the drop is logged so a corrupt row is visible
-            // instead of silently ignored.
-            try_parse_rule_row(&result).or_else(|| {
-                tracing::warn!(
-                    "guard rule row {} missing required metadata field",
-                    result.id
-                );
-                None
-            })
+            if let Some(rule) = try_parse_rule_row(&result) {
+                return Some(rule);
+            }
+            // An ordinary `rule` memory carries none of the guard fields. It
+            // is not a guard rule, so skipping it is not worth a log line:
+            // the guard lists every `rule` row on every evaluation.
+            let metadata = &result.payload.metadata;
+            if result.payload.memory_type == "rule"
+                && !GUARD_FIELDS
+                    .iter()
+                    .any(|field| metadata.get(field).is_some())
+            {
+                return None;
+            }
+            // A `guard_rule` row, or a `rule` row with some guard fields,
+            // that does not parse is a corrupt guard rule: the drop is logged
+            // so it is visible instead of silently ignored.
+            tracing::warn!(
+                "guard rule row {} missing required metadata field",
+                result.id
+            );
+            None
         })
         .collect()
 }
@@ -1085,6 +1108,114 @@ mod tests {
             .delete("global", "equiv-global-rule")
             .await
             .expect("remove the seeded rule");
+    }
+
+    /// Collects the log lines written while `f` runs, so a test can tell a
+    /// silent skip from a logged drop.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = CapturedLogs;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn with_captured_warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let text =
+            String::from_utf8_lossy(&logs.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned();
+        (out, text)
+    }
+
+    /// Ordinary `rule` memories carry none of the guard fields. They are not
+    /// guard rules, so they are skipped without a warning: the guard lists
+    /// every `rule` row on every evaluation, and a warning per plain rule
+    /// filled the log on every mutating tool call.
+    #[test]
+    fn plain_rule_rows_are_skipped_without_a_warning() {
+        let rows: Vec<SearchResult> = (0..40)
+            .map(|i| {
+                let mut row = rule_row(&format!("plain-{i}"), 0.0, "rule");
+                row.payload.metadata = json!({ "extracted_from": ["task-1"] });
+                row
+            })
+            .collect();
+
+        let (rules, logs) = with_captured_warnings(|| rules_from_rows(rows));
+
+        assert!(
+            rules.is_empty(),
+            "plain rules are not guard rules: {rules:?}"
+        );
+        assert!(logs.is_empty(), "plain rules must not warn: {logs}");
+    }
+
+    /// A row that looks like a guard rule but is missing a field is corrupt:
+    /// it is dropped and the drop is logged. That holds for any `guard_rule`
+    /// row, and for a `rule` row that carries some but not all guard fields.
+    #[test]
+    fn incomplete_guard_rows_warn_and_are_dropped() {
+        let mut half_rule = rule_row("half-rule", 0.0, "rule");
+        half_rule.payload.metadata =
+            json!({ "rule_class": "blocking", "trigger_pattern": "docker" });
+        let mut guard_missing = rule_row("guard-missing", 0.0, "guard_rule");
+        guard_missing
+            .payload
+            .metadata
+            .as_object_mut()
+            .unwrap()
+            .remove("hit_count");
+        let mut plain = rule_row("plain", 0.0, "rule");
+        plain.payload.metadata = json!({});
+        let rows = vec![
+            half_rule,
+            guard_missing,
+            plain,
+            rule_row("full", 0.0, "guard_rule"),
+        ];
+
+        let (rules, logs) = with_captured_warnings(|| rules_from_rows(rows));
+
+        let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["full"], "only the complete row parses: {ids:?}");
+        assert!(
+            logs.contains("guard rule row half-rule missing required metadata field"),
+            "{logs}"
+        );
+        assert!(
+            logs.contains("guard rule row guard-missing missing required metadata field"),
+            "{logs}"
+        );
+        assert!(
+            !logs.contains("row plain "),
+            "plain rule must not warn: {logs}"
+        );
+        assert_eq!(
+            logs.lines().count(),
+            2,
+            "one warning per corrupt row: {logs}"
+        );
     }
 
     /// Row conversion keeps rule types with complete guard fields and nothing
