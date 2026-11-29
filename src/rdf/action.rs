@@ -2001,7 +2001,17 @@ pub async fn stage_action(
                     effect_idx,
                     now_ts,
                 )[..12];
-                let after_row_id = format!("twin-{twin_id}-v{after_version}-{hash_suffix}");
+                let after_version_token = after_version.to_string();
+                let after_row_id = crate::domain::generated_id(
+                    &format!("twin-{twin_id}-v{after_version}-{hash_suffix}"),
+                    &[
+                        "twin",
+                        &eval.namespace,
+                        &twin_id,
+                        &after_version_token,
+                        hash_suffix,
+                    ],
+                );
                 seen_expected_rows.insert(after_row_id.clone());
                 expected_heads.push(ExpectedHead::AbsentOrInactive {
                     row_id: after_row_id.clone(),
@@ -3102,8 +3112,18 @@ pub async fn revert_action(
                 })?;
 
                 let next_version = head_version + 1;
-                let restored_row_id =
-                    format!("twin-{twin_id}-v{next_version}-rev-{}", &step_hash[..12]);
+                let step_suffix = format!("rev-{}", &step_hash[..12]);
+                let next_version_token = next_version.to_string();
+                let restored_row_id = crate::domain::generated_id(
+                    &format!("twin-{twin_id}-v{next_version}-{step_suffix}"),
+                    &[
+                        "twin",
+                        &invocation.namespace,
+                        &twin_id,
+                        &next_version_token,
+                        &step_suffix,
+                    ],
+                );
                 if seen_expected_rows.insert(restored_row_id.clone()) {
                     expected_heads.push(ExpectedHead::AbsentOrInactive {
                         row_id: restored_row_id.clone(),
@@ -5261,6 +5281,165 @@ mod tests {
         assert_eq!(
             new_twin_write.payload.metadata["twin"]["variables"]["flow_rate"],
             json!(12.0)
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn twin_id_with_a_space_stages_and_reverts_dr2_valid_physical_ids() {
+        let tmp = std::env::temp_dir().join(format!("ns-action-twin-space-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let store = crate::store::ladybug::LadybugStore::for_testing(&tmp, 4).expect("store");
+        let ns = "ns-twin-space";
+        store.init(ns).await.unwrap();
+
+        store
+            .upsert(
+                ns,
+                "twin-row-1",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Digital twin 'boiler room' v1".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "digital_twin".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({
+                        "twin": {
+                            "id": "boiler room",
+                            "version": 1,
+                            "schema_id": "boiler-schema",
+                            "variables": { "temperature": 65.0 }
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        store
+            .upsert(
+                ns,
+                "act-set-temp",
+                vec![0.1; 4],
+                MemoryPayload {
+                    content: "Action: set-temp".to_string(),
+                    user_id: "alice".to_string(),
+                    memory_type: "action_type".to_string(),
+                    agent_name: None,
+                    location: "".to_string(),
+                    location_lines: "".to_string(),
+                    metadata: json!({
+                        "action_type": {
+                            "slug": "set-temp",
+                            "title": "Set Temp",
+                            "description": "Sets twin temperature",
+                            "required_role": "editor",
+                            "parameters": {
+                                "twin_id": {
+                                    "param_type": "twin_id",
+                                    "required": true,
+                                    "target_memory_type": "digital_twin",
+                                    "target_schema_id": "boiler-schema"
+                                },
+                                "temp": { "param_type": "f64", "required": true }
+                            },
+                            "submission_criteria": [],
+                            "effects": [
+                                {
+                                    "op": "set_twin_state",
+                                    "twin_param": "twin_id",
+                                    "merge": true,
+                                    "variables_from_params": { "temperature": "temp" }
+                                }
+                            ]
+                        }
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let applied = apply_action(
+            &store,
+            &ActionInvocation {
+                namespace: ns.to_string(),
+                slug: "set-temp".to_string(),
+                security: ActionSecurityContext {
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                params: BTreeMap::from([
+                    ("twin_id".to_string(), json!("boiler room")),
+                    ("temp".to_string(), json!(55.0)),
+                ]),
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("apply");
+        let receipt = applied.receipt().expect("applied receipt").clone();
+        assert_eq!(receipt.twin_deltas.len(), 1);
+        assert_eq!(receipt.twin_deltas[0].twin_id, "boiler room");
+        let after_id = receipt.twin_deltas[0].after_row_id.clone();
+        assert!(
+            crate::domain::validate_id(&after_id).is_ok(),
+            "physical twin id must validate: {after_id}"
+        );
+        assert!(after_id.chars().count() <= crate::domain::MAX_ID_CHARS);
+        assert!(
+            after_id.starts_with(crate::domain::GENERATED_ID_PREFIX),
+            "a spaced twin id must use the hashed fallback: {after_id}"
+        );
+        for id in &receipt.created_ids {
+            assert!(
+                crate::domain::validate_id(id).is_ok(),
+                "created row id must validate: {id}"
+            );
+        }
+        assert!(
+            store.get(ns, &after_id).await.unwrap().is_some(),
+            "applied twin row must be persisted under the valid id"
+        );
+
+        let reverted = revert_action(
+            &store,
+            &RevertInvocation {
+                namespace: ns.to_string(),
+                receipt_id: receipt.receipt_id.clone(),
+                security: ActionSecurityContext {
+                    authenticated_principal: "alice".to_string(),
+                    requested_principal: None,
+                },
+                force: false,
+            },
+            &DummyActionEmbedder,
+        )
+        .await
+        .expect("revert");
+        let restored_id = reverted.revert_receipt.twin_deltas[0].after_row_id.clone();
+        assert_eq!(
+            reverted.revert_receipt.twin_deltas[0].twin_id, "boiler room",
+            "logical twin id must stay unchanged"
+        );
+        assert!(
+            crate::domain::validate_id(&restored_id).is_ok(),
+            "restored twin id must validate: {restored_id}"
+        );
+        assert!(
+            restored_id.starts_with(crate::domain::GENERATED_ID_PREFIX),
+            "a spaced twin id must use the hashed fallback on revert: {restored_id}"
+        );
+        for id in &reverted.revert_receipt.created_ids {
+            assert!(
+                crate::domain::validate_id(id).is_ok(),
+                "revert-created row id must validate: {id}"
+            );
+        }
+        assert!(
+            store.get(ns, &restored_id).await.unwrap().is_some(),
+            "restored twin row must be persisted under the valid id"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }

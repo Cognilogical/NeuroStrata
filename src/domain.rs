@@ -369,6 +369,58 @@ pub fn canonicalize_id_for_namespace(id: &str, namespace: &str) -> Result<String
     }
 }
 
+/// Reserved marker for content-addressed physical ids minted by
+/// [`generated_id`]. A literal id that starts with it is escaped into the hash
+/// input, so a generated id can never alias a caller-chosen literal id.
+pub const GENERATED_ID_PREFIX: &str = "genid1-";
+
+const GENERATED_ID_DOMAIN: &str = "neurostrata.generated-id.v1";
+
+/// Return a deterministic physical id for a composed logical key.
+///
+/// `raw` is the readable spelling callers already used (and may have persisted).
+/// When it is a valid bare DR-2 id it is returned byte-identical, so existing
+/// rows keep their identity. Otherwise `parts` — an unambiguous tuple such as
+/// `["twin", namespace, twin_id, version, suffix]` or
+/// `["data_pool", namespace, connector_id, pool_id]` — is length-prefixed and
+/// SHA-256 hashed into a bounded id under [`GENERATED_ID_PREFIX`]. The tuple is
+/// the hash input, not `raw`, so two different tuples cannot collide merely by
+/// moving characters across separators.
+///
+/// The raw path stays bare: a candidate carrying `::` is hashed because its
+/// prefix would name a namespace other than the row's. The reserved prefix
+/// keeps a minted id from colliding with a literal id, and a literal that
+/// claims the prefix is escaped into a distinct hash input.
+pub fn generated_id(raw: &str, parts: &[&str]) -> String {
+    let raw_is_bare_and_bounded =
+        raw.chars().count() <= MAX_ID_CHARS && !raw.contains(NAMESPACE_SEPARATOR);
+    let raw_is_valid = raw_is_bare_and_bounded && validate_id(raw).is_ok();
+    if raw_is_valid && !raw.starts_with(GENERATED_ID_PREFIX) {
+        return raw.to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hash_component(&mut hasher, GENERATED_ID_DOMAIN);
+    if raw_is_valid {
+        // Legal but inside the reserved namespace: hash the literal under a
+        // distinct marker so it cannot equal the fallback minted for `parts`.
+        hash_component(&mut hasher, "literal");
+        hash_component(&mut hasher, raw);
+    } else {
+        hash_component(&mut hasher, "tuple");
+        for part in parts {
+            hash_component(&mut hasher, part);
+        }
+    }
+    format!("{GENERATED_ID_PREFIX}{}", hex::encode(hasher.finalize()))
+}
+
+fn hash_component(hasher: &mut sha2::Sha256, component: &str) {
+    use sha2::Digest;
+    hasher.update((component.len() as u64).to_le_bytes());
+    hasher.update(component.as_bytes());
+}
+
 /// Walk the namespace token a pre-DR-2 taxonomy row id carries.
 ///
 /// That token used `[A-Za-z0-9_~-]`, where `~hh` escaped one non-charset byte
@@ -610,6 +662,65 @@ mod tests {
         }
         let err = validate_id(&too_long).expect_err("129 chars must be refused");
         assert!(err.to_string().contains("128"), "{err}");
+    }
+
+    #[test]
+    fn generated_ids_preserve_valid_raw_spellings_byte_identically() {
+        let twin = "twin-boiler-room-v2-abcdef123456";
+        assert_eq!(
+            generated_id(twin, &["twin", "ops", "boiler-room", "2", "abcdef123456"]),
+            twin
+        );
+        let pool = "__data_pool__:ops:memory_pool:retired_pool";
+        assert_eq!(
+            generated_id(pool, &["data_pool", "ops", "memory_pool", "retired_pool"]),
+            pool
+        );
+    }
+
+    #[test]
+    fn generated_ids_hash_invalid_and_overlong_spellings_into_bounded_dr2_ids() {
+        let overlong = "t".repeat(MAX_ID_CHARS + 1);
+        let cases = [
+            (
+                "twin-boiler room-v2-abc",
+                vec!["twin", "ops", "boiler room", "2"],
+            ),
+            (
+                "__data_pool__:ops:memory_pool:sales/eu",
+                vec!["data_pool", "ops", "memory_pool", "sales/eu"],
+            ),
+            (overlong.as_str(), vec!["twin", "ops", "too-long"]),
+        ];
+        for (raw, parts) in cases {
+            let id = generated_id(raw, &parts);
+            assert!(id.starts_with(GENERATED_ID_PREFIX), "{id}");
+            assert!(validate_id(&id).is_ok(), "{id}");
+            assert!(id.chars().count() <= MAX_ID_CHARS, "{id}");
+        }
+    }
+
+    #[test]
+    fn generated_ids_are_deterministic_and_distinct_tuple_components_cannot_collide() {
+        let left = generated_id("same invalid raw", &["data_pool", "ops", "sales", "eu"]);
+        let same = generated_id("same invalid raw", &["data_pool", "ops", "sales", "eu"]);
+        let moved_separator =
+            generated_id("same invalid raw", &["data_pool", "ops", "sale", "seu"]);
+        let other_namespace =
+            generated_id("same invalid raw", &["data_pool", "other", "sales", "eu"]);
+        assert_eq!(left, same);
+        assert_ne!(left, moved_separator);
+        assert_ne!(left, other_namespace);
+    }
+
+    #[test]
+    fn generated_ids_cannot_alias_a_literal_id_claiming_the_reserved_prefix() {
+        let parts = ["data_pool", "ops", "memory_pool", "sales/eu"];
+        let minted = generated_id("__data_pool__:ops:memory_pool:sales/eu", &parts);
+        assert!(minted.starts_with(GENERATED_ID_PREFIX));
+        let escaped = generated_id(&minted, &parts);
+        assert_ne!(escaped, minted);
+        assert!(validate_id(&escaped).is_ok(), "{escaped}");
     }
 
     #[test]

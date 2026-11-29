@@ -3817,6 +3817,107 @@ mod tests {
         );
     }
 
+    /// A pool id such as `sales/eu` is not a DR-2 bare id, so every
+    /// persistence path must address the same hashed row instead of minting an
+    /// invalid composite.
+    #[tokio::test]
+    async fn slash_pool_id_persists_one_valid_stable_storage_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store init"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_pool_slash";
+        store.init(ns).await.expect("init ns");
+        let port = LadybugMemoryPort::new(store.clone());
+
+        let schema = DataPoolSchema {
+            connector_id: "memory_pool".to_string(),
+            pool_id: "sales/eu".to_string(),
+            access_mode: DataPoolAccessMode::ReadWrite,
+            entity_types: vec!["item".to_string()],
+            max_slice_rows: 25,
+            max_slice_bytes: 2048,
+            description: "EU sales".to_string(),
+        };
+        let expected_id = crate::domain::generated_id(
+            &format!("__data_pool__:{ns}:memory_pool:sales/eu"),
+            &["data_pool", ns, "memory_pool", "sales/eu"],
+        );
+
+        let mut records = HashMap::new();
+        records.insert("mem://sales".to_string(), vec![json!({"v": 0})]);
+        port.register_data_pool(ns, &schema, Some(&records), Some(ns))
+            .await
+            .expect("register pool");
+
+        // A schema-only update must land on the same row and retain records.
+        port.register_data_pool(ns, &schema, None, Some(ns))
+            .await
+            .expect("update pool schema");
+
+        let snapshot = crate::connectors::WriteBackSnapshot {
+            prior_records: vec![json!({"v": 0})],
+            pointer_records: vec![json!({"v": 0}), json!({"v": 1})],
+            idempotency: HashMap::new(),
+        };
+        port.register_pool_writeback(ns, &schema, "mem://sales", &snapshot, Some(ns))
+            .await
+            .expect("write back pool");
+
+        let receipt = ExternalEffectReceipt {
+            pointer_id: "ptr_sales".to_string(),
+            connector_id: "memory_pool".to_string(),
+            pool_id: "sales/eu".to_string(),
+            operation: "append".to_string(),
+            idempotency_key: "idem-sales-eu".to_string(),
+            applied: true,
+            prior_source_sha256: "prior".to_string(),
+            prior_source_sha256_legacy: String::new(),
+            new_source_sha256: "new".to_string(),
+            details: "applied".to_string(),
+        };
+        port.register_pool_effect_receipt(ns, &schema, "dedup-sales-eu", &receipt, Some(ns))
+            .await
+            .expect("persist effect receipt");
+        let loaded = port
+            .pool_effect_receipt(ns, &schema, "dedup-sales-eu")
+            .await
+            .expect("read effect receipt")
+            .expect("effect receipt exists");
+        assert_eq!(loaded.idempotency_key, "idem-sales-eu");
+
+        let rows = store_impl
+            .list(ns, None, Some("data_pointer"))
+            .await
+            .expect("list pool rows");
+        let pool_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.payload.metadata.get("pool_schema").is_some())
+            .collect();
+        assert_eq!(pool_rows.len(), 1, "all pool paths must share one row");
+        let row_id = pool_rows[0].id.clone();
+        assert_eq!(row_id, expected_id);
+        assert!(crate::domain::validate_id(&row_id).is_ok(), "{row_id}");
+        assert!(row_id.chars().count() <= crate::domain::MAX_ID_CHARS);
+        assert!(row_id.starts_with(crate::domain::GENERATED_ID_PREFIX));
+
+        let (schema_loaded, records_loaded) = port
+            .list_data_pools(ns, Some("memory_pool"), Some(ns))
+            .await
+            .expect("list pools")
+            .into_iter()
+            .find(|(schema, _)| schema.pool_id == "sales/eu")
+            .expect("pool visible");
+        assert_eq!(schema_loaded.connector_id, "memory_pool");
+        let stored = records_loaded
+            .expect("records retained across update and write-back")
+            .get("mem://sales")
+            .cloned()
+            .expect("pointer records retained");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[1], json!({"v": 1}));
+    }
+
     /// Review 700fdbe0#r4650486569: a persistence conflict must restore the
     /// connector's pre-effect state so the rejected mutation cannot leak from
     /// a reused kernel.

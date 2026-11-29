@@ -291,6 +291,15 @@ fn is_retired_data_metadata(metadata: &Value, now: i64) -> bool {
     false
 }
 
+/// One durable storage identity for a connector pool. The readable composite
+/// keeps existing rows byte-identical; a pool id containing `/`, spaces or too
+/// many characters falls back to the shared content-addressed helper, which
+/// hashes the full `(namespace, connector_id, pool_id)` tuple.
+fn data_pool_row_id(namespace: &str, connector_id: &str, pool_id: &str) -> String {
+    let raw = format!("__data_pool__:{namespace}:{connector_id}:{pool_id}");
+    crate::domain::generated_id(&raw, &["data_pool", namespace, connector_id, pool_id])
+}
+
 #[async_trait]
 impl MemoryPort for LadybugMemoryPort {
     async fn get_visible_memory(
@@ -438,10 +447,7 @@ impl MemoryPort for LadybugMemoryPort {
         if !crate::rebac::can_write_namespace(lb, namespace, principal) {
             anyhow::bail!("write denied for namespace '{}'", namespace);
         }
-        let row_id = format!(
-            "__data_pool__:{}:{}:{}",
-            namespace, schema.connector_id, schema.pool_id
-        );
+        let row_id = data_pool_row_id(namespace, &schema.connector_id, &schema.pool_id);
         let now = chrono::Utc::now().timestamp();
         let existing = self
             .trusted_get_memory(namespace, &row_id)
@@ -508,10 +514,7 @@ impl MemoryPort for LadybugMemoryPort {
         if !crate::rebac::can_write_namespace(lb, namespace, principal) {
             anyhow::bail!("write denied for namespace '{}'", namespace);
         }
-        let row_id = format!(
-            "__data_pool__:{}:{}:{}",
-            namespace, schema.connector_id, schema.pool_id
-        );
+        let row_id = data_pool_row_id(namespace, &schema.connector_id, &schema.pool_id);
         let now = chrono::Utc::now().timestamp();
         let stored = self.trusted_get_memory(namespace, &row_id).await?;
         // Review 0fce913e#r4650457715: an archive that landed after the
@@ -618,10 +621,7 @@ impl MemoryPort for LadybugMemoryPort {
         namespace: &str,
         schema: &DataPoolSchema,
     ) -> Result<HashMap<String, ExternalEffectReceipt>> {
-        let row_id = format!(
-            "__data_pool__:{}:{}:{}",
-            namespace, schema.connector_id, schema.pool_id
-        );
+        let row_id = data_pool_row_id(namespace, &schema.connector_id, &schema.pool_id);
         let now = chrono::Utc::now().timestamp();
         let Some(row) = self.trusted_get_memory(namespace, &row_id).await? else {
             return Ok(HashMap::new());
@@ -661,10 +661,7 @@ impl MemoryPort for LadybugMemoryPort {
         if !crate::rebac::can_write_namespace(lb, namespace, principal) {
             anyhow::bail!("write denied for namespace '{}'", namespace);
         }
-        let row_id = format!(
-            "__data_pool__:{}:{}:{}",
-            namespace, schema.connector_id, schema.pool_id
-        );
+        let row_id = data_pool_row_id(namespace, &schema.connector_id, &schema.pool_id);
         let now = chrono::Utc::now().timestamp();
         let stored = self.trusted_get_memory(namespace, &row_id).await?;
         if let Some(row) = &stored {
