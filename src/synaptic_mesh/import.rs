@@ -423,11 +423,14 @@ pub async fn apply_changed(
 
     // Bundle/RDF-patch artifacts are scanned before the candidate loop so a
     // compressed drain bundle or an rdfpatch sidecar is accounted for on
-    // every replay pass (fail-soft; see `scan_bundles_and_patches`). The
+    // every replay pass (see `scan_bundles_and_patches`: the decode of an
+    // individual artifact is fail-soft, but a failed `git ls-files` listing
+    // aborts the pass here, before the cursor can advance past records the
+    // scan could not see). The
     // decoded bundle records are RETAINED: a record carried only inside a
     // `.bundle.zst` is a replay candidate like any other, verified and
     // applied below.
-    let bundled_records = scan_bundles_and_patches(root);
+    let bundled_records = scan_bundles_and_patches(root)?;
 
     for rel in paths {
         let candidate = match classify_path(&rel, served) {
@@ -2500,11 +2503,14 @@ pub fn read_compressed_bundle(bundle_path: &Path) -> Result<Vec<MeshRecord>, Str
 /// bundles are exactly that (storage installs `/bundles/*.bundle.zst`) —
 /// and is invisible to the import dirty gate, so replaying it would let a
 /// stale local file silently roll a live row back on a quiet pass. If the
-/// `git ls-files` probe itself fails, NO bundle is decoded: the dirty
-/// gate and `tracked_paths` both refuse to trust the disk when git
-/// errors, and this fail-soft scan's analogue of that refusal is to
-/// decode nothing from `bundles/` (the `.json` replay is unaffected).
-fn scan_bundles_and_patches(mesh_root: &Path) -> Vec<(PathBuf, MeshRecord)> {
+/// `git ls-files` probe itself fails, the failure PROPAGATES and the
+/// caller aborts the pass: treating the failed listing as an empty bundle
+/// list would let `apply_changed` advance the accepted-head cursor past
+/// bundle-only records the scan never saw, and a later commit removing
+/// the bundle would make those records unrecoverable. Decoding an
+/// individual bundle or patch stays fail-soft (logged, skipped) — only
+/// the listing is load-bearing.
+fn scan_bundles_and_patches(mesh_root: &Path) -> anyhow::Result<Vec<(PathBuf, MeshRecord)>> {
     let mut bundled_records: Vec<(PathBuf, MeshRecord)> = Vec::new();
     let bundles_dir = mesh_root.join("bundles");
     if bundles_dir.is_dir() {
@@ -2517,12 +2523,13 @@ fn scan_bundles_and_patches(mesh_root: &Path) -> Vec<(PathBuf, MeshRecord)> {
                     .map(PathBuf::from)
                     .collect(),
                 Err(e) => {
-                    tracing::warn!(
-                        "mesh bundle scan at {}: git ls-files failed ({e:#}) — \
-                         decoding no bundles this pass (fail-closed)",
-                        bundles_dir.display()
-                    );
-                    std::collections::HashSet::new()
+                    return Err(e).with_context(|| {
+                        format!(
+                            "mesh bundle scan at {}: git ls-files failed — \
+                             aborting the pass without advancing the accepted-head cursor",
+                            bundles_dir.display()
+                        )
+                    });
                 }
             };
         if let Ok(entries) = std::fs::read_dir(&bundles_dir) {
@@ -2610,7 +2617,7 @@ fn scan_bundles_and_patches(mesh_root: &Path) -> Vec<(PathBuf, MeshRecord)> {
         }
     }
 
-    bundled_records
+    Ok(bundled_records)
 }
 
 // --- git plumbing (fail-soft, non-interactive; shared storage.rs funnel) ---
@@ -7372,5 +7379,44 @@ mod tests {
             "the shared funnel's timeout error must surface, got: {msg}"
         );
         assert_reaped(read_pid(&pid_file));
+    }
+
+    /// A failed `git ls-files` listing must abort the bundle scan, not be
+    /// treated as an empty bundle list: `apply_changed` advances the
+    /// accepted-head cursor at the end of a pass, so a swallowed listing
+    /// failure would skip bundle-only records permanently once a later
+    /// commit removes the bundle.
+    #[cfg(unix)]
+    #[test]
+    fn bundle_scan_propagates_ls_files_failure() {
+        use crate::synaptic_mesh::storage::git_test_support::{EnvRestore, GitShim};
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "neurostrata-mesh-bundle-scan-hang-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("bundles")).unwrap();
+        std::fs::write(root.join("bundles").join("x.bundle.zst"), b"placeholder").unwrap();
+        let pid_file = root.join("git.pid");
+        let shim = GitShim::install("bundle-scan-hang", &pid_file);
+        let _path = shim.activate();
+        let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "1");
+        std::fs::write(root.join(".hang-git"), b"").unwrap();
+
+        let err = scan_bundles_and_patches(&root)
+            .expect_err("a timed-out ls-files must fail the scan, not empty it");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("ls-files"),
+            "the error must name the failed listing, got: {msg}"
+        );
+        assert!(
+            msg.contains("timed out after 1s"),
+            "the shared funnel's timeout error must surface, got: {msg}"
+        );
     }
 }
