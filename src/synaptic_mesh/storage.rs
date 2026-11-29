@@ -660,14 +660,23 @@ fn drain_within(
     // descendant holds open, so the threads exit and release their
     // descriptors instead of accumulating across mesh attempts.
     reader_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-    let stdout = stdout_buf
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    let stderr = stderr_buf
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    // Take the captured bytes out of the shared buffers instead of cloning
+    // them: the clone doubled the peak footprint of every drained call
+    // (the originals stay alive in the caller's frame until this returns),
+    // and mesh output scales with the checkout (e.g. `ls-files -z` over
+    // every tracked path). A reader that outlived the grace can still
+    // append into the emptied buffer afterwards; those bytes were never
+    // part of the returned snapshot under the clone either.
+    let stdout = std::mem::take(
+        &mut *stdout_buf
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    let stderr = std::mem::take(
+        &mut *stderr_buf
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
     (stdout, stderr)
 }
 
