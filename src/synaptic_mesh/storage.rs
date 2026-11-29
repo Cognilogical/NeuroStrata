@@ -394,9 +394,12 @@ const GIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const GIT_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// The per-call bound for mesh git subprocesses. `NEUROSTRATA_GIT_TIMEOUT_SECS`
-/// is read per call so an operator can widen or tighten it without a restart;
-/// unset, zero, or unparsable values fall back to [`GIT_COMMAND_TIMEOUT_SECS`]
-/// rather than disabling the bound.
+/// is read per call (never cached), so a value set in the process's
+/// environment takes effect on the next git call; like every environment
+/// variable it must be set before the daemon launches — changing it in
+/// another shell does not reach a running daemon, so adjusting it means a
+/// restart. Unset, zero, or unparsable values fall back to
+/// [`GIT_COMMAND_TIMEOUT_SECS`] rather than disabling the bound.
 pub(crate) fn git_timeout() -> Duration {
     let secs = std::env::var("NEUROSTRATA_GIT_TIMEOUT_SECS")
         .ok()
@@ -1632,7 +1635,7 @@ mod tests {
             .expect("a huge configured timeout must not panic the bounded runner");
     }
 
-    /// A valid value is honoured per call (no caching, no restart).
+    /// A valid value is honoured per call (read fresh, never cached).
     #[cfg(unix)]
     #[test]
     fn git_timeout_reads_configured_value() {
