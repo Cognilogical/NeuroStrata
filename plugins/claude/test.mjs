@@ -863,11 +863,9 @@ test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', 
       /\[NeuroStrata GC Stub ->/
     )
     assert.ok(!out.hookSpecificOutput.updatedToolOutput.includes(raw))
-    assert.equal(out.hookSpecificOutput.additionalContext.length, 1)
-    assert.match(
-      out.hookSpecificOutput.additionalContext[0],
-      /task:task-claude-gc/
-    )
+    // Claude Code rejects the whole reply unless additionalContext is a string.
+    assert.equal(typeof out.hookSpecificOutput.additionalContext, 'string')
+    assert.match(out.hookSpecificOutput.additionalContext, /task:task-claude-gc/)
 
     const mixed = runClaudeReply(
       {
@@ -914,7 +912,8 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
       'hookEventName'
     ])
     assert.equal(start.hookSpecificOutput.hookEventName, 'SessionStart')
-    assert.equal(start.hookSpecificOutput.additionalContext.length, 1)
+    assert.equal(typeof start.hookSpecificOutput.additionalContext, 'string')
+    assert.ok(start.hookSpecificOutput.additionalContext.length > 0)
 
     writeClaudeWorkingSetParent(root, 'changed claude rule')
     const stop = runClaudeReply(
@@ -927,11 +926,8 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
     ])
     assert.equal(stop.continue, true)
     assert.equal(stop.hookSpecificOutput.hookEventName, 'Stop')
-    assert.equal(stop.hookSpecificOutput.additionalContext.length, 1)
-    assert.match(
-      stop.hookSpecificOutput.additionalContext[0],
-      /changed claude rule/
-    )
+    assert.equal(typeof stop.hookSpecificOutput.additionalContext, 'string')
+    assert.match(stop.hookSpecificOutput.additionalContext, /changed claude rule/)
 
     const subagent = runClaudeReply(
       {
@@ -1023,12 +1019,9 @@ test('UserPromptSubmit activates typed-edge neighbors before the model call', ()
       root
     )
     assert.equal(reply.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
-    assert.equal(reply.hookSpecificOutput.additionalContext.length, 1)
-    assert.match(
-      reply.hookSpecificOutput.additionalContext[0],
-      /task:task-claude-gc/
-    )
-    assert.match(reply.hookSpecificOutput.additionalContext[0], /mem:r1/)
+    assert.equal(typeof reply.hookSpecificOutput.additionalContext, 'string')
+    assert.match(reply.hookSpecificOutput.additionalContext, /task:task-claude-gc/)
+    assert.match(reply.hookSpecificOutput.additionalContext, /mem:r1/)
     const persisted = JSON.parse(readFileSync(path, 'utf8')).working_set
     assert.equal(persisted.turn_seq, 1)
     assert.equal(

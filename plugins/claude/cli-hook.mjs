@@ -128,7 +128,7 @@ async function contextReply(scope, name, nativeId) {
     canonicalEventId(name, nativeId)
   )
   if (cycle.changed && cycle.frame) {
-    output.hookSpecificOutput.additionalContext = [cycle.frame]
+    output.hookSpecificOutput.additionalContext = cycle.frame
   }
   return output
 }
@@ -159,7 +159,7 @@ async function postToolUseReply(projectDir, event) {
     output.hookSpecificOutput.updatedToolOutput = cycle.replacementText
   }
   if (cycle.changed && cycle.frame) {
-    output.hookSpecificOutput.additionalContext = [cycle.frame]
+    output.hookSpecificOutput.additionalContext = cycle.frame
   }
   return output
 }
@@ -261,7 +261,7 @@ async function main() {
         )
       })
       if (cycle.changed && cycle.frame) {
-        output.hookSpecificOutput.additionalContext = [cycle.frame]
+        output.hookSpecificOutput.additionalContext = cycle.frame
       }
     }
     out = output
@@ -283,7 +283,7 @@ async function main() {
           continue: true,
           hookSpecificOutput: {
             hookEventName: 'Stop',
-            additionalContext: [cycle.frame]
+            additionalContext: cycle.frame
           }
         }
       }
