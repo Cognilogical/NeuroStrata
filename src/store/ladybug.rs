@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -10347,6 +10347,15 @@ mod fault_injection {
         /// Staged alias-ledger initialization fails after the sentinel row is
         /// committed but before the publish rename (`#16`).
         AliasLedgerPublishRename,
+        /// `migrate_null_namespaces` fails right after its first row mutation,
+        /// leaving the durable eligibility ledger `in_progress` beside a
+        /// half-recovered store (PR #485 review, `PRRT_kwDOSGVZFM69QU8y`).
+        NamespaceRecoveryAfterFirstRowMutation,
+        /// `migrate_null_namespaces` fails after its final row mutation but
+        /// before it settles the ledger `complete`, stranding `in_progress`
+        /// beside a fully recovered store (PR #485 review,
+        /// `PRRT_kwDOSGVZFM69QU9h`).
+        NamespaceRecoveryBeforeComplete,
         /// The rebuild ledger's existence probe fails with a real error.
         RebuildLedgerProbe,
         /// An incident edge table's `table_info` probe fails while reading the
@@ -10783,6 +10792,21 @@ fn row_is_bare_with_namespace_prefix(id: &str, namespace: &str, location: Option
     id == location || id.starts_with(&format!("{location}#"))
 }
 
+/// The generation-scoped tenant a pending row's own id names, when that id is a
+/// genuine scoped identity rather than a legacy bare path that merely begins
+/// with `"ns::"` (`#11`). `None` means pass 2 decides.
+///
+/// Both the eligibility ledger's up-front `saw_scoped_row` capture and pass 1
+/// itself use this one predicate, so the evidence a retry restores can never
+/// disagree with what the interrupted pass classified.
+fn pending_scoped_namespace(id: &str, location: Option<&str>) -> Option<String> {
+    let (scoped_namespace, _, _) = split_scoped_id(id)?;
+    if row_is_bare_with_namespace_prefix(id, &scoped_namespace, location) {
+        return None;
+    }
+    Some(scoped_namespace)
+}
+
 /// Whether `id` names `namespace` structurally — a generation-scoped id
 /// (`alpha::7::path`) or a namespace-qualified id (`alpha::path`) — as opposed
 /// to a legacy bare path that only looks qualified (`#11`).
@@ -11062,17 +11086,29 @@ fn superseded_metadata(raw: Option<&str>, generation: u64, scoped_id: &str) -> S
 /// That exception is bounded by durable evidence: any pre-existing non-NULL
 /// namespace (**including the reserved quarantine namespace**), or any
 /// `IngestGeneration`/`LegacyIdAlias` entry, proves a modern binary has written
-/// the store. Pass 2 additionally counts a generation-scoped row this
-/// migration recovered or quarantined as the same evidence, so an
-/// uncorroborated metadata claim is quarantined instead of exposed and a forged
-/// claim can never leak a row into another tenant (`#9`). Pass 1 applies the
-/// exception only when the namespace column did not exist yet, or when the
-/// row's own metadata names exactly the scoped tenant.
+/// the store. A generation-scoped row that was pending when the pass began
+/// counts as the same evidence, whether the pass went on to recover or
+/// quarantine it, so an uncorroborated metadata claim is quarantined instead of
+/// exposed and a forged claim can never leak a row into another tenant (`#9`).
+/// Pass 1 applies the exception only when the namespace column did not exist
+/// yet, or when the row's own metadata names exactly the scoped tenant.
 ///
 /// Only rows with no recoverable owner are quarantined, atomically with their
 /// reason recorded in metadata. Protected imports remain sovereign: they are
 /// recovered only when structural evidence corroborates their metadata, and
 /// otherwise stay untouched rather than being quarantined.
+///
+/// Both pristine-legacy exceptions are decided from evidence this pass itself
+/// destroys: the first recovered row gives the store a non-NULL namespace. The
+/// evidence — the original `namespace` column presence, the pristine verdict,
+/// the scoped-row signal and the ids pending at that moment — is therefore
+/// persisted in [`NAMESPACE_RECOVERY_STATE_TABLE`] before the first mutation,
+/// so an interrupted pass is retried with its original eligibility instead of
+/// quarantining rows the uninterrupted pass recovers. Only those original rows
+/// inherit it; a row that appears after the interruption does not. The ids are
+/// persisted in bounded chunk rows and the ledger is settled after the last row
+/// mutation, so neither a large store nor a crash at the final step changes
+/// that outcome.
 fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
     #[cfg(test)]
     if fault_injected!(NullNamespaceRecovery) {
@@ -11080,14 +11116,7 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
     }
     let columns = inspect_memory_columns(conn)?;
     let has_namespace_column = columns.iter().any(|column| column.name == "namespace");
-    if !has_namespace_column {
-        conn.query("ALTER TABLE Memory ADD namespace STRING")?;
-    }
-    // Quarantine always needs a metadata column to carry its reason. A legacy
-    // table without one gets it here, before any row is moved.
-    if !columns.iter().any(|column| column.name == "metadata") {
-        conn.query("ALTER TABLE Memory ADD metadata STRING")?;
-    }
+    let has_metadata_column = columns.iter().any(|column| column.name == "metadata");
     // `location` is what separates a genuine qualified identity from a legacy
     // bare path that begins with `"ns::"` (`#11`). A table without the column
     // cannot carry that distinction; every row is then classified by id alone.
@@ -11098,28 +11127,129 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
         ""
     };
 
+    // Read the pending set before adding any column or touching any row: a
+    // legacy table without `namespace` has no NULL filter to apply (every row
+    // is pending), and one without `metadata` has no claim to project. Doing
+    // this first is what lets the eligibility evidence below be captured
+    // exactly as the store was when recovery started.
+    let metadata_projection = if has_metadata_column {
+        ", COALESCE(m.metadata, '')"
+    } else {
+        ""
+    };
     let pending_query = format!(
-        "MATCH (m:Memory) WHERE m.namespace IS NULL RETURN m.id, COALESCE(m.metadata, ''){location_projection}"
+        "MATCH (m:Memory){} RETURN m.id{metadata_projection}{location_projection}",
+        if has_namespace_column {
+            " WHERE m.namespace IS NULL"
+        } else {
+            ""
+        },
     );
+    let metadata_index = has_metadata_column.then_some(1);
+    let location_index = match (has_metadata_column, has_location) {
+        (true, true) => Some(2),
+        (false, true) => Some(1),
+        _ => None,
+    };
     let mut pending: Vec<(String, Option<String>, bool, Option<String>)> = Vec::new();
     for row in conn.query(&pending_query)? {
         let Some(id) = migration_value_string(row.first()) else {
             continue;
         };
-        let metadata = migration_value_string(row.get(1));
-        let location = if has_location {
-            migration_value_string(row.get(2))
-        } else {
-            None
-        };
+        let metadata = metadata_index.and_then(|index| migration_value_string(row.get(index)));
+        let location = location_index.and_then(|index| migration_value_string(row.get(index)));
         // Protected imports are sovereign: their metadata is never rewritten
         // and an unproven row is never quarantined. They still participate in
         // recovery when trusted structural evidence corroborates ownership.
         let protected = row_is_protected(metadata.as_deref());
         pending.push((id, metadata, protected, location));
     }
+    // An interrupted pass can strand its ledger `in_progress` after the last
+    // row mutation: the crash landed between that mutation and the settlement
+    // below. Reading it before the empty-pending early return is what lets a
+    // retry settle that ledger instead of leaving the store permanently
+    // "retryable" (PR #485 review, `PRRT_kwDOSGVZFM69QU9h`).
+    let interrupted = namespace_recovery_evidence(conn)?;
     if pending.is_empty() {
+        // Still settle the schema: an empty legacy table must carry the columns
+        // later writes expect. No row can be mutated here, so there is no
+        // eligibility to preserve beyond the ledger read above.
+        if !has_namespace_column {
+            conn.query("ALTER TABLE Memory ADD namespace STRING")?;
+        }
+        if !has_metadata_column {
+            conn.query("ALTER TABLE Memory ADD metadata STRING")?;
+        }
+        if let Some(existing) = interrupted {
+            set_namespace_recovery_state(conn, "complete", &existing)?;
+        }
         return Ok((0, 0));
+    }
+
+    // Durable recovery eligibility (PR #485 review, PRRT_kwDOSGVZFM69QU8y).
+    //
+    // `pristine_legacy_store` is read before pass 1 because that pass never
+    // writes `IngestGeneration` or `LegacyIdAlias`, but it does write
+    // namespaces. A ledger published by an interrupted pass is therefore the
+    // original evidence, restored verbatim: recomputing it from the rows pass 1
+    // already moved would read "not pristine" and quarantine the remaining
+    // metadata-only rows the uninterrupted pass recovers.
+    let (evidence, resumed) = match interrupted {
+        Some(existing) => (existing, true),
+        None => {
+            let has_any_preexisting_namespace = has_namespace_column
+                && conn
+                    .query("MATCH (m:Memory) WHERE m.namespace IS NOT NULL RETURN m.id LIMIT 1")?
+                    .next()
+                    .is_some();
+            let has_any_ingest_generation = table_exists_checked(conn, "IngestGeneration")?
+                && conn
+                    .query("MATCH (g:IngestGeneration) RETURN g.id LIMIT 1")?
+                    .next()
+                    .is_some();
+            let has_any_legacy_alias = table_exists_checked(conn, "LegacyIdAlias")?
+                && conn
+                    .query("MATCH (a:LegacyIdAlias) RETURN a.canonical_id LIMIT 1")?
+                    .next()
+                    .is_some();
+            let pristine_legacy_store = !has_any_preexisting_namespace
+                && !has_any_ingest_generation
+                && !has_any_legacy_alias;
+            let evidence = NamespaceRecoveryEvidence {
+                has_namespace_column,
+                pristine_legacy_store,
+                // A pending row whose own id names a generation owner is
+                // durable evidence of a modern write surface, whether pass 1
+                // recovers it or quarantines it. Classified here with the same
+                // predicate pass 1 uses, so a retry cannot disagree.
+                saw_scoped_row: pending.iter().any(|(id, _, _, location)| {
+                    pending_scoped_namespace(id, location.as_deref()).is_some()
+                }),
+                eligible_ids: pending.iter().map(|(id, _, _, _)| id.clone()).collect(),
+            };
+            // Only a pristine store can grant either exception, so only then is
+            // there eligibility to preserve. Publishing it now — staged table
+            // plus ownership sentinel, exactly as the alias ledger does — puts
+            // it on disk before the first namespace mutation.
+            if evidence.pristine_legacy_store {
+                set_namespace_recovery_state(conn, "in_progress", &evidence)?;
+            }
+            (evidence, false)
+        }
+    };
+    // A resumed pass applies the restored evidence only to the rows that were
+    // pending when it was captured. A row that appeared after the interruption
+    // has its own structural evidence or none, never an inherited exception.
+    let is_original = |id: &str| !resumed || evidence.eligible_ids.contains(id);
+
+    // Quarantine needs a metadata column to carry its reason and every recovery
+    // writes the namespace column. Both are added only now, after the
+    // eligibility evidence is durable, so a crash here cannot lose it.
+    if !has_namespace_column {
+        conn.query("ALTER TABLE Memory ADD namespace STRING")?;
+    }
+    if !has_metadata_column {
+        conn.query("ALTER TABLE Memory ADD metadata STRING")?;
     }
 
     // Read every row (id, namespace, location) before resolving. Pass 2 then
@@ -11138,27 +11268,6 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
         all_rows.push((id, migration_value_string(row.get(1)), location));
     }
 
-    // `#9`: a forgeable `metadata.namespace` may only be trusted when this is
-    // provably a pristine pre-namespace-column store. `any` non-NULL namespace
-    // counts, including the reserved quarantine namespace: a store that already
-    // holds quarantined rows was written by a modern binary, so it is not the
-    // fixture the exception exists for. The catalog probes are read here,
-    // before pass 1, because that pass never writes `IngestGeneration` or
-    // `LegacyIdAlias`; pass 2 adds its own `saw_scoped_row` evidence.
-    let has_any_preexisting_namespace =
-        all_rows.iter().any(|(_, namespace, _)| namespace.is_some());
-    let has_any_ingest_generation = table_exists_checked(conn, "IngestGeneration")?
-        && conn
-            .query("MATCH (g:IngestGeneration) RETURN g.id LIMIT 1")?
-            .next()
-            .is_some();
-    let has_any_legacy_alias = table_exists_checked(conn, "LegacyIdAlias")?
-        && conn
-            .query("MATCH (a:LegacyIdAlias) RETURN a.canonical_id LIMIT 1")?
-            .next()
-            .is_some();
-    let pristine_legacy_store =
-        !has_any_preexisting_namespace && !has_any_ingest_generation && !has_any_legacy_alias;
     let mut known_namespaces: HashSet<String> = all_rows
         .iter()
         .filter_map(|(_, namespace, _)| namespace.clone())
@@ -11167,6 +11276,7 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
 
     let mut recovered = 0usize;
     let mut quarantined = 0usize;
+    let mut row_mutations = 0usize;
 
     let record_recovery = |all_rows: &mut Vec<(String, Option<String>, Option<String>)>,
                            known: &mut HashSet<String>,
@@ -11186,21 +11296,13 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
 
     // ---- Pass 1: generation-scoped identities -----------------------------
     let mut remaining: Vec<(String, Option<String>, bool, Option<String>)> = Vec::new();
-    // A row whose own id names a generation owner is durable evidence of a
-    // modern write surface, whether this pass recovers it or quarantines it.
-    let mut saw_scoped_row = false;
     for (id, metadata, protected, location) in pending {
-        let Some((scoped_namespace, _, _)) = split_scoped_id(&id) else {
+        // A legacy bare path that merely begins with "ns::" is not structurally
+        // qualified; pass 2 decides with full evidence.
+        let Some(scoped_namespace) = pending_scoped_namespace(&id, location.as_deref()) else {
             remaining.push((id, metadata, protected, location));
             continue;
         };
-        if row_is_bare_with_namespace_prefix(&id, &scoped_namespace, location.as_deref()) {
-            // A legacy bare path that merely begins with "ns::". It is not
-            // structurally qualified; pass 2 decides with full evidence.
-            remaining.push((id, metadata, protected, location));
-            continue;
-        }
-        saw_scoped_row = true;
         let declared = metadata.as_deref().and_then(namespace_from_metadata);
         let edges = incident_edge_namespaces(conn, &id)?;
         // `#3`: a well-formed scoped id is forgeable, so it is never ownership
@@ -11216,9 +11318,12 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
         // a namespace column cannot have written a modern scoped row, and a
         // pristine store whose own metadata names exactly the scoped tenant
         // describes the genuine upgrade fixture. Anything else must be
-        // corroborated structurally.
-        let legacy_scoped_exception = pristine_legacy_store
-            && (!has_namespace_column || declared.as_deref() == Some(scoped_namespace.as_str()));
+        // corroborated structurally. A resumed pass restores the evidence, but
+        // only for the rows that were pending when it was captured.
+        let legacy_scoped_exception = is_original(&id)
+            && evidence.pristine_legacy_store
+            && (!evidence.has_namespace_column
+                || declared.as_deref() == Some(scoped_namespace.as_str()));
         let recoverable = is_recoverable_namespace(&scoped_namespace)
             && !edge_conflicts_with(&edges, &scoped_namespace)
             && (structurally_corroborated || legacy_scoped_exception)
@@ -11229,6 +11334,8 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
             };
         if recoverable {
             set_memory_namespace(conn, &id, &scoped_namespace)?;
+            row_mutations += 1;
+            note_namespace_mutation(row_mutations)?;
             recovered += 1;
             record_recovery(
                 &mut all_rows,
@@ -11244,14 +11351,15 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
         } else {
             let record = quarantined_metadata(metadata.as_deref(), &id);
             quarantine_row(conn, &id, &record)?;
+            row_mutations += 1;
+            note_namespace_mutation(row_mutations)?;
             quarantined += 1;
         }
     }
 
-    // Durable evidence a modern binary already wrote this store. The catalog
-    // probes were read before pass 1; a row this pass recovered or quarantined
-    // (`saw_scoped_row`) is the remaining evidence and is only known now.
-    let allow_uncorroborated_metadata = pristine_legacy_store && !saw_scoped_row;
+    // An uncorroborated metadata claim may be trusted only on the evidence
+    // captured before pass 1: a pristine store with no generation-scoped row.
+    let allow_uncorroborated_metadata = evidence.pristine_legacy_store && !evidence.saw_scoped_row;
 
     // ---- Pass 2: bare identities -----------------------------------------
     for (id, metadata, protected, location) in remaining {
@@ -11304,7 +11412,9 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
                     Some(trusted.clone())
                 }
                 (Some(declared), StructuralOwner::None)
-                    if allow_uncorroborated_metadata && !edge_conflicts_with(&edges, declared) =>
+                    if allow_uncorroborated_metadata
+                        && is_original(&id)
+                        && !edge_conflicts_with(&edges, declared) =>
                 {
                     // The genuine pre-namespace-column upgrade (#408): there
                     // is no tenant row, generation-scoped row, or migration
@@ -11318,6 +11428,8 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
         match resolved {
             Some(namespace) => {
                 set_memory_namespace(conn, &id, &namespace)?;
+                row_mutations += 1;
+                note_namespace_mutation(row_mutations)?;
                 recovered += 1;
                 record_recovery(
                     &mut all_rows,
@@ -11334,11 +11446,505 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
             None => {
                 let record = quarantined_metadata(metadata.as_deref(), &id);
                 quarantine_row(conn, &id, &record)?;
+                row_mutations += 1;
+                note_namespace_mutation(row_mutations)?;
                 quarantined += 1;
             }
         }
     }
+    // The pass reached its end, so the captured eligibility is spent: a later
+    // open recomputes from the store and never hands this evidence to a row
+    // that appears afterwards. The ledger is settled *after* every row
+    // mutation and before this return, so a crash in between must be settled by
+    // the retry's empty-pending path (see the early return above).
+    #[cfg(test)]
+    if row_mutations > 0 && fault_injected!(NamespaceRecoveryBeforeComplete) {
+        anyhow::bail!("injected fault after the final null namespace row mutation");
+    }
+    if resumed || evidence.pristine_legacy_store {
+        set_namespace_recovery_state(conn, "complete", &evidence)?;
+    }
     Ok((recovered, quarantined))
+}
+
+/// The test-only fault point after the first row this pass mutates
+/// (PR #485 review, PRRT_kwDOSGVZFM69QU8y): a crash there is exactly the state
+/// a durable eligibility ledger has to survive.
+fn note_namespace_mutation(mutations: usize) -> Result<()> {
+    #[cfg(test)]
+    if mutations == 1 && fault_injected!(NamespaceRecoveryAfterFirstRowMutation) {
+        anyhow::bail!("injected fault after the first null namespace row mutation");
+    }
+    let _ = mutations;
+    Ok(())
+}
+
+/// Durable eligibility ledger for NULL-namespace recovery (PR #485 review,
+/// PRRT_kwDOSGVZFM69QU8y).
+///
+/// The pristine-legacy exceptions are decided from evidence the pass itself
+/// destroys: recovering the first row gives the store a non-NULL namespace, so
+/// a retried pass would read "not pristine" and quarantine the remaining
+/// metadata-only rows an uninterrupted pass recovers. Two unrelated bare rows
+/// that both name `alpha` therefore recover uninterrupted but not after an
+/// interruption. This ledger is published before the first mutation and holds
+/// the exact evidence the interrupted pass started from, so its retry can
+/// finish the job instead of destroying rows.
+///
+/// It is modeled on [`ALIAS_MIGRATION_STATE_TABLE`]: a staged first creation
+/// (scratch table, committed sentinel, one atomic rename), an exact-schema and
+/// ownership-token check so a colliding user table is never read or written,
+/// and a `state` column (`in_progress` / `complete`).
+///
+/// The eligibility ids are *not* stored in one cell. A large pristine store
+/// would otherwise splice the whole pending set into a single string literal,
+/// and the `CREATE`/`MERGE` that carries it could exceed the engine's
+/// per-statement or per-value bound exactly when recovery is needed most. Ids
+/// therefore live in ordered chunk rows under the same ledger, each payload
+/// bounded by [`NAMESPACE_RECOVERY_CHUNK_MAX_BYTES`], and the sentinel row only
+/// carries the three verdicts (PR #485 review, `PRRT_kwDOSGVZFM69QU8y`).
+const NAMESPACE_RECOVERY_STATE_TABLE: &str = "LegacyNamespaceRecoveryState";
+/// The single ledger row that records the namespace leg's durable eligibility.
+const NAMESPACE_RECOVERY_SENTINEL_ID: &str = "__legacy_namespace_recovery__";
+/// The durable owner token that proves this store wrote the ledger (`#5`).
+const NAMESPACE_RECOVERY_OWNER_TOKEN: &str = "__neurostrata_migration_408_namespace_ledger__";
+/// The id prefix of one ordered chunk row: `<sentinel>::chunk::<12-digit index>`.
+/// The fixed-width index keeps the rows legible in the catalog; the reader sorts
+/// by parsed index and requires the sequence to be contiguous from zero.
+const NAMESPACE_RECOVERY_CHUNK_PREFIX: &str = "__legacy_namespace_recovery__::chunk::";
+/// The largest escaped payload literal any one chunk row may carry. A chunk is
+/// filled until the *escaped* array would exceed this, so the statement that
+/// writes it stays bounded no matter how many rows are pending. A single id
+/// whose own escaped literal is larger gets a chunk to itself, so the real bound
+/// is `max(this, largest single id)`.
+const NAMESPACE_RECOVERY_CHUNK_MAX_BYTES: usize = 4096;
+
+/// The evidence a NULL-namespace recovery pass decides its exceptions from,
+/// captured before the first mutation and stored in
+/// [`NAMESPACE_RECOVERY_STATE_TABLE`] so an interrupted pass can restore it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NamespaceRecoveryEvidence {
+    /// Whether the store already had a `namespace` column when recovery began.
+    /// The pass adds the column, so a retry always reads `true` regardless.
+    has_namespace_column: bool,
+    /// The `#9` verdict: no non-NULL namespace, no `IngestGeneration` row and no
+    /// `LegacyIdAlias` row existed when recovery began.
+    pristine_legacy_store: bool,
+    /// Whether a pending row's own id named a generation-scoped owner. Durable
+    /// evidence of a modern write surface, whether pass 1 recovers or
+    /// quarantines it, so it disqualifies the uncorroborated-metadata path.
+    saw_scoped_row: bool,
+    /// The rows pending when the evidence was captured. A resumed pass applies
+    /// the restored evidence to these ids only, so a row inserted after the
+    /// interruption cannot inherit the exception.
+    eligible_ids: BTreeSet<String>,
+}
+
+impl NamespaceRecoveryEvidence {
+    /// The sentinel payload: strict JSON with the three verdicts and no ids, so
+    /// the one row every reader loads is always the same small literal. The ids
+    /// travel in ordered chunk rows (see [`namespace_recovery_chunk_payloads`]).
+    fn to_payload(&self) -> String {
+        serde_json::json!({
+            "has_namespace_column": self.has_namespace_column,
+            "pristine_legacy_store": self.pristine_legacy_store,
+            "saw_scoped_row": self.saw_scoped_row,
+        })
+        .to_string()
+    }
+}
+
+/// The three verdicts the sentinel payload carries. Ids are read separately so
+/// a retry never depends on one statement's string bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NamespaceRecoveryHeader {
+    has_namespace_column: bool,
+    pristine_legacy_store: bool,
+    saw_scoped_row: bool,
+}
+
+impl NamespaceRecoveryHeader {
+    /// Parse the sentinel payload strictly. A missing field or a wrong type is
+    /// refused rather than half-restored: partial evidence would silently grant
+    /// or deny the pristine-legacy exception to the wrong rows.
+    fn from_payload(payload: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(payload).ok()?;
+        let object = value.as_object()?;
+        Some(Self {
+            has_namespace_column: object.get("has_namespace_column")?.as_bool()?,
+            pristine_legacy_store: object.get("pristine_legacy_store")?.as_bool()?,
+            saw_scoped_row: object.get("saw_scoped_row")?.as_bool()?,
+        })
+    }
+}
+
+/// The id of chunk row `index`. Fixed width keeps the sequence order-stable in
+/// the catalog, though the reader always sorts by the parsed index.
+fn namespace_recovery_chunk_id(index: usize) -> String {
+    format!("{NAMESPACE_RECOVERY_CHUNK_PREFIX}{index:012}")
+}
+
+/// The chunk index encoded in a ledger row id, or `None` when the id is not a
+/// chunk row this migration could have written.
+fn namespace_recovery_chunk_index(id: &str) -> Option<usize> {
+    id.strip_prefix(NAMESPACE_RECOVERY_CHUNK_PREFIX)?
+        .parse()
+        .ok()
+}
+
+/// Serialize `ids` into ordered chunk payloads, each a strict JSON array whose
+/// escaped Cypher literal stays within [`NAMESPACE_RECOVERY_CHUNK_MAX_BYTES`].
+///
+/// The size is measured on the escaped form because that is what the statement
+/// actually carries; measuring the raw JSON would undercount backslashes and
+/// quotes. A single id larger than the cap becomes its own chunk, so the bound
+/// degrades to the largest single id instead of to the whole pending set.
+fn namespace_recovery_chunk_payloads(ids: &BTreeSet<String>) -> Vec<String> {
+    let mut payloads: Vec<String> = Vec::new();
+    // The array text so far, without its closing bracket.
+    let mut current = String::from("[");
+    // Elements already in `current`.
+    let mut elements = 0usize;
+    for id in ids {
+        let encoded = serde_json::to_string(id).expect("a memory id is serializable");
+        let mut candidate = current.clone();
+        if elements > 0 {
+            candidate.push(',');
+        }
+        candidate.push_str(&encoded);
+        candidate.push(']');
+        let fits = escape_ladybug_string(&candidate).len() <= NAMESPACE_RECOVERY_CHUNK_MAX_BYTES;
+        if !fits && elements > 0 {
+            payloads.push(format!("{current}]"));
+            current = format!("[{encoded}");
+            elements = 1;
+        } else {
+            // `candidate` closed the array; keep the open form for the next id.
+            candidate.pop();
+            current = candidate;
+            elements += 1;
+        }
+    }
+    if elements > 0 {
+        payloads.push(format!("{current}]"));
+    }
+    payloads
+}
+
+/// The evidence an interrupted NULL-namespace pass left behind, if any.
+///
+/// Only an `in_progress` ledger is consulted: a `complete` pass settled every
+/// row that was pending when its evidence was captured, so its eligibility is
+/// spent and the next pass recomputes from the store (which is no longer
+/// pristine, exactly as before this ledger existed). A missing ledger means no
+/// row was mutated either — the ledger is published before the first mutation —
+/// so recomputation is sound there too.
+fn namespace_recovery_evidence(conn: &Connection) -> Result<Option<NamespaceRecoveryEvidence>> {
+    if !table_exists_checked(conn, NAMESPACE_RECOVERY_STATE_TABLE)? {
+        return Ok(None);
+    }
+    validate_namespace_recovery_state_table(conn)?;
+    let query = format!(
+        "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE} {{id: '{}'}}) RETURN s.state, s.payload LIMIT 1",
+        escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+    );
+    let Some(row) = conn.query(&query)?.next() else {
+        return Ok(None);
+    };
+    if migration_value_string(row.get(0)).as_deref() != Some("in_progress") {
+        return Ok(None);
+    }
+    let payload = migration_value_string(row.get(1)).ok_or_else(|| {
+        anyhow::anyhow!(
+            "table '{NAMESPACE_RECOVERY_STATE_TABLE}' records an in-progress namespace recovery without a payload; refusing to retry it without its original eligibility"
+        )
+    })?;
+    let header = NamespaceRecoveryHeader::from_payload(&payload).ok_or_else(|| {
+        anyhow::anyhow!(
+            "table '{NAMESPACE_RECOVERY_STATE_TABLE}' records an unreadable namespace recovery payload; refusing to retry the pass on partial evidence"
+        )
+    })?;
+    Ok(Some(NamespaceRecoveryEvidence {
+        has_namespace_column: header.has_namespace_column,
+        pristine_legacy_store: header.pristine_legacy_store,
+        saw_scoped_row: header.saw_scoped_row,
+        eligible_ids: read_namespace_recovery_chunk_ids(conn)?,
+    }))
+}
+
+/// Reassemble the eligible-id set from the ledger's ordered chunk rows.
+///
+/// Each row is one bounded JSON array, so no single statement was ever asked to
+/// carry the whole pending set. A gap, a duplicate index, or an unreadable
+/// payload refuses the leg: retrying on a partial id set would silently narrow
+/// which rows keep their pristine-legacy exception, and the rows it omitted
+/// would be quarantined.
+fn read_namespace_recovery_chunk_ids(conn: &Connection) -> Result<BTreeSet<String>> {
+    let query = format!(
+        "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE}) WHERE s.id <> '{}' RETURN s.id, s.payload",
+        escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+    );
+    let mut chunks: Vec<(usize, String)> = Vec::new();
+    for row in conn.query(&query)? {
+        let id = migration_value_string(row.get(0))
+            .ok_or_else(|| unreadable_namespace_recovery_chunks("a chunk row has no id"))?;
+        let index = namespace_recovery_chunk_index(&id).ok_or_else(|| {
+            unreadable_namespace_recovery_chunks(&format!("row '{id}' is not a chunk row"))
+        })?;
+        let payload = migration_value_string(row.get(1)).ok_or_else(|| {
+            unreadable_namespace_recovery_chunks(&format!("chunk row '{id}' has no payload"))
+        })?;
+        chunks.push((index, payload));
+    }
+    chunks.sort_by_key(|(index, _)| *index);
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for (position, (index, payload)) in chunks.iter().enumerate() {
+        if *index != position {
+            return Err(unreadable_namespace_recovery_chunks(&format!(
+                "chunk sequence is not contiguous at position {position}"
+            )));
+        }
+        let chunk: Vec<String> = serde_json::from_str(payload).map_err(|_| {
+            unreadable_namespace_recovery_chunks(&format!("chunk {index} is not a JSON id array"))
+        })?;
+        ids.extend(chunk);
+    }
+    Ok(ids)
+}
+
+fn unreadable_namespace_recovery_chunks(detail: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "table '{NAMESPACE_RECOVERY_STATE_TABLE}' records an unreadable namespace recovery id ledger ({detail}); refusing to retry the pass on partial evidence"
+    )
+}
+
+/// Validate that an existing `LegacyNamespaceRecoveryState` table is exactly
+/// the node table this store owns before reading or writing it (`#5` pattern).
+///
+/// A user table under this name must never be read as the ledger (a bogus
+/// `in_progress` row would hijack the pass's eligibility) or merged into. Every
+/// catalog fact is checked — table kind, exact columns, names, types and `id`
+/// primary key — and then the rows: exactly one sentinel at the reserved id
+/// carrying this migration's owner token and a legal state, and nothing else
+/// except the chunk rows that token also covers. A foreign extra row, a forged
+/// owner, or a second sentinel refuses the leg without touching the table.
+fn validate_namespace_recovery_state_table(conn: &Connection) -> Result<()> {
+    let incompatible = || {
+        anyhow::anyhow!(
+            "table '{NAMESPACE_RECOVERY_STATE_TABLE}' exists but is not owned by store migration (incompatible schema or foreign rows); refusing to overwrite it"
+        )
+    };
+    let tables = catalog_tables(conn)?;
+    // `true` means a relationship table; the ledger must be a node table.
+    if tables.get(NAMESPACE_RECOVERY_STATE_TABLE) != Some(&false) {
+        return Err(incompatible());
+    }
+    let mut columns: Vec<(String, String, bool)> = Vec::new();
+    for row in conn.query(&format!(
+        "CALL table_info('{NAMESPACE_RECOVERY_STATE_TABLE}') RETURN *"
+    ))? {
+        let (Some(lbug::Value::String(name)), Some(lbug::Value::String(ty))) =
+            (row.get(1), row.get(2))
+        else {
+            return Err(incompatible());
+        };
+        columns.push((
+            name.to_ascii_lowercase(),
+            ty.to_ascii_uppercase(),
+            matches!(row.get(4), Some(lbug::Value::Bool(true))),
+        ));
+    }
+    let expected = [("id", true), ("state", false), ("owner", false), ("payload", false)];
+    let matches_expected = columns.len() == expected.len()
+        && expected.iter().all(|(expected_name, expected_pk)| {
+            columns.iter().any(|(name, ty, is_pk)| {
+                name.as_str() == *expected_name && ty.as_str() == "STRING" && *is_pk == *expected_pk
+            })
+        });
+    if !matches_expected {
+        return Err(incompatible());
+    }
+    let sentinel_query = format!(
+        "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE} {{id: '{}'}}) RETURN s.state, s.owner",
+        escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+    );
+    let mut sentinel = conn.query(&sentinel_query)?;
+    let owned = match sentinel.next() {
+        Some(row) => {
+            let state = migration_value_string(row.get(0));
+            let owner = migration_value_string(row.get(1));
+            owner.as_deref() == Some(NAMESPACE_RECOVERY_OWNER_TOKEN)
+                && namespace_recovery_state_is_legal(state.as_deref())
+        }
+        None => false,
+    };
+    if !owned {
+        return Err(incompatible());
+    }
+    // Chunk rows are the only other rows this migration writes. Anything else
+    // is a row this store did not write, even when the sentinel looks right.
+    let rows_query = format!(
+        "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE}) WHERE s.id <> '{}' RETURN s.id, s.state, s.owner",
+        escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+    );
+    for row in conn.query(&rows_query)? {
+        let id = migration_value_string(row.get(0));
+        let state = migration_value_string(row.get(1));
+        let owner = migration_value_string(row.get(2));
+        let chunk_row = id
+            .as_deref()
+            .is_some_and(|id| namespace_recovery_chunk_index(id).is_some());
+        if !chunk_row
+            || owner.as_deref() != Some(NAMESPACE_RECOVERY_OWNER_TOKEN)
+            || !namespace_recovery_state_is_legal(state.as_deref())
+        {
+            return Err(incompatible());
+        }
+    }
+    Ok(())
+}
+
+/// The only two states this leg writes. Anything else on a ledger row means the
+/// table is not the ledger this migration maintains.
+fn namespace_recovery_state_is_legal(state: Option<&str>) -> bool {
+    matches!(state, Some("in_progress") | Some("complete"))
+}
+
+/// Initialization attempts for the namespace ledger, so each staged table name
+/// is unique within one process (`#16` pattern).
+static NAMESPACE_LEDGER_INIT_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Insert one chunk row per bounded payload into `table`, in chunk order.
+///
+/// Each `CREATE` is its own auto-committed statement carrying one bounded
+/// array, which is the point: the statement that persists eligibility never
+/// grows with the size of the pending set. Order is recorded in the id so a
+/// reader can require a contiguous sequence.
+fn insert_namespace_recovery_chunks(
+    conn: &Connection,
+    table: &str,
+    state: &str,
+    payloads: &[String],
+) -> Result<()> {
+    let state_escaped = escape_ladybug_string(state);
+    let owner = escape_ladybug_string(NAMESPACE_RECOVERY_OWNER_TOKEN);
+    for (index, payload) in payloads.iter().enumerate() {
+        let id = escape_ladybug_string(&namespace_recovery_chunk_id(index));
+        let payload = escape_ladybug_string(payload);
+        conn.query(&format!(
+            "CREATE (:{table} {{id: '{id}', state: '{state_escaped}', owner: '{owner}', payload: '{payload}'}})"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Drop every chunk row, leaving only the sentinel. Only rows this migration
+/// wrote can reach here: [`validate_namespace_recovery_state_table`] refuses a
+/// table with anything else in it.
+fn clear_namespace_recovery_chunks(conn: &Connection) -> Result<()> {
+    conn.query(&format!(
+        "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE}) WHERE s.id <> '{}' DELETE s",
+        escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+    ))?;
+    Ok(())
+}
+
+/// Record the namespace leg's durable state (`in_progress` / `complete`) and
+/// the eligibility evidence it captured.
+///
+/// The write is idempotent: the table is created if absent and the sentinel row
+/// is merged with the migration owner token. An existing table is validated
+/// first, including one a concurrent creator won the race to create, so a
+/// user-owned table is never merged into. Initial creation is staged exactly
+/// like [`set_alias_migration_state`]: engine DDL is auto-commit, so a bare
+/// `CREATE` plus a crash would leave an empty unowned table that every retry
+/// refuses. The scratch table gets its sentinel and chunk rows before one
+/// atomic rename publishes it.
+///
+/// The sentinel is the commit point for an existing table. `in_progress` writes
+/// its chunk rows first and merges the sentinel last, so a crash can only leave
+/// a `complete` sentinel beside fresh chunks (ignored, and replaced by the next
+/// attempt). `complete` merges the sentinel first and drops the chunks after,
+/// so its sentinel never carries an id payload and a crash can never leave
+/// `in_progress` beside a ledger whose ids were already discarded.
+fn set_namespace_recovery_state(
+    conn: &Connection,
+    state: &str,
+    evidence: &NamespaceRecoveryEvidence,
+) -> Result<()> {
+    let sentinel = escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID);
+    let state_escaped = escape_ladybug_string(state);
+    let owner = escape_ladybug_string(NAMESPACE_RECOVERY_OWNER_TOKEN);
+    let payload = escape_ladybug_string(&evidence.to_payload());
+    // Only an unfinished leg needs its ids back; a complete ledger is never
+    // read for eligibility again, so its sentinel carries no id payload.
+    let chunk_payloads = if state == "in_progress" {
+        namespace_recovery_chunk_payloads(&evidence.eligible_ids)
+    } else {
+        Vec::new()
+    };
+    if !table_exists_checked(conn, NAMESPACE_RECOVERY_STATE_TABLE)? {
+        // Re-check against one catalog snapshot: a concurrent creator that
+        // published between the probe and the snapshot is validated below.
+        let present = catalog_tables(conn)?;
+        if !present.contains_key(NAMESPACE_RECOVERY_STATE_TABLE) {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let pid = std::process::id();
+            let seq = NAMESPACE_LEDGER_INIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut staging =
+                format!("{NAMESPACE_RECOVERY_STATE_TABLE}__init408_{stamp}_{pid}_{seq}");
+            let mut suffix = 0u64;
+            // Never stage onto a name the catalog already owns.
+            while present.contains_key(&staging) {
+                suffix += 1;
+                staging = format!(
+                    "{NAMESPACE_RECOVERY_STATE_TABLE}__init408_{stamp}_{pid}_{seq}_{suffix}"
+                );
+            }
+            conn.query(&format!(
+                "CREATE NODE TABLE {staging} (id STRING, state STRING, owner STRING, payload STRING, PRIMARY KEY (id))"
+            ))?;
+            insert_namespace_recovery_chunks(conn, &staging, state, &chunk_payloads)?;
+            conn.query(&format!(
+                "CREATE (:{staging} {{id: '{sentinel}', state: '{state_escaped}', owner: '{owner}', payload: '{payload}'}})"
+            ))?;
+            match conn.query(&format!(
+                "ALTER TABLE {staging} RENAME TO {NAMESPACE_RECOVERY_STATE_TABLE}"
+            )) {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    // A concurrent creator may have published the ledger first;
+                    // then this pass validates and merges into what the winner
+                    // wrote instead of failing the leg.
+                    if !table_exists_checked(conn, NAMESPACE_RECOVERY_STATE_TABLE)? {
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+    }
+    validate_namespace_recovery_state_table(conn)?;
+    let merge = format!(
+        "MERGE (s:{NAMESPACE_RECOVERY_STATE_TABLE} {{id: '{sentinel}'}}) ON CREATE SET s.state = '{state_escaped}', s.owner = '{owner}', s.payload = '{payload}' ON MATCH SET s.state = '{state_escaped}', s.owner = '{owner}', s.payload = '{payload}'"
+    );
+    if state == "in_progress" {
+        clear_namespace_recovery_chunks(conn)?;
+        insert_namespace_recovery_chunks(
+            conn,
+            NAMESPACE_RECOVERY_STATE_TABLE,
+            state,
+            &chunk_payloads,
+        )?;
+        conn.query(&merge)?;
+    } else {
+        conn.query(&merge)?;
+        clear_namespace_recovery_chunks(conn)?;
+    }
+    Ok(())
 }
 
 /// Durable completion ledger for the alias leg of the store-open migration
@@ -44898,6 +45504,71 @@ mod store_migration {
             .expect("alias migration state query")
     }
 
+    /// The durable eligibility state the NULL-namespace leg recorded for itself
+    /// (PR #485 review, `PRRT_kwDOSGVZFM69QU8y`).
+    async fn namespace_recovery_state(store: &LadybugStore) -> Option<String> {
+        store
+            .with_conn(|conn| {
+                let query = format!(
+                    "MATCH (s:{} {{id: '{}'}}) RETURN s.state LIMIT 1",
+                    NAMESPACE_RECOVERY_STATE_TABLE,
+                    escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+                );
+                let mut rows = conn.query(&query)?;
+                Ok(rows.next().and_then(|row| match row.first() {
+                    Some(lbug::Value::String(state)) => Some(state.clone()),
+                    _ => None,
+                }))
+            })
+            .await
+            .expect("namespace recovery state query")
+    }
+
+    /// The eligibility evidence the NULL-namespace leg recorded for itself.
+    async fn namespace_recovery_payload(store: &LadybugStore) -> Option<String> {
+        store
+            .with_conn(|conn| {
+                let query = format!(
+                    "MATCH (s:{} {{id: '{}'}}) RETURN s.payload LIMIT 1",
+                    NAMESPACE_RECOVERY_STATE_TABLE,
+                    escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+                );
+                let mut rows = conn.query(&query)?;
+                Ok(rows.next().and_then(|row| match row.first() {
+                    Some(lbug::Value::String(payload)) => Some(payload.clone()),
+                    _ => None,
+                }))
+            })
+            .await
+            .expect("namespace recovery payload query")
+    }
+
+    /// The chunk rows the NULL-namespace ledger holds, sorted by their parsed
+    /// index, as `(index, payload)`.
+    async fn namespace_recovery_chunk_rows(store: &LadybugStore) -> Vec<(usize, String)> {
+        store
+            .with_conn(|conn| {
+                let query = format!(
+                    "MATCH (s:{}) WHERE s.id <> '{}' RETURN s.id, s.payload",
+                    NAMESPACE_RECOVERY_STATE_TABLE,
+                    escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+                );
+                let mut chunks: Vec<(usize, String)> = Vec::new();
+                for row in conn.query(&query)? {
+                    let id = migration_value_string(row.get(0)).unwrap_or_default();
+                    let payload = migration_value_string(row.get(1)).unwrap_or_default();
+                    chunks.push((
+                        namespace_recovery_chunk_index(&id).expect("a ledger chunk row id"),
+                        payload,
+                    ));
+                }
+                chunks.sort_by_key(|(index, _)| *index);
+                Ok(chunks)
+            })
+            .await
+            .expect("namespace recovery chunk query")
+    }
+
     /// The declared endpoint kinds of a relationship table, as the engine
     /// catalog reports them: one `(source, destination)` pair per connection.
     async fn rel_endpoints(store: &LadybugStore, table: &str) -> Vec<(String, String)> {
@@ -51012,6 +51683,717 @@ mod store_migration {
             .await
             .expect("beta lookup")
             .is_none());
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): recovery's pristine evidence is
+    /// destroyed by its own first write, so an interrupted pass used to read
+    /// "not pristine" on retry and quarantine the metadata-only rows an
+    /// uninterrupted pass recovers. Two unrelated bare rows that both name
+    /// `alpha` recover cleanly uninterrupted; this is the interrupted variant,
+    /// on the genuine pre-namespace-column store the exception exists for. The
+    /// eligibility is persisted before the first column or row mutation, the
+    /// open stays non-blocking and reports the retry, and the retry finishes
+    /// with zero quarantine.
+    #[tokio::test]
+    async fn an_interrupted_recovery_keeps_metadata_eligibility_for_the_original_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl_without_namespace(),
+            &[
+                &insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+                &insert_row("src/b.rs", None, r#"{"namespace":"alpha"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::NamespaceRecoveryAfterFirstRowMutation],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted recovery never blocks the open");
+            let report = store.last_migration_report().expect("migration report");
+            assert!(
+                report
+                    .skipped_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("namespace_recovery_failed"),
+                "unexpected report: {report:?}"
+            );
+            // The injected crash landed after exactly one row moved.
+            assert_eq!(
+                count_memory(&store, "m.namespace = 'alpha'").await,
+                1,
+                "the interrupted pass recovers exactly one row"
+            );
+            assert_eq!(count_memory(&store, "m.namespace IS NULL").await, 1);
+            assert_eq!(
+                namespace_recovery_state(&store).await.as_deref(),
+                Some("in_progress"),
+                "the interrupted pass leaves its eligibility durable"
+            );
+            assert!(
+                namespace_recovery_payload(&store)
+                    .await
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(r#""has_namespace_column":false"#),
+                "the ledger keeps the pre-column store's original shape"
+            );
+            assert!(
+                !table_exists(&store, "LegacyIdAlias").await,
+                "a failed namespace leg records no aliases"
+            );
+        }
+
+        store.init("alpha").await.expect("the retry completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered, 1,
+            "the retry recovers the remaining original row: {report:?}"
+        );
+        assert_eq!(
+            report.quarantined, 0,
+            "restored eligibility quarantines nothing: {report:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await.as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/b.rs").await.as_deref(),
+            Some("alpha"),
+            "the second metadata-only row is recovered, not quarantined"
+        );
+        assert_eq!(count_memory(&store, "m.namespace IS NULL").await, 0);
+        assert_eq!(
+            count_memory(&store, &format!("m.namespace = '{QUARANTINE_NAMESPACE}'")).await,
+            0
+        );
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("complete"),
+            "the finished pass spends its eligibility"
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the restored eligibility covers
+    /// only the rows that were pending when it was captured. A NULL row inserted
+    /// between the interrupted pass and its retry has no structural evidence, so
+    /// it must be quarantined rather than inherit the interrupted pristine
+    /// verdict.
+    #[tokio::test]
+    async fn a_null_row_inserted_between_recovery_attempts_does_not_inherit_the_exception() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+                &insert_row("src/b.rs", None, r#"{"namespace":"alpha"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::NamespaceRecoveryAfterFirstRowMutation],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted recovery never blocks the open");
+            assert_eq!(
+                namespace_recovery_state(&store).await.as_deref(),
+                Some("in_progress")
+            );
+        }
+
+        // A row that appears after the interruption, claiming the same tenant
+        // with nothing structural behind the claim.
+        let inserted = insert_row("src/c.rs", None, r#"{"namespace":"alpha"}"#);
+        store
+            .with_conn(move |conn| {
+                conn.query(&inserted)?;
+                Ok(())
+            })
+            .await
+            .expect("the late NULL row lands");
+
+        store.init("alpha").await.expect("the retry completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered, 1,
+            "only the original pending row is left to recover: {report:?}"
+        );
+        assert_eq!(
+            report.quarantined, 1,
+            "the late row gets no inherited exception: {report:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/b.rs").await.as_deref(),
+            Some("alpha"),
+            "the original metadata-only row is still recovered"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/c.rs").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE),
+            "a row that appeared after the interruption is not covered"
+        );
+        assert!(store
+            .get("alpha", "src/c.rs")
+            .await
+            .expect("alpha lookup")
+            .is_none());
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the eligibility ledger is only
+    /// read or written when it proves it belongs to this migration. A table that
+    /// collides on the name is left untouched and the recovery leg fails closed
+    /// instead of retrying on evidence it cannot trust.
+    #[tokio::test]
+    async fn a_foreign_namespace_recovery_ledger_is_refused_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#);
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                "CREATE NODE TABLE LegacyNamespaceRecoveryState (id STRING, payload STRING, PRIMARY KEY (id))",
+                "CREATE (:LegacyNamespaceRecoveryState {id: '__legacy_namespace_recovery__', payload: 'user-data'})",
+                legacy_row.as_str(),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("namespace_recovery_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("incompatible schema"),
+            "unexpected report: {report:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await,
+            None,
+            "the refused pass mutates no row"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:LegacyNamespaceRecoveryState {id: '__legacy_namespace_recovery__'}) WHERE s.payload = 'user-data' RETURN count(s)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "the user-owned table is untouched"
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU9h`): a crash after the final row
+    /// mutation but before the ledger settles leaves `in_progress` beside a
+    /// fully recovered store. The retry sees no pending row, so it must still
+    /// settle that ledger instead of returning early and leaving the store
+    /// permanently retryable.
+    #[tokio::test]
+    async fn an_interrupted_recovery_after_its_final_mutation_is_settled_by_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#)],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::NamespaceRecoveryBeforeComplete],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted recovery never blocks the open");
+            let report = store.last_migration_report().expect("migration report");
+            assert!(
+                report
+                    .skipped_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("namespace_recovery_failed"),
+                "unexpected report: {report:?}"
+            );
+            // Every row is already recovered; only the ledger is unfinished.
+            assert_eq!(
+                stored_namespace(&store, "src/a.rs").await.as_deref(),
+                Some("alpha")
+            );
+            assert_eq!(count_memory(&store, "m.namespace IS NULL").await, 0);
+            assert_eq!(
+                namespace_recovery_state(&store).await.as_deref(),
+                Some("in_progress"),
+                "the crash lands between the last mutation and the settlement"
+            );
+        }
+
+        store.init("alpha").await.expect("the retry completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered, 0,
+            "the retry recovers nothing: the work was already done: {report:?}"
+        );
+        assert_eq!(report.quarantined, 0, "unexpected report: {report:?}");
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("complete"),
+            "an empty-pending retry settles the stranded ledger"
+        );
+        assert!(
+            namespace_recovery_chunk_rows(&store).await.is_empty(),
+            "settling the ledger drops its chunk rows"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await.as_deref(),
+            Some("alpha")
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): only an `in_progress` ledger is
+    /// consulted. A completed pass spends its eligibility, so a `NULL` row that
+    /// appears afterwards gets the ordinary structural rules instead of
+    /// inheriting the pristine verdict.
+    #[tokio::test]
+    async fn a_complete_ledger_is_ignored_and_a_later_null_row_does_not_inherit_eligibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+                &insert_row("src/b.rs", None, r#"{"namespace":"alpha"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the first open recovers");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.null_namespace_recovered, 2);
+        assert_eq!(report.quarantined, 0);
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("complete")
+        );
+
+        let inserted = insert_row("src/c.rs", None, r#"{"namespace":"alpha"}"#);
+        store
+            .with_conn(move |conn| {
+                conn.query(&inserted)?;
+                Ok(())
+            })
+            .await
+            .expect("the late NULL row lands");
+
+        drop(store);
+        let store = open(&db);
+        store.init("alpha").await.expect("the reopened store completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered, 0,
+            "no restored eligibility exists to apply: {report:?}"
+        );
+        assert_eq!(
+            report.quarantined, 1,
+            "the late row gets the ordinary rules: {report:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/c.rs").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await.as_deref(),
+            Some("alpha")
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): malformed persisted evidence
+    /// must fail the leg closed through the real reader, not only through its
+    /// payload parser. The rows stay untouched and the report names the reason.
+    #[tokio::test]
+    async fn a_malformed_in_progress_payload_fails_closed_through_the_recovery_leg() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let statements = vec![
+            "CREATE NODE TABLE LegacyNamespaceRecoveryState (id STRING, state STRING, owner STRING, payload STRING, PRIMARY KEY (id))".to_string(),
+            format!(
+                "CREATE (:LegacyNamespaceRecoveryState {{id: '{NAMESPACE_RECOVERY_SENTINEL_ID}', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: 'not-json'}})"
+            ),
+            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+        ];
+        let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &statement_refs);
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        let reason = report.skipped_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("namespace_recovery_failed"), "{report:?}");
+        assert!(reason.contains("unreadable namespace recovery payload"), "{report:?}");
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await,
+            None,
+            "the refused pass mutates no row"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                format!(
+                    "MATCH (s:LegacyNamespaceRecoveryState {{id: '{NAMESPACE_RECOVERY_SENTINEL_ID}'}}) WHERE s.payload = 'not-json' RETURN count(s)"
+                )
+            )
+            .await,
+            1,
+            "the unreadable ledger is left as it was"
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): ownership is proven per row, not
+    /// just at the sentinel. A forged owner or an extra row under the ledger name
+    /// refuses the leg and leaves the table exactly as found.
+    #[tokio::test]
+    async fn a_forged_owner_or_extra_ledger_row_is_refused_and_left_untouched() {
+        let forged_schema =
+            "CREATE NODE TABLE LegacyNamespaceRecoveryState (id STRING, state STRING, owner STRING, payload STRING, PRIMARY KEY (id))"
+                .to_string();
+        // Subcase A: the sentinel's owner token is not this migration's.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("forged-owner.lbug");
+        let statements = vec![
+            forged_schema.clone(),
+            "CREATE (:LegacyNamespaceRecoveryState {id: '__legacy_namespace_recovery__', state: 'in_progress', owner: 'someone-else', payload: '{}'})".to_string(),
+            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+        ];
+        let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &statement_refs);
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("namespace_recovery_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert_eq!(stored_namespace(&store, "src/a.rs").await, None);
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:LegacyNamespaceRecoveryState) WHERE s.owner = 'someone-else' RETURN count(s)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "the forged ledger is untouched"
+        );
+        drop(store);
+
+        // Subcase B: a correct sentinel plus a row this migration never writes.
+        let db = dir.path().join("extra-row.lbug");
+        let statements = vec![
+            forged_schema,
+            format!(
+                "CREATE (:LegacyNamespaceRecoveryState {{id: '{NAMESPACE_RECOVERY_SENTINEL_ID}', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: '{{\"has_namespace_column\":true,\"pristine_legacy_store\":true,\"saw_scoped_row\":false}}'}})"
+            ),
+            format!(
+                "CREATE (:LegacyNamespaceRecoveryState {{id: 'user-extra', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: '[\"src/a.rs\"]'}})"
+            ),
+            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+        ];
+        let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &statement_refs);
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("namespace_recovery_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert_eq!(stored_namespace(&store, "src/a.rs").await, None);
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:LegacyNamespaceRecoveryState) RETURN count(s)".to_string()
+            )
+            .await,
+            2,
+            "both foreign rows are untouched"
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the pass-1 evidence a retry
+    /// restores is what the interrupted pass actually decided from. A pending
+    /// generation-scoped row makes the store non-pristine for the
+    /// uncorroborated-metadata path; recomputing that on retry (where the scoped
+    /// row is already namespace'd) would recover a metadata-only row that the
+    /// uninterrupted pass quarantines.
+    #[tokio::test]
+    async fn a_pass_one_retry_keeps_the_scoped_and_precolumn_evidence_it_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl_without_namespace(),
+            &[
+                &insert_row_with_location("alpha::7::src/evil.rs", None, "{}", "src/evil.rs"),
+                &insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::NamespaceRecoveryAfterFirstRowMutation],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted recovery never blocks the open");
+            assert_eq!(
+                stored_namespace(&store, "alpha::7::src/evil.rs")
+                    .await
+                    .as_deref(),
+                Some("alpha"),
+                "pass 1 recovers the scoped row before the injected crash"
+            );
+            let payload = namespace_recovery_payload(&store).await.unwrap_or_default();
+            assert!(
+                payload.contains(r#""saw_scoped_row":true"#),
+                "the scoped-row evidence is durable: {payload}"
+            );
+            assert!(
+                payload.contains(r#""has_namespace_column":false"#),
+                "the pre-column store shape is durable: {payload}"
+            );
+            assert!(
+                payload.contains(r#""pristine_legacy_store":true"#),
+                "the pristine verdict is durable: {payload}"
+            );
+        }
+
+        store.init("alpha").await.expect("the retry completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered, 0,
+            "the restored scoped-row evidence blocks the metadata-only recovery: {report:?}"
+        );
+        assert_eq!(
+            report.quarantined, 1,
+            "the metadata-only row is quarantined as on an uninterrupted pass: {report:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("complete")
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the sentinel payload carries
+    /// only the three verdicts, and the pending ids travel in bounded chunks, so
+    /// no statement is asked to hold the whole pending set.
+    #[test]
+    fn namespace_recovery_payload_and_chunks_round_trip() {
+        let evidence = NamespaceRecoveryEvidence {
+            has_namespace_column: false,
+            pristine_legacy_store: true,
+            saw_scoped_row: false,
+            eligible_ids: ["b".to_string(), "a".to_string()].into_iter().collect(),
+        };
+        let payload = evidence.to_payload();
+        assert_eq!(
+            NamespaceRecoveryHeader::from_payload(&payload),
+            Some(NamespaceRecoveryHeader {
+                has_namespace_column: false,
+                pristine_legacy_store: true,
+                saw_scoped_row: false,
+            })
+        );
+        assert!(
+            !payload.contains("eligible_ids") && !payload.contains("\"a\""),
+            "the sentinel carries no id payload: {payload}"
+        );
+        let chunks = namespace_recovery_chunk_payloads(&evidence.eligible_ids);
+        assert_eq!(chunks, vec![r#"["a","b"]"#.to_string()]);
+        // A payload that lost a field, or carries the wrong type, is refused
+        // rather than half-restored.
+        assert_eq!(
+            NamespaceRecoveryHeader::from_payload(r#"{"pristine_legacy_store":true}"#),
+            None
+        );
+        assert_eq!(
+            NamespaceRecoveryHeader::from_payload(
+                r#"{"has_namespace_column":false,"pristine_legacy_store":true,"saw_scoped_row":"no"}"#
+            ),
+            None
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): chunking is what bounds the
+    /// persisted eligibility. Thousands of long ids must produce many chunks,
+    /// none of them near the engine's statement bound, and lose nothing.
+    #[test]
+    fn namespace_recovery_chunks_bound_thousands_of_long_ids() {
+        let ids: BTreeSet<String> = (0..4000)
+            .map(|index| format!("src/{:0>8}/{}.rs", index, "x".repeat(200)))
+            .collect();
+        let chunks = namespace_recovery_chunk_payloads(&ids);
+        assert!(
+            chunks.len() > 100,
+            "4000 long ids must span many chunks, got {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            let literal = escape_ladybug_string(chunk);
+            assert!(
+                literal.len() <= NAMESPACE_RECOVERY_CHUNK_MAX_BYTES,
+                "a chunk payload literal must stay bounded, got {} bytes",
+                literal.len()
+            );
+            let parsed: Vec<String> = serde_json::from_str(chunk).expect("a JSON id array");
+            assert!(!parsed.is_empty(), "no empty chunk is written");
+        }
+        let restored: BTreeSet<String> = chunks
+            .iter()
+            .flat_map(|chunk| serde_json::from_str::<Vec<String>>(chunk).expect("id array"))
+            .collect();
+        assert_eq!(restored, ids, "chunking loses no id and invents none");
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the bounded chunks have to work
+    /// through a real store, not just in memory. A pristine legacy store with
+    /// thousands of long pending ids is interrupted after its first mutation;
+    /// the ledger must hold the ids in many bounded rows and the retry must
+    /// recover every original row with zero quarantine.
+    #[tokio::test]
+    async fn an_interrupted_recovery_chunks_thousands_of_long_ids_and_still_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let ids: Vec<String> = (0..2000)
+            .map(|index| format!("src/{:0>8}/{}.rs", index, "x".repeat(180)))
+            .collect();
+        let statements: Vec<String> = ids
+            .iter()
+            .map(|id| insert_row(id, None, r#"{"namespace":"alpha"}"#))
+            .collect();
+        let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl_without_namespace(), &statement_refs);
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::NamespaceRecoveryAfterFirstRowMutation],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted recovery never blocks the open");
+            let report = store.last_migration_report().expect("migration report");
+            assert!(
+                report
+                    .skipped_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("namespace_recovery_failed"),
+                "unexpected report: {report:?}"
+            );
+        }
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("in_progress")
+        );
+        let chunks = namespace_recovery_chunk_rows(&store).await;
+        assert!(
+            chunks.len() > 20,
+            "the pending set must be spread over many bounded rows, got {}",
+            chunks.len()
+        );
+        let mut ledger_ids: BTreeSet<String> = BTreeSet::new();
+        for (position, (index, payload)) in chunks.iter().enumerate() {
+            assert_eq!(*index, position, "the chunk sequence is contiguous");
+            assert!(
+                escape_ladybug_string(payload).len() <= NAMESPACE_RECOVERY_CHUNK_MAX_BYTES,
+                "chunk {index} exceeds the statement bound"
+            );
+            ledger_ids.extend(serde_json::from_str::<Vec<String>>(payload).expect("id array"));
+        }
+        assert_eq!(
+            ledger_ids,
+            ids.iter().cloned().collect::<BTreeSet<_>>(),
+            "the ledger holds every original id and nothing else"
+        );
+
+        store.init("alpha").await.expect("the retry completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered,
+            ids.len() - 1,
+            "the retry recovers every remaining original row: {report:?}"
+        );
+        assert_eq!(
+            report.quarantined, 0,
+            "restored eligibility quarantines nothing: {report:?}"
+        );
+        assert_eq!(count_memory(&store, "m.namespace IS NULL").await, 0);
+        assert_eq!(
+            count_memory(&store, &format!("m.namespace = '{QUARANTINE_NAMESPACE}'")).await,
+            0
+        );
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("complete"),
+            "the finished pass spends its eligibility"
+        );
+        assert!(
+            namespace_recovery_chunk_rows(&store).await.is_empty(),
+            "a complete ledger drops its chunk rows"
+        );
     }
 
     /// `#3`: a syntactically valid forged scoped id must not recover a tenant by
