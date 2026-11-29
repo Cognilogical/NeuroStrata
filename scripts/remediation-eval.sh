@@ -233,8 +233,37 @@ if [ -n "$out" ]; then
         fi
       fi
       if [ "$reclaim" = 1 ]; then
-        rm -f -- "$owner_file" 2>/dev/null || true
-        rmdir "$lock_dir" 2>/dev/null || true
+        # Destruction must be claimed, not merely decided: atomically
+        # rename the stale state aside, re-verify it, and only then
+        # destroy it. A contender that loses the claim destroys nothing.
+        if [ -f "$owner_file" ]; then
+          claim_file="$owner_file.claim.$$"
+          if mv -- "$owner_file" "$claim_file" 2>/dev/null; then
+            claimed_pid=$(cat "$claim_file" 2>/dev/null || true)
+            if [ -n "$claimed_pid" ] && kill -0 "$claimed_pid" 2>/dev/null; then
+              # The claimed file belongs to a fresh live owner who
+              # acquired after our inspection; put it back untouched.
+              mv -- "$claim_file" "$owner_file" 2>/dev/null || true
+            else
+              rm -f -- "$claim_file" 2>/dev/null || true
+              rmdir "$lock_dir" 2>/dev/null || true
+            fi
+          fi
+        else
+          trash_dir="$lock_dir.reclaim.$$"
+          if mv -- "$lock_dir" "$trash_dir" 2>/dev/null; then
+            trash_modified=$(stat -c %Y "$trash_dir" 2>/dev/null || stat -f %m "$trash_dir" 2>/dev/null || printf 0)
+            if [ ! -e "$trash_dir/owner" ] && [ "$trash_modified" = "$modified" ]; then
+              rm -f -- "$trash_dir"/owner.claim.* 2>/dev/null || true
+              rmdir "$trash_dir" 2>/dev/null || true
+            elif [ ! -e "$lock_dir" ]; then
+              # State changed under the rename; restore it if the lock
+              # path is still free, otherwise leave the trashed copy
+              # rather than destroy unverified state.
+              mv -- "$trash_dir" "$lock_dir" 2>/dev/null || true
+            fi
+          fi
+        fi
       fi
       if [ "$tries" -gt "$max_tries" ]; then
         echo "timed out acquiring output lock: $lock_dir" >&2

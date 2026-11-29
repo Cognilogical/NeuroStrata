@@ -293,4 +293,53 @@ f2_status=0
 [ "$f2_status" -eq 1 ] || fail "F2: a mid-run tracked edit did not discard the verdict (exit $f2_status)"
 [ ! -e "$tmp/f2-dirty.json" ] || fail "F2: a verdict file was published despite the mid-run edit"
 
+# F3: two contenders reclaiming the same stale mkdir lock must not both
+# acquire it. Contender B's rm sleeps 1s when removing exactly the lock
+# owner file, parking B inside the reclaim window; A starts 0.2s later on
+# a normal no-flock PATH. The suite records entry/exit in a marker file.
+tool_dir "$tmp/f3-a" flock
+tool_dir "$tmp/f3-b" flock
+f3_locks="$tmp/f3-locks"
+mkdir -p "$f3_locks"
+f3_out="$tmp/f3-race.json"
+f3_stale_dir="$f3_locks/$(lock_key "$f3_out").lock.d"
+mkdir -p "$f3_stale_dir"
+printf '99999999\n' > "$f3_stale_dir/owner"
+f3_real_rm=$(command -v rm)
+rm -f "$tmp/f3-b/rm"
+cat > "$tmp/f3-b/rm" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = "$f3_stale_dir/owner" ]; then sleep 1; fi
+done
+exec $f3_real_rm "\$@"
+EOF
+chmod +x "$tmp/f3-b/rm"
+f3_cmd="printf 'enter\\n' >> \"$tmp/f3-marker.txt\"; sleep 2; printf 'exit\\n' >> \"$tmp/f3-marker.txt\"; printf 'test t1 ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'"
+jq -n --arg cmd "$f3_cmd" \
+  '{version:1,suites:{"marker-pass":{commands:[$cmd],tests:["t1"],thresholds:{ignored:0}}}}' \
+  > "$tmp/f3-registry.json"
+: > "$tmp/f3-marker.txt"
+PATH="$tmp/f3-b" EVAL_REGISTRY="$tmp/f3-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_DIR="$f3_locks" \
+  bash "$root/scripts/remediation-eval.sh" marker-pass --json "$f3_out" >"$tmp/f3-b.out" 2>/dev/null &
+f3_b_pid=$!
+sleep 0.2
+PATH="$tmp/f3-a" EVAL_REGISTRY="$tmp/f3-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_DIR="$f3_locks" \
+  bash "$root/scripts/remediation-eval.sh" marker-pass --json "$f3_out" >"$tmp/f3-a.out" 2>/dev/null &
+f3_a_pid=$!
+f3_b_status=0; wait "$f3_b_pid" || f3_b_status=$?
+f3_a_status=0; wait "$f3_a_pid" || f3_a_status=$?
+[ "$f3_b_status" -eq 0 ] || fail "F3: contender B failed (exit $f3_b_status)"
+[ "$f3_a_status" -eq 0 ] || fail "F3: contender A failed (exit $f3_a_status)"
+printf 'enter\nexit\nenter\nexit\n' > "$tmp/f3-marker.expected"
+cmp -s "$tmp/f3-marker.txt" "$tmp/f3-marker.expected" \
+  || fail "F3: contenders were not serialized (marker: $(tr '\n' ',' < "$tmp/f3-marker.txt"))"
+f3_a_id=$(sed -n 's/^run_id=//p' "$tmp/f3-a.out" | head -1)
+f3_b_id=$(sed -n 's/^run_id=//p' "$tmp/f3-b.out" | head -1)
+jq -e --arg a "$f3_a_id" --arg b "$f3_b_id" \
+  '.verdict == "PASS" and (.run_id == $a or .run_id == $b)' "$f3_out" >/dev/null \
+  || fail "F3: published verdict is not one coherent run"
+
 echo "remediation-eval self-test: PASS"
