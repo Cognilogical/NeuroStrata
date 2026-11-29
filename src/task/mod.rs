@@ -5184,6 +5184,14 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
         .get("include_history")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // The block is a hybrid search and a graph expansion per in-progress
+    // task. A caller that only asks which task is active (the plugins'
+    // pre-edit hook, on every mutating tool call) opts out; with many tasks
+    // in progress the default listing outlasts the hook's time limit.
+    let include_prompt_injection = args
+        .get("include_prompt_injection")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
@@ -5258,7 +5266,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     // via build_task_graph_context (so archived rules / new rules are reflected).
     // If cached does NOT start with that header (synthetic test fixture), keep it.
     for (i, m) in tasks.iter().enumerate() {
-        if gate::task_status(m) == Status::InProgress {
+        if include_prompt_injection && gate::task_status(m) == Status::InProgress {
             let expected_goal = format!("| Goal: {}\n", m.payload.content);
             let cached = m
                 .payload

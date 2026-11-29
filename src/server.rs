@@ -615,7 +615,8 @@ async fn _with_watch(
                                 "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
                                 "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                                 "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
-                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." }
+                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
+                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to true: each in_progress row carries subagent_prompt_injection, rebuilt from current memories with one search per task. Pass false when only the rows are needed (which task is active); the listing then runs no search." }
                             },
                             "required": ["namespace"]
                         }
