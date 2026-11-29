@@ -1279,6 +1279,50 @@ describe('resolveActiveTaskFromDaemon', () => {
       resetModuleState()
     }
   })
+
+  it('the pre-edit hook lists tasks without the prompt block; a subagent call still gets the block', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      // The daemon builds the block with one search per in-progress task, so
+      // a hook that only needs the active task id must not ask for it.
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      assert.equal(counters.taskList, 1)
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
+      assert.equal(counters.guardArgs[0].active_task_id, 'task-d1')
+
+      // The lean answer is not kept as "this task has no block".
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: { prompt: 'do the work' }
+      })
+      assert.equal(counters.taskList, 2)
+      assert.notEqual(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.ok(
+        out.hookSpecificOutput.updatedInput.prompt.includes(
+          '### Injected daemon context'
+        )
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────

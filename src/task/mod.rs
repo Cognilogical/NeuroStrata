@@ -18228,6 +18228,63 @@ exit 0
         );
     }
 
+    /// A caller that only asks which task is active (the plugins' pre-edit
+    /// hook, on every mutating tool call) passes
+    /// `include_prompt_injection: false` and gets the rows without the
+    /// per-task block, so the listing does not search once per in-progress
+    /// task. Without the argument the block is still built.
+    #[tokio::test]
+    async fn task_list_leaves_out_the_prompt_block_when_asked() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = create_task(&store, "MyProj", "Fix production unwrap", 1).await;
+        handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": task_id,
+                "assignee": "agent-a",
+                "session_id": "ses_lean"
+            }),
+            store.clone(),
+        )
+        .await;
+
+        let lean: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({
+                    "namespace": "MyProj",
+                    "status": "in_progress",
+                    "include_prompt_injection": false
+                }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let row = &lean["tasks"][0];
+        assert_eq!(row["id"], json!(task_id), "{lean}");
+        assert_eq!(row["status"], json!("in_progress"), "{lean}");
+        assert_eq!(row["session_id"], json!("ses_lean"), "{lean}");
+        assert!(
+            row.get("subagent_prompt_injection").is_none(),
+            "the lean listing must not build the block: {lean}"
+        );
+
+        let full: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(
+            full["tasks"][0]["subagent_prompt_injection"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("### NeuroStrata Task & Graph Context")),
+            "the default listing still carries the block: {full}"
+        );
+    }
+
     /// R6: `handle_task_list` must recompute `subagent_prompt_injection` for
     /// InProgress tasks whenever the cached prompt starts with the standard
     /// header, so an archived governing rule no longer appears in the prompt.
