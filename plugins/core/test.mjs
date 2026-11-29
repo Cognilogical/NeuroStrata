@@ -10,8 +10,13 @@ import {
   mkdtempSync,
   existsSync,
   copyFileSync,
-  realpathSync,
-  symlinkSync
+  symlinkSync,
+  lstatSync,
+  renameSync,
+  statSync,
+  utimesSync,
+  readdirSync,
+  realpathSync
 } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join, isAbsolute, resolve, dirname } from 'node:path'
@@ -171,6 +176,8 @@ import {
   postTurnCandidates,
   extractConceptualBridges,
   persistConceptualBridges,
+  mutateSessionFileLocked,
+  __sessionFileLockTest,
   DAEMON_MEMORY_ADVICE_MARKER,
   resetAdvisoryStateForTesting,
   extractDaemonMemoryAdvisory,
@@ -2166,6 +2173,920 @@ describe('persistConceptualBridges', () => {
       assert.ok(!bridges.some((b) => b.target_id === 't6'), 't6 capped out')
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+})
+
+// ──────────────────────────────────────────────────────────────────────
+// Shared session-file lock protocol (create_new/wx, stale-safe)
+// ──────────────────────────────────────────────────────────────────────
+
+describe('session file lock protocol', () => {
+  afterEach(() => {
+    __sessionFileLockTest.setHooks(null)
+  })
+
+  function fixture() {
+    const base = mkdtempSync(join(tmpdir(), 'ns-session-lock-'))
+    const home = join(base, 'home')
+    const root = join(base, 'project')
+    mkdirSync(home, { recursive: true })
+    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    return {
+      base,
+      home,
+      root,
+      nsDir: join(root, '.NeuroStrata'),
+      sessionPath: join(root, '.NeuroStrata', 'active_session.json'),
+      lockPath: join(root, '.NeuroStrata', 'active_session.json.lock'),
+      breakPath: join(root, '.NeuroStrata', 'active_session.json.lock.break')
+    }
+  }
+
+  function lockLeftovers(nsDir) {
+    return readdirSync(nsDir)
+      .filter((name) => name !== 'active_session.json')
+      .sort()
+  }
+
+  function writeLock(lockPath, payload, ageMs = 0) {
+    writeFileSync(lockPath, JSON.stringify(payload))
+    if (ageMs > 0) {
+      const when = new Date(Date.now() - ageMs)
+      utimesSync(lockPath, when, when)
+    }
+  }
+
+  function sessionStart(root, sessionId, home) {
+    return resolveHookProjectDir(
+      'claude',
+      { cwd: root, session_id: sessionId, hook_event_name: 'SessionStart' },
+      {},
+      home
+    )
+  }
+
+  it('recovers an age-stale lock and keeps the other fields', () => {
+    const f = fixture()
+    try {
+      writeFileSync(
+        f.sessionPath,
+        JSON.stringify({ namespace: 'MyProj', task_id: 'task-1' })
+      )
+      writeLock(
+        f.lockPath,
+        { pid: 999999, token: 'old-holder', created_ms: Date.now() - 11000 },
+        11000
+      )
+
+      assert.equal(sessionStart(f.root, 'ses_1', f.home), f.root)
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(active.namespace, 'MyProj')
+      assert.equal(active.task_id, 'task-1')
+      assert.equal(active.claude_session_dirs.ses_1, f.root)
+      assert.ok(!existsSync(f.lockPath), 'the stale lock is gone')
+      const leftovers = readdirSync(f.nsDir).filter((name) =>
+        name.includes('.stale.')
+      )
+      assert.deepEqual(leftovers, [], 'the renamed lock was deleted')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers a fresh lock whose PID is provably dead', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(
+        f.lockPath,
+        { pid: 999999, token: 'dead-holder', created_ms: Date.now() - 1000 },
+        1000
+      )
+      persistConceptualBridges(
+        f.root,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(active.namespace, 'MyProj')
+      assert.equal(active.conceptual_bridges[0].target_id, 't1')
+      assert.ok(!existsSync(f.lockPath))
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('never overwrites an unparsable session file', () => {
+    const f = fixture()
+    const text = '{"namespace":"MyProj",'
+    try {
+      writeFileSync(f.sessionPath, text)
+      persistConceptualBridges(
+        f.root,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      assert.equal(readFileSync(f.sessionPath, 'utf8'), text)
+      assert.ok(!existsSync(f.lockPath), 'the lock is released on bail')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a symlinked .NeuroStrata folder', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim')
+    mkdirSync(victim)
+    try {
+      rmSync(f.nsDir, { recursive: true, force: true })
+      try {
+        symlinkSync(
+          victim,
+          f.nsDir,
+          process.platform === 'win32' ? 'junction' : 'dir'
+        )
+      } catch (err) {
+        t.skip(`symlink creation not permitted: ${err.message}`)
+        return
+      }
+      persistConceptualBridges(
+        f.root,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      assert.ok(!existsSync(join(victim, 'active_session.json')))
+      assert.ok(!existsSync(join(victim, 'active_session.json.lock')))
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a symlinked session file', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim.json')
+    try {
+      writeFileSync(victim, '{"kept":true}')
+      try {
+        symlinkSync(victim, f.sessionPath, 'file')
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      persistConceptualBridges(
+        f.root,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      assert.equal(readFileSync(victim, 'utf8'), '{"kept":true}')
+      assert.ok(!existsSync(f.lockPath))
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses the home folder and its markerless descendants', () => {
+    const f = fixture()
+    try {
+      mkdirSync(join(f.home, '.NeuroStrata'), { recursive: true })
+      persistConceptualBridges(
+        f.home,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      assert.ok(
+        !existsSync(join(f.home, '.NeuroStrata', 'active_session.json'))
+      )
+
+      const scratch = join(f.home, 'scratch')
+      mkdirSync(scratch)
+      persistConceptualBridges(
+        scratch,
+        [{ source_id: 's1', target_id: 't1', path: 's1 -> t1' }],
+        f.home
+      )
+      assert.ok(!existsSync(join(scratch, '.NeuroStrata')))
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('times out on a live foreign lock without clobbering the file', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(f.lockPath, {
+        pid: process.pid,
+        token: 'live-holder',
+        created_ms: Date.now()
+      })
+      const before = readFileSync(f.sessionPath, 'utf8')
+      const started = Date.now()
+      assert.equal(sessionStart(f.root, 'ses_1', f.home), f.root)
+      assert.ok(Date.now() - started >= 2000, 'the retry window is bounded')
+      assert.equal(readFileSync(f.sessionPath, 'utf8'), before)
+      const held = JSON.parse(readFileSync(f.lockPath, 'utf8'))
+      assert.equal(held.token, 'live-holder')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('serializes mixed writers across processes without losing keys', async () => {
+    const f = fixture()
+    try {
+      writeFileSync(
+        f.sessionPath,
+        JSON.stringify({ namespace: 'MyProj', task_id: 'task-1' })
+      )
+      const dist = pathToFileURL(
+        resolve(REPO_ROOT, 'plugins', 'core', 'dist', 'index.js')
+      ).href
+      const script = join(f.base, 'writer.mjs')
+      writeFileSync(
+        script,
+        [
+          'import { resolveHookProjectDir, persistConceptualBridges, mutateSessionFileLocked } from ' +
+            JSON.stringify(dist),
+          "import { join } from 'node:path'",
+          'const [mode, root, start, count] = process.argv.slice(2)',
+          'const home = process.env.NS_FAKE_HOME',
+          'const n = Number(count)',
+          "if (mode === 'sessions') {",
+          '  for (let i = 0; i < n; i++)',
+          "    resolveHookProjectDir('claude', { cwd: root, session_id: `ses_${start}_${i}`, hook_event_name: 'SessionStart' }, {}, home)",
+          "} else if (mode === 'bridges') {",
+          '  for (let i = 0; i < n; i++)',
+          "    persistConceptualBridges(root, [{ source_id: `s_${start}_${i}`, target_id: `t_${start}_${i}`, path: 'p' }], home)",
+          "} else if (mode === 'daemon') {",
+          "  const sessionPath = join(root, '.NeuroStrata', 'active_session.json')",
+          '  for (let i = 0; i < n; i++)',
+          '    mutateSessionFileLocked(root, sessionPath, (current) => ({',
+          '      ...(current ?? {}),',
+          '      [`daemon_${start}_${i}`]: i',
+          '    }))',
+          '}'
+        ].join('\n')
+      )
+
+      const run = (args) =>
+        new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [script, ...args], {
+            env: { ...process.env, NS_FAKE_HOME: f.home }
+          })
+          let stderr = ''
+          child.stderr.on('data', (chunk) => {
+            stderr += String(chunk)
+          })
+          child.on('error', rejectRun)
+          child.on('close', (code) => {
+            if (code === 0) resolveRun()
+            else rejectRun(new Error(`writer ${args.join(' ')}: ${stderr}`))
+          })
+        })
+
+      await Promise.all([
+        run(['sessions', f.root, 'a', '6']),
+        run(['sessions', f.root, 'b', '6']),
+        run(['bridges', f.root, 'a', '5']),
+        run(['bridges', f.root, 'b', '5']),
+        run(['daemon', f.root, 'a', '15']),
+        run(['daemon', f.root, 'b', '15'])
+      ])
+
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(active.namespace, 'MyProj')
+      assert.equal(active.task_id, 'task-1')
+      for (const side of ['a', 'b']) {
+        for (let i = 0; i < 15; i++) {
+          assert.equal(
+            active[`daemon_${side}_${i}`],
+            i,
+            `daemon key ${side}/${i} survived`
+          )
+        }
+        for (let i = 0; i < 6; i++) {
+          assert.equal(
+            active.claude_session_dirs[`ses_${side}_${i}`],
+            f.root,
+            `session ${side}/${i} survived`
+          )
+        }
+      }
+      assert.equal(active.conceptual_bridges.length, 4)
+      assert.ok(!existsSync(f.lockPath), 'no lock is left behind')
+      const leftovers = readdirSync(f.nsDir).filter(
+        (name) => name.includes('.tmp-') || name.includes('.stale.')
+      )
+      assert.deepEqual(leftovers, [])
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('aborts a break when the stale lock became live', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(
+        f.lockPath,
+        { pid: 999999, token: 'stale-holder', created_ms: Date.now() - 11000 },
+        11000
+      )
+      let sawBreakMarker = false
+      __sessionFileLockTest.setHooks({
+        afterBreakAcquired: () => {
+          sawBreakMarker = true
+          rmSync(f.lockPath, { force: true })
+          writeLock(f.lockPath, {
+            pid: process.pid,
+            token: 'live-holder',
+            created_ms: Date.now()
+          })
+        }
+      })
+
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 400)
+      assert.equal(
+        handle,
+        null,
+        'the acquirer must time out behind the live lock'
+      )
+      assert.ok(sawBreakMarker, 'the breaker actually took the break marker')
+      const held = JSON.parse(readFileSync(f.lockPath, 'utf8'))
+      assert.equal(held.token, 'live-holder', 'the live lock must survive')
+      assert.ok(!existsSync(f.breakPath), 'the break marker is released')
+      assert.deepEqual(lockLeftovers(f.nsDir), ['active_session.json.lock'])
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('does not enter or unlink when a breaker renamed the fresh lock', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      __sessionFileLockTest.setHooks({
+        afterLockCreated: ({ lockPath }) => {
+          renameSync(lockPath, `${lockPath}.stale.test`)
+          writeLock(lockPath, {
+            pid: process.pid,
+            token: 'newer-holder',
+            created_ms: Date.now()
+          })
+        }
+      })
+
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
+      assert.equal(handle, null, 'a replaced lock must not be entered')
+      const held = JSON.parse(readFileSync(f.lockPath, 'utf8'))
+      assert.equal(
+        held.token,
+        'newer-holder',
+        'the newer holder keeps its lock'
+      )
+      assert.ok(!existsSync(f.breakPath))
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('waits while a live break exists', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(f.breakPath, {
+        pid: process.pid,
+        token: 'live-breaker',
+        created_ms: Date.now()
+      })
+      const started = Date.now()
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 150)
+      assert.equal(handle, null)
+      assert.ok(Date.now() - started >= 120, 'the live break is waited out')
+      assert.ok(!existsSync(f.lockPath), 'no lock is created while breaking')
+      assert.ok(existsSync(f.breakPath), "another process's break is not ours")
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers a dead-PID and an age-stale break with zero leftovers', () => {
+    for (const [label, ageMs, pid] of [
+      ['dead PID', 1000, 999999],
+      ['age stale', 11000, 999999]
+    ]) {
+      const f = fixture()
+      try {
+        writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+        writeLock(
+          f.breakPath,
+          { pid, token: `${label}-breaker`, created_ms: Date.now() - ageMs },
+          ageMs
+        )
+        const handle = __sessionFileLockTest.acquire(f.sessionPath, 800)
+        assert.ok(handle, `${label} break is recovered`)
+        __sessionFileLockTest.release(handle)
+        assert.ok(!existsSync(f.lockPath))
+        assert.ok(!existsSync(f.breakPath))
+        assert.deepEqual(lockLeftovers(f.nsDir), [])
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('six writers recover one stale lock without losing a key', async () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(
+        f.lockPath,
+        { pid: 999999, token: 'stale-holder', created_ms: Date.now() - 11000 },
+        11000
+      )
+      const dist = pathToFileURL(
+        resolve(REPO_ROOT, 'plugins', 'core', 'dist', 'index.js')
+      ).href
+      const script = join(f.base, 'herd.mjs')
+      writeFileSync(
+        script,
+        [
+          'import { mutateSessionFileLocked } from ' + JSON.stringify(dist),
+          "import { join } from 'node:path'",
+          'const [root, writer, count] = process.argv.slice(2)',
+          "const sessionPath = join(root, '.NeuroStrata', 'active_session.json')",
+          'for (let i = 0; i < Number(count); i++)',
+          '  mutateSessionFileLocked(root, sessionPath, (current) => ({',
+          '    ...(current ?? {}),',
+          '    [`writer_${writer}_${i}`]: i',
+          '  }))'
+        ].join('\n')
+      )
+      const run = (writer) =>
+        new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [script, f.root, writer, '5'])
+          let stderr = ''
+          child.stderr.on('data', (chunk) => {
+            stderr += String(chunk)
+          })
+          child.on('error', rejectRun)
+          child.on('close', (code) => {
+            if (code === 0) resolveRun()
+            else rejectRun(new Error(`herd writer ${writer}: ${stderr}`))
+          })
+        })
+      await Promise.all(['a', 'b', 'c', 'd', 'e', 'f'].map(run))
+
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(active.namespace, 'MyProj')
+      for (const writer of ['a', 'b', 'c', 'd', 'e', 'f']) {
+        for (let i = 0; i < 5; i++) {
+          assert.equal(active[`writer_${writer}_${i}`], i)
+        }
+      }
+      assert.deepEqual(lockLeftovers(f.nsDir), [], 'no lock artifacts survive')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses symlinked lock and break entries fast', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim.json')
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeFileSync(victim, '{"kept":true}')
+      try {
+        symlinkSync(victim, f.lockPath, 'file')
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+
+      assert.equal(
+        mutateSessionFileLocked(f.root, f.sessionPath, () => ({})),
+        false,
+        'the preflight refuses a linked lock before acquisition'
+      )
+      const started = Date.now()
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
+      assert.equal(handle, null)
+      assert.ok(Date.now() - started < 1000, 'a linked lock is refused fast')
+      assert.equal(readFileSync(victim, 'utf8'), '{"kept":true}')
+      assert.ok(!existsSync(f.breakPath))
+
+      rmSync(f.lockPath)
+      const dangling = join(f.base, 'missing.json')
+      try {
+        symlinkSync(dangling, f.breakPath, 'file')
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      assert.equal(__sessionFileLockTest.acquire(f.sessionPath, 300), null)
+      assert.ok(!existsSync(f.lockPath), 'no lock past a linked break')
+      assert.ok(!existsSync(dangling), 'a dangling target is never created')
+      assert.ok(
+        lstatSync(f.breakPath).isSymbolicLink(),
+        'the planted break symlink is left untouched'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('recovers age-stale tokenless breaks (0-byte and malformed)', () => {
+    for (const [label, body] of [
+      ['0-byte', ''],
+      ['truncated JSON', '{"pid": 999999, "tok'],
+      ['empty token', JSON.stringify({ pid: 999999, token: '' })]
+    ]) {
+      const f = fixture()
+      try {
+        writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+        writeFileSync(f.breakPath, body)
+        const when = new Date(Date.now() - 11000)
+        utimesSync(f.breakPath, when, when)
+
+        const handle = __sessionFileLockTest.acquire(f.sessionPath, 800)
+        assert.ok(handle, `${label} break is recovered`)
+        __sessionFileLockTest.release(handle)
+        assert.ok(!existsSync(f.lockPath), `${label}: lock released`)
+        assert.ok(!existsSync(f.breakPath), `${label}: break recovered`)
+        assert.deepEqual(lockLeftovers(f.nsDir), [], `${label}: zero leftovers`)
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('recovers age-stale non-UTF-8 locks and breaks', () => {
+    for (const target of ['lock', 'break']) {
+      const f = fixture()
+      try {
+        writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+        const path = target === 'lock' ? f.lockPath : f.breakPath
+        // Invalid UTF-8: the byte reader must degrade to a tokenless payload
+        // instead of throwing on decode.
+        writeFileSync(
+          path,
+          Buffer.from([0xff, 0xfe, 0x7b, 0x22, 0x80, 0x81, 0x00])
+        )
+        const when = new Date(Date.now() - 11000)
+        utimesSync(path, when, when)
+
+        const handle = __sessionFileLockTest.acquire(f.sessionPath, 800)
+        assert.ok(handle, `${target}: non-UTF-8 stale entry is recovered`)
+        __sessionFileLockTest.release(handle)
+        assert.ok(!existsSync(f.lockPath), `${target}: lock released`)
+        assert.ok(!existsSync(f.breakPath), `${target}: break recovered`)
+        assert.deepEqual(lockLeftovers(f.nsDir), [], `${target}: no leftovers`)
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('retries when the lock vanishes between lstat and open', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(
+        f.lockPath,
+        {
+          pid: 999999,
+          token: 'vanishing-holder',
+          created_ms: Date.now() - 11000
+        },
+        11000
+      )
+      let fired = false
+      __sessionFileLockTest.setHooks({
+        beforeLockOpen: ({ path }) => {
+          if (path === f.lockPath && !fired) {
+            fired = true
+            rmSync(f.lockPath, { force: true })
+          }
+        }
+      })
+
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 500)
+      assert.ok(handle, 'a vanished entry must retry, not abort acquisition')
+      __sessionFileLockTest.release(handle)
+      assert.ok(!existsSync(f.lockPath))
+      assert.deepEqual(lockLeftovers(f.nsDir), [])
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  // A FIFO planted between the lstat and the open must not block the hook:
+  // `O_NONBLOCK` lets the open return so `fstat` can refuse the entry, and
+  // acquisition skips instead of hanging inside `open` forever.
+  it(
+    'refuses a FIFO swapped in for the lock between lstat and open without hanging',
+    { skip: process.platform === 'win32' ? 'POSIX FIFOs only' : false },
+    () => {
+      const f = fixture()
+      try {
+        writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+        writeLock(
+          f.lockPath,
+          {
+            pid: 999999,
+            token: 'fifo-holder',
+            created_ms: Date.now() - 11000
+          },
+          11000
+        )
+        let swapped = false
+        __sessionFileLockTest.setHooks({
+          beforeLockOpen: ({ path }) => {
+            if (path !== f.lockPath || swapped) return
+            swapped = true
+            rmSync(f.lockPath, { force: true })
+            execFileSyncTop('mkfifo', [f.lockPath])
+          }
+        })
+
+        const started = Date.now()
+        const handle = __sessionFileLockTest.acquire(f.sessionPath, 500)
+        const elapsed = Date.now() - started
+        assert.equal(handle, null, 'a FIFO lock is refused, not waited on')
+        assert.ok(swapped, 'the test actually swapped in a FIFO')
+        assert.ok(
+          elapsed < 2000,
+          `acquisition must not block inside open (took ${elapsed}ms)`
+        )
+        assert.ok(
+          lstatSync(f.lockPath).isFIFO(),
+          'the planted FIFO is left untouched'
+        )
+        assert.deepEqual(lockLeftovers(f.nsDir), ['active_session.json.lock'])
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
+    }
+  )
+
+  it('refuses a stale tokenless break rewritten as a fresh live marker', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.breakPath, '')
+      const when = new Date(Date.now() - 11000)
+      utimesSync(f.breakPath, when, when)
+      __sessionFileLockTest.setHooks({
+        beforeBreakRecheck: ({ breakPath }) => {
+          writeFileSync(
+            breakPath,
+            JSON.stringify({
+              pid: process.pid,
+              token: 'fresh-live-breaker',
+              created_ms: Date.now()
+            })
+          )
+        }
+      })
+
+      assert.equal(__sessionFileLockTest.recoverStaleBreak(f.breakPath), false)
+      const held = JSON.parse(readFileSync(f.breakPath, 'utf8'))
+      assert.equal(
+        held.token,
+        'fresh-live-breaker',
+        'a fresh live marker survives'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a fresh tokenless break rewrite at the recheck', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.breakPath, '')
+      const when = new Date(Date.now() - 11000)
+      utimesSync(f.breakPath, when, when)
+      __sessionFileLockTest.setHooks({
+        beforeBreakRecheck: ({ breakPath }) => {
+          // Same inode, new mtime: no longer stale.
+          writeFileSync(breakPath, '')
+        }
+      })
+
+      assert.equal(__sessionFileLockTest.recoverStaleBreak(f.breakPath), false)
+      assert.ok(existsSync(f.breakPath), 'the fresh marker is kept')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a stale tokenless break replaced by a different inode', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.breakPath, '')
+      const when = new Date(Date.now() - 11000)
+      utimesSync(f.breakPath, when, when)
+      __sessionFileLockTest.setHooks({
+        beforeBreakRecheck: ({ breakPath }) => {
+          // Build the sibling while the original still exists so the inode is
+          // guaranteed distinct: removing first lets ext4 reuse the inode and
+          // silently turn this into a same-inode rewrite.
+          const replacement = join(
+            dirname(breakPath),
+            'active_session.json.lock.break.next'
+          )
+          writeFileSync(replacement, '')
+          utimesSync(replacement, when, when)
+          const original = statSync(breakPath)
+          const next = statSync(replacement)
+          assert.equal(
+            next.mtimeMs,
+            when.getTime(),
+            'the replacement must carry the exact observed mtime'
+          )
+          assert.notEqual(
+            `${next.dev}:${next.ino}`,
+            `${original.dev}:${original.ino}`,
+            'the replacement must be a different inode'
+          )
+          renameSync(replacement, breakPath)
+        }
+      })
+
+      assert.equal(__sessionFileLockTest.recoverStaleBreak(f.breakPath), false)
+      assert.equal(
+        readFileSync(f.breakPath, 'utf8'),
+        '',
+        'the replacement is left intact'
+      )
+      assert.deepEqual(
+        lockLeftovers(f.nsDir),
+        ['active_session.json.lock.break'],
+        'no .stale rename or temp artifact is left behind'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a symlink swapped in immediately before the break rename', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim.json')
+    try {
+      writeFileSync(victim, '{"kept":true}')
+      writeFileSync(f.breakPath, '')
+      const when = new Date(Date.now() - 11000)
+      utimesSync(f.breakPath, when, when)
+      const probe = join(f.base, 'symlink-probe')
+      try {
+        symlinkSync(victim, probe, 'file')
+        rmSync(probe)
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      __sessionFileLockTest.setHooks({
+        beforeBreakRename: ({ breakPath }) => {
+          rmSync(breakPath, { force: true })
+          symlinkSync(victim, breakPath)
+        }
+      })
+
+      assert.equal(__sessionFileLockTest.recoverStaleBreak(f.breakPath), false)
+      assert.ok(
+        lstatSync(f.breakPath).isSymbolicLink(),
+        'the swapped link survives'
+      )
+      assert.equal(readFileSync(victim, 'utf8'), '{"kept":true}')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('caps lock payload reads at 4096 bytes like Rust', () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      // Valid JSON past the cap: the reader must treat this as a tokenless
+      // payload, so a dead PID inside it cannot authorize an early break.
+      writeFileSync(
+        f.breakPath,
+        `${' '.repeat(4100)}${JSON.stringify({
+          pid: 999999,
+          token: 'past-the-cap',
+          created_ms: Date.now() - 1000
+        })}`
+      )
+      const when = new Date(Date.now() - 1000)
+      utimesSync(f.breakPath, when, when)
+
+      assert.equal(__sessionFileLockTest.acquire(f.sessionPath, 300), null)
+      assert.ok(existsSync(f.breakPath), 'a fresh tokenless break is kept')
+      assert.deepEqual(lockLeftovers(f.nsDir), [
+        'active_session.json.lock.break'
+      ])
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses an unsafe break at the barrier with a warning, not a timeout', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim.json')
+    const errors = []
+    const originalError = console.error
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeFileSync(victim, '{"kept":true}')
+      const probe = join(f.base, 'symlink-probe')
+      try {
+        symlinkSync(victim, probe, 'file')
+        rmSync(probe)
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      __sessionFileLockTest.setHooks({
+        afterLockCreated: ({ breakPath }) => {
+          symlinkSync(victim, breakPath)
+        }
+      })
+      console.error = (...args) => {
+        errors.push(args.join(' '))
+      }
+      const started = Date.now()
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 400)
+      console.error = originalError
+
+      assert.equal(handle, null)
+      assert.ok(Date.now() - started < 1000, 'an unsafe entry is refused fast')
+      const text = errors.join('\n')
+      assert.match(text, /refusing the session lock break marker/)
+      assert.match(text, /is a symlink/)
+      assert.doesNotMatch(text, /timed out/)
+      assert.equal(readFileSync(victim, 'utf8'), '{"kept":true}')
+      assert.ok(
+        lstatSync(f.breakPath).isSymbolicLink(),
+        'the planted break symlink is left untouched'
+      )
+      assert.ok(!existsSync(f.lockPath), 'our lock is released')
+    } finally {
+      console.error = originalError
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('SessionStart keeps a folder a concurrent same-session write recorded', () => {
+    const f = fixture()
+    try {
+      const otherRoot = join(f.base, 'other-project')
+      mkdirSync(join(otherRoot, '.NeuroStrata'), { recursive: true })
+      __sessionFileLockTest.setHooks({
+        afterLockCreated: () => {
+          writeFileSync(
+            f.sessionPath,
+            JSON.stringify({ claude_session_dirs: { ses_race: otherRoot } })
+          )
+        }
+      })
+
+      assert.equal(sessionStart(f.root, 'ses_race', f.home), f.root)
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(
+        active.claude_session_dirs.ses_race,
+        otherRoot,
+        'first writer wins for the same session'
+      )
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('release leaves a swapped symlink and its target intact', (t) => {
+    const f = fixture()
+    const victim = join(f.base, 'victim.json')
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeFileSync(victim, '{"kept":true}')
+      const handle = __sessionFileLockTest.acquire(f.sessionPath)
+      assert.ok(handle)
+      rmSync(f.lockPath)
+      try {
+        symlinkSync(victim, f.lockPath, 'file')
+      } catch (err) {
+        __sessionFileLockTest.release(handle)
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      __sessionFileLockTest.release(handle)
+      assert.ok(
+        lstatSync(f.lockPath).isSymbolicLink(),
+        'the swapped symlink must survive'
+      )
+      assert.equal(readFileSync(victim, 'utf8'), '{"kept":true}')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
     }
   })
 })
@@ -6191,6 +7112,251 @@ describe('working-set GC decision and strict state', () => {
       assert.equal((await loadWorkingSet(trailingScope)).turn_seq, 2)
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet contends on the session-file lock', async () => {
+    const root = canonicalTempDir('ns-core-ws-lock-')
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        roots: [wsNode('rule:abc', 'golden_rule')]
+      })
+      const parent = wsParent(root, state)
+      const held = __sessionFileLockTest.acquire(parent, 2000)
+      assert.ok(held, 'the test must hold the session-file lock')
+      try {
+        // A held lock makes the persist skip, as it must: an unlocked write
+        // here would clobber whatever the other writer is committing.
+        await persistWorkingSet(scope, { ...state, turn_seq: 5 })
+      } finally {
+        __sessionFileLockTest.release(held)
+      }
+      const blocked = JSON.parse(readFileSync(parent, 'utf8'))
+      assert.equal(blocked.working_set.turn_seq, 0)
+      assert.equal(blocked.task_id, 'task-parent')
+      await persistWorkingSet(scope, { ...state, turn_seq: 5 })
+      const saved = JSON.parse(readFileSync(parent, 'utf8'))
+      assert.equal(saved.working_set.turn_seq, 5)
+      assert.deepEqual(saved.owner_field, { preserved: true })
+      assert.equal(saved.task_id, 'task-parent')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet leaves an oversized valid parent untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-oversize-valid-')
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        roots: [wsNode('rule:abc', 'golden_rule')]
+      })
+      const parent = wsParent(root, state, {
+        padding_field: 'x'.repeat(WORKING_SET_MAX_ACTIVE_SESSION_BYTES)
+      })
+      const before = readFileSync(parent, 'utf8')
+      assert.ok(
+        Buffer.byteLength(before) > WORKING_SET_MAX_ACTIVE_SESSION_BYTES
+      )
+      await persistWorkingSet(scope, { ...state, turn_seq: 9 })
+      assert.equal(readFileSync(parent, 'utf8'), before)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet leaves oversized corrupt parent untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-oversize-corrupt-')
+    try {
+      const scope = wsScope(root)
+      const dir = join(root, '.NeuroStrata')
+      mkdirSync(dir, { recursive: true })
+      const parent = join(dir, 'active_session.json')
+      const before = `{${'x'.repeat(WORKING_SET_MAX_ACTIVE_SESSION_BYTES)}`
+      writeFileSync(parent, before)
+      await persistWorkingSet(scope, wsState(scope))
+      assert.equal(readFileSync(parent, 'utf8'), before)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet leaves an unparsable parent untouched', async () => {
+    const root = canonicalTempDir('ns-core-ws-unparsable-')
+    try {
+      const scope = wsScope(root)
+      const dir = join(root, '.NeuroStrata')
+      mkdirSync(dir, { recursive: true })
+      const parent = join(dir, 'active_session.json')
+      writeFileSync(parent, '{broken')
+      await persistWorkingSet(scope, wsState(scope))
+      assert.equal(readFileSync(parent, 'utf8'), '{broken')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet refuses a symlinked session file', async (t) => {
+    const root = canonicalTempDir('ns-core-ws-symlink-')
+    const outside = canonicalTempDir('ns-core-ws-symlink-out-')
+    try {
+      const scope = wsScope(root)
+      const dir = join(root, '.NeuroStrata')
+      mkdirSync(dir, { recursive: true })
+      const parent = join(dir, 'active_session.json')
+      const external = join(outside, 'active_session.json')
+      const original = JSON.stringify(
+        { task_id: 'outside', working_set: wsState(scope) },
+        null,
+        2
+      )
+      writeFileSync(external, original)
+      try {
+        symlinkSync(external, parent, 'file')
+      } catch (err) {
+        t.skip(`file symlink creation not permitted: ${err.message}`)
+        return
+      }
+      await persistWorkingSet(scope, { ...wsState(scope), turn_seq: 7 })
+      assert.equal(readFileSync(external, 'utf8'), original)
+      assert.equal(readFileSync(parent, 'utf8'), original)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet refuses a home folder without .git', async () => {
+    const home = canonicalTempDir('ns-core-ws-home-')
+    const previousHome = process.env.HOME
+    const previousProfile = process.env.USERPROFILE
+    try {
+      process.env.HOME = home
+      process.env.USERPROFILE = home
+      // `~/.NeuroStrata` already exists here (SynapticMesh state): it must
+      // never receive project session state, even though the folder exists.
+      const homeState = join(home, '.NeuroStrata')
+      mkdirSync(homeState)
+      const homeSession = join(homeState, 'active_session.json')
+      const homeScope = wsScope(home)
+      await persistWorkingSet(homeScope, wsState(homeScope))
+      assert.equal(existsSync(homeSession), false)
+      // The shared locked mutation path is the single choke point.
+      assert.equal(
+        mutateSessionFileLocked(home, homeSession, () => ({ task_id: 'x' })),
+        false
+      )
+      assert.equal(existsSync(homeSession), false)
+      assert.equal(existsSync(`${homeSession}.lock`), false)
+      // A markerless descendant without state is not a project either.
+      const project = join(home, 'scratch')
+      mkdirSync(project)
+      const projectScope = wsScope(project)
+      await persistWorkingSet(projectScope, wsState(projectScope))
+      assert.equal(existsSync(join(project, '.NeuroStrata')), false)
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = previousProfile
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet refuses a home folder reached through a symlink', async (t) => {
+    const realHome = canonicalTempDir('ns-core-ws-real-home-')
+    const base = canonicalTempDir('ns-core-ws-home-link-')
+    const linkHome = join(base, 'home')
+    const previousHome = process.env.HOME
+    const previousProfile = process.env.USERPROFILE
+    try {
+      try {
+        symlinkSync(
+          realHome,
+          linkHome,
+          process.platform === 'win32' ? 'junction' : 'dir'
+        )
+      } catch (err) {
+        t.skip(`symlink creation not permitted: ${err.message}`)
+        return
+      }
+      process.env.HOME = linkHome
+      process.env.USERPROFILE = linkHome
+      mkdirSync(join(realHome, '.NeuroStrata'), { recursive: true })
+      const sessionPath = join(realHome, '.NeuroStrata', 'active_session.json')
+      // The real home spelling and the linked spelling must both be refused:
+      // a textual home comparison alone would let the link through.
+      for (const spelledHome of [realHome, linkHome]) {
+        const scope = wsScope(spelledHome)
+        await persistWorkingSet(scope, wsState(scope))
+        assert.equal(existsSync(sessionPath), false, spelledHome)
+      }
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = previousProfile
+      rmSync(realHome, { recursive: true, force: true })
+      rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet writes a git worktree .git file under home', async () => {
+    const home = canonicalTempDir('ns-core-ws-home-worktree-')
+    const previousHome = process.env.HOME
+    const previousProfile = process.env.USERPROFILE
+    try {
+      process.env.HOME = home
+      process.env.USERPROFILE = home
+      // A linked worktree's `.git` is a file naming its gitdir, not a folder;
+      // it still anchors a project beneath the home folder.
+      const worktree = join(home, 'app')
+      const stateDir = join(worktree, '.NeuroStrata')
+      mkdirSync(stateDir, { recursive: true })
+      writeFileSync(
+        join(worktree, '.git'),
+        'gitdir: /elsewhere/.git/worktrees/app\n'
+      )
+      const scope = wsScope(worktree)
+      await persistWorkingSet(scope, wsState(scope))
+      const sessionPath = join(stateDir, 'active_session.json')
+      const saved = JSON.parse(readFileSync(sessionPath, 'utf8'))
+      assert.equal(saved.working_set.project_id, scope.projectId)
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = previousProfile
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('persistWorkingSet writes a non-git .NeuroStrata project under home', async () => {
+    const home = canonicalTempDir('ns-core-ws-home-project-')
+    const previousHome = process.env.HOME
+    const previousProfile = process.env.USERPROFILE
+    try {
+      process.env.HOME = home
+      process.env.USERPROFILE = home
+      // A markerless (non-git) project keeps its own `.NeuroStrata`; it is a
+      // project, not the home folder's shared state.
+      const project = join(home, 'notes')
+      const stateDir = join(project, '.NeuroStrata')
+      mkdirSync(stateDir, { recursive: true })
+      writeFileSync(join(stateDir, 'config.json'), '{"namespace":"notes"}')
+      const scope = wsScope(project)
+      await persistWorkingSet(scope, wsState(scope))
+      const saved = JSON.parse(
+        readFileSync(join(stateDir, 'active_session.json'), 'utf8')
+      )
+      assert.equal(saved.working_set.project_id, scope.projectId)
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME
+      else process.env.HOME = previousHome
+      if (previousProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = previousProfile
+      rmSync(home, { recursive: true, force: true })
     }
   })
 
