@@ -218,6 +218,7 @@ if [ -n "$out" ]; then
     until mkdir "$lock_dir" 2>/dev/null; do
       tries=$((tries + 1))
       reclaim=0
+      modified=0
       if [ -f "$owner_file" ]; then
         owner_pid=$(cat "$owner_file" 2>/dev/null || true)
         if [ -z "$owner_pid" ] || ! kill -0 "$owner_pid" 2>/dev/null; then
