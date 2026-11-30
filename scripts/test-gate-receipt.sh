@@ -29,13 +29,17 @@ JSON
 printf '**P1** error swallowed on retry\nNo receipt.\n' > "$tmp/bold-p1.txt"
 printf '**P1** error swallowed on retry\nfiled #207\n' > "$tmp/bold-p1-filed.txt"
 printf '**P2** slow query path\nNo receipt.\n' > "$tmp/bold-p2.txt"
+# shellcheck disable=SC2016  # literal fixture: fence backticks never expand
 printf 'Nothing to see.\n```\n**P1 Badge** hidden finding\nfixed@deadbeef\n```\n' > "$tmp/fenced-only.txt"
 printf 'Nothing to see.\n~~~\n**P1 Badge** hidden finding\nfixed@deadbeef\n~~~\n' > "$tmp/tilde-fenced.txt"
 printf 'Nothing to see.\n~~~\n**P1 Badge** hidden finding\nfixed@deadbeef\n' > "$tmp/unclosed-fence.txt"
 printf '**P1 Badge** real finding\n    fixed@deadbeef\n' > "$tmp/indented-receipt.txt"
 printf '    **P1 Badge** indented finding\nfiled #207\n' > "$tmp/indented-marker.txt"
+# shellcheck disable=SC2016  # literal fixture: span backticks never expand
 printf '**P1 Badge** real finding\n``fixed@deadbeef``\n' > "$tmp/double-backtick-receipt.txt"
+# shellcheck disable=SC2016  # literal fixture: span backticks never expand
 printf '**P1 Badge** real finding\n`fixed@deadbeef`\n' > "$tmp/inline-code-receipt.txt"
+# shellcheck disable=SC2016  # literal fixture: fence backticks never expand
 printf '**P1 Badge** real finding\n```\nfixed@deadbeef\n```\n' > "$tmp/fenced-receipt.txt"
 
 # Problem badges are gating markers too (#201 merged with P1/P2 threads open).

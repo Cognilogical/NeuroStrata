@@ -51,16 +51,16 @@ Each marker needs one receipt:
 - `filed #<issue>` — the finding is tracked in an existing issue in this repo;
 - `ruled: <reason>` — the maintainer explicitly accepts the residual.
 
-`fixed@` and `filed` must be authored by the PR author (or a PR commit
-author/committer) or a maintainer (`OWNER` / `MEMBER` / `COLLABORATOR`). An
-association-less (`NONE`) account counts only when it is that PR author or
-committer: the Actions `GITHUB_TOKEN` has no `read:org`, so a private-org author
-is reported as `NONE`. An unrelated `NONE` author never counts, and the comment
-that carries the finding cannot supply its own `fixed@`/`filed`: those must be a
-separate reply or body. `ruled:` is the
-exception — a maintainer may rule in the finding's own body, because that is an
-explicit acceptance rather than a claim of repair; a `NONE` PR author has no
-ruling authority.
+`fixed@` and `filed` must be authored by the PR opener, a PR commit
+author/committer, or a maintainer (`OWNER` / `MEMBER` / `COLLABORATOR`). An
+association-less (`NONE`) account counts only when it is the PR opener, or one
+of the PR's commit authors or committers: the Actions `GITHUB_TOKEN` has no
+`read:org`, so a private-org author is reported as `NONE`. An unrelated `NONE`
+author never counts, and the comment that carries the finding cannot supply
+its own `fixed@`/`filed`: those must be a separate reply or body. `ruled:` is
+the exception — a maintainer may rule in the finding's own body, because that
+is an explicit acceptance rather than a claim of repair; a `NONE` PR author has
+no ruling authority.
 In `--pr` mode the script validates every commit and issue target against the
 API; a `filed` number that resolves to a pull request does not count as an
 issue. Fixture and legacy modes enforce authorship only and say on stderr that
