@@ -17,11 +17,13 @@ access.
   outstanding and the script says so on stderr. When no inline comment carries
   a marker, only the top-level pool is accounted.
 - `valid-targets.json` — optional `{shas: [..], issues: [..],
-  pull_requests: [..]}`. When present, `fixed@`/`filed` receipts must name
-  one of these targets, simulating the `--pr` API validation. Numbers in
-  `pull_requests` resolve through the issues endpoint but are pull
-  requests, not issues, so they are subtracted from `issues` and never
-  validate a `filed` receipt.
+  pull_requests: [..], pr_authors: [..]}`. When present, `fixed@`/`filed`
+  receipts must name one of these targets, simulating the `--pr` API
+  validation. Numbers in `pull_requests` resolve through the issues endpoint
+  but are pull requests, not issues, so they are subtracted from `issues` and
+  never validate a `filed` receipt. `pr_authors` lists the logins allowed to
+  receipt without a maintainer association (the `--pr` fallback for a PR
+  opener or PR commit author/committer the Actions token sees as `NONE`).
 - `EVIDENCE.json` — the corpus stamp: `corpus_generation` (bumped whenever a
   fixture is added, removed, or changed), `base_sha` (the commit the
   expectations were computed against), and the exact fixture list. The
@@ -33,10 +35,17 @@ Markers and receipts are read from the same tokenized text: ```/~~~ fences (any
 run, unclosed to EOF), 4-space/tab indented lines, and one-or-more-backtick
 spans are stripped in every mode.
 
-Receipt comments must be authored by a non-`NONE` association (fixture mode has
-no PR author), and `fixed@`/`filed` never count in the same comment as the
-finding. Without `valid-targets.json` the script prints that commit/issue
-targets were not validated.
+Receipt authorship follows one rule (`allowed` in `scripts/gate-receipt.sh`).
+When `valid-targets.json` supplies a nonempty `pr_authors` list, an author may
+receipt only with a maintainer association (`OWNER` / `MEMBER` /
+`COLLABORATOR`) or with a login listed in `pr_authors`; an unlisted author is
+rejected even when its association is `CONTRIBUTOR`. `pr_authors` simulates the
+`--pr` fallback for the PR opener and PR commit authors/committers, whom the
+Actions token can report as `NONE`. Without a nonempty `pr_authors` (legacy and
+plain fixture runs), any non-`NONE` association is accepted. `fixed@`/`filed`
+never count in the same comment as the finding, and `ruled:` stays
+maintainer-only. Without `valid-targets.json` the script prints that
+commit/issue targets were not validated.
 
 | Directory | Shape |
 |---|---|
