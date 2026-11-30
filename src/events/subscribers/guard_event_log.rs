@@ -34,10 +34,10 @@ use serde_json::json;
 /// memory, so a reader can find the trail without guessing from the content.
 const GUARD_EVENT_TYPE: &str = "guard_event";
 
-/// The id prefix every audit row carries. The suffix is a fresh v4 per call,
-/// which is what makes the no-dedup guarantee structural rather than a promise:
-/// `upsert` MERGEs on id, so a unique id is the only thing stopping a second
-/// guard call on one trace from overwriting the first.
+/// The id suffix every audit row carries. The trailing part is a fresh v4 per
+/// call, which is what makes the no-dedup guarantee structural rather than a
+/// promise: `upsert` MERGEs on id, so a unique id is the only thing stopping a
+/// second guard call on one trace from overwriting the first.
 const GUARD_EVENT_ID_PREFIX: &str = "guard_event";
 
 /// The `user_id` a machine-written row carries. `system` is the same value the
@@ -97,7 +97,7 @@ impl MemorySubscriber for GuardEventLog {
         ctx.store
             .upsert(
                 namespace,
-                &audit_id(crate::events::current_delivery()),
+                &audit_id(namespace, crate::events::current_delivery()),
                 vec![0.0; self.dimensions],
                 audit_payload(
                     namespace,
@@ -114,19 +114,31 @@ impl MemorySubscriber for GuardEventLog {
     }
 }
 
-/// One row's id. A durable delivery gets an id derived from its generation and
-/// sequence, so a replay after the upsert but before the offset advance MERGEs
-/// into the same row instead of creating a second one. The lossy path keeps a
-/// fresh v4 per call: two calls sharing a `trace_id` are still two rows.
-fn audit_id(delivery: Option<DurableDelivery>) -> String {
+/// One row's id, owned by the namespace the call was made in.
+///
+/// The id leads with the row's own namespace, so it names its owner (the DR-1
+/// shape the strict write gate accepts) without softening the cross-namespace
+/// rule for system rows; the kind suffix keeps the trail greppable.
+///
+/// A durable delivery gets a deterministic, namespace-qualified id derived from
+/// its generation and sequence (`<namespace>::guard_event::<generation>::<seq>`),
+/// so a replay after the upsert but before the offset advance MERGEs into the
+/// same row instead of creating a second one. The lossy path keeps a fresh v4
+/// per call (`<namespace>::guard_event::<uuid>`): two calls sharing a
+/// `trace_id` are still two rows, because the id is the only thing standing
+/// between a retry and a silently overwritten audit trail.
+fn audit_id(namespace: &str, delivery: Option<DurableDelivery>) -> String {
     match delivery {
         Some(DurableDelivery {
             class: EventClass::Audit,
             generation,
             seq,
             ..
-        }) => format!("{GUARD_EVENT_ID_PREFIX}::{generation}::{seq}"),
-        _ => format!("{GUARD_EVENT_ID_PREFIX}::{}", uuid::Uuid::new_v4()),
+        }) => format!("{namespace}::{GUARD_EVENT_ID_PREFIX}::{generation}::{seq}"),
+        _ => format!(
+            "{namespace}::{GUARD_EVENT_ID_PREFIX}::{}",
+            uuid::Uuid::new_v4()
+        ),
     }
 }
 

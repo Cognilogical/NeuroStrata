@@ -51,7 +51,7 @@ use super::manifest::Trust;
 use super::record::{
     Lifecycle, LifecycleState, MeshRecord, RdfBlock, Relationship, MESH_RECORD_SCHEMA_VERSION,
 };
-use super::storage::MeshStorage;
+use super::storage::{run, run_ok, MeshStorage};
 use crate::traits::{Embedder, MemoryPayload, VectorStore};
 
 /// The on-disk schema version of the accepted-head cursor file.
@@ -170,6 +170,12 @@ pub async fn handle_mesh_pull(
     store: std::sync::Arc<dyn VectorStore>,
     emb: std::sync::Arc<dyn Embedder>,
 ) -> String {
+    // Caller-declared namespaces are argument syntax, not mesh state: they are
+    // checked before the pointer is read, the mesh is opened or `git pull`
+    // runs, so a refused name costs no I/O and no catalog read.
+    if let Err(e) = validate_caller_namespaces(arguments) {
+        return e;
+    }
     // The same per-request resolution the other mesh tools apply (Task 2 /
     // J6): canonicalize the caller's root; never consume the verbatim string.
     let project_root = match super::mesh_service::resolve_mesh_project_root(arguments) {
@@ -225,7 +231,10 @@ pub async fn handle_mesh_pull(
         return format!("error: pull failed — {:#}", e);
     }
 
-    let served = served_namespaces(arguments, &mesh, &store).await;
+    let served = match served_namespaces(arguments, &mesh, &store).await {
+        Ok(served) => served,
+        Err(e) => return format!("error: pull failed — {e}"),
+    };
     if served.is_empty() {
         return format!(
             "error: pull failed — mesh {mesh_id} has no joined namespace to serve records into"
@@ -238,6 +247,55 @@ pub async fn handle_mesh_pull(
     }
 }
 
+/// Parse and validate a caller's `namespace` argument, shared by the mesh
+/// pull and init surfaces. Absent means "no declaration" (the caller falls
+/// back to its documented default); a present string or a non-empty array of
+/// strings is returned exactly as supplied, after every raw string passes
+/// DR-1. Any other shape -- a scalar number/object/null, an array holding a
+/// non-string, or an empty array -- is a typed `ERROR [NAMESPACE]` refusal.
+/// Validation happens before any resolution, catalog read or `git pull`.
+pub(crate) fn parse_caller_namespaces(value: Option<&Value>) -> Result<Vec<String>, String> {
+    match value {
+        None => Ok(Vec::new()),
+        Some(Value::String(s)) => {
+            crate::domain::validate_namespace(s).map_err(|e| e.to_string())?;
+            Ok(vec![s.clone()])
+        }
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err("ERROR [NAMESPACE]: 'namespace' must not be an empty array".to_string());
+            }
+            let mut declared = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    return Err(
+                        "ERROR [NAMESPACE]: every 'namespace' array element must be a string"
+                            .to_string(),
+                    );
+                };
+                crate::domain::validate_namespace(raw).map_err(|e| e.to_string())?;
+                declared.push(raw.to_string());
+            }
+            Ok(declared)
+        }
+        Some(other) => Err(format!(
+            "ERROR [NAMESPACE]: 'namespace' must be a string or an array of strings, got {}",
+            match other {
+                Value::Null => "null",
+                Value::Bool(_) => "a boolean",
+                Value::Number(_) => "a number",
+                Value::Object(_) => "an object",
+                Value::String(_) | Value::Array(_) => "an invalid shape",
+            }
+        )),
+    }
+}
+
+/// Validate a caller declaration without consulting the catalog.
+fn validate_caller_namespaces(arguments: &Value) -> Result<(), String> {
+    parse_caller_namespaces(arguments.get("namespace")).map(|_| ())
+}
+
 /// Which namespaces this pull serves records into: the explicit
 /// `namespace` argument (resolved through the same case-folding the rest of
 /// the tool surface uses), or every namespace the mesh manifest joined.
@@ -245,27 +303,23 @@ async fn served_namespaces(
     arguments: &Value,
     mesh: &MeshStorage,
     store: &std::sync::Arc<dyn VectorStore>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut served: Vec<String> = vec![];
-    match arguments.get("namespace") {
-        Some(Value::String(s)) if !s.trim().is_empty() => {
-            served.push(crate::server::resolve_namespace(store, s).await);
+    // `handle_mesh_pull` already refused malformed declarations before any
+    // I/O; this repeats the check so a direct caller cannot skip it. One
+    // parser owns the shape rules, so a non-string element or an empty array
+    // cannot become a silent manifest fallback here.
+    if arguments.get("namespace").is_some() {
+        for declared in parse_caller_namespaces(arguments.get("namespace"))? {
+            served.push(crate::server::resolve_namespace(store, &declared).await);
         }
-        Some(Value::Array(items)) => {
-            for item in items {
-                if let Some(s) = item.as_str() {
-                    if !s.trim().is_empty() {
-                        served.push(crate::server::resolve_namespace(store, s).await);
-                    }
-                }
-            }
-        }
-        _ => served.extend(mesh.manifest().namespaces.iter().cloned()),
+    } else {
+        served.extend(mesh.manifest().namespaces.iter().cloned());
     }
     served.retain(|s| !s.is_empty());
     served.sort();
     served.dedup();
-    served
+    Ok(served)
 }
 
 /// One pull/apply summary in the mesh surface's prose.
@@ -328,14 +382,10 @@ fn format_apply_report(mesh_id: &str, report: &ApplyReport) -> String {
 /// EMPTY (a normal "team inbox not yet filled" state, answered with a
 /// courtesy instead of a merge error); `Some(true)`/`None` = pull will do
 /// real work or will fail loudly. Mirrors mesh_service's private probe; the
-/// behavior cannot drift because both feeds `storage.pull()`.
+/// behavior cannot drift because both feed `storage.pull()` through the one
+/// bounded funnel.
 fn remote_refs_present(root: &Path) -> Option<bool> {
-    let out = std::process::Command::new("git")
-        .args(["ls-remote", "--refs", "origin", "HEAD"])
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
+    let out = run(root, &["ls-remote", "--refs", "origin", "HEAD"]).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -427,11 +477,14 @@ pub async fn apply_changed(
 
     // Bundle/RDF-patch artifacts are scanned before the candidate loop so a
     // compressed drain bundle or an rdfpatch sidecar is accounted for on
-    // every replay pass (fail-soft; see `scan_bundles_and_patches`). The
+    // every replay pass (see `scan_bundles_and_patches`: the decode of an
+    // individual artifact is fail-soft, but a failed `git ls-files` listing
+    // aborts the pass here, before the cursor can advance past records the
+    // scan could not see). The
     // decoded bundle records are RETAINED: a record carried only inside a
     // `.bundle.zst` is a replay candidate like any other, verified and
     // applied below.
-    let bundled_records = scan_bundles_and_patches(root);
+    let bundled_records = scan_bundles_and_patches(root)?;
 
     for rel in paths {
         let candidate = match classify_path(&rel, served) {
@@ -665,7 +718,7 @@ pub fn write_cursor(mesh_root: &Path, mesh_id: &str, head: &str) -> anyhow::Resu
 
 /// HEAD of the checkout, `Ok(None)` while the branch is unborn.
 pub fn current_head(mesh_root: &Path) -> anyhow::Result<Option<String>> {
-    let out = git(mesh_root, &["rev-parse", "--verify", "-q", "HEAD"])?;
+    let out = run(mesh_root, &["rev-parse", "--verify", "-q", "HEAD"])?;
     if out.status.success() {
         Ok(Some(
             String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -872,6 +925,17 @@ fn validate_parsed_record(
             record.schema_version, MESH_RECORD_SCHEMA_VERSION
         ));
     }
+    // DR-1 first: a malformed namespace is refused even when the caller lists
+    // it as served, so parity can never launder an illegal address.
+    crate::domain::validate_namespace(&record.namespace).map_err(|e| e.to_string())?;
+    // The apply path reads (namespace, id) before its eventual upsert, so a
+    // peer record's id is checked here, at the import boundary, not later.
+    crate::domain::validate_id(&record.id.to_string()).map_err(|e| e.to_string())?;
+    // A qualified id names its owning namespace. Mesh record ids are typed
+    // UUIDs today (so this is a no-op for valid wire records), but the check
+    // stays at the boundary so a future id shape cannot import across strata.
+    crate::domain::validate_id_for_namespace(&record.id.to_string(), &record.namespace)
+        .map_err(|e| e.to_string())?;
     if !served.iter().any(|s| s == &record.namespace) {
         return Err(format!(
             "record namespace {} is not served (served: {})",
@@ -2506,11 +2570,14 @@ pub fn read_compressed_bundle(bundle_path: &Path) -> Result<Vec<MeshRecord>, Str
 /// bundles are exactly that (storage installs `/bundles/*.bundle.zst`) —
 /// and is invisible to the import dirty gate, so replaying it would let a
 /// stale local file silently roll a live row back on a quiet pass. If the
-/// `git ls-files` probe itself fails, NO bundle is decoded: the dirty
-/// gate and `tracked_paths` both refuse to trust the disk when git
-/// errors, and this fail-soft scan's analogue of that refusal is to
-/// decode nothing from `bundles/` (the `.json` replay is unaffected).
-fn scan_bundles_and_patches(mesh_root: &Path) -> Vec<(PathBuf, MeshRecord)> {
+/// `git ls-files` probe itself fails, the failure PROPAGATES and the
+/// caller aborts the pass: treating the failed listing as an empty bundle
+/// list would let `apply_changed` advance the accepted-head cursor past
+/// bundle-only records the scan never saw, and a later commit removing
+/// the bundle would make those records unrecoverable. Decoding an
+/// individual bundle or patch stays fail-soft (logged, skipped) — only
+/// the listing is load-bearing.
+fn scan_bundles_and_patches(mesh_root: &Path) -> anyhow::Result<Vec<(PathBuf, MeshRecord)>> {
     let mut bundled_records: Vec<(PathBuf, MeshRecord)> = Vec::new();
     let bundles_dir = mesh_root.join("bundles");
     if bundles_dir.is_dir() {
@@ -2523,12 +2590,13 @@ fn scan_bundles_and_patches(mesh_root: &Path) -> Vec<(PathBuf, MeshRecord)> {
                     .map(PathBuf::from)
                     .collect(),
                 Err(e) => {
-                    tracing::warn!(
-                        "mesh bundle scan at {}: git ls-files failed ({e:#}) — \
-                         decoding no bundles this pass (fail-closed)",
-                        bundles_dir.display()
-                    );
-                    std::collections::HashSet::new()
+                    return Err(e).with_context(|| {
+                        format!(
+                            "mesh bundle scan at {}: git ls-files failed — \
+                             aborting the pass without advancing the accepted-head cursor",
+                            bundles_dir.display()
+                        )
+                    });
                 }
             };
         if let Ok(entries) = std::fs::read_dir(&bundles_dir) {
@@ -2616,13 +2684,12 @@ fn scan_bundles_and_patches(mesh_root: &Path) -> Vec<(PathBuf, MeshRecord)> {
         }
     }
 
-    bundled_records
+    Ok(bundled_records)
 }
 
-// --- git plumbing (fail-soft, non-interactive; mirrors storage.rs) --------
+// --- git plumbing (fail-soft, non-interactive; shared storage.rs funnel) ---
 
-/// The checkout's dirty porcelain paths (`git status --porcelain`, run like
-/// storage.rs runs git: non-interactive, std::process::Command). An EMPTY
+/// The checkout's dirty porcelain paths (`git status --porcelain`). An EMPTY
 /// result is the only green light for a replay pass.
 fn dirty_checkout_paths(mesh_root: &Path) -> anyhow::Result<Vec<String>> {
     let out = run_ok(mesh_root, &["status", "--porcelain"])?;
@@ -2632,29 +2699,6 @@ fn dirty_checkout_paths(mesh_root: &Path) -> anyhow::Result<Vec<String>> {
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect())
-}
-
-fn git(root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    std::process::Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .with_context(|| format!("git {} could not be executed", args.join(" ")))
-}
-
-/// Prefer using `run_ok` from storage.rs / mesh_service.rs where they exist.
-fn run_ok(root: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    let out = git(root, args)?;
-    if out.status.success() {
-        return Ok(out);
-    }
-    anyhow::bail!(
-        "git {} failed ({}): {}",
-        args.join(" "),
-        out.status,
-        String::from_utf8_lossy(&out.stderr).trim()
-    )
 }
 
 /// Program Task 3 (c): classify procedure rows written before stamping
@@ -2818,6 +2862,75 @@ mod tests {
         )
         .unwrap();
         (base, mesh)
+    }
+
+    #[tokio::test]
+    async fn published_namespace_arguments_are_refused_before_catalog_access() {
+        let (_base, mesh) = mesh_with_commit("served-ns");
+        let mock = std::sync::Arc::new(crate::guard::testkit::MockStore::new());
+        let store: std::sync::Arc<dyn VectorStore> = mock.clone();
+        // The supplied string is validated unchanged: malformed, padded and
+        // blank values are all refusals, never a fallback to the manifest.
+        let refused = [
+            json!("bad/ns"),
+            json!("team:proj"),
+            json!(" probe "),
+            json!(""),
+            json!("   "),
+            json!(["probe", " probe "]),
+            json!([""]),
+            json!(["probe", "bad/ns"]),
+        ];
+        for raw in refused {
+            let err = served_namespaces(&json!({ "namespace": raw }), &mesh, &store)
+                .await
+                .expect_err("an illegal caller namespace must be refused");
+            assert!(err.starts_with("ERROR [NAMESPACE]"), "{raw}: {err}");
+        }
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a refused namespace must not consult the catalog"
+        );
+    }
+
+    #[test]
+    fn caller_namespace_arguments_are_validated_unchanged() {
+        for refused in ["", "   ", " probe ", "bad/ns", "team:proj"] {
+            let err = validate_caller_namespaces(&json!({ "namespace": refused }))
+                .expect_err("a malformed caller namespace must be refused");
+            assert!(err.starts_with("ERROR [NAMESPACE]"), "{refused:?}: {err}");
+        }
+        for refused in [
+            json!(["probe", " probe "]),
+            json!([""]),
+            json!(["   "]),
+            json!(["probe", "bad/ns"]),
+            // A non-string element is a shape refusal, never skipped.
+            json!(["probe", 42]),
+            json!([42]),
+            json!([null]),
+            json!([{"ns": "probe"}]),
+            // An explicit empty declaration is not "no declaration".
+            json!([]),
+            // Scalars and objects are not namespace declarations.
+            json!(42),
+            json!({}),
+            Value::Null,
+        ] {
+            let err = validate_caller_namespaces(&json!({ "namespace": refused }))
+                .expect_err("a malformed caller declaration must be refused");
+            assert!(err.starts_with("ERROR [NAMESPACE]"), "{refused}: {err}");
+        }
+        assert!(validate_caller_namespaces(&json!({ "namespace": "probe" })).is_ok());
+        assert!(validate_caller_namespaces(&json!({ "namespace": ["probe", "other.ns"] })).is_ok());
+        // No declaration at all still falls back to the mesh manifest.
+        assert!(validate_caller_namespaces(&json!({})).is_ok());
+        assert_eq!(
+            parse_caller_namespaces(Some(&json!(["probe", "other.ns"]))).unwrap(),
+            vec!["probe".to_string(), "other.ns".to_string()],
+            "valid declarations are returned exactly as supplied"
+        );
     }
 
     fn mesh_id_str(mesh: &MeshStorage) -> String {
@@ -3894,6 +4007,25 @@ mod tests {
             0,
             "nothing reached the store"
         );
+    }
+
+    /// A record may not smuggle a malformed namespace past the served-list
+    /// parity check: the shared validator runs first and names the rule, so an
+    /// illegal namespace is refused even when the caller lists it as served.
+    #[test]
+    fn site_refuses_illegal_namespace() {
+        let record = bundle_record(record_value(
+            "synaptic-mesh-record/v1",
+            Uuid::new_v4(),
+            "bad/ns",
+            "rule",
+            "active",
+            None,
+            json!({"text": "probe"}),
+        ));
+        let err = validate_bundle_record(record, &["bad/ns".to_string()])
+            .expect_err("an illegal namespace must be refused");
+        assert!(err.starts_with("ERROR [NAMESPACE]"), "{err}");
     }
 
     /// The per-record byte cap is part of the portable validation
@@ -5879,6 +6011,46 @@ mod tests {
         );
     }
 
+    /// A caller namespace is argument syntax, so a malformed one is refused
+    /// before the project pointer is read and before any `git pull` or
+    /// catalog access. The store here would answer the no-mesh path otherwise;
+    /// the typed refusal proves the pull never started.
+    #[tokio::test]
+    async fn wire_pull_refuses_a_malformed_namespace_before_any_mesh_work() {
+        let project = scratch("wire-bad-ns");
+        let mock = std::sync::Arc::new(crate::guard::testkit::MockStore::new());
+        let store: std::sync::Arc<dyn VectorStore> = mock.clone();
+        // Padded and blank strings are supplied values, not "absent": each is
+        // refused before the project pointer, `git pull` or the catalog.
+        let refused = [
+            json!("team:proj"),
+            json!(" probe "),
+            json!(""),
+            json!("   "),
+            json!(["probe", " probe "]),
+            json!([""]),
+        ];
+        for namespace in refused {
+            let out = handle_mesh_pull(
+                &json!({
+                    "project_root": project.display().to_string(),
+                    "namespace": namespace,
+                }),
+                store.clone(),
+                emb(),
+            )
+            .await;
+            assert!(out.starts_with("ERROR [NAMESPACE]"), "{namespace}: {out}");
+        }
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a refused namespace must not consult the catalog"
+        );
+        assert_eq!(mock.get_calls(), 0, "a refused pull must not read rows");
+        assert_eq!(mock.upsert_calls(), 0, "a refused pull must not write rows");
+    }
+
     // ---- slice 6: lifecycle gate + concurrent merge table ----------------
     //
     // The merge table is `docs/…/2026-10-10-synaptic-mesh-design.md`
@@ -7364,6 +7536,89 @@ mod tests {
             (local2, imported2),
             (0, 0),
             "idempotent: nothing left to classify"
+        );
+    }
+
+    /// Import's git plumbing is the shared bounded funnel, not a private
+    /// copy: a hung git must fail here too, fast, naming the bound.
+    #[cfg(unix)]
+    #[test]
+    fn current_head_is_bounded_by_the_shared_git_timeout() {
+        use crate::synaptic_mesh::storage::git_test_support::{
+            assert_reaped, read_pid, EnvRestore, GitShim,
+        };
+        use std::time::{Duration, Instant};
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "neurostrata-mesh-import-hang-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let pid_file = root.join("git.pid");
+        let shim = GitShim::install("import-hang", &pid_file);
+        let _path = shim.activate();
+        let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "1");
+        std::fs::write(root.join(".hang-git"), b"").unwrap();
+
+        let started = Instant::now();
+        let err = current_head(&root).expect_err("a hung git must surface as an error");
+        let elapsed = started.elapsed();
+        let msg = format!("{err:#}");
+
+        // Worst legitimate path through the shared funnel: 1s configured
+        // bound + 1s reap grace + 2 x 1s per-stream drain grace = 4s; 5s
+        // leaves 1s of scheduling margin.
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the bound must fire fast, took {elapsed:?}"
+        );
+        assert!(
+            msg.contains("timed out after 1s"),
+            "the shared funnel's timeout error must surface, got: {msg}"
+        );
+        assert_reaped(read_pid(&pid_file));
+    }
+
+    /// A failed `git ls-files` listing must abort the bundle scan, not be
+    /// treated as an empty bundle list: `apply_changed` advances the
+    /// accepted-head cursor at the end of a pass, so a swallowed listing
+    /// failure would skip bundle-only records permanently once a later
+    /// commit removes the bundle.
+    #[cfg(unix)]
+    #[test]
+    fn bundle_scan_propagates_ls_files_failure() {
+        use crate::synaptic_mesh::storage::git_test_support::{EnvRestore, GitShim};
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "neurostrata-mesh-bundle-scan-hang-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join("bundles")).unwrap();
+        std::fs::write(root.join("bundles").join("x.bundle.zst"), b"placeholder").unwrap();
+        let pid_file = root.join("git.pid");
+        let shim = GitShim::install("bundle-scan-hang", &pid_file);
+        let _path = shim.activate();
+        let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "1");
+        std::fs::write(root.join(".hang-git"), b"").unwrap();
+
+        let err = scan_bundles_and_patches(&root)
+            .expect_err("a timed-out ls-files must fail the scan, not empty it");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("ls-files"),
+            "the error must name the failed listing, got: {msg}"
+        );
+        assert!(
+            msg.contains("timed out after 1s"),
+            "the shared funnel's timeout error must surface, got: {msg}"
         );
     }
 }
