@@ -17,11 +17,12 @@ access.
   outstanding and the script says so on stderr. When no inline comment carries
   a marker, only the top-level pool is accounted.
 - `valid-targets.json` — optional `{shas: [..], issues: [..],
-  pull_requests: [..]}`. When present, `fixed@`/`filed` receipts must name
-  one of these targets, simulating the `--pr` API validation. Numbers in
-  `pull_requests` resolve through the issues endpoint but are pull
-  requests, not issues, so they are subtracted from `issues` and never
-  validate a `filed` receipt.
+  pull_requests: [..], pr_authors: [..]}`. When present, `fixed@`/`filed`
+  receipts must name one of these targets, simulating the `--pr` API
+  validation. Numbers in `pull_requests` resolve through the issues endpoint
+  but are pull requests, not issues, so they are subtracted from `issues` and
+  never validate a `filed` receipt. `pr_authors` lists the logins allowed to
+  receipt as the PR author would, even with a `NONE` association.
 - `EVIDENCE.json` — the corpus stamp: `corpus_generation` (bumped whenever a
   fixture is added, removed, or changed), `base_sha` (the commit the
   expectations were computed against), and the exact fixture list. The
@@ -33,10 +34,13 @@ Markers and receipts are read from the same tokenized text: ```/~~~ fences (any
 run, unclosed to EOF), 4-space/tab indented lines, and one-or-more-backtick
 spans are stripped in every mode.
 
-Receipt comments must be authored by a non-`NONE` association (fixture mode has
-no PR author), and `fixed@`/`filed` never count in the same comment as the
-finding. Without `valid-targets.json` the script prints that commit/issue
-targets were not validated.
+Receipt comments must be authored by a non-`NONE` association, or by a login
+listed in `valid-targets.json` `pr_authors` (which simulates the `--pr` fallback
+for a PR author/commit author the Actions token sees as `NONE`), and
+`fixed@`/`filed` never count in the same comment as the finding. An unrelated
+`NONE` author is still rejected, and `ruled:` stays maintainer-only. Without
+`valid-targets.json` the script prints that commit/issue targets were not
+validated.
 
 | Directory | Shape |
 |---|---|
