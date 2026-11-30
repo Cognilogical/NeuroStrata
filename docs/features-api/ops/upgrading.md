@@ -147,11 +147,11 @@ current binary can open them; no #68 schema or lifecycle change is assumed.
   A row with no recoverable owner moves to the reserved
   `__neurostrata_migration_quarantine_408_b76e9591` namespace with
   `metadata.quarantine` recorded; it is still there, just out of ordinary
-  reads, list, search, graph, export and lexical paths. That name is not a
-  legal tenant namespace either — `root_marker::is_valid_namespace` rejects it
-  because no namespace may begin with an underscore — and every ordinary
-  mutator refuses it, so a quarantined row and its edges cannot be rewritten or
-  deleted as tenant data. A store that already held a genuine tenant literally
+  reads, list, search, graph, export and lexical paths. That name is
+  syntactically valid under current namespace validation, but
+  `reject_quarantine_namespace` and the store's ordinary read and mutator guards
+  refuse it, so a quarantined row and its edges cannot be rewritten or deleted
+  as tenant data. A store that already held a genuine tenant literally
   named `_quarantine` is unaffected: those rows are ordinary tenant rows and
   stay readable and writable.
 - **Legacy ids.** Rows an older binary wrote as bare ids are recorded in
