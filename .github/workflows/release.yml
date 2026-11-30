@@ -30,7 +30,7 @@ jobs:
     name: Version and test receipt
     runs-on: ubuntu-latest
     env:
-      LBUG_VERSION: "0.22.3"
+      LBUG_VERSION: '0.22.3'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -98,7 +98,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: "0.22.3"
+      LBUG_VERSION: '0.22.3'
     strategy:
       # A failure on one platform still lets the rest build, so a single run
       # shows every platform that is broken rather than just the first.
@@ -124,7 +124,7 @@ jobs:
           # Intel macs dropped 2026-09: ort rc.13 (pinned by fastembed >= 5)
           # ships no prebuilt ONNX Runtime for x86_64-apple-darwin. Re-add
           # if ort restores that target.
-          - os: macos-15          # Apple Silicon
+          - os: macos-15 # Apple Silicon
             distdir: darwin
             bin: neurostrata-mcp
             archive: neurostrata-mcp-darwin-arm64.tar.gz
@@ -171,6 +171,15 @@ jobs:
         run: |
           echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
           echo "C:/Program Files/NASM" >> "$GITHUB_PATH"
+
+      # Cargo on Windows cannot run the repo's Bash rustc-memory-guard.sh
+      # semaphore. Override RUSTC_WRAPPER to empty so config's rustc-wrapper is
+      # disabled on Windows only; build.jobs=2 still applies.
+      - name: Disable Rustc wrapper on Windows (Unix semaphore cannot execute)
+        if: startsWith(matrix.os, 'windows')
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
 
       # --locked fails rather than silently resolving different versions than
       # Cargo.lock records. A release should build exactly what is committed.

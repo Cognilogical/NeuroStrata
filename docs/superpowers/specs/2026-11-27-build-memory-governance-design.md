@@ -69,7 +69,10 @@ configuration applies in the root checkout and every PR worktree. `jobs = 2`
 also limits non-Rust build work within one Cargo process; the semaphore is the
 cross-process invariant when agents override job counts. Adding a wrapper
 changes Cargo's artifact fingerprints, so the first build after rollout may
-recompile dependencies.
+recompile dependencies. On Windows the wrapper is disabled:
+`scripts/build.ps1` and the Windows CI jobs clear `$env:RUSTC_WRAPPER` to an
+empty value, per owner approval, so the Bash semaphore cannot execute there.
+Direct Windows Cargo users should set `$env:RUSTC_WRAPPER = ''` themselves.
 
 ### Disk-backed OpenCode worktrees
 

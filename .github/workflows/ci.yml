@@ -78,6 +78,15 @@ jobs:
           echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
           echo "C:/Program Files/NASM" >> "$GITHUB_PATH"
 
+      # Cargo on Windows cannot run the repo's Bash rustc-memory-guard.sh
+      # semaphore. Override RUSTC_WRAPPER to empty so config's rustc-wrapper is
+      # disabled on Windows only; build.jobs=2 still applies.
+      - name: Disable Rustc wrapper on Windows (Unix semaphore cannot execute)
+        if: startsWith(matrix.os, 'windows')
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+
       # src/task/harness_plugins.rs embeds plugins/opencode/dist/index.js with
       # include_str!, and the dist/ bundle is tracked in the repo, so the
       # bundle is present on a fresh checkout and no plugin build is needed

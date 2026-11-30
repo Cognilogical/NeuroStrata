@@ -459,6 +459,9 @@ Write-Host ''
 
 Push-Location $repoRoot
 try {
+    # Repository Unix semaphore cannot execute on Windows; clear the wrapper
+    # env var so Cargo does not attempt to run the Bash script.
+    $env:RUSTC_WRAPPER = ''
     & $cargo @cargoArgList
     $exitCode = $LASTEXITCODE
 } finally {

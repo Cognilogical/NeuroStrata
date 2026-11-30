@@ -27,6 +27,40 @@ effect. The setting is scoped to that single target, so Windows and macOS
 builds are unaffected; remove or override the file if the environment's lld
 is unavailable.
 
+## Bounded compiler concurrency
+
+On Unix, `.cargo/config.toml` sets `build.jobs = 2` and points
+`build.rustc-wrapper` at `scripts/rustc-memory-guard.sh`. The wrapper serializes
+rustc invocations behind a two-slot `flock` semaphore under
+`/var/tmp/neurostrata-rustc-$UID`; `NEUROSTRATA_RUSTC_LOCK_DIR` overrides that
+lock directory. Concurrent `cargo build` and `cargo test` runs across worktrees
+therefore never exceed two rustc processes at once. The bound is Unix-only:
+Windows cannot execute the Bash wrapper.
+
+The wrapper creates a missing lock directory. It fails closed only when an
+existing path is not a directory or the slot files cannot be opened and
+written, so an unusable lock location stops the build rather than spawning
+unbounded compilers. Slot files persist so lock state is not a build artifact.
+
+Adding the wrapper changes Cargo's artifact fingerprints, so the first build
+after rollout may recompile dependencies; normal incremental behavior resumes
+afterward.
+
+`CARGO_TARGET_DIR` keeps its full authority: an explicit target-directory
+override wins over the repo default for every invocation, unchanged by the
+wrapper or the job bound. The wrapper only gates compiler execution; where
+cargo places build outputs is still decided by cargo's normal target-dir
+resolution.
+
+On Windows, `scripts/build.ps1` and the Windows CI jobs clear `RUSTC_WRAPPER`
+to an empty value, which overrides the config wrapper and disables it; `jobs = 2`
+still applies. Direct Windows Cargo users must do the same before running
+Cargo:
+
+```
+$env:RUSTC_WRAPPER = ''
+```
+
 ---
 
 ## What a build needs

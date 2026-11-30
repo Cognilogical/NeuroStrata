@@ -208,11 +208,129 @@ EOF
     return 0
 }
 
+# Test 6: the committed Cargo config enables the two-job bound and semaphore
+# wrapper for every checkout (stable Cargo has no `cargo config get`; assert the
+# committed text directly, plus the config-relative wrapper path).
+test_cargo_config_sets_two_jobs_and_wrapper() {
+    local config="$REPO_ROOT/.cargo/config.toml"
+    local build_section wrapper
+    [ -f "$config" ] || { echo "Missing $config"; return 1; }
+
+    # Extract the [build] table (lines up to the next [table] header).
+    build_section=$(awk '
+        /^[[:space:]]*\[build\][[:space:]]*$/ { in_build = 1; next }
+        /^[[:space:]]*\[/ { in_build = 0; next }
+        in_build { print }
+    ' "$config")
+    [ -n "$build_section" ] || { echo "No [build] table in $config"; return 1; }
+
+    printf '%s\n' "$build_section" | grep -Eq '^[[:space:]]*jobs[[:space:]]*=[[:space:]]*2[[:space:]]*(#.*)?$' \
+        || { echo "build.jobs is not 2 in $config"; return 1; }
+    printf '%s\n' "$build_section" | grep -Eq '^[[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*"scripts/rustc-memory-guard.sh"[[:space:]]*(#.*)?$' \
+        || { echo "build.rustc-wrapper is not scripts/rustc-memory-guard.sh in $config"; return 1; }
+
+    # Cargo resolves config-relative paths against the parent of .cargo/, which
+    # is the repository root, so the wrapper must exist and be executable there.
+    wrapper="$REPO_ROOT/scripts/rustc-memory-guard.sh"
+    [ -x "$wrapper" ] || { echo "Wrapper is not executable at $wrapper"; return 1; }
+
+    return 0
+}
+
+# Parse workflow step blocks (any indentation) and verify that every step containing
+# RUSTC_WRAPPER= also contains the exact Windows condition. Require at least one
+# such matching block per workflow.
+check_workflow_steps() {
+    local workflow="$1"
+    local block="" in_block=0 found=0 line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*-[[:space:]]+name: ]]; then
+            if (( in_block )); then
+                if [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
+                    if [[ "$block" != *"startsWith(matrix.os, 'windows')"* ]]; then
+                        echo "ERROR: step with RUSTC_WRAPPER missing Windows condition" >&2
+                        return 1
+                    else
+                        found=1
+                    fi
+                fi
+            fi
+            in_block=1
+            block="$line"
+        elif (( in_block )); then
+            block+=$'\n'"$line"
+        fi
+    done < "$workflow"
+
+    if (( in_block )); then
+        if [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
+            if [[ "$block" != *"startsWith(matrix.os, 'windows')"* ]]; then
+                echo "ERROR: step with RUSTC_WRAPPER missing Windows condition" >&2
+                return 1
+            else
+                found=1
+            fi
+        fi
+    fi
+
+    if (( ! found )); then
+        echo "ERROR: no step with both RUSTC_WRAPPER= and Windows condition" >&2
+        return 1
+    fi
+
+    return 0
+}
+
+# Test 7: Windows override step present in all 3 matrix workflows, and build.ps1 clears RUSTC_WRAPPER
+test_windows_override_in_workflows_and_buildps1() {
+    local workflow file line_override line_build buildps1 line_clear line_cargo
+    local workflows=(ci.yml nightly.yml release.yml)
+    for file in "${workflows[@]}"; do
+        workflow="$REPO_ROOT/.github/workflows/$file"
+        [ -f "$workflow" ] || { echo "Missing $workflow"; return 1; }
+        check_workflow_steps "$workflow" || { echo "$file failed step check"; return 1; }
+
+        line_override=$(grep -n 'RUSTC_WRAPPER=' "$workflow" | head -1 | cut -d: -f1)
+        line_build=$(grep -n 'cargo build' "$workflow" | head -1 | cut -d: -f1)
+        [ -n "$line_override" ] && [ -n "$line_build" ] || { echo "$file missing override or build line"; return 1; }
+        [ "$line_override" -lt "$line_build" ] || { echo "$file: RUSTC_WRAPPER= not before cargo build"; return 1; }
+    done
+
+    # Negative proof: synthetic workflow with RUSTC_WRAPPER and Windows condition in
+    # different steps must be rejected by the parser.
+    local neg_workflow="$REPO_ROOT/.github/workflows/test_negative_override.yml"
+    cat > "$neg_workflow" <<'EOF'
+- name: Set wrapper
+  run: echo "RUSTC_WRAPPER=foo" >> $GITHUB_ENV
+- name: Windows only
+  if: startsWith(matrix.os, 'windows')
+  run: echo windows
+EOF
+    if check_workflow_steps "$neg_workflow"; then
+        rm -f "$neg_workflow"
+        echo "Negative proof failed: parser accepted separated steps" >&2
+        return 1
+    fi
+    rm -f "$neg_workflow"
+
+    buildps1="$REPO_ROOT/scripts/build.ps1"
+    [ -f "$buildps1" ] || { echo "Missing $buildps1"; return 1; }
+    grep -q "\$env:RUSTC_WRAPPER = " "$buildps1" || { echo "build.ps1 missing RUSTC_WRAPPER clear"; return 1; }
+    line_clear=$(grep -n "\$env:RUSTC_WRAPPER" "$buildps1" | head -1 | cut -d: -f1)
+    line_cargo=$(grep -n "& \$cargo @cargoArgList" "$buildps1" | head -1 | cut -d: -f1)
+    [ -n "$line_clear" ] && [ -n "$line_cargo" ] || { echo "build.ps1 missing clear or cargo line"; return 1; }
+    [ "$line_clear" -lt "$line_cargo" ] || { echo "build.ps1: RUSTC_WRAPPER clear not before cargo"; return 1; }
+
+    return 0
+}
+
 run_test "Empty invocation fails" test_empty_invocation_fails
 run_test "Argument preservation and exit code" test_argument_preservation_and_exit_code
 run_test "Concurrent limit two" test_concurrent_limit_two
 run_test "Termination releases both slots" test_termination_releases_both_slots
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
+run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
+run_test "Windows override in workflows and build.ps1" test_windows_override_in_workflows_and_buildps1
 
 echo ""
 echo "=== Summary ==="
