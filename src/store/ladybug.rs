@@ -10203,9 +10203,9 @@ static LEGACY_ALIAS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// The long engine-internal name makes an accidental tenant collision
 /// implausible while keeping quarantine rows queryable by an operator.
 ///
-/// The name is deliberately **not** a valid tenant namespace either
-/// (`crate::root_marker::is_valid_namespace` rejects it: no namespace may begin
-/// with an underscore), so no caller can create or address it as a tenant. A
+/// The name is syntactically valid under current namespace validation, but
+/// [`reject_quarantine_namespace`] and the store's ordinary read and mutator
+/// guards refuse it, so no caller can create or address it as tenant data. A
 /// legacy store that already holds rows under a tenant literally named
 /// `"_quarantine"` keeps those rows completely intact and accessible: they are
 /// ordinary tenant rows and the migration never touches them (#19).
