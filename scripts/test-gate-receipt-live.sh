@@ -628,4 +628,50 @@ run_gate "$d" --pr 123
 expect_rc 1 "$d"
 expect_stderr "cannot resolve the repository" "$d"
 
+# ---------------------------------------------------------------------------
+# 9. PR-author fallback: GITHUB_TOKEN reports the PR author as NONE.
+#
+# Without read:org a private-org member arrives as NONE/CONTRIBUTOR. A login on
+# the PR (author or commit author/committer) may still receipt; an unrelated
+# NONE login may not, and ruled: stays maintainer-only.
+# ---------------------------------------------------------------------------
+none_threads_page() {
+  # none_threads_page <receipt-author> <receipt-body>
+  cat <<JSON
+{"data":{"repository":{"pullRequest":{"reviewThreads":{
+  "pageInfo":{"hasNextPage":false,"endCursor":null},
+  "nodes":[{"isResolved":false,"comments":{"totalCount":2,"nodes":[
+    {"body":"**P1 Badge** a finding","authorAssociation":"NONE","author":{"login":"bot"}},
+    {"body":"$2","authorAssociation":"NONE","author":{"login":"$1"}}
+  ]}}]}}}}}
+JSON
+}
+
+d=$(new_scenario none-pr-author-receipt)
+standard_api "$d"
+printf 'Cognilogical/NeuroStrata\n' > "$d/repo-view.json"
+printf '{"": "graphql-1.json"}\n' > "$d/graphql-map.json"
+none_threads_page "pr-author" "fixed@abc1234" > "$d/graphql-1.json"
+run_gate "$d" --pr 123
+expect_rc 0 "$d"
+expect_stdout "cleared" "$d"
+
+d=$(new_scenario none-unrelated-author-rejected)
+standard_api "$d"
+printf 'Cognilogical/NeuroStrata\n' > "$d/repo-view.json"
+printf '{"": "graphql-1.json"}\n' > "$d/graphql-map.json"
+none_threads_page "stranger" "fixed@abc1234" > "$d/graphql-1.json"
+run_gate "$d" --pr 123
+expect_rc 1 "$d"
+expect_stderr "1 outstanding finding(s)" "$d"
+
+d=$(new_scenario none-pr-author-ruled-rejected)
+standard_api "$d"
+printf 'Cognilogical/NeuroStrata\n' > "$d/repo-view.json"
+printf '{"": "graphql-1.json"}\n' > "$d/graphql-map.json"
+none_threads_page "pr-author" "ruled: I accept my own residual" > "$d/graphql-1.json"
+run_gate "$d" --pr 123
+expect_rc 1 "$d"
+expect_stderr "1 outstanding finding(s)" "$d"
+
 echo "gate-receipt live harness: PASS"
