@@ -49921,8 +49921,8 @@ mod store_migration {
         store.init("alpha").await.expect("legacy store opens");
 
         assert!(
-            !crate::root_marker::is_valid_namespace(QUARANTINE_NAMESPACE),
-            "the reserved quarantine namespace is not a legal tenant name"
+            reject_quarantine_namespace(QUARANTINE_NAMESPACE, "a test").is_err(),
+            "store mutation guards refuse the reserved quarantine namespace"
         );
 
         // The legacy `_quarantine` tenant is an ordinary tenant, untouched.
