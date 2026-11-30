@@ -16492,6 +16492,114 @@ exit 0
         }
     }
 
+    /// Wraps a real store and counts vector searches, so a test can show a
+    /// handler did no search work rather than only that its reply lacks a
+    /// field.
+    struct SearchCountingStore {
+        inner: Arc<dyn VectorStore>,
+        searches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for SearchCountingStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.searches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for SearchCountingStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
     /// Wraps a real store and pauses the block filter (`get_many`, which only
     /// `task_payload_without_retired_entries` calls) so a test can land a
     /// completion between the refresh's selection and its persist.
@@ -18256,6 +18364,13 @@ exit 0
         )
         .await;
 
+        // The block is built by a search per in-progress task; the wrapper
+        // is not a LadybugStore, so that search goes through `search`.
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+        });
         let lean: Value = serde_json::from_str(
             &handle_task_list(
                 json!({
@@ -18263,11 +18378,16 @@ exit 0
                     "status": "in_progress",
                     "include_prompt_injection": false
                 }),
-                store.clone(),
+                counting.clone(),
             )
             .await,
         )
         .unwrap();
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the lean listing must run no search"
+        );
         let row = &lean["tasks"][0];
         assert_eq!(row["id"], json!(task_id), "{lean}");
         assert_eq!(row["status"], json!("in_progress"), "{lean}");
@@ -18280,11 +18400,15 @@ exit 0
         let full: Value = serde_json::from_str(
             &handle_task_list(
                 json!({ "namespace": "MyProj", "status": "in_progress" }),
-                store.clone(),
+                counting.clone(),
             )
             .await,
         )
         .unwrap();
+        assert!(
+            searches.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the default listing searches to build the block"
+        );
         assert!(
             full["tasks"][0]["subagent_prompt_injection"]
                 .as_str()
