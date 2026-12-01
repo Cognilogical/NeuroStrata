@@ -16916,12 +16916,8 @@ const MENTION_EXTRACTOR: &str = "mention-detector";
 fn governs_a_file_inside(folder_id: &str, metadata: &Value) -> bool {
     let path = |id: &str| -> String {
         let logical = crate::parser::generation::logical_path_of(id);
-        logical
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('/')
-            .to_string()
+        // `./a`, `a\b` and a trailing `/` are the same path to the store.
+        crate::parser::ingest::normalize_node_path(logical.split('#').next().unwrap_or(""))
     };
     let folder = path(folder_id);
     if folder.is_empty() {
@@ -18242,6 +18238,9 @@ impl LadybugStore {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
+        // A distance to a vector embedded under another model means nothing,
+        // so this read refuses the same way vector search does.
+        self.check_data_bearing_identity()?;
         let query = format!(
             "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id IN [{}] RETURN m.id, array_distance(m.embedding, {})",
             escape_ladybug_string(namespace),
@@ -26404,6 +26403,8 @@ eurostrata\src\daemon.rs",
         assert!(inside(
             json!({ "governs": ["tests/cd/sub/a.py#functions:f"] })
         ));
+        assert!(inside(json!({ "governs": ["./tests/cd/a.py"] })));
+        assert!(inside(json!({ "governs": [r"tests\cd\a.py"] })));
         // Files elsewhere, a sibling folder sharing the prefix, the folder
         // itself, or nothing governed.
         assert!(!inside(json!({ "governs": ["probe::src/a.py"] })));

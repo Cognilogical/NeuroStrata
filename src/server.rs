@@ -28234,7 +28234,7 @@ mod context_plan_tests {
 
     /// Each pointer says how well it matched the query, compared with the
     /// rules sent whole: `close` at or above the weakest whole rule, `weaker`
-    /// below it, `none` when the search did not find it. The text format
+    /// below it, `none` only when there is no query or no embedding. The text format
     /// names each pointer and the call that fetches it, never its content.
     #[tokio::test]
     async fn context_plan_pointers_carry_match_bands_and_no_content() {
@@ -28276,13 +28276,12 @@ mod context_plan_tests {
             assert_eq!(p["governs"], "file", "{p}");
             p["match"].as_str().expect("match").to_string()
         };
-        // b sits on the query exactly as a does. Whether the search reaches
-        // c and d depends on its depth, so they are `weaker` or `none`; the
-        // bands themselves are pinned in the service tests.
+        // b sits on the query exactly as a does. c and d are farther: every
+        // governing rule's distance is read from its stored embedding, so
+        // they are `weaker`, never `none`.
         assert_eq!(band("rule:b"), "close");
         for id in ["rule:c", "rule:d"] {
-            let band = band(id);
-            assert!(band == "weaker" || band == "none", "{id}: {band}");
+            assert_eq!(band(id), "weaker", "{id}");
         }
 
         let mut text_args = args;
