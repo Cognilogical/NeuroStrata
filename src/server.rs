@@ -2885,8 +2885,9 @@ async fn handle_context_plan(
                         true,
                         &default_memory_types,
                         &[],
-                        // Every rule the store holds for the file, so the
-                        // planner decides what fits, not this lookup.
+                        // The file's best-ranked memories, up to the lookup's
+                        // limit, so the planner decides what fits; the plan
+                        // flags truncation when the limit cut some off.
                         crate::graph_read::memories_for_file::MAX_LIMIT,
                         false,
                     )
@@ -28956,7 +28957,9 @@ mod context_plan_tests {
                 "namespace": "ns",
                 "query": query,
                 "files": ["src/one.rs"],
-                "project_root": root_b.to_string_lossy(),
+                // The older worktree: a lookup that fell back to the newest
+                // generation would return worktree b's rule instead.
+                "project_root": root_a.to_string_lossy(),
                 "max_items": 2,
             }),
             embedder.clone(),
@@ -28970,10 +28973,15 @@ mod context_plan_tests {
             .iter()
             .filter_map(|it| it["id"].as_str())
             .collect();
-        assert!(ids.contains(&rule_b.as_str()), "caller's rule: ids={ids:?}");
+        assert!(ids.contains(&rule_a.as_str()), "caller's rule: ids={ids:?}");
         assert!(
-            !ids.contains(&rule_a.as_str()),
+            !ids.contains(&rule_b.as_str()),
             "other worktree's rule: ids={ids:?}"
+        );
+        let not_shown = plan.get("not_shown").map(|v| v.to_string()).unwrap_or_default();
+        assert!(
+            !not_shown.contains(rule_b.as_str()),
+            "other worktree's rule as a pointer: {not_shown}"
         );
     }
 
