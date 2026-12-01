@@ -119,20 +119,11 @@ test_termination_releases_both_slots() {
     mkfifo "$fifo1" "$fifo2"
     fakec="$tmpdir/fake-rustc"
 
-    # holder 1
+    # one generic fake compiler: readiness via READY_FIFO, child pid via CHILD_PID_FILE
     cat > "$fakec" <<'EOF'
 #!/usr/bin/env bash
 echo "$$" > "$CHILD_PID_FILE"
 echo ready > "$READY_FIFO"
-sleep 60
-EOF
-    chmod +x "$fakec"
-
-    # holder 2
-    cat > "$fakec" <<'EOF'
-#!/usr/bin/env bash
-echo "$$" > "$CHILD_PID_FILE"
-echo ready > "$READY_FIFO2"
 sleep 60
 EOF
     chmod +x "$fakec"
@@ -166,11 +157,11 @@ EOF
     fi
 
     # reacquire both slots with bounded timeout
-    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" READY_FIFO="$fifo1" bash "$WRAPPER_PATH" "$fakec" &
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" READY_FIFO="$fifo1" CHILD_PID_FILE="$tmpdir/child3.pid" bash "$WRAPPER_PATH" "$fakec" &
     w3=$!
     timeout 5 cat "$fifo1" >/dev/null
 
-    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" READY_FIFO="$fifo2" bash "$WRAPPER_PATH" "$fakec" &
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" READY_FIFO="$fifo2" CHILD_PID_FILE="$tmpdir/child4.pid" bash "$WRAPPER_PATH" "$fakec" &
     w4=$!
     timeout 5 cat "$fifo2" >/dev/null
 
@@ -184,7 +175,33 @@ EOF
     return 0
 }
 
-# Test 5: an unusable lock directory fails closed rather than invoking the fake compiler
+# Test 5: missing flock fails closed instead of looping or invoking the fake compiler
+test_missing_flock_fails_closed() {
+    local tmpdir lockdir fakec out exit_code timeout_bin
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    mkdir -p "$lockdir"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+echo "fake compiler invoked" >&2
+exit 0
+EOF
+    chmod +x "$fakec"
+    timeout_bin="$(command -v timeout)"
+    set +e
+    out=$(PATH="" "$timeout_bin" 10 /bin/bash "$WRAPPER_PATH" "$fakec" 2>&1)
+    exit_code=$?
+    set -e
+    [ "$exit_code" -ne 0 ] || { echo "Expected nonzero exit when flock is missing, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
+    [ "$exit_code" -ne 124 ] || { echo "Wrapper looped on missing flock until timeout (124)"; rm -rf "$tmpdir"; return 1; }
+    [[ "$out" == *"flock is required but unavailable"* ]] || { echo "Diagnostic did not name missing flock: $out"; rm -rf "$tmpdir"; return 1; }
+    [[ "$out" != *"fake compiler invoked"* ]] || { echo "Fake compiler was invoked despite missing flock"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test 6: an unusable lock directory fails closed rather than invoking the fake compiler
 test_unusable_lock_dir_fails_closed() {
     local tmpdir lockdir fakec out exit_code
     tmpdir=$(mktemp -d -p /var/tmp)
@@ -208,7 +225,7 @@ EOF
     return 0
 }
 
-# Test 6: the committed Cargo config enables the two-job bound and semaphore
+# Test 7: the committed Cargo config enables the two-job bound and semaphore
 # wrapper for every checkout (stable Cargo has no `cargo config get`; assert the
 # committed text directly, plus the config-relative wrapper path).
 test_cargo_config_sets_two_jobs_and_wrapper() {
@@ -238,7 +255,7 @@ test_cargo_config_sets_two_jobs_and_wrapper() {
 }
 
 # Parse workflow step blocks (any indentation) and verify that every step containing
-# RUSTC_WRAPPER= also contains the exact Windows condition. Require at least one
+# RUSTC_WRAPPER= also contains the exact non-Linux condition. Require at least one
 # such matching block per workflow.
 check_workflow_steps() {
     local workflow="$1"
@@ -247,8 +264,8 @@ check_workflow_steps() {
         if [[ "$line" =~ ^[[:space:]]*-[[:space:]]+name: ]]; then
             if (( in_block )); then
                 if [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
-                    if [[ "$block" != *"startsWith(matrix.os, 'windows')"* ]]; then
-                        echo "ERROR: step with RUSTC_WRAPPER missing Windows condition" >&2
+                    if [[ "$block" != *"if: matrix.os != 'ubuntu-latest'"* ]]; then
+                        echo "ERROR: step with RUSTC_WRAPPER missing non-Linux condition" >&2
                         return 1
                     else
                         found=1
@@ -264,8 +281,8 @@ check_workflow_steps() {
 
     if (( in_block )); then
         if [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
-            if [[ "$block" != *"startsWith(matrix.os, 'windows')"* ]]; then
-                echo "ERROR: step with RUSTC_WRAPPER missing Windows condition" >&2
+            if [[ "$block" != *"if: matrix.os != 'ubuntu-latest'"* ]]; then
+                echo "ERROR: step with RUSTC_WRAPPER missing non-Linux condition" >&2
                 return 1
             else
                 found=1
@@ -274,14 +291,14 @@ check_workflow_steps() {
     fi
 
     if (( ! found )); then
-        echo "ERROR: no step with both RUSTC_WRAPPER= and Windows condition" >&2
+        echo "ERROR: no step with both RUSTC_WRAPPER= and non-Linux condition" >&2
         return 1
     fi
 
     return 0
 }
 
-# Test 7: Windows override step present in all 3 matrix workflows, and build.ps1 clears RUSTC_WRAPPER
+# Test 8: Windows override step present in all 3 matrix workflows, and build.ps1 clears RUSTC_WRAPPER
 test_windows_override_in_workflows_and_buildps1() {
     local workflow file line_override line_build buildps1 line_clear line_cargo
     local workflows=(ci.yml nightly.yml release.yml)
@@ -296,7 +313,7 @@ test_windows_override_in_workflows_and_buildps1() {
         [ "$line_override" -lt "$line_build" ] || { echo "$file: RUSTC_WRAPPER= not before cargo build"; return 1; }
     done
 
-    # Negative proof: synthetic workflow with RUSTC_WRAPPER and Windows condition in
+    # Negative proof: synthetic workflow with RUSTC_WRAPPER and non-Linux condition in
     # different steps must be rejected by the parser.
     local neg_workflow="$REPO_ROOT/.github/workflows/test_negative_override.yml"
     cat > "$neg_workflow" <<'EOF'
@@ -328,6 +345,7 @@ run_test "Empty invocation fails" test_empty_invocation_fails
 run_test "Argument preservation and exit code" test_argument_preservation_and_exit_code
 run_test "Concurrent limit two" test_concurrent_limit_two
 run_test "Termination releases both slots" test_termination_releases_both_slots
+run_test "Missing flock fails closed" test_missing_flock_fails_closed
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
 run_test "Windows override in workflows and build.ps1" test_windows_override_in_workflows_and_buildps1

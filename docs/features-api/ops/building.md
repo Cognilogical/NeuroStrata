@@ -34,13 +34,15 @@ On Unix, `.cargo/config.toml` sets `build.jobs = 2` and points
 rustc invocations behind a two-slot `flock` semaphore under
 `/var/tmp/neurostrata-rustc-$UID`; `NEUROSTRATA_RUSTC_LOCK_DIR` overrides that
 lock directory. Concurrent `cargo build` and `cargo test` runs across worktrees
-therefore never exceed two rustc processes at once. The bound is Unix-only:
-Windows cannot execute the Bash wrapper.
+therefore never exceed two rustc processes at once. The bound is the Linux
+two-slot semaphore: it requires `flock`, and an environment without `flock`
+fails closed rather than running an unbounded compiler.
 
-The wrapper creates a missing lock directory. It fails closed only when an
-existing path is not a directory or the slot files cannot be opened and
-written, so an unusable lock location stops the build rather than spawning
-unbounded compilers. Slot files persist so lock state is not a build artifact.
+The wrapper creates a missing lock directory. It fails closed when `flock` is
+unavailable, when an existing path is not a directory, or when the slot files
+cannot be opened and written, so an unusable lock location stops the build
+rather than spawning unbounded compilers. Slot files persist so lock state is
+not a build artifact.
 
 Adding the wrapper changes Cargo's artifact fingerprints, so the first build
 after rollout may recompile dependencies; normal incremental behavior resumes
@@ -52,13 +54,20 @@ wrapper or the job bound. The wrapper only gates compiler execution; where
 cargo places build outputs is still decided by cargo's normal target-dir
 resolution.
 
-On Windows, `scripts/build.ps1` and the Windows CI jobs clear `RUSTC_WRAPPER`
-to an empty value, which overrides the config wrapper and disables it; `jobs = 2`
-still applies. Direct Windows Cargo users must do the same before running
-Cargo:
+On Windows and macOS, the Bash wrapper cannot execute the repo script (Windows
+cannot run Bash; macOS CI runner images ship no `flock`). The CI jobs and
+`scripts/build.ps1` clear `RUSTC_WRAPPER` to an empty value, which overrides the
+config wrapper and disables it; `jobs = 2` still applies. Direct Cargo users on
+Windows or macOS must do the same before running Cargo. In PowerShell:
 
-```
+```powershell
 $env:RUSTC_WRAPPER = ''
+```
+
+In a macOS shell:
+
+```bash
+export RUSTC_WRAPPER=''
 ```
 
 ---
@@ -321,9 +330,10 @@ with.
 ## Moving Worktrees to Disk
 
 OpenCode's `worktree.directory` setting controls where **new** worktrees are
-created. Setting it to `/var/tmp/opencode` keeps new build artifacts on disk
-instead of the `/tmp` tmpfs. Existing worktrees remain registered at their
-current paths; changing this setting does not move or delete them.
+created. Setting it to a disk-backed directory such as
+`/var/tmp/<agent>-worktrees` keeps new build artifacts on disk instead of the
+`/tmp` tmpfs. Existing worktrees remain registered at their current paths;
+changing this setting does not move or delete them.
 
 Before reclaiming space in an existing worktree, confirm that its session and
 processes are idle, record the source checkout status, and remove only its
@@ -373,3 +383,54 @@ problem. Ninja resumes on a re-run.
 - `NEUROSTRATA_BUFFER_POOL_BYTES`: Caps the LadybugDB buffer pool in bytes (default `402653184`, 384 MiB); set a positive integer to size the pool explicitly or `0` to use the engine's uncapped default. Any other value below the 128 MiB floor is raised to that floor, and an unparseable value is ignored in favour of the configured `store.buffer_pool_bytes` value (384 MiB by default), which is then treated exactly like a directly set value (`0` stays uncapped, a value below the floor is raised to it). The buffer pool is configured in bytes only. The former `storage_hygiene.buffer_pool_mb` key and `NEUROSTRATA_BUFFER_POOL_MB` variable are no longer accepted settings: loading a config that contains the key, or starting with the variable set, fails with an actionable error naming the exact byte replacement (`store.buffer_pool_bytes=<mb * 1048576>` or `NEUROSTRATA_BUFFER_POOL_BYTES=<mb * 1048576>`). They are recognized solely to produce that error and never configure the pool (`#414`, owner ruling 2026-11-27, `#453`).
 - `NEUROSTRATA_MAX_DB_BYTES`: Caps the store's on-disk size in bytes, counting `ladybug.db` plus both WAL sides. `0` or unset means no cap. A write that would carry the store past the cap is refused before it reaches the engine with `ERROR [STORE_FULL]`, naming the current size and the cap, so the store's contents are unchanged. The only supported remedies are raising `store.max_db_bytes` deliberately and restarting, or deleting one specific known-hallucination id with `neurostrata-mcp delete`; bulk deletion and removing the store are not supported. An over-cap store still opens for reads and for raising its cap (`#414`, `#453`).
 - `NEUROSTRATA_PROFILE`, `NEUROSTRATA_RSS_LOG_MB` (default `50`, `0` disables per-call rows), and `NEUROSTRATA_RSS_SAMPLE_SECS` (default `600`, `0` disables periodic sampling) for opt-in `memory-growth.log` profiling (`neurostrata-igg4`).
+
+## Daemon memory backstop (systemd drop-in)
+
+The daemon runs as a systemd user service (`neurostrata.service`) with `Restart=always` and `RestartSec=2`. To bound its resident set as a last-resort backstop — not a leak diagnosis — add a drop-in at `$HOME/.config/systemd/user/neurostrata.service.d/memory.conf` containing:
+
+```
+[Service]
+MemoryHigh=5G
+MemoryMax=6G
+```
+
+`MemoryHigh` triggers kernel memory reclaim and throttling when the daemon's RSS approaches 5 GiB. `MemoryMax` is a hard ceiling at 6 GiB; if the process reaches it the OOM killer terminates it and systemd restarts it per the existing restart policy. These limits are a safety boundary for unexpected growth; they do not replace investigating the root cause.
+
+### Apply the drop-in
+
+```bash
+systemctl --user daemon-reload
+systemctl --user restart neurostrata.service
+```
+
+Wait for the restart policy to settle; do not repeatedly restart a failing service.
+
+### Verify limits applied
+
+```bash
+systemctl --user show neurostrata.service -p MemoryCurrent -p MemoryHigh -p MemoryMax
+# MemoryHigh=5368709120 (5G)
+# MemoryMax=6442450944 (6G)
+```
+
+Confirm daemon health with `neurostrata-mcp status`; a healthy response says one daemon is serving every console. Query the `neurostrata_storage_status` MCP tool for storage and process evidence; expect `process.role="daemon"`, `process.rss_available=true`, current RSS figures, and no new checkpoint failure.
+
+### Future-growth investigation commands
+
+If the daemon approaches these bounds again, use these commands to investigate:
+
+```bash
+# Current memory accounting from systemd
+systemctl --user show neurostrata.service -p MemoryCurrent -p MemoryHigh -p MemoryMax
+
+# Daemon liveness/build handshake
+neurostrata-mcp status
+
+# Also query neurostrata_storage_status through MCP for daemon RSS,
+# checkpoint failures, storage size, and WAL hygiene.
+
+# Recent journal for the service (or project-equivalent log source)
+journalctl --user -u neurostrata.service --since today --no-pager
+```
+
+Runtime verification on 2026-11-30 confirmed the drop-in path, `MemoryHigh=5368709120`, `MemoryMax=6442450944`, a clean checkpoint during shutdown, and a healthy daemon after one restart. Authenticated `neurostrata_storage_status` reported `process.role="daemon"`, `rss_available=true`, RSS 1358 MiB, peak RSS 1542 MiB, and zero checkpoint failures.

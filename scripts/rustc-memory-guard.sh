@@ -68,6 +68,11 @@ if [ $# -eq 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Require flock before acquiring slots; fail closed when unavailable.
+# ---------------------------------------------------------------------------
+command -v flock >/dev/null 2>&1 || die "flock is required but unavailable; failing closed" 1
+
+# ---------------------------------------------------------------------------
 # Validate lock directory (fail closed when unusable)
 # ---------------------------------------------------------------------------
 if [ -e "$NEUROSTRATA_RUSTC_LOCK_DIR" ] && [ ! -d "$NEUROSTRATA_RUSTC_LOCK_DIR" ]; then

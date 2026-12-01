@@ -8,9 +8,9 @@ their default Cargo targets must live on disk rather than memory-backed `/tmp`.
 The daemon must have an independent last-resort memory boundary.
 
 Success means four simultaneous Cargo commands produce no more than two live
-`rustc` children, new worktrees resolve below `/var/tmp/opencode`, the daemon
-has `MemoryMax=6G`, and the host retains memory headroom throughout a repeated
-concurrent-check stress test.
+`rustc` children, new worktrees resolve below a host-selected disk-backed
+directory under `/var/tmp`, the daemon has `MemoryMax=6G`, and the host retains
+memory headroom throughout a repeated concurrent-check stress test.
 
 ## Evidence and scope
 
@@ -21,7 +21,7 @@ exhaustion, not a single faulty compiler:
   daemon held approximately 3.4 GiB.
 - Earlier events killed individual 4.1–4.2 GiB `rustc` processes and a
   3.1–3.9 GiB daemon.
-- `/tmp` reached 13 GiB used; 8.9 GiB was `/tmp/opencode`, primarily three
+- `/tmp` reached 13 GiB used; 8.9 GiB was agent worktree data, primarily three
   Cargo target directories. Swap was fully consumed at the observed peak.
 - Interrupting all worker sessions and stopping their compilers restored
   approximately 20 GiB available memory without source changes.
@@ -69,28 +69,31 @@ configuration applies in the root checkout and every PR worktree. `jobs = 2`
 also limits non-Rust build work within one Cargo process; the semaphore is the
 cross-process invariant when agents override job counts. Adding a wrapper
 changes Cargo's artifact fingerprints, so the first build after rollout may
-recompile dependencies. On Windows the wrapper is disabled:
-`scripts/build.ps1` and the Windows CI jobs clear `$env:RUSTC_WRAPPER` to an
-empty value, per owner approval, so the Bash semaphore cannot execute there.
-Direct Windows Cargo users should set `$env:RUSTC_WRAPPER = ''` themselves.
+recompile dependencies. On Windows and macOS the wrapper is disabled:
+`scripts/build.ps1` and the Windows and macOS CI jobs clear `$env:RUSTC_WRAPPER`
+to an empty value, per owner approval, so the Bash semaphore cannot execute there
+(the macOS runner image ships no `flock`). Direct Windows users should set
+`$env:RUSTC_WRAPPER = ''`; direct macOS shell users should export an empty
+`RUSTC_WRAPPER`. The Linux two-slot semaphore remains the enforced cross-process
+bound; environments without `flock` fail closed.
 
 ### Disk-backed OpenCode worktrees
 
-Add the documented top-level setting to
-`/home/kenton/.config/opencode/opencode.json`:
+Add the documented top-level setting to `$HOME/.config/opencode/opencode.json`,
+using the host-selected disk-backed directory:
 
 ```json
 "worktree": {
-  "directory": "/var/tmp/opencode"
+  "directory": "/var/tmp/<agent>-worktrees"
 }
 ```
 
 This changes only newly created worktrees. Existing worktrees stay registered
 at their current paths; no session, branch, or source checkout is deleted.
 After verifying their sessions are idle, remove only the generated `target`
-directories in `/tmp/opencode/wt-443`, `wt-444`, and `wt-445` to release their
-approximately 8 GiB of tmpfs. Preserve all source worktrees and logs. Confirm
-`git status` in each affected checkout before and after cleanup.
+directories in the three idle tmpfs-backed worktrees to release approximately
+8 GiB. Preserve all source worktrees and logs. Confirm `git status` in each
+affected checkout before and after cleanup.
 
 ### Daemon last-resort boundary
 
@@ -134,9 +137,9 @@ record pre/post RSS and confirm MCP storage status responds after recovery.
    commands in separate existing checkouts. Sample process state every second;
    assert at most two running `rustc` processes whose arguments belong to those
    checkouts. Use `TMPDIR=/var/tmp/ns-tmp` and disk targets.
-4. Confirm OpenCode's effective configuration reports
-   `worktree.directory=/var/tmp/opencode`; do not create a disposable Git
-   worktree solely for this test.
+4. Confirm OpenCode's effective configuration reports the host-selected
+   disk-backed `worktree.directory`; do not create a disposable Git worktree
+   solely for this test.
 5. Confirm `systemctl --user show neurostrata.service` reports the configured
    high/max values, and query `neurostrata_storage_status` after restart.
 6. After target-only cleanup, confirm `/tmp` usage falls by the measured target
