@@ -13176,6 +13176,40 @@ fn retain_reachable_lexical_results(
     before - results.len()
 }
 
+/// Revalidate a page selected from the server's frozen lexical snapshot.
+/// Snapshot stability governs ranking and offsets only; visibility and access
+/// always come from the current store contents.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn revalidate_lexical_snapshot_page(
+    store: &LadybugStore,
+    namespace: &str,
+    results: Vec<crate::traits::SearchResult>,
+    principal: &str,
+    include_tasks: bool,
+    include_archived: bool,
+    include_code_ast: bool,
+    domains: &[String],
+    check_domain: bool,
+) -> Result<Vec<crate::traits::SearchResult>> {
+    let recheck_ns = namespace.to_string();
+    let active = store
+        .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
+        .await?;
+    revalidate_lexical_results(
+        store,
+        namespace,
+        results,
+        &active,
+        principal,
+        include_tasks,
+        include_archived,
+        include_code_ast,
+        domains,
+        check_domain,
+    )
+    .await
+}
+
 /// Final visibility gate: re-read every payload immediately before the search
 /// returns and re-apply the full store-side predicate set. A writer that
 /// archives a row or revokes its ACL between hydration and the response must

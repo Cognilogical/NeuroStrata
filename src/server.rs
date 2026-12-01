@@ -12022,6 +12022,52 @@ fn append_lexical_page_line(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn revalidate_generic_lexical_snapshot_page(
+    store: &dyn VectorStore,
+    namespace: &str,
+    results: Vec<SearchResult>,
+    principal: &str,
+    include_tasks: bool,
+    include_archived: bool,
+    include_code_ast: bool,
+    domains: &[String],
+    check_domain: bool,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let ids = results.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    let mut fresh = std::collections::HashMap::new();
+    for (id, payload) in store.get_many(&[namespace], &ids).await? {
+        fresh.entry(id).or_insert(payload);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut kept = Vec::with_capacity(results.len());
+    for mut result in results {
+        let Some(payload) = fresh.get(&result.id).cloned() else {
+            continue;
+        };
+        if (!include_tasks && payload.memory_type == "task")
+            || (!include_code_ast
+                && (payload.memory_type == "code_ast" || payload.memory_type == "doc_section"))
+            || (!include_archived && crate::lexical::archived_flag(&payload.metadata))
+            || crate::registry::is_registry_row(&payload.metadata)
+            || crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata)
+            || crate::store::ladybug::is_retired_at(&payload.metadata, now)
+            || !crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+        {
+            continue;
+        }
+        if check_domain {
+            let row_domains = crate::domain::domain_keys(&payload.metadata);
+            if !domains.iter().any(|d| row_domains.contains(d)) {
+                continue;
+            }
+        }
+        result.payload = payload;
+        kept.push(result);
+    }
+    Ok(kept)
+}
+
 async fn handle_search_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
@@ -12394,12 +12440,62 @@ async fn handle_search_memory(
                 page.push(candidate);
             }
         }
-        let results = page;
+        let mut results = page;
         let lexical_next_offset = if results.len() < DEFAULT_LIMIT {
             ranked.len()
         } else {
             cursor
         };
+        if token_arg.is_some() {
+            let revalidated = if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+            {
+                crate::store::ladybug::revalidate_lexical_snapshot_page(
+                    ls,
+                    namespace,
+                    results,
+                    principal,
+                    include_tasks,
+                    include_archived,
+                    search_filters.include_code_ast,
+                    &slugs,
+                    domain_filter_applied,
+                )
+                .await
+            } else {
+                revalidate_generic_lexical_snapshot_page(
+                    store.as_ref(),
+                    namespace,
+                    results,
+                    principal,
+                    include_tasks,
+                    include_archived,
+                    search_filters.include_code_ast,
+                    &slugs,
+                    domain_filter_applied,
+                )
+                .await
+            };
+            results = match revalidated {
+                Ok(rows) => rows,
+                Err(error) => {
+                    return finalize_search_report(
+                        format!("Failed to revalidate the lexical snapshot page: {error}"),
+                        &arguments,
+                        &[],
+                    );
+                }
+            };
+            results.retain(|row| {
+                lexical_row_passes(
+                    row,
+                    &facets_filter,
+                    &node_sets_filter,
+                    &node_set_mode,
+                    &search_filters,
+                )
+            });
+        }
         let more_rows = lexical_has_unread_rows(ranked.len(), lexical_next_offset);
         let lexical_incomplete = more_rows || !index_exhausted;
         if lexical_incomplete && more_rows && token.is_none() {
@@ -14040,6 +14136,131 @@ mod tests {
             .map(|r| r.id.clone())
             .collect::<Vec<_>>();
         assert_eq!(page, vec!["r5".to_string(), "r6".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn lexical_snapshot_revalidates_visibility_without_rewinding_the_cursor() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("init namespace");
+        for index in 0..12 {
+            let content = format!("stable continuation row {index}");
+            let vector = StubEmbedder.embed(&content).await.expect("embed row");
+            store
+                .upsert(
+                    "probe",
+                    &format!("stable-{index}"),
+                    vector,
+                    payload(&content),
+                )
+                .await
+                .expect("seed lexical row");
+        }
+
+        let first_args = serde_json::json!({
+            "namespace": "probe",
+            "query": "stable",
+            "mode": "lexical"
+        });
+        let first =
+            handle_search_memory(first_args.clone(), Arc::new(StubEmbedder), store.clone()).await;
+        let token = first
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("snapshot="))
+            .unwrap_or_else(|| panic!("first page has a continuation token: {first}"))
+            .to_string();
+        let second_id = lexical_load_snapshot(&token, lexical_signature(&first_args))
+            .expect("live snapshot")
+            .0[5]
+            .id
+            .clone();
+        let (_, mut archived) = store
+            .get("probe", &second_id)
+            .await
+            .expect("read second row")
+            .expect("second row exists");
+        archived.metadata["archived"] = serde_json::json!(true);
+        let vector = StubEmbedder
+            .embed(&archived.content)
+            .await
+            .expect("embed archived row");
+        store
+            .upsert("probe", &second_id, vector, archived)
+            .await
+            .expect("archive row between pages");
+
+        let mut continuation_args = first_args;
+        continuation_args["offset"] = serde_json::json!(5);
+        continuation_args["snapshot"] = serde_json::json!(token);
+        let continuation =
+            handle_search_memory(continuation_args, Arc::new(StubEmbedder), store).await;
+        assert!(
+            !continuation.contains(&second_id),
+            "an archival between pages must hide the frozen row: {continuation}"
+        );
+        assert!(
+            continuation.contains("offset=10"),
+            "a revoked row is consumed from the frozen ranking, not retried: {continuation}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_lexical_snapshot_revalidates_archived_rows() {
+        let concrete = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = concrete.clone();
+        store.init("probe").await.expect("init namespace");
+        let args = serde_json::json!({
+            "namespace": "probe",
+            "query": "stable",
+            "mode": "lexical"
+        });
+        let mut rows = Vec::new();
+        for index in 0..12 {
+            let id = format!("stable-{index}");
+            let row_payload = payload(&format!("stable continuation row {index}"));
+            store
+                .upsert("probe", &id, vec![0.1; 4], row_payload.clone())
+                .await
+                .expect("seed generic row");
+            rows.push(SearchResult {
+                id,
+                score: 1.0,
+                payload: row_payload,
+                evidence: None,
+            });
+        }
+        let token = lexical_store_snapshot(rows, lexical_signature(&args), false, true);
+        let (_, mut archived) = store
+            .get("probe", "stable-5")
+            .await
+            .expect("read generic row")
+            .expect("generic row exists");
+        archived.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert("probe", "stable-5", vec![0.1; 4], archived)
+            .await
+            .expect("archive generic row between pages");
+
+        let mut continuation_args = args;
+        continuation_args["offset"] = serde_json::json!(5);
+        continuation_args["snapshot"] = serde_json::json!(token);
+        let continuation =
+            handle_search_memory(continuation_args, Arc::new(StubEmbedder), store).await;
+        assert!(
+            !continuation.contains("Memory ID: stable-5 ---"),
+            "generic continuation must hide a newly archived row: {continuation}"
+        );
+        assert!(
+            continuation.contains("Memory ID: stable-6 ---"),
+            "visible frozen neighbors remain on the page: {continuation}"
+        );
+        assert!(
+            continuation.contains("offset=10"),
+            "the generic cursor consumes the revoked frozen row: {continuation}"
+        );
     }
 
     /// Focused MCP-surface tests for the watch shims (Task 5). Handlers stay
