@@ -7838,7 +7838,6 @@ struct LexicalHydrationOptions<'a> {
 
 /// Row-class predicates for filtering at the store seam.
 /// These are applied BEFORE the candidate budget is spent.
-
 fn is_archived(metadata: &Value) -> bool {
     // #404: one search-visibility predicate for every read path. The store
     // must agree with Tantivy on both the boolean tombstone written by
@@ -9755,6 +9754,9 @@ impl LadybugStore {
         } else {
             Some(active.active_generations_u64())
         };
+        // Clamp before any arithmetic: a hostile offset must not turn into an
+        // unbounded TopDocs request or overflow the engine's internal x8.
+        let offset = offset.min(MAX_LEXICAL_SCAN_ROWS);
         let hydration_options = LexicalHydrationOptions {
             include_tasks,
             include_archived,
@@ -9784,7 +9786,9 @@ impl LadybugStore {
         let mut examined = 0usize;
         let mut exhausted = false;
         loop {
-            let fetch = offset.saturating_add(window);
+            let fetch = offset
+                .saturating_add(window)
+                .min(MAX_LEXICAL_SCAN_ROWS.saturating_mul(2));
             let hits = {
                 let guard = self
                     .tantivy_lexical
@@ -9878,7 +9882,8 @@ impl LadybugStore {
             include_tasks,
             include_archived,
             include_code_ast,
-            now,
+            domains,
+            domain_filter_applied,
         )
         .await?;
         incomplete |= results.len() < before_revalidation;
@@ -13185,8 +13190,12 @@ async fn revalidate_lexical_results(
     include_tasks: bool,
     include_archived: bool,
     include_code_ast: bool,
-    now: i64,
+    domains: &[String],
+    check_domain: bool,
 ) -> Result<Vec<crate::traits::SearchResult>> {
+    // Fresh at the seam: a row that expires while hydration is in flight must
+    // not be admitted against a timestamp captured before that work.
+    let now = chrono::Utc::now().timestamp();
     let mut kept = Vec::with_capacity(results.len());
     for mut result in results {
         let Some((_, payload)) = store.get(namespace, &result.id).await? else {
@@ -13216,6 +13225,14 @@ async fn revalidate_lexical_results(
         }
         if is_retired_at(&payload.metadata, now) {
             continue;
+        }
+        // The refreshed payload is authoritative: a row that changed domain
+        // or structural class after hydration no longer satisfies the query.
+        if check_domain {
+            let row_domains = crate::domain::domain_keys(&payload.metadata);
+            if !domains.iter().any(|d| row_domains.contains(d)) {
+                continue;
+            }
         }
         if !crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata) {
             continue;
@@ -13249,6 +13266,11 @@ pub(crate) async fn search_lexical_paged(
         return Ok(crate::traits::LexicalSearchOutcome::new(Vec::new(), false));
     }
     store.ensure_lexical_loaded(namespace).await?;
+    // Bound the continuation offset before it reaches any fetch arithmetic.
+    // A cursor beyond this ceiling cannot be honored, but it stays finite and
+    // the honest `incomplete` flag tells the caller the scan was truncated.
+    const MAX_LEXICAL_TOTAL_ROWS: usize = MAX_LEXICAL_SCAN_ROWS * 8;
+    let offset = offset.min(MAX_LEXICAL_TOTAL_ROWS);
     let limit = requested_limit.min(MAX_LEXICAL_SCAN_ROWS);
     let cap_restricted = requested_limit > limit;
     let ns_owned = namespace.to_string();
@@ -13281,20 +13303,25 @@ pub(crate) async fn search_lexical_paged(
     // Hydration vetoes (generation reachability, ACL, retirement and the
     // stale-index backstops) can drop hits after the index filled the page.
     let cap = MAX_LEXICAL_SCAN_ROWS.max(limit);
-    let mut window = limit.saturating_mul(4).max(limit).min(cap);
+    let mut width = limit.saturating_mul(4).max(limit).min(cap);
     let mut results = Vec::with_capacity(limit);
     let mut seen = std::collections::HashSet::new();
     let mut domain_vetoed = std::collections::HashSet::new();
-    let mut domain_filter_applied = false;
+    let mut domain_filter_applied;
     let mut last_fetched;
+    let mut full_fetch;
     loop {
-        options.limit = window;
+        // Fetch the consumed prefix plus a fresh window. Skipping offset
+        // inside a capped prefix alone can never reach later matches.
+        let fetch = offset.saturating_add(width).min(MAX_LEXICAL_TOTAL_ROWS);
+        options.limit = fetch;
         let outcome = store
             .lexical
             .read()
             .expect("lexical index lock")
             .search(namespace, query, &options);
         last_fetched = outcome.hits.len();
+        full_fetch = last_fetched >= fetch;
         domain_filter_applied = outcome.domain_filter_applied;
         // Resume below the prefix consumed by an earlier page.
         let page_hits: Vec<_> = outcome.hits.into_iter().skip(offset).collect();
@@ -13323,35 +13350,41 @@ pub(crate) async fn search_lexical_paged(
             .await?;
         let removed = retain_reachable_lexical_results(&mut results, &current, namespace);
         active = current;
-        if results.len() >= limit || window >= cap {
+        if results.len() >= limit || fetch >= MAX_LEXICAL_TOTAL_ROWS {
             break;
         }
         // A publish race can drop a hit after hydration filled the page. Keep
         // widening while either vetoes or that revalidation left eligible
         // candidates below the examined prefix.
-        if last_fetched < window && removed == 0 {
+        if last_fetched < fetch && removed == 0 {
             break;
         }
-        window = window.saturating_mul(2).min(cap);
+        width = width.saturating_mul(2).min(cap);
     }
 
-    let mut incomplete = results.len() < limit && window >= cap;
+    // A short fetch proves exhaustion; only a full fetch implies that the
+    // index may still hold matches below this page.
+    let mut incomplete = full_fetch;
     if results.is_empty() && !domain_vetoed.is_empty() && !options.domains.is_empty() {
         // Stale index domain metadata selected hits whose hydrated payloads
         // reject the domain: retry unfiltered, but never re-admit those ids.
         let mut fallback_options = options.clone();
         fallback_options.domains.clear();
-        fallback_options.limit = cap;
+        // The fallback ranking also starts at rank zero: fetch the consumed
+        // prefix so the caller's offset is honored here too.
+        fallback_options.limit = offset.saturating_add(cap).min(MAX_LEXICAL_TOTAL_ROWS);
         let fallback = store.lexical.read().expect("lexical index lock").search(
             namespace,
             query,
             &fallback_options,
         );
         let fallback_fetched = fallback.hits.len();
+        let fallback_full = fallback_fetched >= fallback_options.limit;
+        let fallback_hits = fallback.hits.into_iter().skip(offset).collect();
         let (mut fallback_results, _) = hydrate_lexical_hits(
             store,
             namespace,
-            fallback.hits,
+            fallback_hits,
             &fallback_options,
             &active,
             false,
@@ -13366,9 +13399,8 @@ pub(crate) async fn search_lexical_paged(
             .await?;
         retain_reachable_lexical_results(&mut fallback_results, &current, namespace);
         results = fallback_results;
-        active = current;
         domain_filter_applied = false;
-        incomplete = results.len() < limit && fallback_fetched >= cap;
+        incomplete = fallback_full;
     }
     // A request larger than the scan cap cannot be satisfied even when the
     // capped page is full: say so instead of implying completion.
@@ -13388,15 +13420,20 @@ pub(crate) async fn search_lexical_paged(
         include_tasks,
         include_archived,
         true,
-        now,
+        &options.domains,
+        domain_filter_applied,
     )
     .await?;
     incomplete |= results.len() < before_revalidation;
+    let next_offset = offset + results.len();
     Ok(crate::traits::LexicalSearchOutcome {
         results,
         domain_filter_applied,
         incomplete,
-        next_offset: offset.saturating_add(seen.len()),
+        // Diagnostic only: handler-side continuation uses a stable snapshot,
+        // and this count never advances past a candidate the caller did not
+        // receive.
+        next_offset,
     })
 }
 
@@ -39815,6 +39852,44 @@ eurostrata\src\daemon.rs",
     }
 
     #[tokio::test]
+    async fn lexical_domain_fallback_honors_continuation_offset() {
+        let store = retired_test_store().await;
+        for i in 0..3 {
+            let mut payload = retired_test_payload("fact", "owner", json!({"domain": "gamma"}));
+            payload.content = "fallbackoffsettoken candidate row".to_string();
+            store
+                .upsert("probe", &format!("fb-{i}"), vec![0.0; 4], payload)
+                .await
+                .unwrap();
+        }
+        store.ensure_lexical_loaded("probe").await.unwrap();
+        let outcome = search_lexical_paged(
+            &store,
+            "probe",
+            "fallbackoffsettoken",
+            2,
+            2,
+            false,
+            false,
+            &["beta".to_string()],
+            "admin",
+            2,
+        )
+        .await
+        .expect("paged fallback search");
+        let ids = outcome
+            .results
+            .iter()
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec!["fb-2".to_string()],
+            "the unfiltered fallback must apply the caller's offset too"
+        );
+    }
+
+    #[tokio::test]
     async fn lexical_search_reports_incomplete_when_request_exceeds_cap() {
         let store = retired_test_store().await;
         for i in 0..(MAX_LEXICAL_SCAN_ROWS + 2) {
@@ -39993,7 +40068,8 @@ eurostrata\src\daemon.rs",
             false,
             false,
             true,
-            chrono::Utc::now().timestamp(),
+            &[],
+            false,
         )
         .await
         .unwrap();
@@ -40001,6 +40077,174 @@ eurostrata\src\daemon.rs",
             kept.is_empty(),
             "a row archived after hydration must be dropped just before return"
         );
+    }
+
+    #[tokio::test]
+    async fn lexical_revalidation_rechecks_domain_on_refreshed_payload() {
+        let store = retired_test_store().await;
+        let payload = retired_test_payload("fact", "owner", json!({"domain": "alpha"}));
+        store
+            .upsert("probe", "drift", vec![0.0; 4], payload.clone())
+            .await
+            .unwrap();
+        let (_, hydrated) = store.get("probe", "drift").await.unwrap().unwrap();
+        let result = crate::traits::SearchResult {
+            id: "drift".to_string(),
+            score: 0.0,
+            payload: hydrated,
+            evidence: None,
+        };
+        // A writer moves the row out of the requested domain between hydration
+        // and final revalidation.
+        let mut moved = payload.clone();
+        moved.metadata = json!({"domain": "beta"});
+        store
+            .upsert("probe", "drift", vec![0.0; 4], moved)
+            .await
+            .unwrap();
+        let active = store
+            .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+            .await
+            .unwrap();
+        let kept = revalidate_lexical_results(
+            &store,
+            "probe",
+            vec![result],
+            &active,
+            "owner",
+            false,
+            false,
+            true,
+            &["alpha".to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            kept.is_empty(),
+            "a row whose refreshed payload left the requested domain must not surface"
+        );
+    }
+
+    #[tokio::test]
+    async fn lexical_revalidation_uses_fresh_retirement_timestamp() {
+        let store = retired_test_store().await;
+        let expired_at = chrono::Utc::now().timestamp() - 1;
+        let payload = retired_test_payload("fact", "owner", json!({"valid_to": expired_at}));
+        store
+            .upsert("probe", "expiring", vec![0.0; 4], payload)
+            .await
+            .unwrap();
+        let (_, hydrated) = store.get("probe", "expiring").await.unwrap().unwrap();
+        let result = crate::traits::SearchResult {
+            id: "expiring".to_string(),
+            score: 0.0,
+            payload: hydrated,
+            evidence: None,
+        };
+        let active = store
+            .with_conn(|conn| Ok(ActiveGenerations::read(conn, "probe")))
+            .await
+            .unwrap();
+        let kept = revalidate_lexical_results(
+            &store,
+            "probe",
+            vec![result],
+            &active,
+            "owner",
+            false,
+            false,
+            true,
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            kept.is_empty(),
+            "final revalidation must use the current time, not the hydration timestamp"
+        );
+    }
+
+    #[tokio::test]
+    async fn lexical_paged_offset_can_reach_past_scan_cap() {
+        let store = retired_test_store().await;
+        for i in 0..(MAX_LEXICAL_SCAN_ROWS + 4) {
+            let mut payload = retired_test_payload("fact", "owner", json!({}));
+            payload.content = "pastcaptoken candidate row".to_string();
+            store
+                .upsert("probe", &format!("pastcap-{i:04}"), vec![0.0; 4], payload)
+                .await
+                .unwrap();
+        }
+        store.ensure_lexical_loaded("probe").await.unwrap();
+        let outcome = search_lexical_paged(
+            &store,
+            "probe",
+            "pastcaptoken",
+            MAX_LEXICAL_SCAN_ROWS,
+            2,
+            false,
+            false,
+            &[],
+            "admin",
+            2,
+        )
+        .await
+        .expect("paged lexical search past the cap");
+        assert_eq!(
+            outcome.results.len(),
+            2,
+            "a continuation at the scan cap must still examine later candidates"
+        );
+    }
+
+    #[tokio::test]
+    async fn lexical_exhausted_short_page_is_not_incomplete() {
+        let store = retired_test_store().await;
+        for i in 0..2 {
+            let mut payload = retired_test_payload("fact", "owner", json!({}));
+            payload.content = "exhausttoken candidate row".to_string();
+            store
+                .upsert("probe", &format!("exhaust-{i}"), vec![0.0; 4], payload)
+                .await
+                .unwrap();
+        }
+        store.ensure_lexical_loaded("probe").await.unwrap();
+        let outcome = store
+            .search_lexical("probe", "exhausttoken", 300, false, false, &[], "admin", 2)
+            .await
+            .expect("lexical search");
+        assert_eq!(outcome.results.len(), 2);
+        assert!(
+            !outcome.incomplete,
+            "a fetch that returned fewer candidates than the window is exhausted"
+        );
+    }
+
+    #[tokio::test]
+    async fn tantivy_huge_offset_is_bounded() {
+        let store = retired_test_store().await;
+        let payload = retired_test_payload("fact", "owner", json!({}));
+        store
+            .upsert("probe", "huge-offset-row", vec![0.0; 4], payload)
+            .await
+            .unwrap();
+        let outcome = store
+            .search_tantivy_lexical_paged(
+                "probe",
+                "huge-offset-row",
+                usize::MAX,
+                2,
+                false,
+                false,
+                &[],
+                "admin",
+                true,
+            )
+            .await
+            .expect("a huge offset must be clamped, not overflow the TopDocs request");
+        assert!(outcome.results.is_empty());
     }
 
     // Fresh-load: the bob assertion below must hold against a fresh

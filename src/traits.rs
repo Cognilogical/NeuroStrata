@@ -253,12 +253,16 @@ pub struct LexicalSearchOutcome {
     /// True when a requested domain filter actually selected the rows.
     /// False covers both "no filter asked for" and the documented fallback.
     pub domain_filter_applied: bool,
-    /// True when the bounded candidate scan ended with a short page and more
-    /// matches may sit below the vetoed prefix. Callers must paginate.
+    /// True only when the candidate fetch filled its window, so the index may
+    /// still hold matches below this page. A short fetch is exhausted.
     pub incomplete: bool,
-    /// Cursor for the next page: the number of ranked candidates consumed at
-    /// or before this call's offset. Pass it back as the next `offset` to
-    /// continue below the vetoed prefix instead of re-scanning it.
+    /// Backend-specific diagnostic position for this page. On Tantivy the
+    /// backend scanned and consumed candidates up to this position; on fallback
+    /// stores it is the number of candidates returned. This is a diagnostic
+    /// count/position only — the MCP-side continuation uses the opaque
+    /// `snapshot` token plus `offset`, which freezes page boundaries against
+    /// concurrent writes and never advances past a candidate the caller did
+    /// not receive.
     pub next_offset: usize,
 }
 

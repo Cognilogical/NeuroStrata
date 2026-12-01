@@ -381,7 +381,9 @@ async fn _with_watch(
                                 "include_code_ast": { "type": "boolean", "default": true, "description": "Include structural code AST memories even when memory_type is not explicitly set to structural." },
                                 "include_archived": { "type": "boolean", "description": "When true, include archived memories in search results." },
                                 "include_references": { "type": "boolean", "description": "When true, append edge_sources provenance citations for each returned memory. Defaults to false." },
-                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." }
+                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." },
+                                 "offset": { "type": "integer", "minimum": 0, "description": "Continuation index into a frozen lexical page. Submit with 'snapshot' from the lexical_page line; do not compute it yourself. Best-effort: process-local; valid only while unread rows below next_offset remain, within the snapshot's 120-second TTL and the cap of at most 8 snapshots." },
+                                 "snapshot": { "type": "string", "description": "Opaque continuation token from the lexical_page line. Binds the offset to a frozen result set so concurrent writes cannot shift page boundaries. Best-effort scope: process-local only; at most 8 snapshots retained, each with a 120-second TTL; eviction (oldest first) or process restart invalidates tokens. Stale or expired tokens are rejected with a restart-without-snapshot error for client recovery. No persistence of snapshot state across processes." }
                             },
                             "required": ["query", "namespace"]
                         }
@@ -11848,15 +11850,176 @@ fn finalize_search_report(report: String, arguments: &Value, results: &[SearchRe
     crate::search::append_search_contract_line(report, arguments, ids)
 }
 
-/// Make a bounded lexical scan visible to the caller, together with the
-/// cursor that continues below the vetoed prefix.
-fn append_lexical_page_line(report: String, incomplete: bool, next_offset: usize) -> String {
+/// Stable lexical pages. The first page freezes the ranked rows in a bounded,
+/// short-lived snapshot; continuation reads from that snapshot so concurrent
+/// inserts, deletes and score changes cannot shift page boundaries.
+/// Process-local best-effort cache: TTL=120s, at most 8 snapshots retained,
+/// eviction/restart can invalidate tokens — caller must restart without
+/// 'snapshot' if snapshot is stale.
+/// Maximum ranked rows frozen per snapshot. Distinct from
+/// `LEXICAL_SNAPSHOT_MAX`, which caps how many snapshots are retained.
+const LEXICAL_SNAPSHOT_ROWS: usize = 1024;
+/// 120 second time-to-live for lexical page snapshots. Expired tokens are
+/// rejected with an error asking the caller to restart the search without
+/// 'snapshot'.
+const LEXICAL_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Maximum number of snapshots retained in the process-local cache. After 8
+/// snapshots, the oldest entry is evicted; this is a process-local bound with no
+/// distributed consistency guarantee. Not to be confused with
+/// `LEXICAL_SNAPSHOT_ROWS`, which caps rows within a single snapshot.
+const LEXICAL_SNAPSHOT_MAX: usize = 8;
+
+struct LexicalSnapshot {
+    token: String,
+    signature: u64,
+    rows: Vec<SearchResult>,
+    domain_filter_applied: bool,
+    index_exhausted: bool,
+    created: std::time::Instant,
+}
+
+static LEXICAL_SNAPSHOTS: std::sync::OnceLock<std::sync::Mutex<Vec<LexicalSnapshot>>> =
+    std::sync::OnceLock::new();
+static LEXICAL_SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn lexical_snapshots() -> &'static std::sync::Mutex<Vec<LexicalSnapshot>> {
+    LEXICAL_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Bind a snapshot to every argument except the continuation controls, so a
+/// caller cannot apply a page token to a different query or filter set.
+fn lexical_signature(arguments: &Value) -> u64 {
+    let mut clean = arguments.clone();
+    if let Some(obj) = clean.as_object_mut() {
+        obj.remove("offset");
+        obj.remove("snapshot");
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    clean.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn lexical_store_snapshot(
+    rows: Vec<SearchResult>,
+    signature: u64,
+    domain_filter_applied: bool,
+    index_exhausted: bool,
+) -> String {
+    let seq = LEXICAL_SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = format!("lx-{seq:x}-{signature:x}");
+    let mut guard = lexical_snapshots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|s| s.created.elapsed() < LEXICAL_SNAPSHOT_TTL);
+    if guard.len() >= LEXICAL_SNAPSHOT_MAX {
+        guard.remove(0);
+    }
+    guard.push(LexicalSnapshot {
+        token: token.clone(),
+        signature,
+        rows,
+        domain_filter_applied,
+        index_exhausted,
+        created: std::time::Instant::now(),
+    });
+    token
+}
+
+fn lexical_load_snapshot(token: &str, signature: u64) -> Option<(Vec<SearchResult>, bool, bool)> {
+    let guard = lexical_snapshots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|s| {
+            s.token == token
+                && s.signature == signature
+                && s.created.elapsed() < LEXICAL_SNAPSHOT_TTL
+        })
+        .map(|s| (s.rows.clone(), s.domain_filter_applied, s.index_exhausted))
+}
+
+/// Handler-side filters are applied to the frozen ranking before the page is
+/// chosen, so the continuation never skips a row the caller never saw.
+fn lexical_row_passes(
+    result: &SearchResult,
+    facets_filter: &[String],
+    node_sets_filter: &[String],
+    node_set_mode: &str,
+    search_filters: &crate::search::SearchFilters,
+) -> bool {
+    if !facets_filter.is_empty() {
+        let facets =
+            crate::domain::compute_facets(&result.payload.memory_type, &result.payload.metadata);
+        if !facets_filter.iter().all(|f| facets.contains(f)) {
+            return false;
+        }
+    }
+    if !node_sets_filter.is_empty() {
+        let sets: Vec<String> = result
+            .payload
+            .metadata
+            .get("node_set")
+            .map(|v| {
+                if let Some(s) = v.as_str() {
+                    vec![s.to_string()]
+                } else if let Some(arr) = v.as_array() {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                } else {
+                    vec![]
+                }
+            })
+            .unwrap_or_default();
+        let ok = if node_set_mode == "all" {
+            node_sets_filter.iter().all(|f| sets.contains(f))
+        } else {
+            node_sets_filter.iter().any(|f| sets.contains(f))
+        };
+        if !ok {
+            return false;
+        }
+    }
+    crate::search::passes_filters(
+        &result.payload.memory_type,
+        &result.payload.metadata,
+        &result.payload.location,
+        search_filters,
+    )
+}
+
+/// Decide whether a lexical page over a frozen ranking owes a continuation.
+/// True only while unread frozen rows remain below the page cursor
+/// (`next_offset < ranked_len`). At a snapshot boundary — a short page
+/// (handler-side filters consumed the ranking) or a terminal consumed offset
+/// — this returns false; the caller receives an honest bounded-scan-exhausted
+/// reply instead of re-entering a frozen page that cannot make progress.
+fn lexical_has_unread_rows(ranked_len: usize, next_offset: usize) -> bool {
+    next_offset < ranked_len
+}
+
+/// Surface a truncated page with the cursor and the token that pins its
+/// boundaries. A token is omitted only when the bounded scan itself ended.
+fn append_lexical_page_line(
+    report: String,
+    incomplete: bool,
+    next_offset: usize,
+    token: Option<&str>,
+) -> String {
     if !incomplete {
         return report;
     }
-    format!(
-        "{report}\n\nlexical_page: incomplete — more matches remain; retry with offset={next_offset}"
-    )
+    match token {
+        Some(token) => format!(
+            "{report}\n\nlexical_page: incomplete — more matches remain; retry with offset={next_offset} snapshot={token}"
+        ),
+        None => format!(
+            "{report}\n\nlexical_page: incomplete — bounded scan exhausted at offset={next_offset}; narrow the query to see further matches"
+        ),
+    }
 }
 
 async fn handle_search_memory(
@@ -12096,58 +12259,65 @@ async fn handle_search_memory(
         .collect();
 
     if search_mode == "lexical" || search_mode == "lexical-inhouse" {
-        let outcome_res = if search_mode == "lexical" {
-            if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
-                .downcast_ref::<crate::store::LadybugStore>()
-            {
-                ls.search_tantivy_lexical_paged(
-                    namespace,
-                    &query,
-                    offset,
-                    FETCH_LIMIT,
-                    include_tasks,
-                    include_archived,
-                    &slugs,
-                    principal,
-                    search_filters.include_code_ast,
-                )
-                .await
-            } else {
-                store
-                    .search_lexical(
+        let signature = lexical_signature(&arguments);
+        let token_arg = arguments
+            .get("snapshot")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let (ranked, domain_filter_applied, index_exhausted, mut token) = if let Some(token) =
+            token_arg.as_deref()
+        {
+            // Continuation: read the frozen ranking instead of re-querying
+            // the live index, so page boundaries cannot shift underneath
+            // the caller. This also serves generic (non-Ladybug) stores.
+            let Some((rows, applied, exhausted)) = lexical_load_snapshot(token, signature) else {
+                return finalize_search_report(
+                        "ERROR [SNAPSHOT]: continuation token expired or belongs to a different search; restart without 'snapshot'.".to_string(),
+                        &arguments,
+                        &[],
+                    );
+            };
+            (rows, applied, exhausted, Some(token.to_string()))
+        } else {
+            let outcome_res = if search_mode == "lexical" {
+                if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::LadybugStore>()
+                {
+                    ls.search_tantivy_lexical_paged(
                         namespace,
                         &query,
-                        FETCH_LIMIT,
+                        0,
+                        LEXICAL_SNAPSHOT_ROWS,
                         include_tasks,
                         include_archived,
                         &slugs,
                         principal,
-                        fuzzy_max_distance,
+                        search_filters.include_code_ast,
                     )
                     .await
-            }
-        } else if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
-            .downcast_ref::<crate::store::LadybugStore>()
-        {
-            crate::store::ladybug::search_lexical_paged(
-                ls,
-                namespace,
-                &query,
-                offset,
-                FETCH_LIMIT,
-                include_tasks,
-                include_archived,
-                &slugs,
-                principal,
-                fuzzy_max_distance,
-            )
-            .await
-        } else {
-            store
-                .search_lexical(
+                } else {
+                    store
+                        .search_lexical(
+                            namespace,
+                            &query,
+                            LEXICAL_SNAPSHOT_ROWS,
+                            include_tasks,
+                            include_archived,
+                            &slugs,
+                            principal,
+                            fuzzy_max_distance,
+                        )
+                        .await
+                }
+            } else if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+            {
+                crate::store::ladybug::search_lexical_paged(
+                    ls,
                     namespace,
                     &query,
-                    FETCH_LIMIT,
+                    0,
+                    LEXICAL_SNAPSHOT_ROWS,
                     include_tasks,
                     include_archived,
                     &slugs,
@@ -12155,76 +12325,94 @@ async fn handle_search_memory(
                     fuzzy_max_distance,
                 )
                 .await
-        };
-        let outcome = match outcome_res {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return crate::search::append_search_contract_line(
-                    format!("Failed to search the lexical index: {error}"),
-                    &arguments,
-                    vec![],
-                );
+            } else {
+                store
+                    .search_lexical(
+                        namespace,
+                        &query,
+                        LEXICAL_SNAPSHOT_ROWS,
+                        include_tasks,
+                        include_archived,
+                        &slugs,
+                        principal,
+                        fuzzy_max_distance,
+                    )
+                    .await
+            };
+            let outcome = match outcome_res {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return crate::search::append_search_contract_line(
+                        format!("Failed to search the lexical index: {error}"),
+                        &arguments,
+                        vec![],
+                    );
+                }
+            };
+            let mut rows = outcome.results;
+            if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
+                for r in &mut rows {
+                    let boost = crate::graph_read::temporal::temporal_proximity_boost(
+                        q_ts,
+                        &r.payload.metadata,
+                    );
+                    if boost > 0.0 {
+                        r.score = (r.score - boost).max(0.0);
+                    }
+                }
+                rows.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
             }
+            let exhausted = !outcome.incomplete;
+            let token = if rows.len() > DEFAULT_LIMIT || !exhausted {
+                Some(lexical_store_snapshot(
+                    rows.clone(),
+                    signature,
+                    outcome.domain_filter_applied,
+                    exhausted,
+                ))
+            } else {
+                None
+            };
+            (rows, outcome.domain_filter_applied, exhausted, token)
         };
 
-        let lexical_incomplete = outcome.incomplete;
-        let lexical_next_offset = outcome.next_offset;
-        let mut results = outcome.results;
-        if !facets_filter.is_empty() {
-            results.retain(|r| {
-                let facets =
-                    crate::domain::compute_facets(&r.payload.memory_type, &r.payload.metadata);
-                facets_filter.iter().all(|f| facets.contains(f))
-            });
-        }
-        if !node_sets_filter.is_empty() {
-            results.retain(|r| {
-                let sets: Vec<String> = r
-                    .payload
-                    .metadata
-                    .get("node_set")
-                    .map(|v| {
-                        if let Some(s) = v.as_str() {
-                            vec![s.to_string()]
-                        } else if let Some(arr) = v.as_array() {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        } else {
-                            vec![]
-                        }
-                    })
-                    .unwrap_or_default();
-                if node_set_mode == "all" {
-                    node_sets_filter.iter().all(|f| sets.contains(f))
-                } else {
-                    node_sets_filter.iter().any(|f| sets.contains(f))
-                }
-            });
-        }
-        if has_upgraded_filters {
-            results.retain(|r| {
-                crate::search::passes_filters(
-                    &r.payload.memory_type,
-                    &r.payload.metadata,
-                    &r.payload.location,
-                    &search_filters,
-                )
-            });
-        }
-        if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
-            for r in &mut results {
-                let boost = crate::graph_read::temporal::temporal_proximity_boost(
-                    q_ts,
-                    &r.payload.metadata,
-                );
-                if boost > 0.0 {
-                    r.score = (r.score - boost).max(0.0);
-                }
+        // Filter the frozen ranking before choosing the page. The cursor stops
+        // at the last candidate actually shown, so rejected or truncated rows
+        // are never silently skipped.
+        let mut cursor = offset.min(ranked.len());
+        let mut page = Vec::with_capacity(DEFAULT_LIMIT);
+        while cursor < ranked.len() && page.len() < DEFAULT_LIMIT {
+            let candidate = ranked[cursor].clone();
+            cursor += 1;
+            if lexical_row_passes(
+                &candidate,
+                &facets_filter,
+                &node_sets_filter,
+                &node_set_mode,
+                &search_filters,
+            ) {
+                page.push(candidate);
             }
-            results.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
         }
-        results.truncate(DEFAULT_LIMIT);
+        let results = page;
+        let lexical_next_offset = if results.len() < DEFAULT_LIMIT {
+            ranked.len()
+        } else {
+            cursor
+        };
+        let more_rows = lexical_has_unread_rows(ranked.len(), lexical_next_offset);
+        let lexical_incomplete = more_rows || !index_exhausted;
+        if lexical_incomplete && more_rows && token.is_none() {
+            token = Some(lexical_store_snapshot(
+                ranked.clone(),
+                signature,
+                domain_filter_applied,
+                index_exhausted,
+            ));
+        }
+        if !more_rows {
+            token = None;
+        }
 
         if results.is_empty() {
             return finalize_search_report(
@@ -12232,6 +12420,7 @@ async fn handle_search_memory(
                     "No relevant memories found.".to_string(),
                     lexical_incomplete,
                     lexical_next_offset,
+                    token.as_deref(),
                 ),
                 &arguments,
                 &results,
@@ -12289,14 +12478,19 @@ async fn handle_search_memory(
         }
         if !domain_requested {
             return finalize_search_report(
-                append_lexical_page_line(report, lexical_incomplete, lexical_next_offset),
+                append_lexical_page_line(
+                    report,
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
                 &arguments,
                 &results,
             );
         }
         let mode_line = if slugs.is_empty() {
             "domain filter: skipped — the domain did not normalize; the results are unfiltered (lexical)"
-        } else if outcome.domain_filter_applied {
+        } else if domain_filter_applied {
             "domain filter: applied (lexical)"
         } else {
             "domain filter: skipped — no row matched the domain; the results are unfiltered (lexical)"
@@ -12305,7 +12499,12 @@ async fn handle_search_memory(
             "{}\n\n{}",
             mode_line,
             finalize_search_report(
-                append_lexical_page_line(report, lexical_incomplete, lexical_next_offset),
+                append_lexical_page_line(
+                    report,
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
                 &arguments,
                 &results
             )
@@ -13767,15 +13966,80 @@ mod tests {
 
     #[test]
     fn lexical_page_line_surfaces_truncation_and_cursor() {
-        let complete = append_lexical_page_line("body".to_string(), false, 7);
+        let complete = append_lexical_page_line("body".to_string(), false, 7, Some("lx-1"));
         assert_eq!(complete, "body", "complete pages must stay byte-identical");
-        let truncated = append_lexical_page_line("body".to_string(), true, 7);
+        let truncated = append_lexical_page_line("body".to_string(), true, 7, Some("lx-1"));
         assert!(
-            truncated.contains("incomplete") && truncated.contains("offset=7"),
-            "a truncated page must surface both the verdict and the continuation cursor: {truncated}"
+            truncated.contains("incomplete")
+                && truncated.contains("offset=7")
+                && truncated.contains("snapshot=lx-1"),
+            "a truncated page must surface the verdict, offset and token: {truncated}"
+        );
+        let exhausted = append_lexical_page_line("body".to_string(), true, 7, None);
+        assert!(
+            exhausted.contains("bounded scan exhausted") && !exhausted.contains("snapshot="),
+            "an exhausted bounded scan must not offer an unusable cursor: {exhausted}"
         );
         let outcome = crate::traits::LexicalSearchOutcome::new(vec![], false);
         assert!(!outcome.incomplete && outcome.next_offset == 0);
+    }
+
+    #[test]
+    fn lexical_snapshot_binds_token_to_search_arguments() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let token = lexical_store_snapshot(Vec::new(), signature, false, true);
+        assert!(lexical_load_snapshot(&token, signature).is_some());
+        assert!(
+            lexical_load_snapshot(&token, signature ^ 1).is_none(),
+            "a token from a different search must be refused"
+        );
+        let mut other = args.clone();
+        other["query"] = serde_json::json!("different");
+        assert!(lexical_load_snapshot(&token, lexical_signature(&other)).is_none());
+        let mut continuation = args.clone();
+        continuation["offset"] = serde_json::json!(5);
+        continuation["snapshot"] = serde_json::json!(token);
+        assert_eq!(
+            lexical_signature(&continuation),
+            signature,
+            "continuation controls must not change the signature"
+        );
+    }
+
+    #[test]
+    fn lexical_snapshot_pages_stably_under_concurrent_writes() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let rows = (0..7)
+            .map(|i| crate::traits::SearchResult {
+                id: format!("r{i}"),
+                score: i as f32,
+                payload: crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect::<Vec<_>>();
+        let token = lexical_store_snapshot(rows, signature, false, true);
+        // A second page is read from the frozen rows, independent of any write
+        // that changes the live ranking in the meantime.
+        let frozen = lexical_load_snapshot(&token, signature)
+            .expect("live token")
+            .0;
+        let page = frozen
+            .iter()
+            .skip(5)
+            .take(2)
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(page, vec!["r5".to_string(), "r6".to_string()]);
     }
 
     /// Focused MCP-surface tests for the watch shims (Task 5). Handlers stay
@@ -22809,6 +23073,216 @@ mod tests {
         );
         let reason = abstained["suppressed_reason"].as_str().unwrap_or("");
         assert!(reason.contains("diff_text"), "reason was {reason:?}");
+    }
+
+    #[tokio::test]
+    async fn search_memory_schema_declares_lexical_continuation() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        let properties = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_search_memory")
+            .expect("search_memory tool is listed")["inputSchema"]["properties"]
+            .clone();
+        assert!(
+            properties.get("offset").is_some() && properties.get("snapshot").is_some(),
+            "schema-driven clients need both continuation controls: {properties}"
+        );
+        let snapshot_desc = properties
+            .get("snapshot")
+            .and_then(|v| v["description"].as_str())
+            .unwrap_or("");
+        assert!(
+            snapshot_desc.contains("120")
+                && snapshot_desc.contains("8")
+                && snapshot_desc.contains("process-local"),
+            "snapshot description must explicitly contain 120, 8, and process-local semantics"
+        );
+    }
+
+    /// Discriminating regression: terminal consumed snapshot with
+    /// `index_exhausted=false` must emit bounded-scan exhaustion and NO usable
+    /// snapshot token; the following terminal offset cannot re-emit the same
+    /// cursor. This exercises the pure helper `lexical_has_unread_rows` and
+    /// the page-line form via `append_lexical_page_line`.
+    #[test]
+    fn lexical_unread_rows_terminal_boundary_returns_none() {
+        // Terminal consumed: next_offset == ranked_len → no unread rows.
+        assert!(
+            !crate::server::lexical_has_unread_rows(3, 3),
+            "terminal consumed snapshot must yield no unread rows"
+        );
+        // Emitted page line with token=None must contain the exhaustion verdict
+        // and NOT carry a snapshot token.
+        let report = "body".to_string();
+        let page_line = crate::server::append_lexical_page_line(report, true, 3, None);
+        assert!(
+            page_line.contains("bounded scan exhausted"),
+            "exhaustion line must be emitted: {page_line}"
+        );
+        assert!(
+            !page_line.contains("snapshot="),
+            "exhaustion line must not carry a snapshot token: {page_line}"
+        );
+    }
+
+    /// Control case: unread frozen rows still emit a continuation token.
+    #[test]
+    fn lexical_unread_rows_control_unread_returns_some() {
+        // Unread frozen rows remain: next_offset < ranked_len → unread rows.
+        assert!(
+            crate::server::lexical_has_unread_rows(5, 2),
+            "unread frozen rows must report unread"
+        );
+        // Emitted page line with token=Some must carry the snapshot and the
+        // "more matches remain" verdict.
+        let report = "body".to_string();
+        let page_line = crate::server::append_lexical_page_line(report, true, 2, Some("lx-xxx"));
+        assert!(
+            page_line.contains("more matches remain"),
+            "progress line must be emitted: {page_line}"
+        );
+        assert!(
+            page_line.contains("snapshot=lx-xxx"),
+            "snapshot token must appear in progress line: {page_line}"
+        );
+    }
+
+    /// Handler-level regression: terminal consumed frozen snapshot with
+    /// index_exhausted=false emits bounded exhaustion and NO snapshot token.
+    #[tokio::test]
+    async fn handler_terminal_consumed_snapshot_emit_exhaustion_no_token() {
+        let (store, _) = store_with_one_rule("handler-test-ns-1").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+
+        // Build a snapshot with 3 rows and index_exhausted=false, then drive
+        // the handler with a terminal offset (offset == ranked.len()).
+        let args = serde_json::json!({
+            "query": "terminal test",
+            "namespace": "handler-test-ns-1",
+            "mode": "lexical"
+        });
+        let signature = crate::server::lexical_signature(&args);
+        let rows: Vec<SearchResult> = (0..3)
+            .map(|i| SearchResult {
+                id: format!("r{}", i),
+                score: 1.0 - i as f32 * 0.1,
+                payload: crate::traits::MemoryPayload {
+                    content: format!("row {}", i),
+                    user_id: "tester".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect();
+        let token = crate::server::lexical_store_snapshot(rows, signature, false, false);
+
+        let mut cont_args = args.clone();
+        cont_args["snapshot"] = serde_json::json!(token);
+        cont_args["offset"] = serde_json::json!(3); // terminal consumed
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_search_memory",
+                "arguments": cont_args
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+
+        let response_text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !response_text.contains("snapshot="),
+            "terminal consumed snapshot must not carry a snapshot token; response was: {response_text}"
+        );
+        assert!(
+            response_text.contains("bounded scan exhausted"),
+            "exhaustion verdict must be emitted; response was: {response_text}"
+        );
+    }
+
+    /// Handler-level regression: unread-row control emits snapshot token.
+    #[tokio::test]
+    async fn handler_unread_row_control_emit_snapshot() {
+        let (store, _) = store_with_one_rule("handler-test-ns-2").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+
+        // Build a snapshot with 8 rows and index_exhausted=false, then drive
+        // the handler with offset=0 so unread rows remain below the page.
+        let args = serde_json::json!({
+            "query": "unread test",
+            "namespace": "handler-test-ns-2",
+            "mode": "lexical"
+        });
+        let signature = crate::server::lexical_signature(&args);
+        let rows: Vec<SearchResult> = (0..8)
+            .map(|i| SearchResult {
+                id: format!("r{}", i),
+                score: 1.0 - i as f32 * 0.05,
+                payload: crate::traits::MemoryPayload {
+                    content: format!("row {}", i),
+                    user_id: "tester".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect();
+        let token = crate::server::lexical_store_snapshot(rows, signature, false, false);
+
+        let mut cont_args = args.clone();
+        cont_args["snapshot"] = serde_json::json!(token);
+        cont_args["offset"] = serde_json::json!(0);
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_search_memory",
+                "arguments": cont_args
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+
+        let response_text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            response_text.contains("snapshot="),
+            "unread-row control must emit a snapshot token; response was: {response_text}"
+        );
+        assert!(
+            response_text.contains("more matches remain"),
+            "progress line must indicate more matches remain; response was: {response_text}"
+        );
     }
 
     /// Every tool the surface exposes, in the order tools/list returns them.

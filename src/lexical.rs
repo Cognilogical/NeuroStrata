@@ -244,9 +244,16 @@ pub fn tokenize_code_for_tantivy(text: &str) -> String {
 /// `parse_query` as syntax and the search failed with a propagated parse error
 /// instead of returning matches.
 fn quote_tokenized_query(tokenized: &str) -> String {
-    tokenized
+    let escaped = tokenized.replace('\\', "\\\\").replace('"', "\\\"");
+    // An odd number of quotes is malformed input. Do not let the parser drop
+    // the unmatched fragment and broaden the query: keep the whole text as
+    // one literal phrase so every token is required.
+    if tokenized.chars().filter(|c| *c == '"').count() % 2 == 1 {
+        return format!("\"{escaped}\"");
+    }
+    escaped
         .split_whitespace()
-        .map(|term| format!("\"{}\"", term.replace('\\', "\\\\").replace('"', "\\\"")))
+        .map(|term| format!("\"{term}\""))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -912,7 +919,10 @@ impl TantivyLexicalIndex {
         }
         let filtered_query = BooleanQuery::new(clauses);
 
-        let fetch_limit = (limit.max(1) * 8) as usize;
+        // A caller-supplied fetch window must not overflow or turn into an
+        // unbounded TopDocs collection. Saturate first, then cap the work.
+        const MAX_TANTIVY_FETCH_ROWS: usize = 65_536;
+        let fetch_limit = limit.max(1).saturating_mul(8).min(MAX_TANTIVY_FETCH_ROWS);
         let searcher = self.reader.searcher();
         let top_docs = TopDocs::with_limit(fetch_limit).order_by_score();
         let hits: Vec<(f32, tantivy::DocAddress)> = searcher.search(&filtered_query, &top_docs)?;
@@ -2168,16 +2178,21 @@ mod tests {
                 .all(|term| term.starts_with('"') && term.ends_with('"')),
             "leading '+' must stay inside a quoted literal, got: {neutralized:?}"
         );
-        for q in ["+Mutex", "-Mutex"] {
-            let hits = idx
-                .search("ns", q, 10, true, true, None)
-                .unwrap_or_else(|e| panic!("query {q:?} must not error: {e}"));
-            assert!(
-                hits.iter().any(|h| h.id == "mutex-row"),
-                "query {q:?} must be literal text and return the seeded row, got: {:?}",
-                hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
-            );
-        }
+        // Distinguish literal handling from Tantivy's `+term` operator: under
+        // operator semantics the second term is optional, so a row carrying
+        // only `zzzonlytoken` would be excluded. Neutralized literals are OR'd,
+        // so it must be present.
+        idx.upsert_memory("ns", "zzz-row", &dummy_payload("zzzonlytoken", None))
+            .unwrap();
+        let q = "+Mutex zzzonlytoken";
+        let hits = idx
+            .search("ns", q, 10, true, true, None)
+            .unwrap_or_else(|e| panic!("query {q:?} must not error: {e}"));
+        let ids = hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+        assert!(
+            ids.contains(&"zzz-row".to_string()),
+            "leading '+' must be literal, not a required-term operator: {ids:?}"
+        );
     }
 
     #[test]
@@ -2216,12 +2231,24 @@ mod tests {
     #[test]
     fn test_search_parser_hostile_unbalanced_quote() {
         let idx = TantivyLexicalIndex::open_in_ram().unwrap();
-        let p = dummy_payload("say hello loudly", None);
-        idx.upsert_memory("ns", "quote-row", &p).unwrap();
+        idx.upsert_memory("ns", "quote-row", &dummy_payload("say hello loudly", None))
+            .unwrap();
+        // A row matching only the first word: if the parser drops the
+        // unmatched quoted token and broadens the query, this row leaks in.
+        idx.upsert_memory("ns", "say-only-row", &dummy_payload("say", None))
+            .unwrap();
         let hits = idx
             .search("ns", "say \"hello", 10, true, true, None)
             .expect("unbalanced-quote search must not error");
-        assert!(hits.iter().any(|h| h.id == "quote-row"));
+        let ids = hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+        assert!(
+            ids.contains(&"quote-row".to_string()),
+            "intended row lost: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"say-only-row".to_string()),
+            "a malformed quote must not broaden the query to unrelated rows: {ids:?}"
+        );
     }
 
     #[test]
