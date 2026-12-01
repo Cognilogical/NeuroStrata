@@ -11428,6 +11428,11 @@ async fn similar_live_memories(
     let mut scored: Vec<(f64, crate::traits::RawDistanceCandidate)> = candidates
         .into_iter()
         .filter(|c| !exclude.contains(&c.id.as_str()))
+        // Not offered for retiring: a row another instance wrote through the
+        // mesh is sovereign, and a failed-attempt record is evidence of one
+        // episode, not a copy of a claim (add_memory keeps the two apart too).
+        .filter(|c| c.payload.metadata.get("mesh").is_none())
+        .filter(|c| !crate::attempt::is_failed_attempt(&c.payload.metadata))
         .filter_map(|c| {
             let sim = texts
                 .iter()
@@ -20490,8 +20495,8 @@ mod tests {
         );
         store.init("probe").await.unwrap();
         let old_text =
-            "build every container image with podman and never call docker in this repository";
-        let new_text = "build and test every container image with podman and never call docker in this repository";
+            "build every container image with podman and never call another container engine in this repository";
+        let new_text = "build and test every container image with podman and never call another container engine in this repository";
         let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
         // A copy of the claim being corrected, and a copy of the corrected wording.
         let copy_of_old = seed_rule(
@@ -20529,6 +20534,22 @@ mod tests {
             serde_json::json!({ "archived": true }),
         )
         .await;
+        let from_the_mesh = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} here"),
+            serde_json::json!({ "mesh": { "lifecycle_state": "active" } }),
+        )
+        .await;
+        let failed_attempt = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} again"),
+            serde_json::json!({ "attempt": {
+                "approach": "build with podman", "outcome": "failed",
+                "failure_mode": "timeout", "context": "under load" } }),
+        )
+        .await;
 
         let reply = handle_supersede_memory(
             serde_json::json!({ "id": old_id, "namespace": "probe", "content": new_text, "reason": "tests too" }),
@@ -20550,7 +20571,7 @@ mod tests {
             "copy of the new claim: {}",
             reply
         );
-        for absent in [&unrelated, &retired, &archived] {
+        for absent in [&unrelated, &retired, &archived, &from_the_mesh, &failed_attempt] {
             assert!(
                 !listed.contains(absent),
                 "{} must not be listed: {}",
@@ -20601,8 +20622,8 @@ mod tests {
         );
         store.init("probe").await.unwrap();
         let old_text =
-            "build every container image with podman and never call docker in this repository";
-        let new_text = "container images in this repository are built and tested only with podman and the docker binary is never invoked by any script";
+            "build every container image with podman and never call another container engine in this repository";
+        let new_text = "container images in this repository are built and tested only with podman and no other container engine is ever invoked by any script";
         let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
         let stale_copy = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
         for k in 1..=SIMILAR_MEMORIES_POOL + 1 {
