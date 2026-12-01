@@ -450,9 +450,12 @@ fn split_whole_within_never_cuts_and_keeps_rank_order() {
         row("too-long", &long),
         row("third", "also short"),
     ];
+    // Room for both short memories and the long one's pointer. While the
+    // first is placed, room is kept for a pointer line for each later memory,
+    // and a pointer line is longer than "also short".
     let budget = recall_line_chars("rule", "first", "short")
         + recall_line_chars("rule", "too-long", NOT_SHOWN_NOTE)
-        + recall_line_chars("rule", "third", "also short");
+        + recall_line_chars("rule", "third", NOT_SHOWN_NOTE);
     let (whole, not_shown) = split_whole_within(rows, budget);
     let ids = |v: &[Value]| v.iter().map(|r| r["id"].clone()).collect::<Vec<_>>();
     // A later, smaller memory still fits after a long one is left out.
@@ -473,6 +476,28 @@ fn split_whole_within_counts_the_pointer_line_it_sends() {
         - 1;
     let (whole, not_shown) = split_whole_within(rows, budget);
     assert!(whole.is_empty());
+    assert_eq!(not_shown.len(), 2);
+}
+
+/// A memory that fills the whole budget would leave the pointer after it
+/// over `max_chars`, so it becomes a pointer too.
+#[test]
+fn split_whole_within_keeps_room_for_the_pointers_after_it() {
+    // Long enough that the two pointer lines alone fit in its budget.
+    let filler = "y".repeat(400);
+    let rows = vec![row("fills", &filler), row("too-long", &"x".repeat(5000))];
+    let budget = recall_line_chars("rule", "fills", &filler);
+    let (whole, not_shown) = split_whole_within(rows, budget);
+    let sent: usize = whole
+        .iter()
+        .map(|r| recall_line_chars("rule", r["id"].as_str().unwrap(), r["content"].as_str().unwrap()))
+        .chain(
+            not_shown
+                .iter()
+                .map(|r| recall_line_chars("rule", r["id"].as_str().unwrap(), NOT_SHOWN_NOTE)),
+        )
+        .sum();
+    assert!(sent <= budget, "sent {sent} > {budget}");
     assert_eq!(not_shown.len(), 2);
 }
 

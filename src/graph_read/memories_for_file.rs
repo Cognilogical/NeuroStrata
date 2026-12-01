@@ -274,22 +274,30 @@ fn row_str<'a>(row: &'a Value, key: &str) -> &'a str {
 
 /// Split ranked memory rows (as sent, after any banner was added to their
 /// `content`) into the ones sent whole within `max_chars` and the ones sent
-/// as pointers. A memory is never cut: in rank order, each one that fits in
-/// what is left goes whole; one that does not becomes a pointer, whose line
-/// is counted too, and a smaller memory after it can still fit. Both lists
-/// keep the rank order.
+/// as pointers. A memory is never cut: in rank order, each one goes whole if
+/// it fits in what is left after keeping room for a pointer line for every
+/// memory after it; otherwise it becomes a pointer, whose line is counted
+/// too, and a smaller memory after it can still fit. So the lines sent stay
+/// within `max_chars` whenever the pointers alone fit. Both lists keep the
+/// rank order.
 pub fn split_whole_within(rows: Vec<Value>, max_chars: usize) -> (Vec<Value>, Vec<Value>) {
+    let pointer_cost = |row: &Value| {
+        recall_line_chars(row_str(row, "memory_type"), row_str(row, "id"), NOT_SHOWN_NOTE)
+    };
+    let mut reserved_after: usize = rows.iter().map(pointer_cost).sum();
     let mut used = 0usize;
     let mut whole = Vec::new();
     let mut not_shown = Vec::new();
     for row in rows {
+        let as_pointer = pointer_cost(&row);
+        reserved_after -= as_pointer;
         let (memory_type, id) = (row_str(&row, "memory_type"), row_str(&row, "id"));
         let cost = recall_line_chars(memory_type, id, row_str(&row, "content"));
-        if used + cost <= max_chars {
+        if used + cost + reserved_after <= max_chars {
             used += cost;
             whole.push(row);
         } else {
-            used += recall_line_chars(memory_type, id, NOT_SHOWN_NOTE);
+            used += as_pointer;
             not_shown.push(row);
         }
     }
