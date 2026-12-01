@@ -143,13 +143,13 @@ const RULING_MARKERS: &[&str] = &[
 /// at its start.
 const RULING_NEGATIONS: &[&str] = &[
     "never", "not", "no", "don't", "didn't", "hasn't", "haven't", "isn't", "wasn't", "nothing",
-    "can't", "cannot", "couldn't",
+    "can't", "cannot", "couldn't", "won't", "wouldn't", "shouldn't",
 ];
 
 /// The clause around a marker: back to the last line, sentence, comma,
 /// semicolon, colon or dash boundary.
 fn ruling_clause_start(text: &str, idx: usize) -> usize {
-    ["\n", ". ", ", ", "; ", ": ", " - ", " \u{2014} "]
+    ["\n", ". ", "? ", "! ", ", ", "; ", ": ", " - ", " \u{2014} "]
         .iter()
         .filter_map(|sep| text[..idx].rfind(sep).map(|p| p + sep.len()))
         .max()
@@ -286,6 +286,9 @@ mod tests {
         assert!(detect_ruling_signals("We haven\u{2019}t decided yet").is_empty());
         assert!(detect_ruling_signals("we can't decide this yet").is_empty());
         assert!(detect_ruling_signals("we cannot call it out of scope").is_empty());
+        assert!(detect_ruling_signals("we won't call it out of scope").is_empty());
+        assert!(detect_ruling_signals("we wouldn't say decided").is_empty());
+        assert!(detect_ruling_signals("we shouldn't call it out of scope").is_empty());
         for apostrophe in ['\u{2018}', '\u{2019}', '\u{201B}', '\u{02BC}', '\u{FF07}'] {
             let note = format!("we haven{apostrophe}t decided yet");
             assert!(detect_ruling_signals(&note).is_empty(), "{note}");
@@ -311,6 +314,11 @@ mod tests {
         let sigs = detect_ruling_signals("we never decided before. Now decided: keep it");
         assert_eq!(sigs.len(), 1);
         assert!(sigs[0].excerpt.starts_with("decided: keep it"));
+        for note in ["Not decided yet? Now decided: keep it", "Not decided yet! Now decided: keep it"] {
+            let sigs = detect_ruling_signals(note);
+            assert_eq!(sigs.len(), 1, "{note}");
+            assert!(sigs[0].excerpt.starts_with("decided: keep it"), "{note}");
+        }
     }
 
     #[test]

@@ -231,16 +231,22 @@ fn waiting_memories(memories: &[SearchResult], task_id: &str, now: i64) -> Vec<V
         .collect()
 }
 
-/// A memory's first sentence (through the first ". " or line end), capped at
-/// 200 chars.
+/// The first sentence of a memory: its first line, cut after the first
+/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
+/// a cut).
 fn first_sentence(content: &str) -> String {
-    let content = content.trim();
-    let end = [content.find(". ").map(|i| i + 1), content.find('\n')]
-        .into_iter()
-        .flatten()
+    let line = content.trim().lines().next().unwrap_or("").trim_end();
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|sep| line.find(sep).map(|i| i + 1))
         .min()
-        .unwrap_or(content.len());
-    content[..end].trim_end().chars().take(200).collect()
+        .unwrap_or(line.len());
+    let sentence = &line[..end];
+    if sentence.chars().count() > 200 {
+        format!("{}...", sentence.chars().take(200).collect::<String>())
+    } else {
+        sentence.to_string()
+    }
 }
 
 const BASE36: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -16128,6 +16134,17 @@ exit 0
             .expect("hint when something waits");
         assert!(hint.contains("neurostrata_supersede_memory"), "{hint}");
         assert!(hint.contains("neurostrata_archive_memory"), "{hint}");
+    }
+
+    #[test]
+    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
+        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
+        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
+        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
+        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
+        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
+        let long = "a".repeat(250);
+        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
     }
 
     #[tokio::test]
