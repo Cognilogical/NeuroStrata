@@ -647,6 +647,7 @@ impl TantivyLexicalIndex {
         Ok(())
     }
 
+    #[cfg(test)]
     /// Rebuild from slice (namespace, id, payload) — commit once (§4).
     pub fn rebuild(&self, rows: &[(String, String, MemoryPayload)]) -> Result<usize> {
         self.rebuild_scoped(rows, None)
@@ -748,6 +749,7 @@ impl TantivyLexicalIndex {
         }
     }
 
+    #[cfg(test)]
     /// Search (§4 / §5.4), without a generation filter.
     ///
     /// Production callers use [`Self::search_with_active_generations`] so

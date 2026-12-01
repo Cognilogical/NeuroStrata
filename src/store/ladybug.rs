@@ -9730,7 +9730,6 @@ impl LadybugStore {
             return Ok(crate::traits::LexicalSearchOutcome::new(Vec::new(), false));
         }
         self.init(namespace).await?;
-        let now = chrono::Utc::now().timestamp();
         if self
             .tantivy_lexical
             .read()
@@ -9783,8 +9782,8 @@ impl LadybugStore {
         let mut hydrated_by_id: HashMap<String, crate::traits::SearchResult> = HashMap::new();
         let mut candidates: Vec<crate::traits::SearchResult> = Vec::new();
         let mut unfiltered: Vec<crate::traits::SearchResult> = Vec::new();
-        let mut examined = 0usize;
-        let mut exhausted = false;
+        let mut examined: usize;
+        let mut last_exhausted = false;
         loop {
             let fetch = offset
                 .saturating_add(window)
@@ -9845,7 +9844,7 @@ impl LadybugStore {
                 }
             }
             let exhausted_now = fetched < fetch;
-            exhausted = exhausted_now;
+            last_exhausted = exhausted_now;
             if candidates.len() >= target || exhausted_now || window >= MAX_LEXICAL_SCAN_ROWS {
                 break;
             }
@@ -9864,7 +9863,7 @@ impl LadybugStore {
         // results; a short page that hit the widening cap still hides rows
         // below the examined prefix. A request above the cap is truncated by
         // definition.
-        let mut incomplete = (results.len() < limit && !exhausted) || cap_restricted;
+        let mut incomplete = (results.len() < limit && !last_exhausted) || cap_restricted;
         results.truncate(target);
         // Re-read pointers and payloads at the seam so a concurrent archive or
         // ACL revoke cannot survive into the response.
