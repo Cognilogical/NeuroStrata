@@ -818,6 +818,8 @@ export declare function fetchContextPlan(opts: {
     max_items?: number;
     max_bytes?: number;
     format?: 'json' | 'text';
+    include_code_ast?: boolean;
+    project_root?: string;
 }): Promise<string>;
 export declare function createHarnessPlugin(pluginId?: string, harnessName?: string): {
     id: string;

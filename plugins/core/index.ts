@@ -8555,6 +8555,8 @@ export async function fetchContextPlan(opts: {
   max_items?: number
   max_bytes?: number
   format?: 'json' | 'text'
+  include_code_ast?: boolean
+  project_root?: string
 }): Promise<string> {
   if (!mcpClient) throw new Error('NeuroStrata MCP client not initialized')
   return await mcpClient.callTool('neurostrata_context_plan', opts)
