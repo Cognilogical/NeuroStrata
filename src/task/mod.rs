@@ -784,7 +784,7 @@ const TASK_BLOCK_BRIDGES_HEADER: &str = "### Cross-Domain Bridges";
 fn is_live_memory(row: &MemoryPayload, now: i64) -> bool {
     row.metadata.get("superseded_by").is_none_or(Value::is_null)
         && !crate::store::ladybug::is_retired_at(&row.metadata, now)
-        && !crate::handlers::archive_memory::is_archived(row)
+        && !crate::lexical::archived_flag(&row.metadata)
 }
 
 /// `task_decisions` for `task_claim` and `task_get`: the live rule and fact
@@ -13627,6 +13627,13 @@ exit 0
                 "fact",
                 "archived",
                 json!({ "extracted_from": [id], "archived": true }),
+            ),
+            // The older tombstone shape: a non-zero number.
+            (
+                "x4b",
+                "fact",
+                "archived the old way",
+                json!({ "extracted_from": [id], "archived": 1 }),
             ),
             (
                 "x5",
