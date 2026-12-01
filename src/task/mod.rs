@@ -223,7 +223,7 @@ fn waiting_memories(memories: &[SearchResult], task_id: &str, now: i64) -> Vec<V
                 .get("superseded_by")
                 .is_none_or(Value::is_null)
                 && !crate::store::ladybug::is_retired_at(&m.payload.metadata, now)
-                && !crate::handlers::archive_memory::is_archived(&m.payload)
+                && !crate::lexical::archived_flag(&m.payload.metadata)
                 // An unresolved mesh variant is disputed, not a decision.
                 && !crate::synaptic_mesh::conflict::is_conflicting(&m.payload)
         })
@@ -16079,6 +16079,14 @@ exit 0
             "fact",
             "already archived",
             json!({ "waits_on": id.as_str(), "archived": true }),
+        )
+        .await;
+        // The older tombstone shape: a non-zero number.
+        put_decision(
+            &store,
+            "fact",
+            "archived the old way",
+            json!({ "waits_on": id.as_str(), "archived": 1 }),
         )
         .await;
         put_decision(
