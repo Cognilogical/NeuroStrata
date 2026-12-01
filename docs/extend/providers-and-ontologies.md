@@ -9,7 +9,7 @@ The `Embedder` trait is the pluggable interface for embedding generation. Implem
 
 ### Degradable batch embedding
 
-`embed_batch` is all-or-nothing: one refused input fails the batch. A provider that can refuse a _single_ input (an oversized or malformed item answered with `400`/`413`) instead implements the optional seam
+`embed_batch` is all-or-nothing: one refused input fails the batch. A provider that can refuse a *single* input (an oversized or malformed item answered with `400`/`413`) instead implements the optional seam
 
 - `async fn embed_batch_degradable(&self, texts: &[String]) -> Result<BatchEmbedOutcome>` — a batch embed that may degrade item by item
 
