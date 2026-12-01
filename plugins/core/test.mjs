@@ -8269,6 +8269,8 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       assert.ok(
         first.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
       )
+      // The host's prompt stays first and unchanged.
+      assert.equal(first.messages[0].content[0].text, 'read src/context/model.rs')
 
       // A changed frame replaces the earlier one in place, in the same shape.
       const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
@@ -8287,6 +8289,12 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       assert.notEqual(changed.messages[1], first.messages[1])
       assert.ok(
         changed.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
+      )
+      // The replacement carries the changed task, not the earlier frame text.
+      assert.ok(changed.messages[1].content[0].text.includes('task-changed'))
+      assert.notEqual(
+        changed.messages[1].content[0].text,
+        first.messages[1].content[0].text
       )
     } finally {
       rmSync(root, { recursive: true, force: true })
