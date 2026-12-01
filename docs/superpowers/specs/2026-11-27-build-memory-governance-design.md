@@ -149,7 +149,7 @@ record pre/post RSS and confirm MCP storage status responds after recovery.
    headroom; report actual peak compiler RSS rather than assuming the two-job
    limit alone proves a fixed RAM bound.
 
-## Rollout and follow-up
+## Rollout
 
 Apply host configuration first to prevent new tmpfs worktrees, then install the
 wrapper and daemon drop-in, clean only verified idle generated targets, and run
