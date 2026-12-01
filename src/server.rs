@@ -11461,14 +11461,17 @@ async fn similar_live_memories(
     (listed, lookup_error)
 }
 
-/// The first sentence (or first line) of a memory, at most 200 characters.
+/// The first sentence of a memory: its first line, cut after the first
+/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
+/// a cut).
 fn first_sentence(content: &str) -> String {
-    let text = content.trim();
-    let line = text.lines().next().unwrap_or("");
-    let sentence = match line.find(". ") {
-        Some(i) => &line[..=i],
-        None => line,
-    };
+    let line = content.trim().lines().next().unwrap_or("").trim_end();
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|sep| line.find(sep).map(|i| i + 1))
+        .min()
+        .unwrap_or(line.len());
+    let sentence = &line[..end];
     if sentence.chars().count() > 200 {
         format!("{}...", sentence.chars().take(200).collect::<String>())
     } else {
@@ -20586,9 +20589,12 @@ mod tests {
         );
         for entry in similar_entries_from(&reply) {
             assert_eq!(entry["memory_type"], "rule");
-            assert!(entry["first_sentence"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty()));
+            let expected = if entry["id"] == copy_of_old.as_str() {
+                format!("{old_text} today")
+            } else {
+                format!("{new_text} now")
+            };
+            assert_eq!(entry["first_sentence"], expected.as_str());
             let sim = entry["similarity"]
                 .as_f64()
                 .expect("similarity is a number");
@@ -20616,6 +20622,27 @@ mod tests {
     /// the copy of the old claim is found only through the old text's vector.
     #[tokio::test]
     async fn supersede_lists_copies_of_the_old_claim_after_a_rewrite() {
+        let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfOld).await;
+        assert_eq!(listed, vec![copy], "got {}", reply);
+    }
+
+    /// The mirror case: rows on the old text's vector fill its pool, and a
+    /// copy of the new wording is found only through the new text's vector.
+    #[tokio::test]
+    async fn supersede_lists_copies_of_the_new_claim_after_a_rewrite() {
+        let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfNew).await;
+        assert_eq!(listed, vec![copy], "got {}", reply);
+    }
+
+    enum RewriteCopy {
+        OfOld,
+        OfNew,
+    }
+
+    /// Supersedes a rule with a rewrite after seeding one copy of `which`
+    /// claim and enough fillers on the other claim's vector to fill its
+    /// candidate pool. Returns the listed ids, the copy's id and the reply.
+    async fn similar_after_rewrite(which: RewriteCopy) -> (Vec<String>, String, String) {
         let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
@@ -20624,13 +20651,17 @@ mod tests {
         let old_text =
             "build every container image with podman and never call another container engine in this repository";
         let new_text = "container images in this repository are built and tested only with podman and no other container engine is ever invoked by any script";
+        let (copied, crowded) = match which {
+            RewriteCopy::OfOld => (old_text, new_text),
+            RewriteCopy::OfNew => (new_text, old_text),
+        };
         let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
-        let stale_copy = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
+        let copy = seed_rule(&store, "probe", copied, serde_json::json!({})).await;
         for k in 1..=SIMILAR_MEMORIES_POOL + 1 {
-            let filler = same_vector_scramble(new_text, k);
+            let filler = same_vector_scramble(crowded, k);
             assert_eq!(
                 StubEmbedder.embed(&filler).await.unwrap(),
-                StubEmbedder.embed(new_text).await.unwrap()
+                StubEmbedder.embed(crowded).await.unwrap()
             );
             for text in [old_text, new_text] {
                 assert!(
@@ -20649,7 +20680,18 @@ mod tests {
         )
         .await;
         assert!(reply.starts_with("Superseded"), "got {}", reply);
-        assert_eq!(similar_ids_from(&reply), vec![stale_copy], "got {}", reply);
+        (similar_ids_from(&reply), copy, reply)
+    }
+
+    #[test]
+    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
+        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
+        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
+        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
+        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
+        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
+        let long = "a".repeat(250);
+        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
     }
 
     /// Explicit zero: the field is there even when nothing matches.
