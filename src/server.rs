@@ -485,7 +485,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced.",
+                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of up to 5 other live memories in the namespace whose text reads like the same claim (id, memory_type, first_sentence, similarity), [] when there are none; read each one whole and supersede or archive each one that states the same claim.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -615,7 +615,8 @@ async fn _with_watch(
                                 "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
                                 "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                                 "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
-                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." }
+                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
+                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to true: each in_progress row carries subagent_prompt_injection, rebuilt from current memories with one search per task. Pass false when only the rows are needed (which task is active); the listing then runs no search." }
                             },
                             "required": ["namespace"]
                         }
@@ -4987,6 +4988,23 @@ fn payload_fallback_hash(
     crate::learning::observation::PayloadHash(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+/// Which rows a memory is checked against for duplicates: procedures against
+/// procedures with the same trigger, everything else against domain memories.
+fn dedup_scope(payload: &MemoryPayload) -> crate::traits::DedupCandidateScope {
+    use crate::traits::DedupCandidateScope;
+    if payload.memory_type == "procedure" {
+        let trigger = payload
+            .metadata
+            .get("trigger")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        DedupCandidateScope::Procedure { trigger }
+    } else {
+        DedupCandidateScope::Domain
+    }
+}
+
 /// The write half of add_memory: init, embed, dedup check, upsert.
 /// task_complete's inline extraction runs this same pipeline (section 3.2,
 /// path 3) and the error strings stay identical across both callers.
@@ -4999,7 +5017,7 @@ pub(crate) async fn embed_dedup_and_upsert(
 ) -> Result<crate::judgment::policy::MemoryWriteReport, String> {
     use crate::judgment::canonical::canonical_duplicate_key;
     use crate::judgment::policy::{DedupDecision, DedupHint, MemoryWriteReport};
-    use crate::traits::{DedupCandidateScope, RawDistanceQuery};
+    use crate::traits::RawDistanceQuery;
 
     store.init(namespace).await.map_err(|e| {
         // The store's data-bearing identity refusal is
@@ -5020,18 +5038,7 @@ pub(crate) async fn embed_dedup_and_upsert(
     let incoming_key = canonical_duplicate_key(namespace, payload)
         .map_err(|e| format!("Failed to compute canonical key: {}", e))?;
 
-    // Determine scope.
-    let scope = if payload.memory_type == "procedure" {
-        let trigger = payload
-            .metadata
-            .get("trigger")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        DedupCandidateScope::Procedure { trigger }
-    } else {
-        DedupCandidateScope::Domain
-    };
+    let scope = dedup_scope(payload);
 
     let incoming_is_attempt = crate::attempt::is_failed_attempt(&payload.metadata);
 
@@ -11161,6 +11168,10 @@ async fn handle_supersede_memory(
     // Write the replacement BEFORE retiring the original. If the second write
     // fails the namespace holds both versions, which is visible and repairable;
     // the other order would leave the rule retired with no successor.
+    let similar_query_vectors = [vector.clone(), old_vector.clone()];
+    let similar_scope = dedup_scope(&new_payload);
+    let old_content = old_payload.content.clone();
+    let old_is_task = old_payload.memory_type == "task";
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
         Err(e) => {
@@ -11261,6 +11272,23 @@ async fn handle_supersede_memory(
         &RecursionToken::root(),
     );
 
+    // Looked up after both writes, so the store's own live-row filter already
+    // drops the retired original; both ids are still excluded by name. A task
+    // is work, not a claim, so there is nothing for it to duplicate.
+    let similar = if old_is_task {
+        (Vec::new(), None)
+    } else {
+        similar_live_memories(
+            &store,
+            namespace,
+            similar_query_vectors,
+            similar_scope,
+            [content, old_content.as_str()],
+            [id, new_id.as_str()],
+        )
+        .await
+    };
+
     let mut report = format!(
         "Superseded {} with {} in namespace {}. The old memory keeps its text and is no longer returned by search; it is still readable by id.",
         id, new_id, namespace
@@ -11328,7 +11356,128 @@ async fn handle_supersede_memory(
             content_lists.len()
         ));
     }
+    // Always present, and the last line, so a reader finds it in one place.
+    let (listed, lookup_error) = similar;
+    if let Some(e) = lookup_error {
+        report.push_str(&format!(
+            "\nThe lookup for other memories that state the same claim failed, so the list below may be incomplete: {}.",
+            e
+        ));
+    }
+    if !listed.is_empty() {
+        // Word overlap cannot tell "always X" from "never X": the agent reads
+        // each one whole before retiring anything.
+        report.push_str(
+            "\nThe live memories below share most of their words with this claim. Read each one whole (neurostrata_get_memory); supersede or archive each one that states the same claim, so no stale copy stays live.",
+        );
+    }
+    report.push_str(&format!(
+        "\nsimilar_memories: {}",
+        serde_json::Value::Array(listed)
+    ));
     report
+}
+
+/// Text similarity at or above which two memories count as the same claim:
+/// the token Jaccard bound add_memory's heuristic judge,
+/// find_duplicate_candidates and the conflict detector already use.
+const DUPLICATE_TEXT_SIMILARITY: f64 = 0.85;
+/// How many similar memories a supersede reply lists.
+const SIMILAR_MEMORIES_LISTED: usize = 5;
+/// Nearest rows scored for text similarity, from one vector query.
+const SIMILAR_MEMORIES_POOL: usize = 20;
+
+/// Live memories that read like the same claim as either text, best first.
+/// One vector query per text through the dedup candidate seam add_memory
+/// uses, so only live rows come back (not retired, archived, tasks or
+/// structural), then the duplicate bound on text similarity. Both texts are
+/// queried: stale copies sit near the old wording, and a rewrite can move the
+/// new wording far enough that they fall outside its pool.
+async fn similar_live_memories(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    vectors: [Vec<f32>; 2],
+    scope: crate::traits::DedupCandidateScope,
+    texts: [&str; 2],
+    exclude: [&str; 2],
+) -> (Vec<Value>, Option<String>) {
+    let mut candidates: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
+    // One failed query keeps what the other found; the error is reported.
+    let mut lookup_error = None;
+    for vector in vectors {
+        let found = store
+            .nearest_by_raw_distance(
+                namespace,
+                vector,
+                crate::traits::RawDistanceQuery {
+                    limit: SIMILAR_MEMORIES_POOL,
+                    scope: scope.clone(),
+                },
+            )
+            .await;
+        match found {
+            Ok(rows) => {
+                for c in rows {
+                    if !candidates.iter().any(|seen| seen.id == c.id) {
+                        candidates.push(c);
+                    }
+                }
+            }
+            Err(e) => lookup_error = Some(e.to_string()),
+        }
+    }
+    let mut scored: Vec<(f64, crate::traits::RawDistanceCandidate)> = candidates
+        .into_iter()
+        .filter(|c| !exclude.contains(&c.id.as_str()))
+        // Not offered for retiring: a row another instance wrote through the
+        // mesh is sovereign, and a failed-attempt record is evidence of one
+        // episode, not a copy of a claim (add_memory keeps the two apart too).
+        .filter(|c| c.payload.metadata.get("mesh").is_none())
+        .filter(|c| !crate::attempt::is_failed_attempt(&c.payload.metadata))
+        .filter_map(|c| {
+            let sim = texts
+                .iter()
+                .map(|t| f64::from(compute_token_jaccard(t, &c.payload.content)))
+                .fold(0.0, f64::max);
+            (sim >= DUPLICATE_TEXT_SIMILARITY).then_some((sim, c))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    let listed = scored
+        .into_iter()
+        .take(SIMILAR_MEMORIES_LISTED)
+        .map(|(sim, c)| {
+            json!({
+                "id": c.id,
+                "memory_type": c.payload.memory_type,
+                "first_sentence": first_sentence(&c.payload.content),
+                "similarity": (sim * 100.0).round() / 100.0,
+            })
+        })
+        .collect();
+    (listed, lookup_error)
+}
+
+/// The first sentence of a memory: its first line, cut after the first
+/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
+/// a cut).
+fn first_sentence(content: &str) -> String {
+    let line = content.trim().lines().next().unwrap_or("").trim_end();
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|sep| line.find(sep).map(|i| i + 1))
+        .min()
+        .unwrap_or(line.len());
+    let sentence = &line[..end];
+    if sentence.chars().count() > 200 {
+        format!("{}...", sentence.chars().take(200).collect::<String>())
+    } else {
+        sentence.to_string()
+    }
 }
 
 async fn handle_rebuild_lexical_index(arguments: Value, store: Arc<dyn VectorStore>) -> String {
@@ -11665,7 +11814,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
     let threshold = arguments
         .get("threshold")
         .and_then(|v| v.as_f64())
-        .unwrap_or(0.85)
+        .unwrap_or(DUPLICATE_TEXT_SIMILARITY)
         .clamp(0.0, 1.0);
 
     let limit = arguments
@@ -20295,6 +20444,302 @@ mod tests {
         handle_supersede_memory(args.clone(), emb.clone(), store.clone(), quiet_bus()).await;
         let again = handle_supersede_memory(args, emb, store, quiet_bus()).await;
         assert!(again.contains("already superseded"), "got {}", again);
+    }
+
+    async fn seed_rule(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        content: &str,
+        metadata: serde_json::Value,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload(content);
+        p.metadata = metadata;
+        store
+            .upsert(
+                namespace,
+                &id,
+                StubEmbedder.embed(content).await.unwrap(),
+                p,
+            )
+            .await
+            .expect("seed a rule");
+        id
+    }
+
+    fn similar_entries_from(reply: &str) -> Vec<serde_json::Value> {
+        let line = reply
+            .lines()
+            .last()
+            .and_then(|l| l.strip_prefix("similar_memories: "))
+            .unwrap_or_else(|| panic!("the reply always ends with similar_memories: {}", reply));
+        serde_json::from_str(line).expect("similar_memories is a JSON array")
+    }
+
+    fn similar_ids_from(reply: &str) -> Vec<String> {
+        similar_entries_from(reply)
+            .iter()
+            .map(|m| {
+                m["id"]
+                    .as_str()
+                    .expect("each entry names its id")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The incident: one rule lived in several copies, and correcting one left
+    /// the rest live and stale. The reply names the live copies so the agent
+    /// can fix them in the same turn.
+    #[tokio::test]
+    async fn supersede_lists_live_memories_that_state_the_same_claim() {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let old_text =
+            "build every container image with podman and never call another container engine in this repository";
+        let new_text = "build and test every container image with podman and never call another container engine in this repository";
+        let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
+        // A copy of the claim being corrected, and a copy of the corrected wording.
+        let copy_of_old = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} today"),
+            serde_json::json!({}),
+        )
+        .await;
+        let copy_of_new = seed_rule(
+            &store,
+            "probe",
+            &format!("{new_text} now"),
+            serde_json::json!({}),
+        )
+        .await;
+        let unrelated = seed_rule(
+            &store,
+            "probe",
+            "the daemon listens on loopback port 34343 for local clients only",
+            serde_json::json!({}),
+        )
+        .await;
+        let retired = seed_rule(
+            &store,
+            "probe",
+            new_text,
+            serde_json::json!({ "valid_to": 1, "superseded_by": "someone-else" }),
+        )
+        .await;
+        let archived = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} ever"),
+            serde_json::json!({ "archived": true }),
+        )
+        .await;
+        let from_the_mesh = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} here"),
+            serde_json::json!({ "mesh": { "lifecycle_state": "active" } }),
+        )
+        .await;
+        let failed_attempt = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} again"),
+            serde_json::json!({ "attempt": {
+                "approach": "build with podman", "outcome": "failed",
+                "failure_mode": "timeout", "context": "under load" } }),
+        )
+        .await;
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": new_text, "reason": "tests too" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+
+        let listed = similar_ids_from(&reply);
+        assert!(
+            listed.contains(&copy_of_old),
+            "copy of the old claim: {}",
+            reply
+        );
+        assert!(
+            listed.contains(&copy_of_new),
+            "copy of the new claim: {}",
+            reply
+        );
+        for absent in [&unrelated, &retired, &archived, &from_the_mesh, &failed_attempt] {
+            assert!(
+                !listed.contains(absent),
+                "{} must not be listed: {}",
+                absent,
+                reply
+            );
+        }
+        assert!(
+            reply.contains("supersede or archive"),
+            "the reply tells the agent what to do with them: {}",
+            reply
+        );
+        for entry in similar_entries_from(&reply) {
+            assert_eq!(entry["memory_type"], "rule");
+            let expected = if entry["id"] == copy_of_old.as_str() {
+                format!("{old_text} today")
+            } else {
+                format!("{new_text} now")
+            };
+            assert_eq!(entry["first_sentence"], expected.as_str());
+            let sim = entry["similarity"]
+                .as_f64()
+                .expect("similarity is a number");
+            assert!((0.85..=1.0).contains(&sim), "similarity {} in bound", sim);
+        }
+    }
+
+    /// The stub embedder sums bytes by position modulo 4, so shuffling the
+    /// characters within each residue class keeps the vector. Each class turns
+    /// by a different amount, so the words do not survive as a shifted whole.
+    fn same_vector_scramble(text: &str, k: usize) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = chars.clone();
+        for r in 0..4 {
+            let idx: Vec<usize> = (r..chars.len()).step_by(4).collect();
+            for (j, &i) in idx.iter().enumerate() {
+                out[i] = chars[idx[(j + k + 7 * r) % idx.len()]];
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// A rewrite can move the new wording away from the stale copies: rows
+    /// that sit on the new text's vector fill its whole candidate pool, and
+    /// the copy of the old claim is found only through the old text's vector.
+    #[tokio::test]
+    async fn supersede_lists_copies_of_the_old_claim_after_a_rewrite() {
+        let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfOld).await;
+        assert_eq!(listed, vec![copy], "got {}", reply);
+    }
+
+    /// The mirror case: rows on the old text's vector fill its pool, and a
+    /// copy of the new wording is found only through the new text's vector.
+    #[tokio::test]
+    async fn supersede_lists_copies_of_the_new_claim_after_a_rewrite() {
+        let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfNew).await;
+        assert_eq!(listed, vec![copy], "got {}", reply);
+    }
+
+    enum RewriteCopy {
+        OfOld,
+        OfNew,
+    }
+
+    /// Supersedes a rule with a rewrite after seeding one copy of `which`
+    /// claim and enough fillers on the other claim's vector to fill its
+    /// candidate pool. Returns the listed ids, the copy's id and the reply.
+    async fn similar_after_rewrite(which: RewriteCopy) -> (Vec<String>, String, String) {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let old_text =
+            "build every container image with podman and never call another container engine in this repository";
+        let new_text = "container images in this repository are built and tested only with podman and no other container engine is ever invoked by any script";
+        let (copied, crowded) = match which {
+            RewriteCopy::OfOld => (old_text, new_text),
+            RewriteCopy::OfNew => (new_text, old_text),
+        };
+        let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
+        let copy = seed_rule(&store, "probe", copied, serde_json::json!({})).await;
+        for k in 1..=SIMILAR_MEMORIES_POOL + 1 {
+            let filler = same_vector_scramble(crowded, k);
+            assert_eq!(
+                StubEmbedder.embed(&filler).await.unwrap(),
+                StubEmbedder.embed(crowded).await.unwrap()
+            );
+            for text in [old_text, new_text] {
+                assert!(
+                    f64::from(compute_token_jaccard(text, &filler)) < DUPLICATE_TEXT_SIMILARITY,
+                    "a filler must not read like either claim: {filler}"
+                );
+            }
+            seed_rule(&store, "probe", &filler, serde_json::json!({})).await;
+        }
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": new_text }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+        (similar_ids_from(&reply), copy, reply)
+    }
+
+    #[test]
+    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
+        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
+        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
+        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
+        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
+        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
+        let long = "a".repeat(250);
+        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
+    }
+
+    /// Explicit zero: the field is there even when nothing matches.
+    #[tokio::test]
+    async fn supersede_with_no_similar_memories_lists_none() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        seed_rule(
+            &store,
+            "probe",
+            "the daemon listens on loopback port 34343 for local clients only",
+            serde_json::json!({}),
+        )
+        .await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use docker" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("\nsimilar_memories: []"), "got {}", reply);
+        assert!(similar_ids_from(&reply).is_empty());
+        assert!(!reply.contains("supersede or archive"), "got {}", reply);
+    }
+
+    /// The row being corrected and its replacement state the claim by
+    /// construction; listing them would only be noise. The retired original is
+    /// also dropped by the store's live-row filter, so the new row, live and
+    /// word for word the same, is the exclusion this pins.
+    #[tokio::test]
+    async fn supersede_never_lists_the_old_or_the_new_row() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use podman" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        let listed = similar_ids_from(&reply);
+        assert!(!listed.contains(&old_id), "old row listed: {}", reply);
+        assert!(
+            !listed.contains(&new_id_from(&reply)),
+            "new row listed: {}",
+            reply
+        );
+        assert!(listed.is_empty(), "got {}", reply);
     }
 
     /// Retiring a row hides it from every project on the machine, so the global
