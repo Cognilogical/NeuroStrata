@@ -11662,19 +11662,24 @@ fn row_is_protected(metadata: Option<&str>) -> bool {
         // cannot prove the row is safe to overwrite.
         return !metadata.trim().is_empty();
     };
-    let external_mesh = metadata
+    has_foreign_mesh_origin(&metadata)
+        || metadata
+            .get("eligibility")
+            .and_then(Value::as_str)
+            .map_or(false, |value| value.eq_ignore_ascii_case("private"))
+}
+
+/// Whether a row came from another instance through the mesh. Such a row is
+/// sovereign: no local pass may rewrite it.
+pub(crate) fn has_foreign_mesh_origin(metadata: &Value) -> bool {
+    metadata
         .get("mesh")
         .and_then(Value::as_object)
         .and_then(|mesh| mesh.get("origin"))
         .and_then(Value::as_str)
         .map_or(false, |origin| {
             origin.eq_ignore_ascii_case("foreign") || origin.eq_ignore_ascii_case("mesh-import")
-        });
-    external_mesh
-        || metadata
-            .get("eligibility")
-            .and_then(Value::as_str)
-            .map_or(false, |value| value.eq_ignore_ascii_case("private"))
+        })
 }
 
 /// Whether a row declares that a surface other than ingestion owns it. The

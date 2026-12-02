@@ -73,6 +73,10 @@ pub(crate) fn normalize_payload_metadata(
     {
         return false;
     }
+    // A row imported from another instance through the mesh is sovereign.
+    if crate::store::ladybug::has_foreign_mesh_origin(metadata) {
+        return false;
+    }
     for key in NORMALIZABLE_RELATION_KEYS {
         let Some(Value::Array(arr)) = metadata.get_mut(key) else {
             continue;
@@ -320,6 +324,21 @@ mod tests {
         let mut meta = original.clone();
         assert!(!normalize_payload_metadata(&known, "ns", &mut meta));
         assert_eq!(meta, original);
+    }
+
+    #[test]
+    fn normalize_payload_metadata_leaves_mesh_imported_rows_alone() {
+        // Both targets would be rewritten on a local row.
+        let known = crate::store::ladybug::KnownIds::new(["ns::2::src/a.rs"]);
+        for origin in ["foreign", "mesh-import"] {
+            let original = serde_json::json!({
+                "mesh": { "origin": origin },
+                "governs": ["src/a.rs", "ns::7::src/a.rs"],
+            });
+            let mut meta = original.clone();
+            assert!(!normalize_payload_metadata(&known, "ns", &mut meta));
+            assert_eq!(meta, original, "{origin}");
+        }
     }
 
     #[tokio::test]
