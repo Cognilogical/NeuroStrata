@@ -500,128 +500,13 @@ mod tests {
         );
     }
 
-    /// Counts which write the subscriber reached. Every other store call
-    /// errors, so a subscriber that read the store first would fail too.
-    #[derive(Default)]
-    struct WriteRecordingStore {
-        appends: std::sync::atomic::AtomicUsize,
-        upserts: std::sync::atomic::AtomicUsize,
-    }
-
-    fn unused<T>() -> anyhow::Result<T> {
-        Err(anyhow::anyhow!(
-            "write-recording store: unused by this test"
-        ))
-    }
-
-    #[async_trait]
-    impl VectorStore for WriteRecordingStore {
-        async fn init(&self, _namespace: &str) -> anyhow::Result<()> {
-            unused()
-        }
-        async fn upsert(
-            &self,
-            _namespace: &str,
-            _id: &str,
-            _vector: Vec<f32>,
-            _payload: MemoryPayload,
-        ) -> anyhow::Result<crate::traits::UpsertReport> {
-            self.upserts
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            unused()
-        }
-        async fn append_record(
-            &self,
-            _namespace: &str,
-            _id: &str,
-            _vector: Vec<f32>,
-            _payload: MemoryPayload,
-        ) -> anyhow::Result<()> {
-            self.appends
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            Ok(())
-        }
-        async fn search(
-            &self,
-            _namespace: &str,
-            _vector: Vec<f32>,
-            _limit: usize,
-            _include_tasks: bool,
-            _include_archived: bool,
-        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            unused()
-        }
-        async fn delete(&self, _namespace: &str, _id: &str) -> anyhow::Result<()> {
-            unused()
-        }
-        async fn clear_ingested(&self, _namespace: &str) -> anyhow::Result<()> {
-            unused()
-        }
-        async fn relink_edges(&self, _namespace: &str, _source_key: &str) -> anyhow::Result<usize> {
-            unused()
-        }
-        async fn list(
-            &self,
-            _namespace: &str,
-            _user_id: Option<&str>,
-            _memory_type: Option<&str>,
-        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
-            unused()
-        }
-        async fn get(
-            &self,
-            _namespace: &str,
-            _id: &str,
-        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
-            unused()
-        }
-        async fn relocate(
-            &self,
-            _id: &str,
-            _from: &str,
-            _to: &str,
-        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
-            unused()
-        }
-        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
-            unused()
-        }
-        async fn export_graph(
-            &self,
-            _include_retired: bool,
-            _include_archived: bool,
-            _project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
-            _anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
-        ) -> anyhow::Result<serde_json::Value> {
-            unused()
-        }
-        async fn increment_access_count(&self, _namespace: &str, _id: &str) -> anyhow::Result<()> {
-            unused()
-        }
-        async fn export_database(&self, _dir: &str) -> anyhow::Result<()> {
-            unused()
-        }
-        async fn checkpoint(&self) -> anyhow::Result<()> {
-            unused()
-        }
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
-    impl crate::traits::AsAny for WriteRecordingStore {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
     /// The audit row must go through `append_record`, the one-statement
     /// write. Through `upsert` it reads the store first, which on a large
     /// store runs past the bus's 250 ms budget, and a write cancelled before
     /// its statement starts is lost.
     #[tokio::test]
     async fn the_audit_row_is_written_with_append_record_not_upsert() {
-        let store = Arc::new(WriteRecordingStore::default());
+        let store = Arc::new(super::super::test_store::WriteRecordingStore::default());
         let bus = ThalamicBus::new(16);
         bus.attach_store(store.clone());
         bus.register(Box::new(GuardEventLog::new(TEST_DIMENSIONS)));
@@ -632,9 +517,7 @@ mod tests {
         );
         await_handled(&bus, 1).await;
 
-        let appends = store.appends.load(std::sync::atomic::Ordering::Acquire);
-        let upserts = store.upserts.load(std::sync::atomic::Ordering::Acquire);
-        assert_eq!((appends, upserts), (1, 0), "one append, no upsert");
+        assert_eq!(store.writes(), (1, 0, 0), "one append, no put, no upsert");
         assert_eq!(bus.metrics().subscriber_failures, 0);
     }
 }

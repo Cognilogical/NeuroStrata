@@ -13693,6 +13693,154 @@ fn legacy_row_still_present(conn: &Connection, namespace: &str, id: &str) -> Res
     Ok(result.next().is_some())
 }
 
+impl LadybugStore {
+    /// The write behind `append_record` and `put_record`: one write turn,
+    /// no store reads before it.
+    ///
+    /// `upsert` reads the store before it writes: a legacy-alias lookup, an
+    /// ontology refresh (a typed scan of the namespace) and the symbol list
+    /// for mention detection. A machine-made record with no edges, topology or
+    /// domain has nothing for the first two to resolve, and on a large store
+    /// the ontology read alone took 114-127 ms of a 170-373 ms audit write
+    /// (median of 9). The bus that writes these records drops a subscriber at
+    /// 250 ms. Mention detection is skipped on purpose: a machine-made
+    /// record's text is not about the code its words happen to match, so it
+    /// gets no `mentions` and no mention-detector edges, and an update in
+    /// place removes any it carried. Metadata `upsert` would resolve first is
+    /// refused rather than stored unresolved.
+    async fn write_machine_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+        replace: bool,
+    ) -> Result<()> {
+        crate::domain::validate_id_for_namespace(id, namespace)?;
+        let id = crate::domain::canonicalize_id_for_namespace(id, namespace)?;
+        crate::domain::validate_namespace(namespace)?;
+        crate::domain::validate_id(&id)?;
+        if namespace == QUARANTINE_NAMESPACE {
+            anyhow::bail!("namespace '_quarantine' is reserved for store migration");
+        }
+        if let Some(key) = [
+            "related_to",
+            "contained_by",
+            "governs",
+            "extracted_from",
+            "depends_on",
+            "topology",
+            "domain",
+            "mentions",
+        ]
+        .iter()
+        .find(|key| payload.metadata.get(**key).is_some())
+        {
+            anyhow::bail!("a machine-made record does not resolve metadata.{key}; use upsert");
+        }
+        // `upsert` refreshes the namespace's ontology after writing these two.
+        if payload.memory_type == "action_type" || id == crate::registry::registry_row_id(namespace)
+        {
+            anyhow::bail!("an action type or registry row refreshes the ontology; use upsert");
+        }
+        self.guard_first_write()?;
+        self.check_data_bearing_identity()?;
+        let first_write_flip = self.first_write_flip();
+
+        let mut payload = payload;
+        if payload.metadata.is_object() {
+            crate::domain::materialize_facets_bitemporal(
+                &payload.memory_type,
+                &mut payload.metadata,
+                chrono::Utc::now().timestamp(),
+            );
+        }
+        let safe_id = escape_ladybug_string(&id);
+        let safe_ns = escape_ladybug_string(namespace);
+        let fields = [
+            ("content", escape_ladybug_string(&payload.content)),
+            ("user_id", escape_ladybug_string(&payload.user_id)),
+            ("memory_type", escape_ladybug_string(&payload.memory_type)),
+            (
+                "agent_name",
+                escape_ladybug_string(payload.agent_name.as_deref().unwrap_or("unknown")),
+            ),
+            ("location", escape_ladybug_string(&payload.location)),
+            (
+                "location_lines",
+                escape_ladybug_string(&payload.location_lines),
+            ),
+            (
+                "metadata",
+                escape_ladybug_string(&serde_json::to_string(&payload.metadata)?),
+            ),
+        ];
+        let vec_str = cypher_float_array(&vector);
+        let create = format!(
+            "CREATE (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}', {}, embedding: {vec_str}}})",
+            fields
+                .iter()
+                .map(|(k, v)| format!("{k}: '{v}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let update = format!(
+            "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) SET {}, m.embedding = {vec_str}",
+            fields
+                .iter()
+                .map(|(k, v)| format!("m.{k} = '{v}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let owner_query =
+            format!("MATCH (m:Memory {{id: '{safe_id}'}}) RETURN m.namespace LIMIT 1");
+        let drop_mentions = format!(
+            "MATCH (a:Memory {{id: '{safe_id}'}})-[r:RELATES_TO]->(b:Memory) WHERE r.extractor = 'mention-detector' DELETE r"
+        );
+        let namespace_owned = namespace.to_string();
+        let what = if replace {
+            "writing a record"
+        } else {
+            "appending a record"
+        };
+        self.write_with_deadline(what, move |conn| {
+            if replace {
+                let owner = conn
+                    .query(&owner_query)?
+                    .next()
+                    .map(|row| format!("{}", row[0]));
+                match owner {
+                    Some(owner) if owner != namespace_owned => anyhow::bail!(
+                        "cross-namespace id collision: record belongs to namespace '{owner}', cannot write it into '{namespace_owned}'"
+                    ),
+                    Some(_) => {
+                        conn.query(&update)?;
+                        conn.query(&drop_mentions)?;
+                    }
+                    None => {
+                        conn.query(&create)?;
+                    }
+                }
+            } else {
+                conn.query(&create)?;
+            }
+            first_write_flip.flip_store_state_to_data();
+            Ok(())
+        })
+        .await?;
+        self.metrics.record(
+            namespace,
+            crate::telemetry::anomaly::MetricKind::MemoryCount,
+            "upsert",
+            chrono::Utc::now().timestamp(),
+            1.0,
+            std::collections::BTreeMap::new(),
+        );
+        self.lexical_apply_doc(Self::lexical_doc(namespace, &id, &payload));
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl VectorStore for LadybugStore {
     async fn init(&self, namespace: &str) -> Result<()> {
@@ -15135,18 +15283,9 @@ impl VectorStore for LadybugStore {
         outcome
     }
 
-    /// One `CREATE` in one write turn, for a fresh machine-made record.
-    ///
-    /// `upsert` reads the store before it writes: a legacy-alias lookup, an
-    /// ontology refresh (a typed scan of the namespace) and the symbol list
-    /// for mention detection. A record with a fresh id and no edges, topology
-    /// or domain has nothing for the first two to resolve, and on a large
-    /// store the ontology read alone took 114-127 ms of a 170-373 ms audit
-    /// write (median of 9). Mention detection is skipped on purpose: a
-    /// machine-made record's text is not about the code its words happen to
-    /// match, so it gets no `mentions` and no mention-detector edges. The id
-    /// check is the engine's own: `CREATE` refuses an id that already exists,
-    /// so this can never overwrite or move a row.
+    /// One `CREATE` in one write turn, for a fresh machine-made record. The
+    /// engine refuses an id that already exists, so this can never overwrite
+    /// or move a row. See `write_machine_record` for what it skips.
     async fn append_record(
         &self,
         namespace: &str,
@@ -15154,70 +15293,22 @@ impl VectorStore for LadybugStore {
         vector: Vec<f32>,
         payload: MemoryPayload,
     ) -> Result<()> {
-        crate::domain::validate_id_for_namespace(id, namespace)?;
-        let id = crate::domain::canonicalize_id_for_namespace(id, namespace)?;
-        crate::domain::validate_namespace(namespace)?;
-        crate::domain::validate_id(&id)?;
-        if namespace == QUARANTINE_NAMESPACE {
-            anyhow::bail!("namespace '_quarantine' is reserved for store migration");
-        }
-        // Anything `upsert` would resolve before writing is out of scope here:
-        // refuse it rather than store it unresolved.
-        if let Some(key) = [
-            "related_to",
-            "contained_by",
-            "governs",
-            "extracted_from",
-            "depends_on",
-            "topology",
-            "domain",
-        ]
-        .iter()
-        .find(|key| payload.metadata.get(**key).is_some())
-        {
-            anyhow::bail!("append_record does not resolve metadata.{key}; use upsert");
-        }
-        self.guard_first_write()?;
-        self.check_data_bearing_identity()?;
-        let first_write_flip = self.first_write_flip();
+        self.write_machine_record(namespace, id, vector, payload, false)
+            .await
+    }
 
-        let mut payload = payload;
-        if payload.metadata.is_object() {
-            crate::domain::materialize_facets_bitemporal(
-                &payload.memory_type,
-                &mut payload.metadata,
-                chrono::Utc::now().timestamp(),
-            );
-        }
-        let insert_query = format!(
-            "CREATE (m:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '{}', location: '{}', location_lines: '{}', metadata: '{}', embedding: {}}})",
-            escape_ladybug_string(&id),
-            escape_ladybug_string(namespace),
-            escape_ladybug_string(&payload.content),
-            escape_ladybug_string(&payload.user_id),
-            escape_ladybug_string(&payload.memory_type),
-            escape_ladybug_string(payload.agent_name.as_deref().unwrap_or("unknown")),
-            escape_ladybug_string(&payload.location),
-            escape_ladybug_string(&payload.location_lines),
-            escape_ladybug_string(&serde_json::to_string(&payload.metadata)?),
-            cypher_float_array(&vector)
-        );
-        self.write_with_deadline("appending a record", move |conn| {
-            conn.query(&insert_query)?;
-            first_write_flip.flip_store_state_to_data();
-            Ok(())
-        })
-        .await?;
-        self.metrics.record(
-            namespace,
-            crate::telemetry::anomaly::MetricKind::MemoryCount,
-            "upsert",
-            chrono::Utc::now().timestamp(),
-            1.0,
-            std::collections::BTreeMap::new(),
-        );
-        self.lexical_apply_doc(Self::lexical_doc(namespace, &id, &payload));
-        Ok(())
+    /// The same one-turn write for a machine-made record under a fixed id:
+    /// the row is updated in place when this namespace owns it, created when
+    /// no row has the id, and refused when another namespace owns it.
+    async fn put_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        self.write_machine_record(namespace, id, vector, payload, true)
+            .await
     }
 
     /// CAS-by-write-turn: the read and the write happen inside one turn, and
@@ -24015,6 +24106,7 @@ eurostrata\src\daemon.rs",
             "depends_on",
             "topology",
             "domain",
+            "mentions",
         ] {
             let mut payload = audit_test_payload("t-4");
             payload.metadata[key] = json!(["src/main.rs"]);
@@ -24029,6 +24121,101 @@ eurostrata\src\daemon.rs",
                 "nothing is written"
             );
         }
+        let mut action = audit_test_payload("t-9");
+        action.memory_type = "action_type".to_string();
+        let err = store
+            .append_record("ns-a", "ns-a::action", vec![0.0; 4], action)
+            .await
+            .expect_err("an action type refreshes the ontology; it goes through upsert");
+        assert!(
+            err.to_string().contains("ontology"),
+            "unexpected error: {err}"
+        );
+        let registry = crate::registry::registry_row_id("ns-a");
+        let err = store
+            .put_record("ns-a", &registry, vec![0.0; 4], audit_test_payload("t-10"))
+            .await
+            .expect_err("the registry row refreshes the ontology; it goes through upsert");
+        assert!(
+            err.to_string().contains("ontology"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// `put_record` keeps one row per id: the first write creates it, the
+    /// next updates it in place, and the row reads back as `upsert` writes it.
+    #[tokio::test]
+    async fn put_record_creates_then_updates_one_row_like_upsert() {
+        let store = retired_test_store().await;
+        let mut first = audit_test_payload("t-5");
+        first.content = "first flip".to_string();
+        store
+            .put_record("ns-a", "ns-a::flag", vec![0.0; 4], first)
+            .await
+            .expect("the first put creates the row");
+        let mut second = audit_test_payload("t-6");
+        second.content = "second flip".to_string();
+        store
+            .put_record("ns-a", "ns-a::flag", vec![0.0; 4], second.clone())
+            .await
+            .expect("the second put updates it");
+        store
+            .upsert("ns-a", "ns-a::flag-via-upsert", vec![0.0; 4], second)
+            .await
+            .expect("upsert the reference row");
+
+        let (_, put) = store
+            .get("ns-a", "ns-a::flag")
+            .await
+            .unwrap()
+            .expect("the row exists");
+        let (_, upserted) = store
+            .get("ns-a", "ns-a::flag-via-upsert")
+            .await
+            .unwrap()
+            .expect("the reference row exists");
+        assert_eq!(put.content, "second flip", "updated in place");
+        assert_eq!(put.user_id, upserted.user_id);
+        assert_eq!(put.memory_type, upserted.memory_type);
+        assert_eq!(put.agent_name, upserted.agent_name);
+        assert_eq!(put.metadata, upserted.metadata);
+        let rows = store
+            .list("ns-a", None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.id == "ns-a::flag")
+            .count();
+        assert_eq!(rows, 1, "two puts leave one row");
+    }
+
+    /// A row with this id that another namespace owns is refused inside the
+    /// write turn, and left untouched.
+    #[tokio::test]
+    async fn put_record_never_moves_another_namespaces_row() {
+        let store = retired_test_store().await;
+        let mut seeded = audit_test_payload("t-7");
+        seeded.content = "owned by ns-a".to_string();
+        seed_foreign_prefixed_row(&store, "ns-a", "ns-b::flag", &seeded).await;
+        let err = store
+            .put_record(
+                "ns-b",
+                "ns-b::flag",
+                vec![0.0; 4],
+                audit_test_payload("t-8"),
+            )
+            .await
+            .expect_err("another namespace's row is refused");
+        assert!(
+            err.to_string().contains("cross-namespace"),
+            "unexpected error: {err}"
+        );
+        let (_, kept) = store
+            .get("ns-a", "ns-b::flag")
+            .await
+            .unwrap()
+            .expect("the row is still in ns-a");
+        assert_eq!(kept.content, "owned by ns-a");
     }
 
     #[tokio::test]

@@ -501,6 +501,22 @@ pub trait VectorStore: Send + Sync + AsAny {
             .map(|_| ())
     }
 
+    /// Write a machine-made record under a fixed id, such as the export
+    /// freshness flag: update it in place when this namespace owns it, create
+    /// it when no row has the id. Same limits and one-statement write as
+    /// `append_record`. The default is a plain `upsert`.
+    async fn put_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        self.upsert(namespace, id, vector, payload)
+            .await
+            .map(|_| ())
+    }
+
     /// Atomically increment an integer metadata counter on one row.
     ///
     /// The default is a read-modify-write, which is only safe when callers
