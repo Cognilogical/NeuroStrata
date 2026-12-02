@@ -13178,6 +13178,24 @@ fn retain_reachable_lexical_results(
     before - results.len()
 }
 
+async fn expanded_lexical_domains(
+    store: &LadybugStore,
+    namespace: &str,
+    domains: &[String],
+) -> Vec<String> {
+    store.refresh_ontology(namespace).await;
+    let ontology = store.get_ontology(namespace);
+    let mut expanded = Vec::new();
+    for domain in domains {
+        if let Some(slug) = ontology.canonical_slug(domain) {
+            expanded.extend(ontology.expand_domain(&slug));
+        } else if let Some(slug) = crate::domain::normalize_domain_slug(domain) {
+            expanded.push(slug);
+        }
+    }
+    expanded
+}
+
 /// Revalidate a page selected from the server's frozen lexical snapshot.
 /// Snapshot stability governs ranking and offsets only; visibility and access
 /// always come from the current store contents.
@@ -13197,6 +13215,7 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
     let active = store
         .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
         .await?;
+    let expanded = expanded_lexical_domains(store, namespace, domains).await;
     revalidate_lexical_results(
         store,
         namespace,
@@ -13206,7 +13225,7 @@ pub(crate) async fn revalidate_lexical_snapshot_page(
         include_tasks,
         include_archived,
         include_code_ast,
-        domains,
+        &expanded,
         check_domain,
     )
     .await
@@ -13313,18 +13332,7 @@ pub(crate) async fn search_lexical_paged(
     let mut active = store
         .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &ns_owned)))
         .await?;
-    store.refresh_ontology(namespace).await;
-    let ontology = store.get_ontology(namespace);
-    let mut expanded: Vec<String> = Vec::new();
-    for d in domains {
-        if let Some(slug) = ontology.canonical_slug(d) {
-            for e in ontology.expand_domain(&slug) {
-                expanded.push(e);
-            }
-        } else if let Some(s) = crate::domain::normalize_domain_slug(d) {
-            expanded.push(s);
-        }
-    }
+    let expanded = expanded_lexical_domains(store, namespace, domains).await;
     let now = chrono::Utc::now().timestamp();
     let mut options = crate::fts::SearchOptions {
         now,
@@ -40120,6 +40128,108 @@ eurostrata\src\daemon.rs",
         assert!(
             capped.incomplete,
             "a limit above the scan cap must be reported as truncated"
+        );
+    }
+
+    #[tokio::test]
+    async fn lexical_snapshot_continuation_expands_parent_domain() {
+        let store = retired_test_store().await;
+        let entries = vec![
+            json!({"slug":"auth","parent":null,"aliases":[],"concept_iri":null}),
+            json!({"slug":"tls","parent":"auth","aliases":[],"concept_iri":null}),
+        ];
+        let registry = MemoryPayload {
+            content: crate::registry::registry_content("probe"),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: crate::registry::registry_metadata_v2(&entries),
+        };
+        store
+            .upsert(
+                "probe",
+                &crate::registry::registry_row_id("probe"),
+                vec![0.0; 4],
+                registry,
+            )
+            .await
+            .unwrap();
+        let child_payload = retired_test_payload("fact", "owner", json!({"domain": "tls"}));
+        store
+            .upsert(
+                "probe",
+                "child-domain-row",
+                vec![0.0; 4],
+                child_payload.clone(),
+            )
+            .await
+            .unwrap();
+        let child_result = crate::traits::SearchResult {
+            id: "child-domain-row".to_string(),
+            score: 1.0,
+            payload: child_payload,
+            evidence: None,
+        };
+
+        let kept = revalidate_lexical_snapshot_page(
+            &store,
+            "probe",
+            vec![child_result],
+            "admin",
+            false,
+            false,
+            true,
+            &["auth".to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            kept.len(),
+            1,
+            "parent continuation must retain its child-domain row"
+        );
+    }
+
+    #[tokio::test]
+    async fn lexical_snapshot_continuation_preserves_domain_fallback() {
+        let store = retired_test_store().await;
+        let outside_payload = retired_test_payload("fact", "owner", json!({"domain": "gamma"}));
+        store
+            .upsert(
+                "probe",
+                "outside-domain-row",
+                vec![0.0; 4],
+                outside_payload.clone(),
+            )
+            .await
+            .unwrap();
+        let outside_result = crate::traits::SearchResult {
+            id: "outside-domain-row".to_string(),
+            score: 1.0,
+            payload: outside_payload,
+            evidence: None,
+        };
+
+        let kept = revalidate_lexical_snapshot_page(
+            &store,
+            "probe",
+            vec![outside_result],
+            "admin",
+            false,
+            false,
+            true,
+            &["auth".to_string()],
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            kept.len(),
+            1,
+            "fallback continuation must not regain a domain veto"
         );
     }
 
