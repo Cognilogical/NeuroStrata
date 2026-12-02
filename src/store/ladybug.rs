@@ -1,10 +1,3 @@
-#![allow(clippy::all)]
-#![allow(dead_code)]
-#![allow(unused_assignments)]
-#![allow(unused_variables)]
-#![allow(unused_imports)]
-#![allow(unused_mut)]
-#![allow(unused_parens)]
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
