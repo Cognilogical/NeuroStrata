@@ -13300,8 +13300,9 @@ async fn revalidate_lexical_results(
 
 #[cfg(test)]
 thread_local! {
-    static LEXICAL_PUBLISH_AFTER_HYDRATION: std::cell::RefCell<Option<(String, u64)>> =
-        const { std::cell::RefCell::new(None) };
+    static LEXICAL_PUBLISH_AFTER_HYDRATION: std::cell::RefCell<
+        std::collections::VecDeque<(String, u64)>,
+    > = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// Page an in-house lexical search. `offset` skips ranked candidates an
@@ -13360,6 +13361,8 @@ pub(crate) async fn search_lexical_paged(
     let mut last_fetched;
     let mut full_fetch;
     let mut examined = offset;
+    let mut retried_saturated = false;
+    let mut retry_budget_exhausted = false;
     loop {
         // A concurrent publish can invalidate the loaded partition between
         // attempts; reload it before reusing the same or a widened window.
@@ -13398,7 +13401,7 @@ pub(crate) async fn search_lexical_paged(
         examined = examined.max(offset.saturating_add(hydrate_examined));
         #[cfg(test)]
         if let Some((source, generation)) =
-            LEXICAL_PUBLISH_AFTER_HYDRATION.with(|pending| pending.borrow_mut().take())
+            LEXICAL_PUBLISH_AFTER_HYDRATION.with(|pending| pending.borrow_mut().pop_front())
         {
             store
                 .publish_generation(namespace, &source, generation)
@@ -13422,17 +13425,25 @@ pub(crate) async fn search_lexical_paged(
             break;
         }
         let next_width = width.saturating_mul(2).min(cap);
-        if next_width == width && removed == 0 {
-            // With no publish removals, a saturated window would repeat the
-            // same full fetch forever. Report the bounded scan as incomplete.
-            break;
+        if next_width == width {
+            if removed == 0 {
+                // A saturated window without publish removals cannot progress.
+                break;
+            }
+            if retried_saturated {
+                // Sustained publication must not turn the bounded scan into an
+                // unbounded reload/rescan loop.
+                retry_budget_exhausted = true;
+                break;
+            }
+            retried_saturated = true;
         }
         width = next_width;
     }
 
-    // A short fetch proves exhaustion; only a full fetch implies that the
-    // index may still hold matches below this page.
-    let mut incomplete = full_fetch;
+    // A short fetch proves exhaustion unless sustained publication exhausted
+    // the retry budget; either that budget or a full fetch means truncation.
+    let mut incomplete = full_fetch || retry_budget_exhausted;
     if results.is_empty() && !domain_vetoed.is_empty() && !options.domains.is_empty() {
         // Stale index domain metadata selected hits whose hydrated payloads
         // reject the domain: retry unfiltered, but never re-admit those ids.
@@ -13441,6 +13452,9 @@ pub(crate) async fn search_lexical_paged(
         // The fallback ranking also starts at rank zero: fetch the consumed
         // prefix so the caller's offset is honored here too.
         fallback_options.limit = offset.saturating_add(cap).min(MAX_LEXICAL_TOTAL_ROWS);
+        // The publish that exhausted the retry budget also invalidated the
+        // partition; fallback must not read the invalidated empty index.
+        store.ensure_lexical_loaded(namespace).await?;
         let fallback = store.lexical.read().expect("lexical index lock").search(
             namespace,
             query,
@@ -13469,7 +13483,7 @@ pub(crate) async fn search_lexical_paged(
         retain_reachable_lexical_results(&mut fallback_results, &current, namespace);
         results = fallback_results;
         domain_filter_applied = false;
-        incomplete = fallback_full;
+        incomplete = fallback_full || retry_budget_exhausted;
     }
     // A request larger than the scan cap cannot be satisfied even when the
     // capped page is full: say so instead of implying completion.
@@ -39912,7 +39926,8 @@ eurostrata\src\daemon.rs",
             }
         }
         LEXICAL_PUBLISH_AFTER_HYDRATION.with(|pending| {
-            *pending.borrow_mut() = Some(("source-a".to_string(), second_generation));
+            *pending.borrow_mut() =
+                std::collections::VecDeque::from([("source-a".to_string(), second_generation)]);
         });
         let outcome = search_lexical_paged(
             &store,
@@ -39939,6 +39954,139 @@ eurostrata\src\daemon.rs",
                 .iter()
                 .all(|result| second_generation_ids.contains(&result.id)),
             "the retry must return only rows from the newly published generation"
+        );
+    }
+
+    #[tokio::test]
+    async fn lexical_search_bounds_saturated_retries_under_repeated_publication() {
+        let store = retired_test_store().await;
+        let mut generations = Vec::new();
+        for generation_index in 0..3 {
+            let generation = store.begin_generation("probe", "source-a").await.unwrap();
+            for i in 0..257 {
+                let path = format!("src/repeated-{i:03}.rs");
+                let id = crate::parser::ingest::generation_scoped_id("probe", generation, &path);
+                store
+                    .upsert(
+                        "probe",
+                        &id,
+                        vec![0.0; 4],
+                        generation_payload(
+                            "repeatedracetoken candidate row",
+                            "source-a",
+                            json!({}),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+            }
+            if generation_index == 0 {
+                store
+                    .publish_generation("probe", "source-a", generation)
+                    .await
+                    .unwrap();
+            }
+            generations.push(generation);
+        }
+        LEXICAL_PUBLISH_AFTER_HYDRATION.with(|pending| {
+            *pending.borrow_mut() = generations[1..]
+                .iter()
+                .map(|generation| ("source-a".to_string(), *generation))
+                .collect();
+        });
+        let outcome = search_lexical_paged(
+            &store,
+            "probe",
+            "repeatedracetoken",
+            0,
+            256,
+            false,
+            false,
+            &[],
+            "admin",
+            2,
+        )
+        .await
+        .expect("saturated lexical search during repeated publication");
+        assert!(
+            outcome.incomplete,
+            "exhausting the saturated retry budget must report truncation"
+        );
+        assert!(
+            outcome.results.is_empty(),
+            "a second publication must stop the scan instead of retrying without bound"
+        );
+    }
+
+    #[tokio::test]
+    async fn lexical_domain_fallback_preserves_repeated_publish_truncation() {
+        let store = retired_test_store().await;
+        let mut generations = Vec::new();
+        let mut stale = None;
+        for generation_index in 0..3 {
+            let generation = store.begin_generation("probe", "source-a").await.unwrap();
+            for i in 0..257 {
+                let path = format!("src/domain-repeated-{i:03}.rs");
+                let id = crate::parser::ingest::generation_scoped_id("probe", generation, &path);
+                let domain = if i == 0 { "gamma" } else { "beta" };
+                let payload = generation_payload(
+                    "domainrepeatedracetoken candidate row",
+                    "source-a",
+                    json!({"domain": domain}),
+                );
+                if generation_index == 0 && i == 0 {
+                    stale = Some((id.clone(), payload.clone()));
+                }
+                store
+                    .upsert("probe", &id, vec![0.0; 4], payload)
+                    .await
+                    .unwrap();
+            }
+            if generation_index == 0 {
+                store
+                    .publish_generation("probe", "source-a", generation)
+                    .await
+                    .unwrap();
+            }
+            generations.push(generation);
+        }
+        let (stale_id, stale_payload) = stale.unwrap();
+        store.ensure_lexical_loaded("probe").await.unwrap();
+        let mut doctored = LadybugStore::lexical_doc("probe", &stale_id, &stale_payload);
+        doctored.domains = vec!["beta".to_string()];
+        store
+            .lexical
+            .write()
+            .expect("lexical index lock")
+            .upsert(doctored);
+        LEXICAL_PUBLISH_AFTER_HYDRATION.with(|pending| {
+            *pending.borrow_mut() = generations[1..]
+                .iter()
+                .map(|generation| ("source-a".to_string(), *generation))
+                .collect();
+        });
+        let outcome = search_lexical_paged(
+            &store,
+            "probe",
+            "domainrepeatedracetoken",
+            0,
+            257,
+            false,
+            false,
+            &["beta".to_string()],
+            "admin",
+            2,
+        )
+        .await
+        .expect("domain fallback during repeated publication");
+        assert_eq!(
+            outcome.results.len(),
+            257,
+            "fallback must reload the partition invalidated by the last publish"
+        );
+        assert!(
+            outcome.incomplete,
+            "fallback must preserve the exhausted retry budget's truncation signal"
         );
     }
 
