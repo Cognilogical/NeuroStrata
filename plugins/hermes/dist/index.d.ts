@@ -730,7 +730,7 @@ export declare const cachedSubagentPromptByTask: Map<string, string | null>;
  * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
  * activeSessionId and cachedTaskInjection.
  */
-export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId?: string | null): Promise<{
+export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId?: string | null, withPromptInjection?: boolean): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;
