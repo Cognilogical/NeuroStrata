@@ -41,6 +41,12 @@ The default is again a no-op. `LadybugStore` creates edges under the same `extra
 
 `any_metadata_contains(namespaces, memory_types, needle)` is optional. It answers whether any row of those types in those namespaces has stored metadata text containing `needle`, and the guard uses it to skip listing rule rows when none carries `trigger_pattern` (it passes the quoted key, `"trigger_pattern"`, which every JSON layout of that key contains). The default returns `Ok(None)` ("can't tell"), and the caller then lists as before. A store that overrides it must never answer `Some(false)` while a matching row's metadata, written out as JSON text, contains `needle`; a false `Some(true)` only costs the listing.
 
+Machine-made records, such as the guard's `guard_event` audit rows, go through one more optional seam:
+
+- `async fn append_record(&self, namespace: &str, id: &str, vector: Vec<f32>, payload: MemoryPayload) -> Result<()>` — write one new row under a fresh id whose metadata declares no edges, `topology` or `domain`
+
+The default calls `upsert`. `LadybugStore` writes the row with a single `CREATE` in one write turn, with the same facet stamping and lexical document as `upsert` but without its pre-write reads (ontology refresh, legacy-alias lookup, symbol list) and without mention detection on the text. `CREATE` refuses an id that already exists, so an override must never overwrite or move a row, and must refuse metadata it would otherwise have to resolve.
+
 Both traits are generic over storage backend. The default implementation uses a local in-memory store; custom implementations can target GPU-accelerated indexes or distributed stores.
 
 ## Custom `JudgmentProvider` Adapters
