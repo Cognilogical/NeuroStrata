@@ -503,8 +503,9 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Write a machine-made record under a fixed id, such as the export
     /// freshness flag: update it in place when this namespace owns it, create
-    /// it when no row has the id. Same limits and one-statement write as
-    /// `append_record`. The default is a plain `upsert`.
+    /// it when no row has the id, and never touch a row another namespace
+    /// owns. Same limits as `append_record`, and one write turn with no store
+    /// reads before it. The default is a plain `upsert`.
     async fn put_record(
         &self,
         namespace: &str,

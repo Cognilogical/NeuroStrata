@@ -13814,8 +13814,9 @@ impl LadybugStore {
                         "cross-namespace id collision: record belongs to namespace '{owner}', cannot write it into '{namespace_owned}'"
                     ),
                     Some(_) => {
-                        conn.query(&update)?;
+                        // Links first: if this fails, the row is unchanged.
                         conn.query(&drop_mentions)?;
+                        conn.query(&update)?;
                     }
                     None => {
                         conn.query(&create)?;
@@ -24187,6 +24188,67 @@ eurostrata\src\daemon.rs",
             .filter(|r| r.id == "ns-a::flag")
             .count();
         assert_eq!(rows, 1, "two puts leave one row");
+    }
+
+    /// An update in place removes the row's mention-detector links (it gets
+    /// no new ones) and keeps every other link.
+    #[tokio::test]
+    async fn put_record_drops_old_mention_links_and_keeps_the_rest() {
+        let store = retired_test_store().await;
+        store
+            .put_record(
+                "ns-a",
+                "ns-a::flag",
+                vec![0.0; 4],
+                audit_test_payload("t-11"),
+            )
+            .await
+            .expect("create the row");
+        store
+            .upsert(
+                "ns-a",
+                "ns-a::target",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .expect("seed a link target");
+        store
+            .with_conn(|conn| {
+                for extractor in ["mention-detector", "upsert"] {
+                    conn.query(&format!(
+                        "MATCH (a:Memory {{id: 'ns-a::flag'}}), (b:Memory {{id: 'ns-a::target'}}) CREATE (a)-[:RELATES_TO {{source: 'ns-a', extractor: '{extractor}'}}]->(b)"
+                    ))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed one mention link and one declared link");
+
+        store
+            .put_record(
+                "ns-a",
+                "ns-a::flag",
+                vec![0.0; 4],
+                audit_test_payload("t-12"),
+            )
+            .await
+            .expect("update in place");
+
+        let extractors: Vec<String> = store
+            .with_conn(|conn| {
+                let mut rows = conn.query(
+                    "MATCH (a:Memory {id: 'ns-a::flag'})-[r:RELATES_TO]->(b:Memory) RETURN r.extractor",
+                )?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next() {
+                    out.push(format!("{}", row[0]));
+                }
+                Ok(out)
+            })
+            .await
+            .expect("read the links");
+        assert_eq!(extractors, vec!["upsert".to_string()]);
     }
 
     /// A row with this id that another namespace owns is refused inside the
