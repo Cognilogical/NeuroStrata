@@ -1279,6 +1279,87 @@ describe('resolveActiveTaskFromDaemon', () => {
       resetModuleState()
     }
   })
+
+  it('the pre-edit hook lists tasks without the prompt block; a subagent call still gets the block', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      // The daemon builds the block with one search per in-progress task, so
+      // a hook that only needs the active task id must not ask for it.
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'cargo build' }
+      })
+      assert.equal(counters.taskList, 1)
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
+      assert.equal(counters.guardArgs[0].active_task_id, 'task-d1')
+
+      // The lean answer is not kept as "this task has no block".
+      const out = await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'Task',
+        tool_input: { prompt: 'do the work' }
+      })
+      assert.equal(counters.taskList, 2)
+      assert.notEqual(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.ok(
+        out.hookSpecificOutput.updatedInput.prompt.includes(
+          '### Injected daemon context'
+        )
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('OpenCode execute.before: an edit lists tasks without the block; a later subagent call still gets it', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      let beforeExecFn = null
+      await initialize({
+        config: {
+          namespace: 'ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 2000
+        },
+        hooks: {
+          beforeToolExec: async (fn) => {
+            beforeExecFn = fn
+          }
+        }
+      })
+      await beforeExecFn({ tool: 'bash', input: { command: 'cargo build' } })
+      assert.equal(counters.taskList, 1)
+      assert.equal(counters.taskListArgs[0].include_prompt_injection, false)
+      assert.equal(counters.guardArgs[0].active_task_id, 'task-d1')
+
+      const subagentInput = { prompt: 'do the work' }
+      await beforeExecFn({ tool: 'task', input: subagentInput })
+      assert.equal(counters.taskList, 2)
+      assert.notEqual(counters.taskListArgs[1].include_prompt_injection, false)
+      assert.ok(
+        subagentInput.prompt.includes('### Injected daemon context'),
+        `subagent prompt must carry the block, got ${subagentInput.prompt}`
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────
