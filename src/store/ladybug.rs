@@ -13405,7 +13405,13 @@ pub(crate) async fn search_lexical_paged(
         if last_fetched < fetch && removed == 0 {
             break;
         }
-        width = width.saturating_mul(2).min(cap);
+        let next_width = width.saturating_mul(2).min(cap);
+        if next_width == width {
+            // A saturated window would repeat the same full fetch forever.
+            // Report the bounded scan as incomplete instead of spinning.
+            break;
+        }
+        width = next_width;
     }
 
     // A short fetch proves exhaustion; only a full fetch implies that the
