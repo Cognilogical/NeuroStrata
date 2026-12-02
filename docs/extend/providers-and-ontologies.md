@@ -9,7 +9,7 @@ The `Embedder` trait is the pluggable interface for embedding generation. Implem
 
 ### Degradable batch embedding
 
-`embed_batch` is all-or-nothing: one refused input fails the batch. A provider that can refuse a *single* input (an oversized or malformed item answered with `400`/`413`) instead implements the optional seam
+`embed_batch` is all-or-nothing: one refused input fails the batch. A provider that can refuse a _single_ input (an oversized or malformed item answered with `400`/`413`) instead implements the optional seam
 
 - `async fn embed_batch_degradable(&self, texts: &[String]) -> Result<BatchEmbedOutcome>` — a batch embed that may degrade item by item
 
@@ -25,7 +25,7 @@ The `VectorStore` trait is the pluggable interface for vector persistence and si
 
 `get_many(namespaces, ids)` returns the payloads of the rows with those ids in those namespaces, without their vectors, and leaves out ids with no row. Its default reads them one by one with `get`; a backend that can answer in one query should override it, as `LadybugStore` does. `get_snapshot` uses it to leave retired rules out of the session file's task block, and lexical snapshot continuations use it to recheck current visibility and access controls before rendering each page.
 
-`LexicalSearchOutcome` describes a bounded lexical candidate scan. Its `incomplete` flag is true only when the candidate fetch filled its window; a short fetch is exhausted. `next_offset` is a backend-specific diagnostic position (candidates consumed by Tantivy, or candidates returned by a fallback store), not the public MCP continuation contract. The MCP layer freezes the filtered ranking and continues with an opaque `snapshot` plus `offset`, so custom stores do not expose backend cursor internals and concurrent writes cannot shift page boundaries.
+`LexicalSearchOutcome` describes a bounded lexical candidate scan. Its `incomplete` flag signals that the bounded scan could not complete, whether because a candidate fetch filled its window or another scan bound prevented completion; a short, fully examined fetch is exhausted. `next_offset` is a backend-specific examined-candidate diagnostic position, not a returned-row count or the public MCP continuation contract. Public continuation is explicitly snapshot-based: the MCP layer freezes the filtered ranking and continues with an opaque `snapshot` plus `offset`, so custom stores do not expose backend cursor internals and concurrent writes cannot shift page boundaries.
 
 Stores that project edges into a graph additionally implement the optional seam
 

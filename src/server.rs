@@ -2170,9 +2170,7 @@ async fn _with_watch(
                                 // No arguments object at all: the documented
                                 // default still gets its receipt.
                                 None => Some("global"),
-                                Some(a) => {
-                                    crate::domain::optional_namespace_arg(a, "global").ok()
-                                }
+                                Some(a) => crate::domain::optional_namespace_arg(a, "global").ok(),
                             };
                             let query_raw = args_ref
                                 .and_then(|a| {
@@ -11901,11 +11899,12 @@ fn lexical_signature(arguments: &Value) -> u64 {
 }
 
 fn lexical_store_snapshot(
-    rows: Vec<SearchResult>,
+    mut rows: Vec<SearchResult>,
     signature: u64,
     domain_filter_applied: bool,
     index_exhausted: bool,
 ) -> String {
+    rows.truncate(LEXICAL_SNAPSHOT_ROWS);
     let seq = LEXICAL_SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let token = format!("lx-{seq:x}-{signature:x}");
     let mut guard = lexical_snapshots()
@@ -12396,6 +12395,7 @@ async fn handle_search_memory(
                 }
             };
             let mut rows = outcome.results;
+            rows.truncate(LEXICAL_SNAPSHOT_ROWS);
             if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
                 for r in &mut rows {
                     let boost = crate::graph_read::temporal::temporal_proximity_boost(
@@ -13105,11 +13105,11 @@ pub(crate) async fn set_metadata(
         return Err(anyhow::anyhow!("{}", rejection));
     }
 
-    let (effective_id, vector, mut payload) = match lookup_effective_row(store, namespace, id).await?
-    {
-        Some(found) => found,
-        None => return Ok(MetadataOutcome::NotFound),
-    };
+    let (effective_id, vector, mut payload) =
+        match lookup_effective_row(store, namespace, id).await? {
+            Some(found) => found,
+            None => return Ok(MetadataOutcome::NotFound),
+        };
     // The row that was read decides, not the caller's spelling: an ingested
     // row reached through a differently-cased prefix is still ingested.
     if payload.user_id == "auto-ingestor"
@@ -14136,6 +14136,35 @@ mod tests {
             .map(|r| r.id.clone())
             .collect::<Vec<_>>();
         assert_eq!(page, vec!["r5".to_string(), "r6".to_string()]);
+    }
+
+    #[test]
+    fn lexical_snapshot_storage_enforces_row_bound() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let rows = (0..=LEXICAL_SNAPSHOT_ROWS)
+            .map(|i| SearchResult {
+                id: format!("row-{i}"),
+                score: i as f32,
+                payload: crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect::<Vec<_>>();
+        let first_id = rows[0].id.clone();
+        let final_retained_id = rows[1023].id.clone();
+        let token = lexical_store_snapshot(rows, signature, false, true);
+        let (stored, _, _) = lexical_load_snapshot(&token, signature).expect("live token");
+        assert_eq!(stored.len(), LEXICAL_SNAPSHOT_ROWS);
+        assert_eq!(stored.first().map(|row| &row.id), Some(&first_id));
+        assert_eq!(stored.last().map(|row| &row.id), Some(&final_retained_id));
     }
 
     #[tokio::test]
@@ -18179,11 +18208,7 @@ mod tests {
             "the reply must name the row that was read, not the caller's spelling"
         );
         assert!(
-            store
-                .get("probe", "Probe::row-1")
-                .await
-                .unwrap()
-                .is_none(),
+            store.get("probe", "Probe::row-1").await.unwrap().is_none(),
             "validating must not create a differently-cased twin"
         );
     }
@@ -18310,8 +18335,7 @@ mod tests {
             store,
         )
         .await;
-        let reply: Value =
-            serde_json::from_str(&text).expect("canonical validation error is JSON");
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation error is JSON");
         assert_eq!(reply["ok"], json!(false), "{text}");
         assert_eq!(reply["valid"], json!(false), "{text}");
         let violations = reply["violations"]
@@ -18341,8 +18365,7 @@ mod tests {
             store,
         )
         .await;
-        let reply: Value =
-            serde_json::from_str(&text).expect("canonical validation error is JSON");
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation error is JSON");
         assert_eq!(reply["ok"], json!(false), "{text}");
         assert_eq!(reply["valid"], json!(false), "{text}");
         let violations = reply["violations"]
@@ -18370,22 +18393,31 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let mut p = payload("canonical validation probe");
         p.metadata = serde_json::json!({ "created_at": "2026-01-01T00:00:00+00:00" });
-        let vector = StubEmbedder.embed("canonical validation probe").await.unwrap();
+        let vector = StubEmbedder
+            .embed("canonical validation probe")
+            .await
+            .unwrap();
         store
             .upsert("probe", &id, vector, p)
             .await
             .expect("seed row");
-        let text = handle_validate_canonical_rdf(
-            &json!({ "namespace": "probe", "memory_id": id }),
-            store,
-        )
-        .await;
+        let text =
+            handle_validate_canonical_rdf(&json!({ "namespace": "probe", "memory_id": id }), store)
+                .await;
         let reply: Value = serde_json::from_str(&text).expect("canonical validation reply is JSON");
         assert_eq!(reply["ok"], json!(true), "{text}");
         assert_eq!(reply["valid"], json!(true), "{text}");
         assert_eq!(reply["memory_id"], json!(id), "{text}");
-        assert_eq!(mock.list_namespaces_calls(), 1, "the valid path resolves once");
-        assert_eq!(mock.get_calls(), 1, "the valid path reads the row exactly once");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            1,
+            "the valid path resolves once"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            1,
+            "the valid path reads the row exactly once"
+        );
     }
 
     #[tokio::test]
