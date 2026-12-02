@@ -15140,10 +15140,13 @@ impl VectorStore for LadybugStore {
     /// `upsert` reads the store before it writes: a legacy-alias lookup, an
     /// ontology refresh (a typed scan of the namespace) and the symbol list
     /// for mention detection. A record with a fresh id and no edges, topology
-    /// or domain has nothing for those reads to resolve, and on a large store
-    /// the ontology read alone took 114-127 ms of a 170-373 ms audit write
-    /// (median of 9). The id check is the engine's own: `CREATE` refuses an
-    /// id that already exists, so this can never overwrite or move a row.
+    /// or domain has nothing for the first two to resolve, and on a large
+    /// store the ontology read alone took 114-127 ms of a 170-373 ms audit
+    /// write (median of 9). Mention detection is skipped on purpose: a
+    /// machine-made record's text is not about the code its words happen to
+    /// match, so it gets no `mentions` and no mention-detector edges. The id
+    /// check is the engine's own: `CREATE` refuses an id that already exists,
+    /// so this can never overwrite or move a row.
     async fn append_record(
         &self,
         namespace: &str,
@@ -17351,8 +17354,6 @@ impl crate::traits::AsAny for LadybugStore {
     }
 }
 
-/// A zero vector of `dimensions` floats, decimal-formatted for the engine's
-/// `ARRAY_DISTANCE` binder (R16) -- the shape structural nodes store.
 /// A vector spelled as a Cypher float array. lbug has no native bind for it,
 /// and ARRAY_DISTANCE refuses a pure-integer array, so every element carries
 /// a decimal point (0 -> 0.0).
@@ -17374,6 +17375,8 @@ fn cypher_float_array(vector: &[f32]) -> String {
     )
 }
 
+/// A zero vector of `dimensions` floats, decimal-formatted for the engine's
+/// `ARRAY_DISTANCE` binder (R16) -- the shape structural nodes store.
 fn zero_vector_str(dimensions: usize) -> String {
     format!("[{}]", vec!["0.0"; dimensions].join(","))
 }
@@ -23959,7 +23962,7 @@ eurostrata\src\daemon.rs",
             .upsert("ns-a", "ns-a::guard_event::taken", vec![0.0; 4], original)
             .await
             .expect("seed the row");
-        store
+        let err = store
             .append_record(
                 "ns-a",
                 "ns-a::guard_event::taken",
@@ -23968,7 +23971,11 @@ eurostrata\src\daemon.rs",
             )
             .await
             .expect_err("an existing id is refused");
-        store
+        assert!(
+            err.to_string().to_lowercase().contains("primary key"),
+            "the engine's CREATE refuses the duplicate: {err}"
+        );
+        let err = store
             .append_record(
                 "ns-b",
                 "ns-a::guard_event::taken",
@@ -23977,6 +23984,11 @@ eurostrata\src\daemon.rs",
             )
             .await
             .expect_err("another namespace's id is refused");
+        // Refused by the id's namespace prefix, before any statement runs.
+        assert!(
+            !err.to_string().to_lowercase().contains("primary key"),
+            "the prefix check refuses it, not CREATE: {err}"
+        );
         let (_, kept) = store
             .get("ns-a", "ns-a::guard_event::taken")
             .await
@@ -23995,7 +24007,15 @@ eurostrata\src\daemon.rs",
     #[tokio::test]
     async fn append_record_refuses_metadata_it_does_not_resolve() {
         let store = retired_test_store().await;
-        for key in ["governs", "related_to", "topology", "domain"] {
+        for key in [
+            "related_to",
+            "contained_by",
+            "governs",
+            "extracted_from",
+            "depends_on",
+            "topology",
+            "domain",
+        ] {
             let mut payload = audit_test_payload("t-4");
             payload.metadata[key] = json!(["src/main.rs"]);
             let id = format!("ns-a::guard_event::{key}");

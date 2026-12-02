@@ -487,8 +487,8 @@ pub trait VectorStore: Send + Sync + AsAny {
     ///
     /// The caller mints a fresh id, and the metadata declares no edges,
     /// topology or domain. Such a row has nothing for `upsert`'s pre-write
-    /// reads to resolve, so a store may write it in one statement. The default
-    /// is a plain `upsert`.
+    /// reads to resolve, so a store may write it in one statement, without
+    /// mention detection on its text. The default is a plain `upsert`.
     async fn append_record(
         &self,
         namespace: &str,
