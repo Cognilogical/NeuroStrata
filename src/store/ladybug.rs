@@ -13298,6 +13298,12 @@ async fn revalidate_lexical_results(
     Ok(kept)
 }
 
+#[cfg(test)]
+thread_local! {
+    static LEXICAL_PUBLISH_AFTER_HYDRATION: std::cell::RefCell<Option<(String, u64)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Page an in-house lexical search. `offset` skips ranked candidates an
 /// earlier truncated page already consumed; `next_offset` reports where the
 /// next page resumes. The caller's limit and the bounded scan cap stay
@@ -13320,7 +13326,6 @@ pub(crate) async fn search_lexical_paged(
     if namespace == QUARANTINE_NAMESPACE {
         return Ok(crate::traits::LexicalSearchOutcome::new(Vec::new(), false));
     }
-    store.ensure_lexical_loaded(namespace).await?;
     // Bound the continuation offset before it reaches any fetch arithmetic.
     // A cursor beyond this ceiling cannot be honored, but it stays finite and
     // the honest `incomplete` flag tells the caller the scan was truncated.
@@ -13356,6 +13361,9 @@ pub(crate) async fn search_lexical_paged(
     let mut full_fetch;
     let mut examined = offset;
     loop {
+        // A concurrent publish can invalidate the loaded partition between
+        // attempts; reload it before reusing the same or a widened window.
+        store.ensure_lexical_loaded(namespace).await?;
         // Fetch the consumed prefix plus a fresh window. Skipping offset
         // inside a capped prefix alone can never reach later matches.
         let fetch = offset.saturating_add(width).min(MAX_LEXICAL_TOTAL_ROWS);
@@ -13388,6 +13396,14 @@ pub(crate) async fn search_lexical_paged(
         results.extend(batch);
         domain_vetoed.extend(vetoed);
         examined = examined.max(offset.saturating_add(hydrate_examined));
+        #[cfg(test)]
+        if let Some((source, generation)) =
+            LEXICAL_PUBLISH_AFTER_HYDRATION.with(|pending| pending.borrow_mut().take())
+        {
+            store
+                .publish_generation(namespace, &source, generation)
+                .await?;
+        }
         // Revalidate pointers after the async awaits; a publish may have
         // flipped an active generation in the meantime.
         let recheck_ns = namespace.to_string();
@@ -13406,9 +13422,9 @@ pub(crate) async fn search_lexical_paged(
             break;
         }
         let next_width = width.saturating_mul(2).min(cap);
-        if next_width == width {
-            // A saturated window would repeat the same full fetch forever.
-            // Report the bounded scan as incomplete instead of spinning.
+        if next_width == width && removed == 0 {
+            // With no publish removals, a saturated window would repeat the
+            // same full fetch forever. Report the bounded scan as incomplete.
             break;
         }
         width = next_width;
@@ -39860,6 +39876,69 @@ eurostrata\src\daemon.rs",
                 .iter()
                 .map(|r| r.id.clone())
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn lexical_search_retries_saturated_window_after_publish_removes_results() {
+        let store = retired_test_store().await;
+        let mut second_generation = 0;
+        let mut second_generation_ids = std::collections::HashSet::new();
+        for generation_index in 0..2 {
+            let generation = store.begin_generation("probe", "source-a").await.unwrap();
+            for i in 0..257 {
+                let path = format!("src/race-{i:03}.rs");
+                let id = crate::parser::ingest::generation_scoped_id("probe", generation, &path);
+                store
+                    .upsert(
+                        "probe",
+                        &id,
+                        vec![0.0; 4],
+                        generation_payload("publishracetoken candidate row", "source-a", json!({})),
+                    )
+                    .await
+                    .unwrap();
+                if generation_index == 1 {
+                    second_generation_ids.insert(id);
+                }
+            }
+            if generation_index == 0 {
+                store
+                    .publish_generation("probe", "source-a", generation)
+                    .await
+                    .unwrap();
+            } else {
+                second_generation = generation;
+            }
+        }
+        LEXICAL_PUBLISH_AFTER_HYDRATION.with(|pending| {
+            *pending.borrow_mut() = Some(("source-a".to_string(), second_generation));
+        });
+        let outcome = search_lexical_paged(
+            &store,
+            "probe",
+            "publishracetoken",
+            0,
+            256,
+            false,
+            false,
+            &[],
+            "admin",
+            2,
+        )
+        .await
+        .expect("saturated lexical search during publish");
+        assert_eq!(
+            outcome.results.len(),
+            256,
+            "a saturated window must retry after a publish removes hydrated rows"
+        );
+        assert!(
+            outcome
+                .results
+                .iter()
+                .all(|result| second_generation_ids.contains(&result.id)),
+            "the retry must return only rows from the newly published generation"
         );
     }
 
