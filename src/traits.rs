@@ -736,6 +736,46 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(None)
     }
 
+    /// `list` without the rows of the `exclude` memory types, except a row of
+    /// those types whose metadata text mentions one of `unless_metadata_mentions`
+    /// (a superset of the rows carrying that key). For callers that want the
+    /// knowledge rows, not the ingested code graph and event log, which
+    /// outnumber them many times over on an ingested project, plus the few
+    /// ingested rows that carry a key the caller reads. Rows keep the relative
+    /// order `list` gives them. Stores that can narrow in the engine override
+    /// this; the default lists the whole namespace and filters here.
+    async fn list_excluding_types(
+        &self,
+        namespace: &str,
+        exclude: &[&str],
+        unless_metadata_mentions: &[&str],
+    ) -> Result<Vec<SearchResult>> {
+        let rows = self.list(namespace, None, None).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| {
+                if !exclude.contains(&r.payload.memory_type.as_str()) {
+                    return true;
+                }
+                let text = r.payload.metadata.to_string();
+                unless_metadata_mentions.iter().any(|n| text.contains(n))
+            })
+            .collect())
+    }
+
+    /// Ingested rows (`user_id` `auto-ingestor`) whose id does not name this
+    /// namespace: ids written before ids were namespace-qualified (see
+    /// `parser::ingest::is_qualified`). A migrated namespace has none, so a
+    /// store that can narrow in the engine answers without reading the
+    /// ingested graph. The default lists the ingested rows and filters here.
+    async fn list_unqualified_ingested(&self, namespace: &str) -> Result<Vec<SearchResult>> {
+        let rows = self.list(namespace, Some("auto-ingestor"), None).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| !crate::parser::ingest::is_qualified(namespace, &r.id))
+            .collect())
+    }
+
     /// Get a specific memory by its ID, returning its vector and payload
     async fn get(&self, namespace: &str, id: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>>;
 
