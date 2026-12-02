@@ -6411,6 +6411,11 @@ async fn handle_get_snapshot(
         .list(namespace, None, None)
         .await
         .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    // The store's read order changes from call to call. Every section below
+    // that walks this list in order (conflicts, stale rows, claimed tasks,
+    // the root guess, ties in the top five) must give the same reply each
+    // call, so fix the order once here.
+    all_memories.sort_by(|a, b| a.id.cmp(&b.id));
 
     // Hook hygiene: auto-heal missing/stale pre-push hook (best-effort).
     // When no project_root is available, infer one from directory memories
@@ -6426,7 +6431,7 @@ async fn handle_get_snapshot(
                     .and_then(|v| v.as_str())
             })
             .filter(|p| std::path::Path::new(p).join(".git").exists())
-            .min_by_key(|p| p.len())
+            .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
             .map(|s| s.to_string())
     });
     let hooks_line = inferred_root
@@ -6582,7 +6587,7 @@ async fn handle_get_snapshot(
             .get("access_count")
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
-        b_count.cmp(&a_count)
+        b_count.cmp(&a_count).then_with(|| a.id.cmp(&b.id))
     });
 
     // The top-5 ids are captured BEFORE the strap so a row appears once.
@@ -7078,7 +7083,8 @@ async fn handle_get_snapshot(
                 }
             }
             let mut domain_vec: Vec<(String, usize)> = domains.into_iter().collect();
-            domain_vec.sort_by(|a, b| b.1.cmp(&a.1));
+            // `domains` is a HashMap, whose order differs per process.
+            domain_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let mut top_domains: String = domain_vec
                 .iter()
                 .take(3)
@@ -23353,6 +23359,85 @@ mod tests {
         );
         let result = handle_get_snapshot(serde_json::json!({}), store).await;
         assert!(result.is_err(), "missing namespace should be err");
+    }
+
+    /// The same rows read back in a different order give the same snapshot:
+    /// tied access counts in the top five, two claimed tasks of one priority,
+    /// two stale rows, and a community whose member domains tie.
+    #[tokio::test]
+    async fn snapshot_is_the_same_whatever_order_the_store_reads_rows() {
+        fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
+            let mut p = payload(&format!("row {id}"));
+            p.memory_type = memory_type.to_string();
+            p.metadata = metadata;
+            (id.to_string(), p)
+        }
+        let mut rows = vec![
+            row(
+                "r-alpha",
+                "rule",
+                serde_json::json!({ "access_count": 10, "domain": "alpha" }),
+            ),
+            row(
+                "r-beta",
+                "rule",
+                serde_json::json!({ "access_count": 10, "domain": "beta" }),
+            ),
+            row(
+                "community-1",
+                "community_summary",
+                serde_json::json!({
+                    "community_id": 1,
+                    "member_count": 2,
+                    "members": ["r-alpha", "r-beta"],
+                    "hub_id": "r-alpha"
+                }),
+            ),
+        ];
+        for id in ["r-t1", "r-t2", "r-t3", "r-t4", "r-t5", "r-t6"] {
+            rows.push(row(id, "rule", serde_json::json!({ "access_count": 3 })));
+        }
+        for id in ["r-stale-1", "r-stale-2"] {
+            rows.push(row(id, "fact", serde_json::json!({ "stale_after": 1 })));
+        }
+        for id in ["task-1", "task-2"] {
+            rows.push(row(
+                id,
+                "task",
+                serde_json::json!({
+                    "task": { "status": "in_progress", "priority": 1, "assignee": "a" }
+                }),
+            ));
+        }
+
+        let mut texts = Vec::new();
+        for reversed in [false, true] {
+            let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+            let ordered: Vec<&(String, MemoryPayload)> = if reversed {
+                rows.iter().rev().collect()
+            } else {
+                rows.iter().collect()
+            };
+            for (id, p) in ordered {
+                store
+                    .upsert("probe", id, vec![0.1, 0.2, 0.3, 0.4], p.clone())
+                    .await
+                    .expect("seed a row");
+            }
+            texts.push(
+                handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
+                    .await
+                    .expect("snapshot"),
+            );
+        }
+        assert!(texts[0].contains("task-1"), "{}", texts[0]);
+        assert!(texts[0].contains("r-stale-2"), "{}", texts[0]);
+        assert!(
+            texts[0].contains("domains: alphax1, betax1"),
+            "{}",
+            texts[0]
+        );
+        assert_eq!(texts[0], texts[1]);
     }
 
     // ── Search evidence rendering tests ───────────────────────────────
