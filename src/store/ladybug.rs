@@ -7753,8 +7753,9 @@ fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
 
 /// The node an own-namespace `ns::path` target (never a pinned `ns::G::path`)
 /// binds on write: the node the write-time rewrite resolved it to, else the
-/// active generation's node for that path. `None` leaves the caller's exact-id
-/// lookup, which a store from before generations answers with its legacy row.
+/// active generation's node for that path. Only a generation node of that same
+/// path is accepted; `None` leaves the caller's exact-id lookup, which a store
+/// from before generations answers with its legacy row.
 fn bind_unpinned_own_target(
     conn: &Connection,
     namespace: &str,
@@ -7764,14 +7765,19 @@ fn bind_unpinned_own_target(
     if !is_unpinned_own_target(namespace, declared) {
         return None;
     }
+    // A suffix match or a bare id elsewhere is not this target: it must be
+    // the same logical path in some generation.
+    let same_path = |candidate: &str| {
+        crate::parser::ingest::unpinned_target(candidate).as_deref() == Some(declared)
+    };
     let path = crate::parser::ingest::own_namespace_path(namespace, declared)?;
     if let Some(resolved) = rewritten.get(declared) {
-        if matches!(exact_target_exists(conn, resolved), Ok(true)) {
+        if same_path(resolved) && matches!(exact_target_exists(conn, resolved), Ok(true)) {
             return Some(resolved.clone());
         }
     }
     match resolve_target_on_write(conn, namespace, path) {
-        crate::traits::TargetResolution::Resolved(found) => Some(found),
+        crate::traits::TargetResolution::Resolved(found) if same_path(&found) => Some(found),
         _ => None,
     }
 }
