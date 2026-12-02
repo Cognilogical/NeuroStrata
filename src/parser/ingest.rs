@@ -3617,27 +3617,42 @@ mod tests {
             "worktree A published a newer generation"
         );
 
-        for root in [&worktree_a, &worktree_b] {
+        let kind_from = |root: &std::path::PathBuf| {
+            let ladybug = ladybug.clone();
             let source = source_key_for(root);
-            let hits = ladybug
-                .memories_for_file(
-                    "ns",
-                    Some(&source),
-                    "src/hello.rs",
-                    None,
-                    false,
-                    &[],
-                    &[],
-                    20,
-                )
-                .await
-                .expect("graph read succeeds");
-            assert!(
-                hits.iter().any(|h| h.id == "rule-hello"),
-                "the rule is found for src/hello.rs from {}: {hits:?}",
-                root.display()
-            );
-        }
+            async move {
+                let hits = ladybug
+                    .memories_for_file(
+                        "ns",
+                        Some(&source),
+                        "src/hello.rs",
+                        None,
+                        false,
+                        &[],
+                        &[],
+                        20,
+                    )
+                    .await
+                    .expect("graph read succeeds");
+                hits.into_iter()
+                    .find(|h| h.id == "rule-hello")
+                    .unwrap_or_else(|| panic!("the rule is found for src/hello.rs from {source}"))
+                    .match_kind
+            }
+        };
+        // A's re-ingest relinked the plain target to A's new generation.
+        assert_eq!(
+            kind_from(&worktree_a).await,
+            crate::traits::GraphMatchKind::ExactFile,
+            "the relinked edge makes the rule an exact file match from A"
+        );
+        // B's ingest relinked the plain target to B's node and A's later
+        // re-ingest leaves that edge in place, so B also gets an exact match.
+        assert_eq!(
+            kind_from(&worktree_b).await,
+            crate::traits::GraphMatchKind::ExactFile,
+            "B's relink bound the plain target to B's node"
+        );
 
         std::fs::remove_dir_all(&worktree_a).ok();
         std::fs::remove_dir_all(&worktree_b).ok();

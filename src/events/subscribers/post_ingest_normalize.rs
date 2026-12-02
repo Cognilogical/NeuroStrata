@@ -58,25 +58,28 @@ pub(crate) fn normalize_payload_metadata(
     if !metadata.is_object() {
         return false;
     }
-    let exact_edge_targets = metadata
+    // Exact-target rows name other rows by id on purpose; rewriting any of
+    // their targets could relink a declaration to a different node.
+    if metadata
         .get("exact_edge_targets")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+    {
+        return false;
+    }
     for key in NORMALIZABLE_RELATION_KEYS {
         let Some(Value::Array(arr)) = metadata.get_mut(key) else {
             continue;
         };
         for item in arr.iter_mut() {
             let Value::String(s) = item else { continue };
-            if !exact_edge_targets {
-                if let Some((own, _, _)) = crate::parser::ingest::split_scoped_id(s) {
-                    if own == namespace {
-                        if let Some(unpinned) = crate::parser::ingest::unpinned_target(s) {
-                            *item = Value::String(unpinned);
-                            changed = true;
-                        }
-                        continue;
+            if let Some((own, _, _)) = crate::parser::ingest::split_scoped_id(s) {
+                if own == namespace {
+                    if let Some(unpinned) = crate::parser::ingest::unpinned_target(s) {
+                        *item = Value::String(unpinned);
+                        changed = true;
                     }
+                    continue;
                 }
             }
             if known.contains(s.as_str()) {
@@ -290,6 +293,21 @@ mod tests {
         });
         assert!(!normalize_payload_metadata(&known, "ns", &mut exact));
         assert_eq!(exact["related_to"][0], "ns::7::notes/a.md");
+    }
+
+    #[test]
+    fn normalize_payload_metadata_leaves_exact_target_rows_alone() {
+        // Both targets would be rewritten on an ordinary row: `notes/a.md`
+        // resolves to the ingested node, `ns::7::notes/a.md` is pinned.
+        let known = crate::store::ladybug::KnownIds::new(["ns::2::notes/a.md"]);
+        let original = serde_json::json!({
+            "exact_edge_targets": true,
+            "related_to": ["notes/a.md", "ns::7::notes/a.md"],
+            "governs": ["notes/a.md"],
+        });
+        let mut meta = original.clone();
+        assert!(!normalize_payload_metadata(&known, "ns", &mut meta));
+        assert_eq!(meta, original);
     }
 
     #[tokio::test]

@@ -7528,10 +7528,11 @@ pub struct KnownIds<'a> {
     /// held by more than one namespace is recorded as ambiguous and resolves to
     /// neither: a GOVERNS edge into another project's file is worse than none.
     by_path: std::collections::HashMap<&'a str, Option<&'a str>>,
-    /// Namespaces of the indexed qualified ids, so `ns::path` (a rule target
-    /// stored without a generation) is resolved by its path only when `ns` is
-    /// a namespace this index actually holds.
-    namespaces: std::collections::HashSet<&'a str>,
+    /// Qualified ids indexed by (namespace, logical path), so `ns::path` (a
+    /// rule target stored without a generation) resolves only to a node of
+    /// that namespace. A path held by two nodes of one namespace (two
+    /// generations) is ambiguous and resolves to neither.
+    by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
     /// The mention candidate map, derived once on first use. Rebuilding it
     /// per memory was O(memories x ids) on the edge-replay pass.
     candidates_cache: std::sync::OnceLock<std::collections::HashMap<String, String>>,
@@ -7565,7 +7566,8 @@ impl<'a> KnownIds<'a> {
         let mut id_set: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         let mut by_path: std::collections::HashMap<&'a str, Option<&'a str>> =
             std::collections::HashMap::new();
-        let mut namespaces: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
+        let mut by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>> =
+            std::collections::HashMap::new();
 
         for id in ids.into_iter().filter(|id| !id.is_empty()) {
             if let Some(active) = active_gen {
@@ -7588,7 +7590,12 @@ impl<'a> KnownIds<'a> {
                 if let Some((namespace, _)) =
                     id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
                 {
-                    namespaces.insert(namespace);
+                    if !path.is_empty() {
+                        by_ns_path
+                            .entry((namespace, path))
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(id));
+                    }
                 }
                 if !path.is_empty() {
                     by_path
@@ -7602,7 +7609,7 @@ impl<'a> KnownIds<'a> {
         Self {
             ids: id_set,
             by_path,
-            namespaces,
+            by_ns_path,
             candidates_cache: std::sync::OnceLock::new(),
         }
     }
@@ -7651,10 +7658,8 @@ impl<'a> KnownIds<'a> {
         if let Some((namespace, rest)) =
             declared.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
         {
-            if self.namespaces.contains(namespace)
-                && crate::parser::ingest::split_scoped_id(&declared).is_none()
-            {
-                if let Some(found) = self.by_path.get(rest) {
+            if crate::parser::ingest::split_scoped_id(&declared).is_none() {
+                if let Some(found) = self.by_ns_path.get(&(namespace, rest)) {
                     return found.map(str::to_string);
                 }
             }
@@ -25451,6 +25456,14 @@ eurostrata\src\daemon.rs",
         let both = KnownIds::new(["ns::4::src/hello.rs", "ns::5::src/hello.rs"]);
         assert_eq!(both.resolve("ns::src/hello.rs"), None);
         assert_eq!(both.resolve("src/hello.rs"), None);
+
+        // `ns::path` never leaves its namespace.
+        let two_ns = KnownIds::new(["a::1::x.rs", "b::1::y.rs", "b::1::x.rs"]);
+        assert_eq!(two_ns.resolve("a::y.rs"), None);
+        assert_eq!(two_ns.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
+        assert_eq!(two_ns.resolve("b::x.rs").as_deref(), Some("b::1::x.rs"));
+        let two_gens = KnownIds::new(["a::1::x.rs", "a::2::x.rs", "b::1::x.rs"]);
+        assert_eq!(two_gens.resolve("a::x.rs"), None);
     }
 
     /// The fallback's counts are the oracle's counts.
