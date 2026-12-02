@@ -14742,20 +14742,7 @@ impl VectorStore for LadybugStore {
             let safe_location_lines = escape_ladybug_string(&payload.location_lines);
             let safe_metadata = escape_ladybug_string(&serde_json::to_string(&payload.metadata)?);
 
-            let vec_str = format!(
-                "[{}]",
-                // R16: defense-in-depth (no native bind in lbug 0.20.4).
-                // Always emit decimal (e.g. 0 → 0.0) so ARRAY_DISTANCE
-                // binder never sees pure-integer arrays.
-                vector.iter().map(|f| {
-                    let s = format!("{}", f);
-                    if s.contains('.') || s.contains('e') || s.contains('E') {
-                        s
-                    } else {
-                        format!("{}.0", s)
-                    }
-                }).collect::<Vec<_>>().join(",")
-            );
+            let vec_str = cypher_float_array(&vector);
 
             if row_exists {
                 // Update only the row this namespace owns. A foreign row with
@@ -15146,6 +15133,88 @@ impl VectorStore for LadybugStore {
             // released by the deadline before the write landed.
         }
         outcome
+    }
+
+    /// One `CREATE` in one write turn, for a fresh machine-made record.
+    ///
+    /// `upsert` reads the store before it writes: a legacy-alias lookup, an
+    /// ontology refresh (a typed scan of the namespace) and the symbol list
+    /// for mention detection. A record with a fresh id and no edges, topology
+    /// or domain has nothing for those reads to resolve, and on a large store
+    /// the ontology read alone took 114-127 ms of a 170-373 ms audit write
+    /// (median of 9). The id check is the engine's own: `CREATE` refuses an
+    /// id that already exists, so this can never overwrite or move a row.
+    async fn append_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        crate::domain::validate_id_for_namespace(id, namespace)?;
+        let id = crate::domain::canonicalize_id_for_namespace(id, namespace)?;
+        crate::domain::validate_namespace(namespace)?;
+        crate::domain::validate_id(&id)?;
+        if namespace == QUARANTINE_NAMESPACE {
+            anyhow::bail!("namespace '_quarantine' is reserved for store migration");
+        }
+        // Anything `upsert` would resolve before writing is out of scope here:
+        // refuse it rather than store it unresolved.
+        if let Some(key) = [
+            "related_to",
+            "contained_by",
+            "governs",
+            "extracted_from",
+            "depends_on",
+            "topology",
+            "domain",
+        ]
+        .iter()
+        .find(|key| payload.metadata.get(**key).is_some())
+        {
+            anyhow::bail!("append_record does not resolve metadata.{key}; use upsert");
+        }
+        self.guard_first_write()?;
+        self.check_data_bearing_identity()?;
+        let first_write_flip = self.first_write_flip();
+
+        let mut payload = payload;
+        if payload.metadata.is_object() {
+            crate::domain::materialize_facets_bitemporal(
+                &payload.memory_type,
+                &mut payload.metadata,
+                chrono::Utc::now().timestamp(),
+            );
+        }
+        let insert_query = format!(
+            "CREATE (m:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '{}', location: '{}', location_lines: '{}', metadata: '{}', embedding: {}}})",
+            escape_ladybug_string(&id),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(&payload.content),
+            escape_ladybug_string(&payload.user_id),
+            escape_ladybug_string(&payload.memory_type),
+            escape_ladybug_string(payload.agent_name.as_deref().unwrap_or("unknown")),
+            escape_ladybug_string(&payload.location),
+            escape_ladybug_string(&payload.location_lines),
+            escape_ladybug_string(&serde_json::to_string(&payload.metadata)?),
+            cypher_float_array(&vector)
+        );
+        self.write_with_deadline("appending a record", move |conn| {
+            conn.query(&insert_query)?;
+            first_write_flip.flip_store_state_to_data();
+            Ok(())
+        })
+        .await?;
+        self.metrics.record(
+            namespace,
+            crate::telemetry::anomaly::MetricKind::MemoryCount,
+            "upsert",
+            chrono::Utc::now().timestamp(),
+            1.0,
+            std::collections::BTreeMap::new(),
+        );
+        self.lexical_apply_doc(Self::lexical_doc(namespace, &id, &payload));
+        Ok(())
     }
 
     /// CAS-by-write-turn: the read and the write happen inside one turn, and
@@ -17284,6 +17353,27 @@ impl crate::traits::AsAny for LadybugStore {
 
 /// A zero vector of `dimensions` floats, decimal-formatted for the engine's
 /// `ARRAY_DISTANCE` binder (R16) -- the shape structural nodes store.
+/// A vector spelled as a Cypher float array. lbug has no native bind for it,
+/// and ARRAY_DISTANCE refuses a pure-integer array, so every element carries
+/// a decimal point (0 -> 0.0).
+fn cypher_float_array(vector: &[f32]) -> String {
+    format!(
+        "[{}]",
+        vector
+            .iter()
+            .map(|f| {
+                let s = format!("{}", f);
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    s
+                } else {
+                    format!("{}.0", s)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
 fn zero_vector_str(dimensions: usize) -> String {
     format!("[{}]", vec!["0.0"; dimensions].join(","))
 }
@@ -23801,6 +23891,124 @@ eurostrata\src\daemon.rs",
         // The original row stays intact in ns-a.
         let original = store.get("ns-a", "shared-id").await.expect("read ns-a row");
         assert!(original.is_some(), "original row must remain untouched");
+    }
+
+    fn audit_test_payload(trace: &str) -> MemoryPayload {
+        MemoryPayload {
+            content: format!(
+                "guard_validate [allow] Bash: trace {trace}, payload_hash 7, rules none"
+            ),
+            user_id: "system".to_string(),
+            memory_type: "guard_event".to_string(),
+            agent_name: Some("thalamic_bus".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"trace_id": trace, "verdict": "allow", "rule_ids_triggered": []}),
+        }
+    }
+
+    /// The lean path must store the same row `upsert` would for an audit
+    /// record: same fields, same metadata after the write-time stamping.
+    #[tokio::test]
+    async fn append_record_stores_the_row_upsert_would() {
+        let store = retired_test_store().await;
+        store
+            .upsert(
+                "ns-a",
+                "ns-a::guard_event::via-upsert",
+                vec![0.0; 4],
+                audit_test_payload("t-1"),
+            )
+            .await
+            .expect("upsert the reference row");
+        store
+            .append_record(
+                "ns-a",
+                "ns-a::guard_event::via-append",
+                vec![0.0; 4],
+                audit_test_payload("t-1"),
+            )
+            .await
+            .expect("append the same record");
+        let (_, upserted) = store
+            .get("ns-a", "ns-a::guard_event::via-upsert")
+            .await
+            .unwrap()
+            .expect("the upserted row exists");
+        let (vector, appended) = store
+            .get("ns-a", "ns-a::guard_event::via-append")
+            .await
+            .unwrap()
+            .expect("the appended row exists");
+        assert_eq!(vector, vec![0.0; 4]);
+        assert_eq!(appended.content, upserted.content);
+        assert_eq!(appended.user_id, upserted.user_id);
+        assert_eq!(appended.memory_type, upserted.memory_type);
+        assert_eq!(appended.agent_name, upserted.agent_name);
+        assert_eq!(appended.metadata, upserted.metadata);
+    }
+
+    /// `CREATE` is the id check: an existing id, in this namespace or under
+    /// another namespace's prefix, is refused and the stored row is untouched.
+    #[tokio::test]
+    async fn append_record_never_overwrites_or_moves_a_row() {
+        let store = retired_test_store().await;
+        let mut original = audit_test_payload("t-original");
+        original.content = "the original row".to_string();
+        store
+            .upsert("ns-a", "ns-a::guard_event::taken", vec![0.0; 4], original)
+            .await
+            .expect("seed the row");
+        store
+            .append_record(
+                "ns-a",
+                "ns-a::guard_event::taken",
+                vec![0.0; 4],
+                audit_test_payload("t-2"),
+            )
+            .await
+            .expect_err("an existing id is refused");
+        store
+            .append_record(
+                "ns-b",
+                "ns-a::guard_event::taken",
+                vec![0.0; 4],
+                audit_test_payload("t-3"),
+            )
+            .await
+            .expect_err("another namespace's id is refused");
+        let (_, kept) = store
+            .get("ns-a", "ns-a::guard_event::taken")
+            .await
+            .unwrap()
+            .expect("the row is still in ns-a");
+        assert_eq!(kept.content, "the original row");
+        assert!(store
+            .get("ns-b", "ns-a::guard_event::taken")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// Edges, topology and domain are what `upsert` resolves before writing;
+    /// the lean path refuses them instead of storing them unresolved.
+    #[tokio::test]
+    async fn append_record_refuses_metadata_it_does_not_resolve() {
+        let store = retired_test_store().await;
+        for key in ["governs", "related_to", "topology", "domain"] {
+            let mut payload = audit_test_payload("t-4");
+            payload.metadata[key] = json!(["src/main.rs"]);
+            let id = format!("ns-a::guard_event::{key}");
+            let err = store
+                .append_record("ns-a", &id, vec![0.0; 4], payload)
+                .await
+                .expect_err("metadata to resolve is refused");
+            assert!(err.to_string().contains(key), "unexpected error: {err}");
+            assert!(
+                store.get("ns-a", &id).await.unwrap().is_none(),
+                "nothing is written"
+            );
+        }
     }
 
     #[tokio::test]

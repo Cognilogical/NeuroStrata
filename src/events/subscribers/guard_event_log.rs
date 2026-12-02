@@ -93,8 +93,12 @@ impl MemorySubscriber for GuardEventLog {
         // from this same pulse -- so the row lands where the call was made, not
         // where the subscriber was constructed.
         let namespace = ctx.namespace;
+        // `append_record`, not `upsert`: the row is new and declares nothing
+        // to resolve, and the bus abandons this write at 250 ms. Measured on
+        // a large store, `upsert`'s pre-write reads ran it to 170-373 ms
+        // (median), and a write cancelled before its statement starts is lost.
         ctx.store
-            .upsert(
+            .append_record(
                 namespace,
                 &audit_id(namespace),
                 vec![0.0; self.dimensions],
@@ -109,7 +113,6 @@ impl MemorySubscriber for GuardEventLog {
                 ),
             )
             .await
-            .map(|_| ())
     }
 }
 

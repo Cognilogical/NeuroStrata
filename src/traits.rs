@@ -483,6 +483,24 @@ pub trait VectorStore: Send + Sync + AsAny {
         payload: MemoryPayload,
     ) -> Result<UpsertReport>;
 
+    /// Write one new machine-made record, such as a `guard_event` audit row.
+    ///
+    /// The caller mints a fresh id, and the metadata declares no edges,
+    /// topology or domain. Such a row has nothing for `upsert`'s pre-write
+    /// reads to resolve, so a store may write it in one statement. The default
+    /// is a plain `upsert`.
+    async fn append_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        self.upsert(namespace, id, vector, payload)
+            .await
+            .map(|_| ())
+    }
+
     /// Atomically increment an integer metadata counter on one row.
     ///
     /// The default is a read-modify-write, which is only safe when callers
