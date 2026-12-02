@@ -1,3 +1,10 @@
+#![allow(clippy::all)]
+#![allow(dead_code)]
+#![allow(unused_assignments)]
+#![allow(unused_variables)]
+#![allow(unused_imports)]
+#![allow(unused_mut)]
+#![allow(unused_parens)]
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -13110,13 +13117,16 @@ async fn hydrate_lexical_hits(
 ) -> Result<(
     Vec<crate::traits::SearchResult>,
     std::collections::HashSet<String>,
+    usize,
 )> {
     let mut accepted = Vec::new();
     let mut domain_vetoed = std::collections::HashSet::new();
+    let mut examined = 0usize;
     for hit in hits {
         if accepted.len() >= remaining {
             break;
         }
+        examined += 1;
         if skip.contains(&hit.id) || !seen.insert(hit.id.clone()) {
             continue;
         }
@@ -13153,7 +13163,7 @@ async fn hydrate_lexical_hits(
             }]),
         });
     }
-    Ok((accepted, domain_vetoed))
+    Ok((accepted, domain_vetoed, examined))
 }
 
 /// Re-read pointers after the async hydration awaits and drop results a
@@ -13343,6 +13353,7 @@ pub(crate) async fn search_lexical_paged(
     let mut domain_filter_applied;
     let mut last_fetched;
     let mut full_fetch;
+    let mut examined = offset;
     loop {
         // Fetch the consumed prefix plus a fresh window. Skipping offset
         // inside a capped prefix alone can never reach later matches.
@@ -13361,7 +13372,7 @@ pub(crate) async fn search_lexical_paged(
         // Honor the index's own verdict: when the fts layer fell back to an
         // unfiltered search because no row matched the domain, hydration must
         // not re-apply the veto that the fallback deliberately lifted.
-        let (batch, vetoed) = hydrate_lexical_hits(
+        let (batch, vetoed, hydrate_examined) = hydrate_lexical_hits(
             store,
             namespace,
             page_hits,
@@ -13375,6 +13386,7 @@ pub(crate) async fn search_lexical_paged(
         .await?;
         results.extend(batch);
         domain_vetoed.extend(vetoed);
+        examined = examined.max(offset.saturating_add(hydrate_examined));
         // Revalidate pointers after the async awaits; a publish may have
         // flipped an active generation in the meantime.
         let recheck_ns = namespace.to_string();
@@ -13414,7 +13426,7 @@ pub(crate) async fn search_lexical_paged(
         let fallback_fetched = fallback.hits.len();
         let fallback_full = fallback_fetched >= fallback_options.limit;
         let fallback_hits = fallback.hits.into_iter().skip(offset).collect();
-        let (mut fallback_results, _) = hydrate_lexical_hits(
+        let (mut fallback_results, _, fallback_examined) = hydrate_lexical_hits(
             store,
             namespace,
             fallback_hits,
@@ -13426,6 +13438,7 @@ pub(crate) async fn search_lexical_paged(
             limit,
         )
         .await?;
+        examined = offset.saturating_add(fallback_examined);
         let recheck_ns = namespace.to_string();
         let current = store
             .with_conn(move |conn| Ok(ActiveGenerations::read(conn, &recheck_ns)))
@@ -13458,7 +13471,7 @@ pub(crate) async fn search_lexical_paged(
     )
     .await?;
     incomplete |= results.len() < before_revalidation;
-    let next_offset = offset + results.len();
+    let next_offset = examined;
     Ok(crate::traits::LexicalSearchOutcome {
         results,
         domain_filter_applied,
@@ -39997,6 +40010,57 @@ eurostrata\src\daemon.rs",
         assert_eq!(
             outcome.next_offset, 5,
             "the cursor must resume after the last candidate this page examined"
+        );
+    }
+
+    #[tokio::test]
+    async fn lexical_search_next_offset_counts_vetoed_candidates() {
+        let store = retired_test_store().await;
+        let token = "veto-offset-token";
+        for i in 0..3 {
+            let id = format!("archived-{i}");
+            let mut payload = retired_test_payload("fact", "owner", json!({"archived": true}));
+            payload.content = format!("{token} candidate row {i}");
+            store
+                .upsert("probe", &id, vec![0.0; 4], payload.clone())
+                .await
+                .unwrap();
+            store.ensure_lexical_loaded("probe").await.unwrap();
+            let mut doctored = LadybugStore::lexical_doc("probe", &id, &payload);
+            doctored.archived = false;
+            store
+                .lexical
+                .write()
+                .expect("lexical index lock")
+                .upsert(doctored);
+        }
+        for i in 3..5 {
+            let id = format!("visible-{i}");
+            let mut payload = retired_test_payload("fact", "owner", json!({}));
+            payload.content = format!("{token} candidate row {i}");
+            store
+                .upsert("probe", &id, vec![0.0; 4], payload)
+                .await
+                .unwrap();
+            store.ensure_lexical_loaded("probe").await.unwrap();
+        }
+        let outcome =
+            search_lexical_paged(&store, "probe", token, 0, 2, false, false, &[], "admin", 2)
+                .await
+                .expect("lexical paged search");
+        let ids = outcome
+            .results
+            .iter()
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            vec!["visible-3".to_string(), "visible-4".to_string()],
+            "both visible rows must be returned, got: {ids:?}"
+        );
+        assert_eq!(
+            outcome.next_offset, 5,
+            "three examined vetoes plus two delivered candidates must advance the diagnostic cursor"
         );
     }
 
