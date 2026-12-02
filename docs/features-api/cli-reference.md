@@ -286,6 +286,8 @@ Read-only upgrade and schema consistency audit across one or all namespaces, wit
 neurostrata-mcp doctor [--namespace <ns>]
 ```
 
+Rule targets are stored as `ns::path`, without an ingest generation, so a rule stays on its file across re-ingests and from every worktree. `doctor` counts a stored `ns::path` target as present, and `normalize-metadata` rewrites a generation-pinned `ns::G::path` target to `ns::path`, as the post-ingest pass does.
+
 ### `bus-metrics`
 
 Queries the Thalamic Bus event dispatcher counters (`published`, `delivered`, `dropped`, `queue_depth`) over HTTP.
