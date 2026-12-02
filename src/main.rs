@@ -3838,6 +3838,40 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DoctorTarget {
+    Present,
+    Resolvable,
+    Missing,
+}
+
+/// How doctor reports one declared edge target of namespace `ns`.
+fn doctor_target_state(
+    known: &crate::store::ladybug::KnownIds<'_>,
+    ns: &str,
+    target: &str,
+) -> DoctorTarget {
+    if known.contains(target) {
+        return DoctorTarget::Present;
+    }
+    // A plain `ns::path` target is the stored form, not a declaration that
+    // still needs resolving. It is present while any generation holds the
+    // path: two published worktrees hold it twice, which `resolve` calls
+    // ambiguous.
+    let own_path = crate::parser::ingest::split_scoped_id(target)
+        .is_none()
+        .then(|| crate::parser::ingest::own_namespace_path(ns, target))
+        .flatten();
+    match known.resolve(target) {
+        _ if own_path.is_some_and(|path| known.holds_namespace_path(ns, path)) => {
+            DoctorTarget::Present
+        }
+        Some(_) if own_path.is_some() => DoctorTarget::Present,
+        Some(_) => DoctorTarget::Resolvable,
+        None => DoctorTarget::Missing,
+    }
+}
+
 async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()> {
     // Read-only by design: it names what an upgrade left
     // behind and how to fix it, and touches nothing itself.
@@ -3928,18 +3962,10 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
                 never_read += 1;
             }
             for edge in crate::store::ladybug::edge_specs(&memory.payload.metadata) {
-                if known.contains(&edge.target_id) {
-                    continue;
-                }
-                match known.resolve(&edge.target_id) {
-                    // A plain `ns::path` target is the stored form, not a
-                    // declaration that still needs resolving.
-                    Some(_)
-                        if crate::parser::ingest::split_scoped_id(&edge.target_id).is_none()
-                            && crate::parser::ingest::own_namespace_path(ns, &edge.target_id)
-                                .is_some() => {}
-                    Some(_) => resolvable.push(edge.target_id.clone()),
-                    None => missing.push(edge.target_id.clone()),
+                match doctor_target_state(&known, ns, &edge.target_id) {
+                    DoctorTarget::Present => {}
+                    DoctorTarget::Resolvable => resolvable.push(edge.target_id.clone()),
+                    DoctorTarget::Missing => missing.push(edge.target_id.clone()),
                 }
             }
         }
@@ -4055,6 +4081,33 @@ mod tests {
         let other = train_lock_for(&normalized("v2"));
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &other));
+    }
+
+    #[test]
+    fn doctor_does_not_report_a_plain_target_held_by_two_worktrees_as_missing() {
+        // Two published worktrees: the path is held by two generations.
+        let known = crate::store::ladybug::KnownIds::new([
+            "ns::4::src/hello.rs",
+            "ns::5::src/hello.rs",
+            "ns::4::src/one.rs",
+        ]);
+        assert_eq!(known.resolve("ns::src/hello.rs"), None, "ambiguous");
+        assert_eq!(
+            doctor_target_state(&known, "ns", "ns::src/hello.rs"),
+            DoctorTarget::Present
+        );
+        assert_eq!(
+            doctor_target_state(&known, "ns", "ns::src/one.rs"),
+            DoctorTarget::Present
+        );
+        assert_eq!(
+            doctor_target_state(&known, "ns", "ns::src/gone.rs"),
+            DoctorTarget::Missing
+        );
+        assert_eq!(
+            doctor_target_state(&known, "ns", "src/one.rs"),
+            DoctorTarget::Resolvable
+        );
     }
 
     #[test]

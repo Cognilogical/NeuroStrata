@@ -4175,6 +4175,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rule_saved_while_two_worktrees_are_published_reaches_both() {
+        // Both worktrees are published before the rule is saved, so the path
+        // is held by two generations of one namespace when the rule is written.
+        use crate::traits::{GraphMatchKind, GraphRead};
+        let worktree_a = std::env::temp_dir().join(format!("ns-two-a-{}", uuid::Uuid::new_v4()));
+        let worktree_b = std::env::temp_dir().join(format!("ns-two-b-{}", uuid::Uuid::new_v4()));
+        for root in [&worktree_a, &worktree_b] {
+            std::fs::create_dir_all(root.join("src")).expect("create worktree");
+            std::fs::write(root.join("src/hello.rs"), "fn main() {}").expect("write hello");
+            std::fs::write(root.join("src/other.rs"), "fn other() {}").expect("write other");
+        }
+        let db = std::env::temp_dir().join(format!("ns-two-db-{}", uuid::Uuid::new_v4()));
+        let ladybug =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store: Arc<dyn VectorStore> = ladybug.clone();
+        store.init("ns").await.expect("create the schema");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        let ingest = |root: std::path::PathBuf| {
+            let schema = schema.clone();
+            let store = store.clone();
+            async move {
+                ingest_directory(
+                    &root,
+                    &schema,
+                    Arc::new(ZeroEmbedder),
+                    store,
+                    "ns",
+                    None,
+                    &[],
+                )
+                .await
+                .expect("worktree ingests");
+            }
+        };
+        let kind_from = |root: &std::path::PathBuf| {
+            let ladybug = ladybug.clone();
+            let source = source_key_for(root);
+            async move {
+                ladybug
+                    .memories_for_file(
+                        "ns",
+                        Some(&source),
+                        "src/hello.rs",
+                        None,
+                        false,
+                        &[],
+                        &[],
+                        20,
+                    )
+                    .await
+                    .expect("graph read succeeds")
+                    .into_iter()
+                    .find(|h| h.id == "rule-hello")
+                    .map(|h| h.match_kind)
+            }
+        };
+
+        ingest(worktree_a.clone()).await;
+        ingest(worktree_b.clone()).await;
+        let gen_a = store
+            .active_generation("ns", &source_key_for(&worktree_a))
+            .await
+            .unwrap();
+        let gen_b = store
+            .active_generation("ns", &source_key_for(&worktree_b))
+            .await
+            .unwrap();
+        assert!(gen_b > gen_a, "B is the newest published worktree");
+
+        store
+            .upsert(
+                "ns",
+                "rule-hello",
+                vec![0.0; 4],
+                crate::traits::MemoryPayload {
+                    content: "hello.rs keeps main tiny".to_string(),
+                    user_id: "agent".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "governs": ["src/hello.rs"],
+                        "valid_from": 1_700_000_000,
+                    }),
+                },
+            )
+            .await
+            .expect("rule saved");
+        let (_, saved) = store.get("ns", "rule-hello").await.unwrap().unwrap();
+        let before = (kind_from(&worktree_a).await, kind_from(&worktree_b).await);
+
+        std::fs::write(worktree_a.join("src/other.rs"), "fn other() { loop {} }").unwrap();
+        ingest(worktree_a.clone()).await;
+        let after = (kind_from(&worktree_a).await, kind_from(&worktree_b).await);
+
+        let observed = format!(
+            "stored governs {}, before A re-ingest (A, B) {before:?}, after {after:?}",
+            saved.metadata["governs"]
+        );
+        // The write-time index lists one row per logical path (the newest
+        // generation), so the bare path resolves and is stored unpinned.
+        assert_eq!(
+            saved.metadata["governs"],
+            serde_json::json!(["ns::src/hello.rs"]),
+            "{observed}"
+        );
+        // The write binds the newest generation only (B); A finds the rule
+        // through the declaration.
+        assert_eq!(
+            before,
+            (
+                Some(GraphMatchKind::MetadataFallback),
+                Some(GraphMatchKind::ExactFile)
+            ),
+            "{observed}"
+        );
+        // A's re-ingest binds A's new node and leaves B's edge in place.
+        assert_eq!(
+            after,
+            (
+                Some(GraphMatchKind::ExactFile),
+                Some(GraphMatchKind::ExactFile)
+            ),
+            "{observed}"
+        );
+
+        std::fs::remove_dir_all(&worktree_a).ok();
+        std::fs::remove_dir_all(&worktree_b).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    #[tokio::test]
     async fn a_failed_staging_leaves_the_previous_generation_active() {
         // A missing file mid-walk fails the producer only after some nodes have
         // already staged. The failed generation must be discarded and the
