@@ -3955,36 +3955,134 @@ mod tests {
             );
         }
 
-        let hits: Vec<(String, GraphMatchKind)> = ladybug
-            .memories_for_file(
-                "ns",
-                Some(&source_a),
-                "src/only_a.rs",
-                None,
-                false,
-                &[],
-                &[],
-                20,
-            )
-            .await
-            .expect("graph read succeeds")
-            .into_iter()
-            .map(|h| (h.id, h.match_kind))
-            .collect();
-        let kind_of = |id: &str| hits.iter().find(|(h, _)| h == id).map(|(_, k)| *k);
+        let kinds_from_a = || {
+            let ladybug = ladybug.clone();
+            let source_a = source_a.clone();
+            async move {
+                ladybug
+                    .memories_for_file(
+                        "ns",
+                        Some(&source_a),
+                        "src/only_a.rs",
+                        None,
+                        false,
+                        &[],
+                        &[],
+                        20,
+                    )
+                    .await
+                    .expect("graph read succeeds")
+                    .into_iter()
+                    .map(|h| (h.id, h.match_kind))
+                    .collect::<Vec<(String, GraphMatchKind)>>()
+            }
+        };
+        let kind_of = |hits: &[(String, GraphMatchKind)], id: &str| {
+            hits.iter().find(|(h, _)| h == id).map(|(_, k)| *k)
+        };
+        let hits = kinds_from_a().await;
         assert_eq!(
-            kind_of("rule-only-a"),
+            kind_of(&hits, "rule-only-a"),
             Some(GraphMatchKind::ExactFile),
             "the GOVERNS edge reaches ns::{gen_a}::src/only_a.rs at save: {hits:?}"
         );
         assert_eq!(
-            kind_of("fact-only-a"),
+            kind_of(&hits, "fact-only-a"),
             Some(GraphMatchKind::Related),
             "the RELATES_TO edge reaches ns::{gen_a}::src/only_a.rs at save: {hits:?}"
         );
 
+        // Saved with the stored spelling, `ns::src/only_a.rs`: both the two
+        // memories saved again and two new ones that never had an edge must
+        // reach the older worktree's node, not only the newest generation. The
+        // new ones matter because a re-save leaves the first save's edges.
+        for (id, memory_type, key) in [
+            ("rule-only-a", "rule", "governs"),
+            ("fact-only-a", "fact", "related_to"),
+            ("rule-only-a-plain", "rule", "governs"),
+            ("fact-only-a-plain", "fact", "related_to"),
+        ] {
+            store
+                .upsert(
+                    "ns",
+                    id,
+                    vec![0.0; 4],
+                    plain_target_payload(
+                        memory_type,
+                        serde_json::json!({ key: ["ns::src/only_a.rs"] }),
+                    ),
+                )
+                .await
+                .expect("memory saved with the stored spelling");
+        }
+        let hits = kinds_from_a().await;
+        for (id, kind) in [
+            ("rule-only-a", GraphMatchKind::ExactFile),
+            ("fact-only-a", GraphMatchKind::Related),
+            ("rule-only-a-plain", GraphMatchKind::ExactFile),
+            ("fact-only-a-plain", GraphMatchKind::Related),
+        ] {
+            assert_eq!(
+                kind_of(&hits, id),
+                Some(kind),
+                "{id} saved as ns::src/only_a.rs links ns::{gen_a}::src/only_a.rs: {hits:?}"
+            );
+        }
+
         std::fs::remove_dir_all(&worktree_a).ok();
         std::fs::remove_dir_all(&worktree_b).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    #[tokio::test]
+    async fn an_own_namespace_row_id_binds_that_row_not_a_bare_id_elsewhere() {
+        // `ns::note-x` is a real row, not a file. Path resolution of `note-x`
+        // would find the bare id another namespace holds; the edge must stay
+        // on the row the target names.
+        let db = std::env::temp_dir().join(format!("ns-rowid-db-{}", uuid::Uuid::new_v4()));
+        let ladybug =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store: Arc<dyn VectorStore> = ladybug.clone();
+        store.init("ns").await.expect("create the schema");
+        store.init("other").await.expect("create the schema");
+        store
+            .upsert(
+                "ns",
+                "ns::note-x",
+                vec![0.0; 4],
+                plain_target_payload("fact", serde_json::json!({})),
+            )
+            .await
+            .expect("own row written");
+        store
+            .upsert(
+                "other",
+                "note-x",
+                vec![0.0; 4],
+                plain_target_payload("fact", serde_json::json!({})),
+            )
+            .await
+            .expect("bare row written");
+        assert!(store.get("ns", "ns::note-x").await.unwrap().is_some());
+        assert!(store.get("other", "note-x").await.unwrap().is_some());
+
+        store
+            .upsert(
+                "ns",
+                "rule-x",
+                vec![0.0; 4],
+                plain_target_payload("rule", serde_json::json!({ "related_to": ["ns::note-x"] })),
+            )
+            .await
+            .expect("rule saved");
+        assert!(
+            ladybug
+                .has_edge("ns", "rule-x", "RELATES_TO", "ns::note-x")
+                .await
+                .unwrap(),
+            "the RELATES_TO edge reaches the row the target names"
+        );
+
         std::fs::remove_dir_all(&db).ok();
     }
 
