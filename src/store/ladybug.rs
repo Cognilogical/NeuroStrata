@@ -8545,12 +8545,6 @@ impl<'a> KnownIds<'a> {
         self.ids.contains(id)
     }
 
-    /// Whether any node of `namespace` holds `path`, including a path held by
-    /// two generations (two published worktrees) that `resolve` calls ambiguous.
-    pub fn holds_namespace_path(&self, namespace: &str, path: &str) -> bool {
-        self.by_ns_path.contains_key(&(namespace, path))
-    }
-
     /// Iterate the indexed ids (for mention candidate derivation).
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.ids.iter().copied()
@@ -19798,7 +19792,8 @@ fn read_metadata_fallback_rows(
         }
         // `ns::path` (and a legacy generation-pinned `ns::G::path`) in this
         // namespace names the same file as the bare path, from any worktree.
-        // An exact-target row names other rows by id, never a file path.
+        // An exact-target row names other rows by id, so its targets are
+        // never read as `ns::path` aliases.
         let exact = metadata
             .get("exact_edge_targets")
             .and_then(Value::as_bool)
