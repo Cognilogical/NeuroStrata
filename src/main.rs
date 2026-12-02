@@ -378,10 +378,10 @@ enum Commands {
     /// Normalize declared edge targets to qualified ids where they resolve
     ///
     /// For every non-ingested memory in the namespace, rewrites each target in
-    /// `related_to`, `contained_by`, `governs` and `extracted_from` to the
-    /// qualified id it resolves to (when resolution is unambiguous). Uses the
-    /// existing vector, so no re-embedding. Ingested nodes and code-node ids
-    /// are never touched. Run with the daemon stopped.
+    /// `related_to`, `contained_by`, `governs`, `extracted_from` and
+    /// `depends_on` to the qualified id it resolves to (when resolution is
+    /// unambiguous). Uses the existing vector, so no re-embedding. Ingested
+    /// nodes and code-node ids are never touched. Run with the daemon stopped.
     #[command(name = "normalize-metadata")]
     NormalizeMetadata {
         /// The exact project name

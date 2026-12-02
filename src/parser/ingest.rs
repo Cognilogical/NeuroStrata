@@ -3793,6 +3793,201 @@ mod tests {
         std::fs::remove_dir_all(&db).ok();
     }
 
+    /// A memory payload for the plain-target tests below.
+    fn plain_target_payload(
+        memory_type: &str,
+        metadata: serde_json::Value,
+    ) -> crate::traits::MemoryPayload {
+        crate::traits::MemoryPayload {
+            content: format!("{memory_type} about a file"),
+            user_id: "agent".to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rule_saved_beside_a_pre_generation_row_binds_the_active_node() {
+        // A store upgraded from before generations still holds `ns::src/a.rs`
+        // as a row of its own. The rule's stored target has that spelling, but
+        // its edge must reach the active generation's node, not the old row.
+        use crate::traits::{GraphMatchKind, GraphRead};
+        let root = std::env::temp_dir().join(format!("ns-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("src")).expect("create worktree");
+        std::fs::write(root.join("src/a.rs"), "fn a() {}").expect("write a");
+        let db = std::env::temp_dir().join(format!("ns-legacy-db-{}", uuid::Uuid::new_v4()));
+        let ladybug =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store: Arc<dyn VectorStore> = ladybug.clone();
+        store.init("ns").await.expect("create the schema");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        ingest_directory(
+            &root,
+            &schema,
+            Arc::new(ZeroEmbedder),
+            store.clone(),
+            "ns",
+            None,
+            &[],
+        )
+        .await
+        .expect("worktree ingests");
+        let source = source_key_for(&root);
+        let generation = store.active_generation("ns", &source).await.unwrap();
+        let active_node = format!("ns::{generation}::src/a.rs");
+        assert!(store.get("ns", &active_node).await.unwrap().is_some());
+
+        let mut legacy = plain_target_payload("file", serde_json::json!({}));
+        legacy.user_id = "auto-ingestor".to_string();
+        store
+            .upsert("ns", "ns::src/a.rs", vec![0.0; 4], legacy)
+            .await
+            .expect("legacy row written");
+        assert!(
+            store.get("ns", "ns::src/a.rs").await.unwrap().is_some(),
+            "precondition: the pre-generation row exists under its own id"
+        );
+
+        store
+            .upsert(
+                "ns",
+                "rule-a",
+                vec![0.0; 4],
+                plain_target_payload("rule", serde_json::json!({ "governs": ["src/a.rs"] })),
+            )
+            .await
+            .expect("rule saved");
+        let (_, saved) = store.get("ns", "rule-a").await.unwrap().unwrap();
+        assert_eq!(
+            saved.metadata["governs"],
+            serde_json::json!(["ns::src/a.rs"])
+        );
+
+        let hit = ladybug
+            .memories_for_file("ns", Some(&source), "src/a.rs", None, false, &[], &[], 20)
+            .await
+            .expect("graph read succeeds")
+            .into_iter()
+            .find(|h| h.id == "rule-a")
+            .map(|h| (h.match_kind, h.explanation));
+        assert_eq!(
+            hit.as_ref().map(|(kind, _)| *kind),
+            Some(GraphMatchKind::ExactFile),
+            "the GOVERNS edge reaches {active_node}, not the pre-generation row: {hit:?}"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
+    #[tokio::test]
+    async fn a_rule_naming_a_file_only_the_older_worktree_holds_links_at_save() {
+        // Two worktrees are published and only the older one holds the file.
+        // The write resolves the path to the older worktree's node; the edge
+        // must form at save time, since `related_to` has no metadata fallback.
+        use crate::traits::{GraphMatchKind, GraphRead};
+        let worktree_a = std::env::temp_dir().join(format!("ns-old-a-{}", uuid::Uuid::new_v4()));
+        let worktree_b = std::env::temp_dir().join(format!("ns-old-b-{}", uuid::Uuid::new_v4()));
+        for root in [&worktree_a, &worktree_b] {
+            std::fs::create_dir_all(root.join("src")).expect("create worktree");
+            std::fs::write(root.join("src/hello.rs"), "fn main() {}").expect("write hello");
+        }
+        std::fs::write(worktree_a.join("src/only_a.rs"), "fn only_a() {}").expect("write only_a");
+        let db = std::env::temp_dir().join(format!("ns-old-db-{}", uuid::Uuid::new_v4()));
+        let ladybug =
+            Arc::new(crate::store::LadybugStore::for_testing(&db, 4).expect("open temp database"));
+        let store: Arc<dyn VectorStore> = ladybug.clone();
+        store.init("ns").await.expect("create the schema");
+        let schema =
+            ParserSchema::load(include_str!("../schema.json")).expect("shipped schema parses");
+        for root in [&worktree_a, &worktree_b] {
+            ingest_directory(
+                root,
+                &schema,
+                Arc::new(ZeroEmbedder),
+                store.clone(),
+                "ns",
+                None,
+                &[],
+            )
+            .await
+            .expect("worktree ingests");
+        }
+        let source_a = source_key_for(&worktree_a);
+        let gen_a = store.active_generation("ns", &source_a).await.unwrap();
+        let gen_b = store
+            .active_generation("ns", &source_key_for(&worktree_b))
+            .await
+            .unwrap();
+        assert!(gen_b > gen_a, "B is the newest published worktree");
+
+        store
+            .upsert(
+                "ns",
+                "rule-only-a",
+                vec![0.0; 4],
+                plain_target_payload("rule", serde_json::json!({ "governs": ["src/only_a.rs"] })),
+            )
+            .await
+            .expect("rule saved");
+        store
+            .upsert(
+                "ns",
+                "fact-only-a",
+                vec![0.0; 4],
+                plain_target_payload(
+                    "fact",
+                    serde_json::json!({ "related_to": ["src/only_a.rs"] }),
+                ),
+            )
+            .await
+            .expect("fact saved");
+        for (id, key) in [("rule-only-a", "governs"), ("fact-only-a", "related_to")] {
+            let (_, saved) = store.get("ns", id).await.unwrap().unwrap();
+            assert_eq!(
+                saved.metadata[key],
+                serde_json::json!(["ns::src/only_a.rs"]),
+                "{id} stores the unpinned target"
+            );
+        }
+
+        let hits: Vec<(String, GraphMatchKind)> = ladybug
+            .memories_for_file(
+                "ns",
+                Some(&source_a),
+                "src/only_a.rs",
+                None,
+                false,
+                &[],
+                &[],
+                20,
+            )
+            .await
+            .expect("graph read succeeds")
+            .into_iter()
+            .map(|h| (h.id, h.match_kind))
+            .collect();
+        let kind_of = |id: &str| hits.iter().find(|(h, _)| h == id).map(|(_, k)| *k);
+        assert_eq!(
+            kind_of("rule-only-a"),
+            Some(GraphMatchKind::ExactFile),
+            "the GOVERNS edge reaches ns::{gen_a}::src/only_a.rs at save: {hits:?}"
+        );
+        assert_eq!(
+            kind_of("fact-only-a"),
+            Some(GraphMatchKind::Related),
+            "the RELATES_TO edge reaches ns::{gen_a}::src/only_a.rs at save: {hits:?}"
+        );
+
+        std::fs::remove_dir_all(&worktree_a).ok();
+        std::fs::remove_dir_all(&worktree_b).ok();
+        std::fs::remove_dir_all(&db).ok();
+    }
+
     #[tokio::test]
     async fn a_failed_staging_leaves_the_previous_generation_active() {
         // A missing file mid-walk fails the producer only after some nodes have

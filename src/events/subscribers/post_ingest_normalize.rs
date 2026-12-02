@@ -2,10 +2,10 @@
 //!
 //! On an `ingest_done` pulse it runs one AC4 normalization pass over the
 //! pulse's namespace: every declared relation target in `related_to`,
-//! `contained_by`, `governs`, and `extracted_from` that can be resolved to an
-//! id the store holds is rewritten to that exact id in place, so graph edge
-//! canonicalization converges without an agent remembering to do it. The
-//! pass itself is [`normalize_namespace_targets`].
+//! `contained_by`, `governs`, `extracted_from`, and `depends_on` that can be
+//! resolved to an id the store holds is rewritten to that exact id in place,
+//! so graph edge canonicalization converges without an agent remembering to
+//! do it. The pass itself is [`normalize_namespace_targets`].
 //!
 //! The same pulse then clears the ingested namespace's export-freshness
 //! `dirty` flag via
@@ -34,11 +34,17 @@ impl PostIngestNormalize {
     }
 }
 
-/// The relation keys whose string targets are normalized in place.
-const NORMALIZABLE_RELATION_KEYS: [&str; 4] =
-    ["related_to", "contained_by", "governs", "extracted_from"];
+/// The relation keys whose string targets are normalized in place: the same
+/// keys `upsert` rewrites at write time.
+const NORMALIZABLE_RELATION_KEYS: [&str; 5] = [
+    "related_to",
+    "contained_by",
+    "governs",
+    "extracted_from",
+    "depends_on",
+];
 
-/// Rewrite every string element of the four relation arrays in one memory's
+/// Rewrite every string element of the relation arrays in one memory's
 /// metadata. Returns true when anything changed; the metadata object is
 /// mutated in place so the caller only needs to persist it.
 ///
@@ -287,6 +293,12 @@ mod tests {
             "idempotent"
         );
 
+        // `depends_on` is rewritten at write time too, so a pinned target
+        // there is migrated the same way.
+        let mut deps = serde_json::json!({ "depends_on": ["ns::1::src/hello.rs"] });
+        assert!(normalize_payload_metadata(&known, "ns", &mut deps));
+        assert_eq!(deps["depends_on"][0], "ns::src/hello.rs", "{deps}");
+
         let mut exact = serde_json::json!({
             "exact_edge_targets": true,
             "related_to": ["ns::7::notes/a.md"],
@@ -331,7 +343,10 @@ mod tests {
                 vec![0.0; 4],
                 payload(
                     "agent",
-                    serde_json::json!({ "governs": ["ns::1::src/hello.rs"] }),
+                    serde_json::json!({
+                        "governs": ["ns::1::src/hello.rs"],
+                        "depends_on": ["ns::1::src/hello.rs"],
+                    }),
                 ),
             )
             .await
@@ -340,6 +355,7 @@ mod tests {
         assert_eq!(updated, 1);
         let meta = mock.metadata_of("ns", "rule-1").expect("row kept");
         assert_eq!(meta["governs"][0], "ns::src/hello.rs", "{meta}");
+        assert_eq!(meta["depends_on"][0], "ns::src/hello.rs", "{meta}");
         let ingested = mock.metadata_of("ns", "ns::2::src/hello.rs").unwrap();
         assert_eq!(
             ingested,
