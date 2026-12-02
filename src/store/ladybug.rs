@@ -7744,6 +7744,38 @@ fn exact_target_exists(conn: &Connection, id: &str) -> Result<bool> {
     Ok(rows.next().is_some())
 }
 
+/// Whether a declared target is this namespace's `ns::path` spelling: own
+/// namespace, no generation segment.
+fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
+    crate::parser::ingest::split_scoped_id(declared).is_none()
+        && crate::parser::ingest::own_namespace_path(namespace, declared).is_some()
+}
+
+/// The node an own-namespace `ns::path` target (never a pinned `ns::G::path`)
+/// binds on write: the node the write-time rewrite resolved it to, else the
+/// active generation's node for that path. `None` leaves the caller's exact-id
+/// lookup, which a store from before generations answers with its legacy row.
+fn bind_unpinned_own_target(
+    conn: &Connection,
+    namespace: &str,
+    declared: &str,
+    rewritten: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    if !is_unpinned_own_target(namespace, declared) {
+        return None;
+    }
+    let path = crate::parser::ingest::own_namespace_path(namespace, declared)?;
+    if let Some(resolved) = rewritten.get(declared) {
+        if matches!(exact_target_exists(conn, resolved), Ok(true)) {
+            return Some(resolved.clone());
+        }
+    }
+    match resolve_target_on_write(conn, namespace, path) {
+        crate::traits::TargetResolution::Resolved(found) => Some(found),
+        _ => None,
+    }
+}
+
 /// A caller-guaranteed exact target is looked up verbatim in this namespace.
 /// Path/suffix inference could bind a different node that shares the logical
 /// path, which is exactly what `exact_edge_targets` asks to avoid.
@@ -15675,7 +15707,8 @@ impl VectorStore for LadybugStore {
         };
         // Parse shape warnings from the ORIGINAL payload before the write.
         let mut payload = payload;
-        // AC3: canonicalize resolvable (unqualified) edge targets at write time.
+        // AC3: canonicalize resolvable (unqualified) edge targets at write time,
+        // and look up the node an own-namespace `ns::path` target means now.
         let mut cached_symbol_ids: Option<std::sync::Arc<Vec<String>>> = None;
         let has_unqualified_edge_target = [
             "related_to",
@@ -15694,6 +15727,7 @@ impl VectorStore for LadybugStore {
                     arr.iter().any(|item| {
                         item.as_str().map_or(false, |s| {
                             !s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+                                || is_unpinned_own_target(&namespace, s)
                         })
                     })
                 })
@@ -15707,6 +15741,12 @@ impl VectorStore for LadybugStore {
             .get("exact_edge_targets")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // Which node each stored `ns::path` target resolved to in this write.
+        // Materialisation binds that node: the stored spelling alone would
+        // reach a pre-generation row with the same id first, and only the
+        // newest generation when another worktree's tree held the file.
+        let mut rewritten_targets: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         if has_unqualified_edge_target && !exact_edge_targets {
             let ids = self.mention_symbol_ids(&namespace).await?;
             let known = crate::store::ladybug::KnownIds::new(ids.iter().map(|s| s.as_str()));
@@ -15731,10 +15771,24 @@ impl VectorStore for LadybugStore {
                                     // Never pin a rule to one ingest generation:
                                     // `ns::G::path` is stored as `ns::path`, which
                                     // every later generation and worktree resolves.
-                                    let stored = crate::parser::ingest::unpinned_target(&resolved)
-                                        .unwrap_or(resolved);
+                                    let stored =
+                                        match crate::parser::ingest::unpinned_target(&resolved) {
+                                            Some(stored) => {
+                                                rewritten_targets.insert(stored.clone(), resolved);
+                                                stored
+                                            }
+                                            None => resolved,
+                                        };
                                     new_arr.push(serde_json::Value::String(stored));
                                     continue;
+                                }
+                            } else if is_unpinned_own_target(&namespace, s) {
+                                // Already stored as `ns::path` (a re-save): the
+                                // same lookup finds the node it means now.
+                                if let Some(resolved) = known.resolve(s) {
+                                    if resolved != s {
+                                        rewritten_targets.insert(s.to_string(), resolved);
+                                    }
                                 }
                             }
                         }
@@ -16266,6 +16320,10 @@ impl VectorStore for LadybugStore {
                             continue;
                         }
                     }
+                } else if let Some(found) =
+                    bind_unpinned_own_target(conn, &namespace, &edge.target_id, &rewritten_targets)
+                {
+                    found
                 } else if edge.target_id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
                     // (E) Qualified: exact ID lookup in any namespace.
                     match exact_target_exists(conn, &edge.target_id) {
