@@ -7618,6 +7618,12 @@ impl<'a> KnownIds<'a> {
         self.ids.contains(id)
     }
 
+    /// Whether any node of `namespace` holds `path`, including a path held by
+    /// two generations (two published worktrees) that `resolve` calls ambiguous.
+    pub fn holds_namespace_path(&self, namespace: &str, path: &str) -> bool {
+        self.by_ns_path.contains_key(&(namespace, path))
+    }
+
     /// Iterate the indexed ids (for mention candidate derivation).
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.ids.iter().copied()
@@ -17323,11 +17329,19 @@ fn read_metadata_fallback_rows(
         };
         // `ns::path` (and a legacy generation-pinned `ns::G::path`) in this
         // namespace names the same file as the bare path, from any worktree.
+        // An exact-target row names other rows by id, never a file path.
+        let exact = metadata
+            .get("exact_edge_targets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let declared_paths = governs
             .iter()
             .filter_map(Value::as_str)
-            .map(|declared| {
-                crate::parser::ingest::own_namespace_path(safe_ns, declared).unwrap_or(declared)
+            .map(|declared| match exact {
+                true => declared,
+                false => {
+                    crate::parser::ingest::own_namespace_path(safe_ns, declared).unwrap_or(declared)
+                }
             })
             .map(crate::parser::ingest::normalize_node_path)
             .collect();
@@ -25435,6 +25449,48 @@ eurostrata\src\daemon.rs",
         let mut ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["pinned", "plain-ns"], "{hits:?}");
+    }
+
+    /// An exact-target row names other rows by id: its `probe::3::src/a.rs`
+    /// is a note id, never read as the file `src/a.rs`.
+    #[tokio::test]
+    async fn a_fallback_never_reads_an_exact_target_as_a_file_path() {
+        let store = retired_test_store().await;
+        for (id, exact) in [("ordinary", false), ("exact", true)] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.0; 4],
+                    retired_test_payload(
+                        "fact",
+                        "agent",
+                        json!({
+                            "governs": ["probe::3::src/a.rs"],
+                            "exact_edge_targets": exact,
+                            "valid_from": 1_700_000_000,
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "src/a.rs",
+                None,
+                false,
+                &["fact".to_string()],
+                &[],
+                20,
+            )
+            .await
+            .expect("graph read succeeds");
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, ["ordinary"], "{hits:?}");
     }
 
     #[test]
