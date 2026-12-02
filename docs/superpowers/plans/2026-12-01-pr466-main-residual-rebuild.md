@@ -28,7 +28,7 @@ mkdir -p /var/tmp/ns-tmp /var/tmp/ns-pr466-target
 export TMPDIR=/var/tmp/ns-tmp
 export CARGO_TARGET_DIR=/var/tmp/ns-pr466-target
 export CARGO_BUILD_JOBS=2
-export RUSTC_WRAPPER=/home/kenton/.local/share/opencode/worktree/1ebe42/fix/build-memory-governance/scripts/rustc-memory-guard.sh
+export RUSTC_WRAPPER=/path/to/rustc-memory-guard.sh
 ```
 
 - Run every retained lexical test in the final serial suite. Do not exclude `store::ladybug::tests::lexical_search_marks_truncation_after_vetoed_prefix` or any other retained lexical regression.
@@ -315,7 +315,7 @@ Stage exactly the three Task 5 files and commit as `fix: bound generic lexical s
 **Interfaces:**
 
 - Consumes: Tasks 1–5 commits
-- Produces: reproducible verification evidence under `/tmp/opencode`, with no generated files committed
+- Produces: reproducible verification evidence under `$ARTIFACT_DIR`, with no generated files committed
 
 - [ ] **Step 1: Audit retained scope**
 
@@ -355,7 +355,7 @@ Do not format unrelated legacy drift. Any failure requires a source fix or a rep
 - [ ] **Step 4: Run the complete serial binary suite**
 
 ```bash
-cargo test --locked --bin neurostrata-mcp -- --test-threads=1 2>&1 | tee /tmp/opencode/pr466-residual-serial-tests.log
+cargo test --locked --bin neurostrata-mcp -- --test-threads=1 2>&1 | tee "$ARTIFACT_DIR/pr466-residual-serial-tests.log"
 ```
 
 Require zero failures and no lexical exclusions. Preserve the log and record passed/failed/ignored counts. If the two older unrelated buffer-pool/store failures recur, reproduce each on `origin/main`, report exact evidence, and obtain an explicit owner decision rather than silently excluding them.
