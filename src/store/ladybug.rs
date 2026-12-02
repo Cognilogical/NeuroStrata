@@ -7479,6 +7479,85 @@ fn bare_id_of(id: &str) -> Option<String> {
     split_scoped_id(id).map(|(_, _, bare)| bare)
 }
 
+/// The bare ids in `kept` (bare id -> (generation, index), as a filtered
+/// `list_rows_where` scan kept them) that a newer reachable generation of the
+/// namespace also holds. The unfiltered list keeps that newer row instead, so
+/// the filtered list must not return the older one.
+///
+/// With generation pointers a reachable row's generation is one of the active
+/// ones, so the twins are keyed lookups of `kept x newer active generations`,
+/// not a second scan. Without pointers every scoped row is reachable, so the
+/// scoped ids are read (ids only).
+fn bare_ids_with_a_newer_active_twin(
+    conn: &Connection,
+    namespace: &str,
+    kept: &HashMap<String, (u64, usize)>,
+    by_source: &HashMap<String, i64>,
+    active_set: &HashSet<i64>,
+    max_code_gen: Option<i64>,
+) -> Result<HashSet<String>> {
+    let safe_ns = escape_ladybug_string(namespace);
+    let mut shadowed = HashSet::new();
+    if by_source.is_empty() && active_set.is_empty() {
+        let prefix = escape_ladybug_string(&crate::parser::ingest::qualified_id(namespace, ""));
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id STARTS WITH '{prefix}' RETURN m.id"
+        );
+        for row in conn.query(&query)? {
+            let id = format!("{}", row[0]);
+            if let Some((ns, generation, bare)) = split_scoped_id(&id) {
+                if ns == namespace && kept.get(&bare).is_some_and(|&(g, _)| generation > g) {
+                    shadowed.insert(bare);
+                }
+            }
+        }
+        return Ok(shadowed);
+    }
+    let candidates: Vec<String> = kept
+        .iter()
+        .flat_map(|(bare, &(generation, _))| {
+            active_set
+                .iter()
+                .filter(move |&&g| g > 0 && g as u64 > generation)
+                .map(move |&g| {
+                    crate::parser::ingest::generation_scoped_id(namespace, g as u64, bare)
+                })
+        })
+        .collect();
+    for chunk in candidates.chunks(500) {
+        let ids = chunk
+            .iter()
+            .map(|id| format!("'{}'", escape_ladybug_string(id)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id IN [{ids}] RETURN m.id, m.memory_type, m.metadata"
+        );
+        for row in conn.query(&query)? {
+            let id = format!("{}", row[0]);
+            let memory_type = format!("{}", row[1]);
+            let metadata: Value =
+                serde_json::from_str(&format!("{}", row[2])).unwrap_or(Value::Null);
+            if is_active_scoped_row(
+                &id,
+                namespace,
+                &memory_type,
+                &metadata,
+                by_source,
+                active_set,
+                max_code_gen,
+            )
+            .is_some()
+            {
+                if let Some(bare) = bare_id_of(&id) {
+                    shadowed.insert(bare);
+                }
+            }
+        }
+    }
+    Ok(shadowed)
+}
+
 /// The active `(namespace, generation)` pairs across every namespace, for the
 /// whole-graph read surface (`export_graph`). A generation-scoped node whose
 /// pair is absent was superseded by a later publish and is dropped.
@@ -8707,6 +8786,7 @@ impl LadybugStore {
 
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
+            let filtered = !conditions.is_empty();
             let mut where_parts = vec![format!("m.namespace = '{}'", safe_ns)];
             where_parts.extend(conditions);
             let where_clause = where_parts.join(" AND ");
@@ -8789,6 +8869,33 @@ impl LadybugStore {
                     }
                 } else {
                     results.push(sr);
+                }
+            }
+
+            // The filter ran before the dedup above, so a row can survive it
+            // while a newer active generation of the same bare id, the row the
+            // unfiltered list keeps, did not. Drop those rows: a filtered list
+            // is the unfiltered list's rows that match, never a shadowed one.
+            if filtered && !best_by_bare.is_empty() {
+                let shadowed = bare_ids_with_a_newer_active_twin(
+                    conn,
+                    &namespace,
+                    &best_by_bare,
+                    &by_source,
+                    &active_set,
+                    max_code_gen,
+                )?;
+                if !shadowed.is_empty() {
+                    let drop: HashSet<usize> = shadowed
+                        .iter()
+                        .filter_map(|bare| best_by_bare.get(bare).map(|&(_, idx)| idx))
+                        .collect();
+                    results = results
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(idx, _)| !drop.contains(idx))
+                        .map(|(_, row)| row)
+                        .collect();
                 }
             }
 
@@ -22264,6 +22371,74 @@ eurostrata\src\daemon.rs",
             stale_ids,
             vec!["legacy-dir".to_string(), "legacy.rs".to_string()]
         );
+    }
+
+    /// A filtered list never returns a row the unfiltered list shadows. Two
+    /// worktrees (sources) keep one active generation each in one namespace
+    /// and share a bare id; only the older generation's row was read (it has
+    /// an access count, or a pin). The whole list keeps the newer row, which
+    /// carries neither key, so the narrow read and `list_pinned` must return
+    /// neither row. Covers both the pointer case and a store with no
+    /// generation pointers, where every scoped row is reachable.
+    #[tokio::test]
+    async fn a_filtered_list_drops_a_row_whose_newer_generation_twin_it_filtered_out() {
+        for with_pointers in [true, false] {
+            let store = retired_test_store().await;
+            let old_id = crate::parser::ingest::generation_scoped_id("probe", 1, "src/x.rs::f");
+            let new_id = crate::parser::ingest::generation_scoped_id("probe", 2, "src/x.rs::f");
+            let lone_id = crate::parser::ingest::generation_scoped_id("probe", 1, "src/y.rs::g");
+            for (id, metadata) in [
+                (
+                    &old_id,
+                    json!({ "source_key": "source-a", "access_count": 3, "pinned": true }),
+                ),
+                (&new_id, json!({ "source_key": "source-b" })),
+                (
+                    &lone_id,
+                    json!({ "source_key": "source-a", "access_count": 1, "pinned": true }),
+                ),
+            ] {
+                store
+                    .upsert(
+                        "probe",
+                        id,
+                        vec![0.1; 4],
+                        retired_test_payload("code_ast", "auto-ingestor", metadata),
+                    )
+                    .await
+                    .unwrap();
+            }
+            if with_pointers {
+                store
+                    .publish_generation("probe", "source-a", 1)
+                    .await
+                    .unwrap();
+                store
+                    .publish_generation("probe", "source-b", 2)
+                    .await
+                    .unwrap();
+            }
+            let ids = |rows: Vec<SearchResult>| -> Vec<String> {
+                let mut ids: Vec<String> = rows.into_iter().map(|r| r.id).collect();
+                ids.sort();
+                ids
+            };
+            let all = ids(store.list("probe", None, None).await.unwrap());
+            assert!(all.contains(&new_id) && !all.contains(&old_id), "{all:?}");
+            assert_eq!(
+                ids(store
+                    .list_excluding_types("probe", &["code_ast"], &["access_count"])
+                    .await
+                    .unwrap()),
+                vec![lone_id.clone()],
+                "with_pointers={with_pointers}"
+            );
+            assert_eq!(
+                ids(store.list_pinned("probe").await.unwrap()),
+                vec![lone_id.clone()],
+                "with_pointers={with_pointers}"
+            );
+        }
     }
 
     /// Seed a row whose qualified id names a foreign prefix, straight into the
