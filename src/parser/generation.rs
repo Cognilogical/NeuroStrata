@@ -102,6 +102,34 @@ pub fn logical_path_of(id: &str) -> &str {
     id
 }
 
+/// The generation-free spelling of a generation-scoped id: `ns::G::path`
+/// becomes `ns::path`. `None` for an id that is not generation-scoped.
+///
+/// A rule's relation targets are stored this way so they outlive the ingest
+/// generation that was active when the rule was written: edges are relinked to
+/// whichever generation is published, but the stored target never names one.
+pub fn unpinned_target(id: &str) -> Option<String> {
+    let (namespace, _, logical_path) = split_scoped_id(id)?;
+    Some(format!(
+        "{}{}{}",
+        namespace, NAMESPACE_SEPARATOR, logical_path
+    ))
+}
+
+/// The logical path a declared target names inside `namespace`: `ns::path`
+/// and `ns::G::path` both give `path`. `None` when the target does not start
+/// with this namespace's prefix, or nothing follows it.
+pub fn own_namespace_path<'a>(namespace: &str, declared: &'a str) -> Option<&'a str> {
+    let rest = declared
+        .strip_prefix(namespace)?
+        .strip_prefix(NAMESPACE_SEPARATOR)?;
+    let path = match rest.split_once(NAMESPACE_SEPARATOR) {
+        Some((generation, path)) if generation.parse::<u64>().is_ok() => path,
+        _ => rest,
+    };
+    (!path.is_empty()).then_some(path)
+}
+
 /// Spellings an exact-mode target may bind, in order: the declared id first,
 /// then its own-namespace-stripped alias. Verbatim must win because an exported
 /// note's own id can itself begin with the namespace (`ns::7::path`); stripping

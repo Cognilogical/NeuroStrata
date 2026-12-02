@@ -3787,6 +3787,12 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
                     continue;
                 }
                 match known.resolve(&edge.target_id) {
+                    // A plain `ns::path` target is the stored form, not a
+                    // declaration that still needs resolving.
+                    Some(_)
+                        if crate::parser::ingest::split_scoped_id(&edge.target_id).is_none()
+                            && crate::parser::ingest::own_namespace_path(ns, &edge.target_id)
+                                .is_some() => {}
                     Some(_) => resolvable.push(edge.target_id.clone()),
                     None => missing.push(edge.target_id.clone()),
                 }
@@ -11325,27 +11331,13 @@ async fn run() -> anyhow::Result<()> {
                                 skipped += 1;
                                 continue;
                             }
-                            let mut changed = false;
-                            for key in ["related_to", "contained_by", "governs", "extracted_from"] {
-                                if let Some(arr) = metadata.get(key).and_then(|v| v.as_array()).cloned() {
-                                    let mut new_arr = Vec::with_capacity(arr.len());
-                                    for item in arr {
-                                        if let Some(s) = item.as_str() {
-                                            if let Some(resolved) = known.resolve(s) {
-                                                if resolved != s {
-                                                    new_arr.push(serde_json::Value::String(resolved));
-                                                    changed = true;
-                                                    continue;
-                                                }
-                                            }
-                                        }
-                                        new_arr.push(item);
-                                    }
-                                    if changed {
-                                        metadata[key] = serde_json::Value::Array(new_arr);
-                                    }
-                                }
-                            }
+                            // The same rewrite the post-ingest pass runs, so both
+                            // store plain `ns::path` targets and migrate pinned ones.
+                            let changed = crate::events::subscribers::post_ingest_normalize::normalize_payload_metadata(
+                                &known,
+                                &namespace,
+                                &mut metadata,
+                            );
                             if !changed {
                                 continue;
                             }

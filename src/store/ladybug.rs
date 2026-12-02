@@ -7528,6 +7528,10 @@ pub struct KnownIds<'a> {
     /// held by more than one namespace is recorded as ambiguous and resolves to
     /// neither: a GOVERNS edge into another project's file is worse than none.
     by_path: std::collections::HashMap<&'a str, Option<&'a str>>,
+    /// Namespaces of the indexed qualified ids, so `ns::path` (a rule target
+    /// stored without a generation) is resolved by its path only when `ns` is
+    /// a namespace this index actually holds.
+    namespaces: std::collections::HashSet<&'a str>,
     /// The mention candidate map, derived once on first use. Rebuilding it
     /// per memory was O(memories x ids) on the edge-replay pass.
     candidates_cache: std::sync::OnceLock<std::collections::HashMap<String, String>>,
@@ -7561,6 +7565,7 @@ impl<'a> KnownIds<'a> {
         let mut id_set: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         let mut by_path: std::collections::HashMap<&'a str, Option<&'a str>> =
             std::collections::HashMap::new();
+        let mut namespaces: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
 
         for id in ids.into_iter().filter(|id| !id.is_empty()) {
             if let Some(active) = active_gen {
@@ -7580,6 +7585,11 @@ impl<'a> KnownIds<'a> {
             // logical path; a bare id stays reachable exactly as-is.
             if id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
                 let path = crate::parser::ingest::logical_path_of(id);
+                if let Some((namespace, _)) =
+                    id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
+                {
+                    namespaces.insert(namespace);
+                }
                 if !path.is_empty() {
                     by_path
                         .entry(path)
@@ -7592,6 +7602,7 @@ impl<'a> KnownIds<'a> {
         Self {
             ids: id_set,
             by_path,
+            namespaces,
             candidates_cache: std::sync::OnceLock::new(),
         }
     }
@@ -7632,6 +7643,21 @@ impl<'a> KnownIds<'a> {
         // namespaces was indexed as ambiguous and resolves to neither.
         if let Some(found) = self.by_path.get(declared.as_str()) {
             return found.map(str::to_string);
+        }
+
+        // A rule target stored without a generation (`ns::path`) names the
+        // same logical path in whichever generation is indexed. A remainder
+        // that is itself `G::path` is a pinned id, which only matches exactly.
+        if let Some((namespace, rest)) =
+            declared.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        {
+            if self.namespaces.contains(namespace)
+                && crate::parser::ingest::split_scoped_id(&declared).is_none()
+            {
+                if let Some(found) = self.by_path.get(rest) {
+                    return found.map(str::to_string);
+                }
+            }
         }
 
         // The other direction: a declaration longer than the id it means, which
@@ -13804,7 +13830,12 @@ impl VectorStore for LadybugStore {
                         if let Some(s) = item.as_str() {
                             if !s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
                                 if let Some(resolved) = known.resolve(s) {
-                                    new_arr.push(serde_json::Value::String(resolved));
+                                    // Never pin a rule to one ingest generation:
+                                    // `ns::G::path` is stored as `ns::path`, which
+                                    // every later generation and worktree resolves.
+                                    let stored = crate::parser::ingest::unpinned_target(&resolved)
+                                        .unwrap_or(resolved);
+                                    new_arr.push(serde_json::Value::String(stored));
                                     continue;
                                 }
                             }
@@ -17285,9 +17316,14 @@ fn read_metadata_fallback_rows(
         let Some(Value::Array(governs)) = metadata.get("governs") else {
             continue;
         };
+        // `ns::path` (and a legacy generation-pinned `ns::G::path`) in this
+        // namespace names the same file as the bare path, from any worktree.
         let declared_paths = governs
             .iter()
             .filter_map(Value::as_str)
+            .map(|declared| {
+                crate::parser::ingest::own_namespace_path(safe_ns, declared).unwrap_or(declared)
+            })
             .map(crate::parser::ingest::normalize_node_path)
             .collect();
         let access_count = metadata
@@ -25351,6 +25387,70 @@ eurostrata\src\daemon.rs",
         assert_eq!(hits[0].id, "lonely-fallback");
         assert_eq!(hits[0].match_kind, GraphMatchKind::MetadataFallback);
         assert_eq!(hits[0].linked_files, 0, "no edge means no linked file");
+    }
+
+    /// A rule naming its file as `ns::path` (or a legacy generation-pinned
+    /// `ns::G::path`) is found from the bare path, whatever generation or
+    /// worktree is published now.
+    #[tokio::test]
+    async fn a_fallback_hit_matches_a_namespace_qualified_declaration() {
+        let store = retired_test_store().await;
+        for (id, target) in [
+            ("plain-ns", "probe::src/a.rs"),
+            ("pinned", "probe::3::src/a.rs"),
+        ] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.0; 4],
+                    retired_test_payload(
+                        "fact",
+                        "agent",
+                        json!({ "governs": [target], "valid_from": 1_700_000_000 }),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "src/a.rs",
+                None,
+                false,
+                &["fact".to_string()],
+                &[],
+                20,
+            )
+            .await
+            .expect("graph read succeeds");
+        let mut ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["pinned", "plain-ns"], "{hits:?}");
+    }
+
+    #[test]
+    fn known_ids_resolve_a_namespace_path_in_any_generation() {
+        let known = KnownIds::new(["ns::4::src/hello.rs", "ns::4::src/other.rs"]);
+        assert_eq!(
+            known.resolve("ns::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        // A pinned id matches only exactly; an unknown namespace never strips.
+        assert_eq!(known.resolve("ns::3::src/hello.rs"), None);
+        assert_eq!(known.resolve("elsewhere::src/hello.rs"), None);
+        assert_eq!(
+            known.resolve("ns::4::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+
+        // Two generations hold the path (two worktrees): ambiguous, no target.
+        let both = KnownIds::new(["ns::4::src/hello.rs", "ns::5::src/hello.rs"]);
+        assert_eq!(both.resolve("ns::src/hello.rs"), None);
+        assert_eq!(both.resolve("src/hello.rs"), None);
     }
 
     /// The fallback's counts are the oracle's counts.
