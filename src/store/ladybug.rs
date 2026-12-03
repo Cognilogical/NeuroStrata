@@ -9113,15 +9113,9 @@ impl LadybugStore {
             .to_string();
         doc.location = payload.location.clone();
         doc.valid_from = metadata.get("valid_from").and_then(|v| v.as_i64());
-        // Align with is_retired_at contract (ladybug.rs:5528): unparseable/non-null
-        // valid_to treated as 0 (retired); null → unspecified (active).
-        doc.valid_to = metadata.get("valid_to").and_then(|v| {
-            if v.is_null() {
-                None
-            } else {
-                Some(v.as_i64().unwrap_or(0))
-            }
-        });
+        // The in-house engine and the WASM export judge retirement from this
+        // field alone, so it carries the same reading is_retired_at uses.
+        doc.valid_to = effective_valid_to(metadata, chrono::Utc::now().timestamp());
         doc.archived = is_archived(metadata);
         // PAR-02 B4 owner parity: the vector route resolves the owner as
         // user_id, then metadata.user_id / mesh / lifecycle. Using the raw
@@ -20554,7 +20548,8 @@ fn is_write_collision(err: &anyhow::Error) -> bool {
         .contains("Cannot start a new write transaction")
 }
 
-/// Whether a memory has been retired, meaning its `valid_to` has passed.
+/// Whether a memory has been retired: its `valid_to` has passed, or it names
+/// the memory that replaced it (see `is_retired_at`).
 ///
 /// A retired row has to stop surfacing wherever results come from: the vector
 /// match, the graph around that match, and the edges relinking replays.
@@ -20563,12 +20558,47 @@ fn is_retired(metadata: &Value) -> bool {
     is_retired_at(metadata, chrono::Utc::now().timestamp())
 }
 
-/// Timestamp-aware variant so callers that fetch many rows in one pass can
-/// capture `now` once instead of calling Utc::now() per row.
+/// The retirement check every read surface shares (search, file recall,
+/// GraphQL, SPARQL, exports). Callers that fetch many rows in one pass
+/// capture `now` once.
+///
+/// The time test is `formal_kernel::is_retired_at` on `effective_valid_to`.
+/// `archived` is not part of this check, because `include_archived` reads it
+/// on its own. The task gate keeps its own, `valid_to`-only check
+/// (`task::gate::is_retired`).
 pub(crate) fn is_retired_at(metadata: &Value, now: i64) -> bool {
-    match metadata.get("valid_to") {
-        Some(valid_to) if !valid_to.is_null() => valid_to.as_i64().unwrap_or(0) <= now,
-        _ => false,
+    crate::formal_kernel::is_retired_at(effective_valid_to(metadata, now), now)
+}
+
+/// When a row stops being live, as every retirement reader sees it at `now`
+/// (this module's check, and the lexical document and WASM export built from
+/// it at write time).
+///
+/// A non-null `valid_to` that is not an integer reads as 0, so an unreadable
+/// expiry hides the row. A row that names its replacement in `superseded_by`
+/// is retired no later than `now`, whatever its `valid_to` says: supersede
+/// writes both fields, but a hand-edited or imported row may carry only the
+/// pointer (retired at an unknown time, read as 0) or a later expiry. A real
+/// supersede time already in the past is kept.
+pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
+    let valid_to = metadata
+        .get("valid_to")
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_i64().unwrap_or(0));
+    if is_superseded(metadata) {
+        Some(valid_to.map_or(0, |v| v.min(now)))
+    } else {
+        valid_to
+    }
+}
+
+/// Whether `superseded_by` names a replacement: any value but null or a
+/// blank string.
+fn is_superseded(metadata: &Value) -> bool {
+    match metadata.get("superseded_by") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
     }
 }
 
@@ -23458,6 +23488,162 @@ eurostrata\src\daemon.rs",
             "a retired rule stays retired: {:?}",
             ids
         );
+    }
+
+    #[test]
+    fn a_superseded_memory_without_valid_to_is_retired() {
+        let now = 1_000;
+        assert!(is_retired_at(&json!({ "superseded_by": "newer" }), now));
+        assert!(is_retired_at(
+            &json!({ "superseded_by": "newer", "valid_to": null }),
+            now
+        ));
+        assert!(is_retired_at(
+            &json!({ "superseded_by": "newer", "valid_to": now - 10 }),
+            now
+        ));
+        // A replacement pointer retires the row even before a later expiry.
+        assert!(is_retired_at(
+            &json!({ "superseded_by": "newer", "valid_to": now + 10 }),
+            now
+        ));
+        // The lexical document keeps a real supersede time and never reads a
+        // superseded row as live at or after the time it was built.
+        let sup = |valid_to: Value| json!({ "superseded_by": "newer", "valid_to": valid_to });
+        assert_eq!(
+            effective_valid_to(&sup(json!(now - 10)), now),
+            Some(now - 10)
+        );
+        assert_eq!(effective_valid_to(&sup(json!(now + 10)), now), Some(now));
+        assert_eq!(effective_valid_to(&sup(Value::Null), now), Some(0));
+        assert_eq!(
+            effective_valid_to(&json!({ "valid_to": now + 10 }), now),
+            Some(now + 10)
+        );
+        for live in [
+            json!({}),
+            json!({ "superseded_by": null }),
+            json!({ "superseded_by": "" }),
+            json!({ "superseded_by": "  " }),
+            json!({ "valid_to": null }),
+            json!({ "valid_to": now + 1 }),
+        ] {
+            assert!(!is_retired_at(&live, now), "{live} is live");
+        }
+        assert!(is_retired_at(&json!({ "valid_to": now }), now));
+        // The store's policy for an unreadable expiry is unchanged: hidden.
+        assert!(is_retired_at(&json!({ "valid_to": "soon" }), now));
+    }
+
+    /// A chain written without `valid_to` (an older daemon, a hand edit or an
+    /// import): A was replaced by B, B by C.
+    async fn superseded_chain_store() -> LadybugStore {
+        let store = retired_test_store().await;
+        let file = "probe::src/a.rs";
+        let mut file_payload = retired_test_payload("file", "auto-ingestor", json!({}));
+        file_payload.location = "src/a.rs".to_string();
+        store
+            .upsert("probe", file, vec![0.0; 4], file_payload)
+            .await
+            .unwrap();
+        for (id, metadata) in [
+            (
+                "rule-a",
+                json!({ "governs": [file], "superseded_by": "rule-b" }),
+            ),
+            (
+                "rule-b",
+                json!({ "governs": [file], "superseded_by": "rule-c" }),
+            ),
+            ("rule-c", json!({ "governs": [file] })),
+        ] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1, 0.2, 0.3, 0.4],
+                    retired_test_payload("rule", "agent", metadata),
+                )
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    #[tokio::test]
+    async fn search_leaves_out_a_superseded_memory_without_valid_to() {
+        let store = superseded_chain_store().await;
+        let ids: Vec<String> = store
+            .search("probe", vec![0.1, 0.2, 0.3, 0.4], 10, false, false)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .filter(|id| id.starts_with("rule-"))
+            .collect();
+        assert_eq!(ids, vec!["rule-c".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn file_recall_leaves_out_a_superseded_memory_without_valid_to() {
+        let store = superseded_chain_store().await;
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "src/a.rs",
+                None,
+                true,
+                &["rule".to_string()],
+                &[],
+                10,
+            )
+            .await
+            .expect("graph read succeeds");
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec!["rule-c"]);
+    }
+
+    #[tokio::test]
+    async fn get_memory_still_reads_a_superseded_memory_by_id() {
+        let store = superseded_chain_store().await;
+        let (_, payload) = store
+            .get("probe", "rule-a")
+            .await
+            .unwrap()
+            .expect("a superseded row is still readable by id");
+        assert_eq!(payload.metadata["superseded_by"], json!("rule-b"));
+    }
+
+    /// The in-house lexical engine and the WASM export judge retirement from
+    /// the lexical document alone, without the store's check on hydration.
+    #[tokio::test]
+    async fn lexical_search_and_wasm_export_leave_out_a_superseded_memory() {
+        let store = superseded_chain_store().await;
+        let rule_ids = |ids: Vec<String>| -> Vec<String> {
+            let mut ids: Vec<String> = ids
+                .into_iter()
+                .filter(|id| id.starts_with("rule-"))
+                .collect();
+            ids.sort();
+            ids
+        };
+        let lexical = store
+            .search_lexical("probe", "rule", 10, false, false, &[], "admin", 0)
+            .await
+            .unwrap()
+            .results;
+        assert_eq!(
+            rule_ids(lexical.into_iter().map(|r| r.id).collect()),
+            vec!["rule-c".to_string()]
+        );
+        let (docs, _) = store.export_wasm_snapshot("probe", false).await.unwrap();
+        assert_eq!(
+            rule_ids(docs.into_iter().map(|d| d.id).collect()),
+            vec!["rule-c".to_string()]
+        );
+        let (docs, _) = store.export_wasm_snapshot("probe", true).await.unwrap();
+        assert_eq!(rule_ids(docs.into_iter().map(|d| d.id).collect()).len(), 3);
     }
 
     #[test]
@@ -32121,12 +32307,14 @@ eurostrata\src\daemon.rs",
             .iter()
             .map(|v| v.get("id").and_then(|v| v.as_str()).unwrap())
             .collect();
+        // mem-rule-a names its replacement, so it is retired and no longer
+        // counts as a caller, though its SUPERSEDES target is still related.
         assert_eq!(
             caller_ids.len(),
-            3,
+            2,
             "callers depend on file symbols: {caller_ids:?}"
         );
-        assert!(caller_ids.contains(&"mem-rule-a"));
+        assert!(!caller_ids.contains(&"mem-rule-a"));
         assert!(caller_ids.contains(&"mem-sym-foo"));
         assert!(caller_ids.contains(&"mem-sym-x"));
 
@@ -32163,9 +32351,10 @@ eurostrata\src\daemon.rs",
             .collect();
         assert!(imp_ids.is_empty(), "no importers: {imp_ids:?}");
 
+        // Seven: the retired mem-rule-a caller no longer counts.
         assert_eq!(
             summary.get("blast_radius_count").and_then(|v| v.as_u64()),
-            Some(8),
+            Some(7),
             "blast radius: {summary}"
         );
         assert_eq!(

@@ -6488,10 +6488,7 @@ async fn handle_get_snapshot(
     } else {
         crate::tools::procedure::procedures_due_strap(&all_memories, now)
     };
-    all_memories.retain(|r| match r.payload.metadata.get("valid_to") {
-        None => true,
-        Some(v) => v.is_null() || (v.as_i64().unwrap_or(0) > now),
-    });
+    all_memories.retain(|r| !crate::store::ladybug::is_retired_at(&r.payload.metadata, now));
     // Capability C: advisory freshness SLA scan over ALL active visible rows,
     // computed before the top-5 truncation. Never blocks anything.
     let stale_memory_rows = crate::task::gate::stale_memory_violations(&all_memories, now);
@@ -10995,16 +10992,12 @@ async fn handle_supersede_memory(
         );
     }
 
-    // Only refuse if the row is actually retired (valid_to set AND <= now).
-    // A still-live future expiry means the row is active and supersede should
-    // proceed; the scheduled expiry transfers to the replacement.
+    // Refuse a row that is already retired: an expiry at or before now, or a
+    // replacement already named in `superseded_by`. A still-live future
+    // expiry means the row is active and supersede should proceed; the
+    // scheduled expiry transfers to the replacement.
     let now = chrono::Utc::now().timestamp();
-    let is_already_retired = old_payload
-        .metadata
-        .get("valid_to")
-        .and_then(|v| v.as_i64())
-        .map(|vt| vt <= now)
-        .unwrap_or(false);
+    let is_already_retired = crate::store::ladybug::is_retired_at(&old_payload.metadata, now);
     if is_already_retired {
         return format!(
             "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
@@ -11188,12 +11181,7 @@ async fn handle_supersede_memory(
     // This is a lightweight CAS-style guard without new dependencies.
     match store.get(namespace, id).await {
         Ok(Some((_, re_read))) => {
-            let was_retired = re_read
-                .metadata
-                .get("valid_to")
-                .and_then(|v| v.as_i64())
-                .map(|vt| vt <= now)
-                .unwrap_or(false);
+            let was_retired = crate::store::ladybug::is_retired_at(&re_read.metadata, now);
             if was_retired {
                 // Another supersede raced us. We do NOT roll back: by the time
                 // this check runs the winner's successor is already active, and
@@ -21024,6 +21012,47 @@ mod tests {
         handle_supersede_memory(args.clone(), emb.clone(), store.clone(), quiet_bus()).await;
         let again = handle_supersede_memory(args, emb, store, quiet_bus()).await;
         assert!(again.contains("already superseded"), "got {}", again);
+    }
+
+    /// A row that already names its replacement, with no `valid_to`, is
+    /// history too: superseding it again would give it a second successor.
+    #[tokio::test]
+    async fn a_row_that_names_its_replacement_cannot_be_superseded() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let (vector, mut row) = store.get("probe", &old_id).await.unwrap().unwrap();
+        row.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
+        store.upsert("probe", &old_id, vector, row).await.unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "second" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("already superseded"), "got {reply}");
+        let (_, kept) = store.get("probe", &old_id).await.unwrap().unwrap();
+        assert_eq!(kept.metadata["superseded_by"], "rule-newer");
+    }
+
+    /// The snapshot drops a replaced row the same way search does, even
+    /// when the row has no `valid_to`.
+    #[tokio::test]
+    async fn snapshot_leaves_out_a_row_that_names_its_replacement() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload("always use the replaced build flag");
+        p.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
+        store
+            .upsert("probe", &id, StubEmbedder.embed("replaced flag").await.unwrap(), p)
+            .await
+            .unwrap();
+
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
+            .await
+            .expect("snapshot succeeds");
+        assert!(text.contains("always use podman"), "live rule shown: {text}");
+        assert!(!text.contains("replaced build flag"), "replaced rule hidden: {text}");
     }
 
     async fn seed_rule(
