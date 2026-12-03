@@ -1,10 +1,26 @@
 #!/usr/bin/env bash
-# Self-test for scripts/remediation-eval.sh: a real passing test clears, a
-# renamed expectation fails, and a zero-match command fails.
+# Self-test for scripts/remediation-eval.sh: passing suites clear, renamed or
+# zero-match expectations fail, and output/lock paths cannot corrupt inputs.
 set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap '[ -n "${KEEP_TMP:-}" ] || rm -rf "$tmp"' EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# Build a restricted PATH that omits one command. This exercises the macOS
+# fallbacks on Linux without adding test-only switches to the runner.
+tool_dir() {
+  local dir=$1 skip=$2 command target
+  mkdir -p "$dir"
+  for command in bash git jq cksum awk sed grep tail head date mktemp cp mv \
+    mkdir rm rmdir stat id chmod cat sleep dirname basename pwd ls env \
+    readlink true; do
+    [ "$command" = "$skip" ] && continue
+    target=$(command -v "$command" 2>/dev/null) || continue
+    ln -sf "$target" "$dir/$command"
+  done
+}
 
 cat > "$tmp/registry.json" <<'JSON'
 {
@@ -30,19 +46,300 @@ cat > "$tmp/registry.json" <<'JSON'
 JSON
 
 EVAL_REGISTRY="$tmp/registry.json" EVAL_ALLOW_DIRTY=1 \
-  bash "$root/scripts/remediation-eval.sh" --suite self-pass --receipt "$tmp/pass.json"
+  bash "$root/scripts/remediation-eval.sh" --suite self-pass --receipt "$tmp/pass.json" >/dev/null
 jq -e '.verdict == "PASS" and .failed == 0 and .ignored == 0' "$tmp/pass.json" >/dev/null
 
 if EVAL_REGISTRY="$tmp/registry.json" EVAL_ALLOW_DIRTY=1 \
   bash "$root/scripts/remediation-eval.sh" self-wrong-name >/dev/null 2>&1; then
-  echo "FAIL: a renamed expectation passed" >&2
-  exit 1
+  fail "a renamed expectation passed"
 fi
-
 if EVAL_REGISTRY="$tmp/registry.json" EVAL_ALLOW_DIRTY=1 \
   bash "$root/scripts/remediation-eval.sh" self-zero-match >/dev/null 2>&1; then
-  echo "FAIL: a zero-match filter passed" >&2
-  exit 1
+  fail "a zero-match filter passed"
 fi
+
+EVAL_REGISTRY="$tmp/registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" self-pass --json "$tmp/stale.json" >/dev/null
+jq -e '.verdict == "PASS"' "$tmp/stale.json" >/dev/null
+if EVAL_REGISTRY="$tmp/registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" self-wrong-name --json "$tmp/stale.json" >/dev/null 2>&1; then
+  fail "a renamed expectation passed with an output path"
+fi
+[ ! -e "$tmp/stale.json" ] || fail "a failed rerun left stale PASS evidence"
+
+# Lightweight registry for path/lock regressions (no cargo work).
+cat > "$tmp/path-registry.json" <<'JSON'
+{
+  "version": 1,
+  "suites": {
+    "quick-pass": {
+      "commands": ["printf 'test t1 ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'"],
+      "tests": ["t1"],
+      "thresholds": {"ignored": 0}
+    },
+    "quick-fail": {
+      "commands": ["printf 'test t1 ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'"],
+      "tests": ["no_such_test"],
+      "thresholds": {"ignored": 0}
+    },
+    "slow-pass": {
+      "commands": ["sleep 3; printf 'test t1 ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'"],
+      "tests": ["t1"],
+      "thresholds": {"ignored": 0}
+    }
+  }
+}
+JSON
+
+# --json must not delete the registry used by the same run.
+cp -f "$tmp/path-registry.json" "$tmp/protected-registry.json"
+if EVAL_REGISTRY="$tmp/protected-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/protected-registry.json" >/dev/null 2>&1; then
+  fail "--json colliding with the registry was accepted"
+fi
+jq -e . "$tmp/protected-registry.json" >/dev/null || fail "evaluation deleted its registry"
+
+# Any existing repository input is protected, not just the named paths.
+if EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$root/Cargo.toml" >/dev/null 2>&1; then
+  fail "--json naming a repository input was accepted"
+fi
+[ -f "$root/Cargo.toml" ] || fail "evaluation deleted a repository input"
+
+# A linked worktree's metadata lives outside the checkout's .git directory.
+git clone -q --no-hardlinks "$root" "$tmp/clone" || fail "cannot clone fixture"
+git -C "$tmp/clone" worktree add -q --detach "$tmp/linked" || fail "cannot add linked worktree"
+external_git=$(git -C "$tmp/linked" rev-parse --absolute-git-dir)
+cp -f "$external_git/HEAD" "$tmp/head.before"
+if (cd "$tmp/linked" && EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$external_git/HEAD" >/dev/null 2>&1); then
+  fail "--json naming the external git directory was accepted"
+fi
+cmp -s "$external_git/HEAD" "$tmp/head.before" || fail "external git metadata was modified"
+
+# With the GNU resolver unavailable, final symlinks must still be resolved.
+tool_dir "$tmp/no-realpath" realpath
+ln -s "$tmp/path-registry.json" "$tmp/registry-link.json"
+ln -s "$tmp/symlink-target.json" "$tmp/output-link.json"
+PATH="$tmp/no-realpath" EVAL_REGISTRY="$tmp/registry-link.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/output-link.json" >"$tmp/sym.out" 2>/dev/null \
+  || fail "symlink fallback run failed"
+jq -e '.verdict == "PASS"' "$tmp/symlink-target.json" >/dev/null || fail "symlink output target was not updated"
+ln -s "$tmp/path-registry.json" "$tmp/output-registry-link.json"
+if PATH="$tmp/no-realpath" EVAL_REGISTRY="$tmp/registry-link.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/output-registry-link.json" >/dev/null 2>&1; then
+  fail "a symlink to the active registry was accepted as output"
+fi
+jq -e . "$tmp/path-registry.json" >/dev/null || fail "registry alias was deleted"
+
+# A predictable lock name must not truncate a symlink target.
+lock_key() { printf '%s' "$1" | cksum | awk '{print $1}'; }
+evil_locks="$tmp/evil-locks"
+mkdir -p "$evil_locks"
+printf 'victim content\n' > "$tmp/lock-victim.txt"
+ln -s "$tmp/lock-victim.txt" "$evil_locks/$(lock_key "$tmp/lockout.json").lock"
+if EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_DIR="$evil_locks" \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/lockout.json" >/dev/null 2>&1; then
+  fail "a symlink lock was accepted"
+fi
+[ "$(cat "$tmp/lock-victim.txt")" = "victim content" ] || fail "symlink lock truncated its target"
+
+# flock wait must be bounded even when a holder stalls.
+flock_locks="$tmp/flock-locks"
+mkdir -p "$flock_locks"
+flock -x "$flock_locks/$(lock_key "$tmp/flockout.json").lock" -c 'sleep 20' 2>/dev/null &
+holder=$!
+sleep 0.3
+started=$(date +%s)
+if REMEDIATION_EVAL_LOCK_TIMEOUT=2 EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_DIR="$flock_locks" \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/flockout.json" >/dev/null 2>&1; then
+  fail "a contender acquired a held flock lock"
+fi
+[ "$(( $(date +%s) - started ))" -le 10 ] || fail "flock wait was not bounded"
+kill "$holder" 2>/dev/null || true
+wait "$holder" 2>/dev/null || true
+
+# The mkdir fallback must reclaim a lock left by a dead owner.
+tool_dir "$tmp/no-flock" flock
+stale_locks="$tmp/stale-locks"
+mkdir -p "$stale_locks"
+stale_dir="$stale_locks/$(lock_key "$tmp/staleout.json").lock.d"
+mkdir -p "$stale_dir"
+printf '99999999\n' > "$stale_dir/owner"
+PATH="$tmp/no-flock" EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_DIR="$stale_locks" \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/staleout.json" >/dev/null 2>&1 \
+  || fail "stale mkdir lock was not reclaimed"
+jq -e '.verdict == "PASS"' "$tmp/staleout.json" >/dev/null || fail "stale-lock run did not publish a verdict"
+[ ! -d "$stale_dir" ] || fail "owned lock directory was not released"
+
+# A timed-out contender must not remove the owner's mkdir lock.
+shared_locks="$tmp/shared-locks"
+mkdir -p "$shared_locks"
+PATH="$tmp/no-flock" EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_DIR="$shared_locks" \
+  bash "$root/scripts/remediation-eval.sh" slow-pass --json "$tmp/shared.json" >"$tmp/owner.out" 2>/dev/null &
+owner_pid=$!
+contender_dir="$shared_locks/$(lock_key "$tmp/shared.json").lock.d"
+waited=0
+until [ -d "$contender_dir" ]; do
+  waited=$((waited + 1))
+  [ "$waited" -gt 50 ] && fail "owner never acquired the mkdir lock"
+  sleep 0.1
+done
+PATH="$tmp/no-flock" EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_TIMEOUT=1 REMEDIATION_EVAL_LOCK_DIR="$shared_locks" \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/shared.json" >"$tmp/contender.out" 2>/dev/null &
+contender_pid=$!
+sleep 0.3
+kill -TERM "$contender_pid" 2>/dev/null || true
+wait "$contender_pid" 2>/dev/null || true
+[ -d "$contender_dir" ] || fail "a contender removed the owner's lock"
+wait "$owner_pid" || fail "owner run failed"
+[ ! -d "$contender_dir" ] || fail "owner did not release its lock"
+
+# Concurrent runs on one output path must not publish another run's verdict.
+EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_DIR="$shared_locks" \
+  bash "$root/scripts/remediation-eval.sh" quick-fail --json "$tmp/race.json" >"$tmp/fail.out" 2>/dev/null &
+fail_pid=$!
+EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_DIR="$shared_locks" \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/race.json" >"$tmp/pass.out" 2>/dev/null &
+pass_pid=$!
+if wait "$fail_pid"; then fail "concurrent renamed expectation passed"; fi
+wait "$pass_pid" || fail "concurrent passing run failed"
+fail_id=$(sed -n 's/^run_id=//p' "$tmp/fail.out" | head -1)
+pass_id=$(sed -n 's/^run_id=//p' "$tmp/pass.out" | head -1)
+[ -n "$fail_id" ] || fail "failing run did not emit a run id"
+[ -n "$pass_id" ] || fail "passing run did not emit a run id"
+grep -q '"verdict":"PASS"' "$tmp/fail.out" && fail "the failing run published a PASS verdict"
+if [ -e "$tmp/race.json" ]; then
+  jq -e --arg pass "$pass_id" --arg fail "$fail_id" \
+    '.verdict == "PASS" and .run_id == $pass and .run_id != $fail' "$tmp/race.json" >/dev/null \
+    || fail "a stale or foreign verdict was left at the shared output path"
+fi
+
+# One run observes one revision: the gate reads the commit the runner pinned.
+jq -n --arg cmd 'test "$TRACKED_UPGRADES_COMMIT" = "$(git rev-parse HEAD)" && printf "test revision ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n"' \
+  '{version:1,suites:{revision:{commands:[$cmd],tests:["revision"],thresholds:{ignored:0}}}}' \
+  > "$tmp/revision-registry.json"
+EVAL_REGISTRY="$tmp/revision-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" revision >/dev/null 2>&1 \
+  || fail "the gate was not pinned to the runner's revision"
+
+# A HEAD change during the run invalidates the verdict.
+jq -n --arg cmd 'git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved && printf "test revision ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n"' \
+  '{version:1,suites:{moving:{commands:[$cmd],tests:["revision"],thresholds:{ignored:0}}}}' \
+  > "$tmp/moving-registry.json"
+if (cd "$tmp/clone" && EVAL_REGISTRY="$tmp/moving-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" moving >/dev/null 2>&1); then
+  fail "a run that changed HEAD still published a verdict"
+fi
+
+# F1: a linked worktree's shared common git directory is protected too, not
+# just the per-worktree git directory. Fresh fixture, built last so that
+# corrupting its common HEAD cannot pollute earlier fixtures.
+git clone -q --no-hardlinks "$root" "$tmp/f1-clone" || fail "cannot clone F1 fixture"
+git -C "$tmp/f1-clone" worktree add -q --detach "$tmp/f1-linked" || fail "cannot add F1 linked worktree"
+f1_common=$(git -C "$tmp/f1-linked" rev-parse --git-common-dir)
+case $f1_common in
+  /*) ;;
+  *) f1_common="$tmp/f1-linked/$f1_common" ;;
+esac
+cp -f "$f1_common/HEAD" "$tmp/f1-head.before"
+f1_status=0
+(cd "$tmp/f1-linked" && EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$f1_common/HEAD" >/dev/null 2>&1) || f1_status=$?
+[ "$f1_status" -eq 2 ] || fail "F1: --json naming the common git directory was not refused (exit $f1_status)"
+cmp -s "$f1_common/HEAD" "$tmp/f1-head.before" || fail "F1: common git HEAD was modified"
+
+# F2: a tracked edit made during the run must discard the verdict, even
+# though HEAD never moves. Dedicated fixture repo with a clean tree.
+f2_repo="$tmp/f2-repo"
+mkdir -p "$f2_repo"
+git -C "$f2_repo" init -q
+printf 'tracked\n' > "$f2_repo/tracked.txt"
+git -C "$f2_repo" add tracked.txt
+git -C "$f2_repo" -c user.name=t -c user.email=t@t commit -q -m init
+cat > "$tmp/f2-registry.json" <<'JSON'
+{
+  "version": 1,
+  "suites": {
+    "clean-pass": {
+      "commands": ["printf 'test t1 ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'"],
+      "tests": ["t1"],
+      "thresholds": {"ignored": 0}
+    },
+    "dirtying-pass": {
+      "commands": ["printf 'dirty\\n' >> tracked.txt && printf 'test t1 ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'"],
+      "tests": ["t1"],
+      "thresholds": {"ignored": 0}
+    }
+  }
+}
+JSON
+# Positive control: the same fixture runs a clean suite successfully with
+# no EVAL_ALLOW_DIRTY, so the only variable below is the mid-run edit.
+(cd "$f2_repo" && EVAL_REGISTRY="$tmp/f2-registry.json" \
+  bash "$root/scripts/remediation-eval.sh" clean-pass --json "$tmp/f2-clean.json" >/dev/null 2>&1) \
+  || fail "F2: clean fixture run failed"
+jq -e '.verdict == "PASS"' "$tmp/f2-clean.json" >/dev/null || fail "F2: clean fixture run did not publish a PASS verdict"
+f2_status=0
+(cd "$f2_repo" && EVAL_REGISTRY="$tmp/f2-registry.json" \
+  bash "$root/scripts/remediation-eval.sh" dirtying-pass --json "$tmp/f2-dirty.json" >/dev/null 2>&1) || f2_status=$?
+[ "$f2_status" -eq 1 ] || fail "F2: a mid-run tracked edit did not discard the verdict (exit $f2_status)"
+[ ! -e "$tmp/f2-dirty.json" ] || fail "F2: a verdict file was published despite the mid-run edit"
+
+# F3: two contenders reclaiming the same stale mkdir lock must not both
+# acquire it. Contender B's rm sleeps 1s when removing exactly the lock
+# owner file, parking B inside the reclaim window; A starts 0.2s later on
+# a normal no-flock PATH. The suite records entry/exit in a marker file.
+tool_dir "$tmp/f3-a" flock
+tool_dir "$tmp/f3-b" flock
+f3_locks="$tmp/f3-locks"
+mkdir -p "$f3_locks"
+f3_out="$tmp/f3-race.json"
+f3_stale_dir="$f3_locks/$(lock_key "$f3_out").lock.d"
+mkdir -p "$f3_stale_dir"
+printf '99999999\n' > "$f3_stale_dir/owner"
+f3_real_rm=$(command -v rm)
+rm -f "$tmp/f3-b/rm"
+cat > "$tmp/f3-b/rm" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = "$f3_stale_dir/owner" ]; then sleep 1; fi
+done
+exec $f3_real_rm "\$@"
+EOF
+chmod +x "$tmp/f3-b/rm"
+f3_cmd="printf 'enter\\n' >> \"$tmp/f3-marker.txt\"; sleep 2; printf 'exit\\n' >> \"$tmp/f3-marker.txt\"; printf 'test t1 ... ok\\ntest result: ok. 1 passed; 0 failed; 0 ignored\\n'"
+jq -n --arg cmd "$f3_cmd" \
+  '{version:1,suites:{"marker-pass":{commands:[$cmd],tests:["t1"],thresholds:{ignored:0}}}}' \
+  > "$tmp/f3-registry.json"
+: > "$tmp/f3-marker.txt"
+PATH="$tmp/f3-b" EVAL_REGISTRY="$tmp/f3-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_DIR="$f3_locks" \
+  bash "$root/scripts/remediation-eval.sh" marker-pass --json "$f3_out" >"$tmp/f3-b.out" 2>/dev/null &
+f3_b_pid=$!
+sleep 0.2
+PATH="$tmp/f3-a" EVAL_REGISTRY="$tmp/f3-registry.json" EVAL_ALLOW_DIRTY=1 \
+  REMEDIATION_EVAL_LOCK_DIR="$f3_locks" \
+  bash "$root/scripts/remediation-eval.sh" marker-pass --json "$f3_out" >"$tmp/f3-a.out" 2>/dev/null &
+f3_a_pid=$!
+f3_b_status=0; wait "$f3_b_pid" || f3_b_status=$?
+f3_a_status=0; wait "$f3_a_pid" || f3_a_status=$?
+[ "$f3_b_status" -eq 0 ] || fail "F3: contender B failed (exit $f3_b_status)"
+[ "$f3_a_status" -eq 0 ] || fail "F3: contender A failed (exit $f3_a_status)"
+printf 'enter\nexit\nenter\nexit\n' > "$tmp/f3-marker.expected"
+cmp -s "$tmp/f3-marker.txt" "$tmp/f3-marker.expected" \
+  || fail "F3: contenders were not serialized (marker: $(tr '\n' ',' < "$tmp/f3-marker.txt"))"
+f3_a_id=$(sed -n 's/^run_id=//p' "$tmp/f3-a.out" | head -1)
+f3_b_id=$(sed -n 's/^run_id=//p' "$tmp/f3-b.out" | head -1)
+jq -e --arg a "$f3_a_id" --arg b "$f3_b_id" \
+  '.verdict == "PASS" and (.run_id == $a or .run_id == $b)' "$f3_out" >/dev/null \
+  || fail "F3: published verdict is not one coherent run"
 
 echo "remediation-eval self-test: PASS"
