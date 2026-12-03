@@ -6949,10 +6949,10 @@ async fn get_snapshot_reading(
     // The doctor resolves every row's edges and counts ingested rows, so it
     // reads the whole namespace (it runs throttled: on a version change, every
     // 20th session, weekly) unless the snapshot already did. If that read
-    // fails, the snapshot still answers and the doctor is not recorded as run.
-    // The session still counts, so a 20th-session trigger is spent: the doctor
-    // waits for its next trigger (the next 20th session, the weekly limit or a
-    // version change; the last two keep their state and so still fire).
+    // fails, the snapshot still answers and writes no doctor state at all:
+    // writing back the state it read could overwrite a doctor run another
+    // snapshot recorded meanwhile. The session counter therefore stays, and
+    // the next snapshot meets the same trigger and tries the doctor again.
     let full_rows;
     let doctor_rows: Option<&[SearchResult]> = if !trigger {
         None
@@ -6972,6 +6972,7 @@ async fn get_snapshot_reading(
         }
     };
     let doctor_ran = doctor_rows.is_some();
+    let doctor_read_failed = trigger && !doctor_ran;
     if let Some(all_memories) = doctor_rows {
         let known =
             crate::store::ladybug::KnownIds::new(all_memories.iter().map(|m| m.id.as_str()));
@@ -7133,7 +7134,7 @@ async fn get_snapshot_reading(
         doctor_state["configured_fires_on"] =
             serde_json::json!(crate::task::wiring::VALID_FIRES_ON);
     }
-    if reg_vec_opt.is_some() && reg_payload_opt.is_some() {
+    if !doctor_read_failed && reg_vec_opt.is_some() && reg_payload_opt.is_some() {
         crate::registry::write_doctor_state(&store, namespace, doctor_state).await;
     }
 
@@ -30387,10 +30388,10 @@ mod snapshot_narrow_read_tests {
     }
 
     /// When the doctor's whole-namespace read fails after a narrow read, the
-    /// snapshot still answers, without a doctor report, and the doctor is not
-    /// recorded as run: the session is counted but last_run_ts stays. The
-    /// 20th-session trigger is spent, so the next snapshot (reads working
-    /// again) does not run the doctor; it waits for its next trigger.
+    /// snapshot still answers, without a doctor report, and writes no doctor
+    /// state: the stored state stays as it was (so it cannot overwrite a run
+    /// another snapshot recorded). The next snapshot, reads working again,
+    /// meets the same 20th-session trigger and runs the doctor.
     #[tokio::test]
     async fn a_failed_doctor_read_skips_the_doctor_and_keeps_the_snapshot() {
         let inner = test_store().await;
@@ -30413,7 +30414,7 @@ mod snapshot_narrow_read_tests {
             .unwrap()
             .expect("the registry row");
         let state = &registry.metadata["doctor_state"];
-        assert_eq!(state["session_counter"], json!(20));
+        assert_eq!(state["session_counter"], json!(19), "the stored state is unchanged");
         assert_eq!(state["last_run_ts"], json!(last_run_ts), "not recorded as run");
 
         store.fail_full_lists.store(false, Ordering::SeqCst);
@@ -30423,8 +30424,8 @@ mod snapshot_narrow_read_tests {
         assert!(reply.contains("probe::src/hot.rs#functions:hot@cc"), "{reply}");
         assert_eq!(
             store.full_lists.load(Ordering::SeqCst),
-            1,
-            "session 21 is no trigger, so the doctor does not read again"
+            2,
+            "the next snapshot meets the same trigger and the doctor reads again"
         );
         let (_, registry) = dyn_store
             .get(NS, &crate::registry::registry_row_id(NS))
@@ -30432,8 +30433,8 @@ mod snapshot_narrow_read_tests {
             .unwrap()
             .expect("the registry row");
         let state = &registry.metadata["doctor_state"];
-        assert_eq!(state["session_counter"], json!(21));
-        assert_eq!(state["last_run_ts"], json!(last_run_ts), "the doctor did not run");
+        assert_eq!(state["session_counter"], json!(20));
+        assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
     }
 
     /// Two worktrees keep one active generation each and share a bare id; the
