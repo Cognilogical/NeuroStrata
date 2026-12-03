@@ -39,6 +39,8 @@ A second optional seam rebinds edges without rewriting the head:
 
 The default is again a no-op. `LadybugStore` creates edges under the same `extractor = 'upsert'` provenance as an upsert would, stamps each replacement edge's `metadata.edge_sources` entry through the same builder `upsert` uses (declaration index, declared and resolved targets, evidence id), and then runs `reconcile_declared_edges`. Content, identity metadata and history stay untouched; only the citation lists change. The vault importer uses it only for an unchanged declarer whose preferred exact target arrived in that import, so a byte-identical note can follow a newly named target without minting a content version and without losing the live edge's reference.
 
+`any_metadata_contains(namespaces, memory_types, needle)` is optional. It answers whether any row of those types in those namespaces has stored metadata text containing `needle`, and the guard uses it to skip listing rule rows when none carries `trigger_pattern` (it passes the quoted key, `"trigger_pattern"`, which every JSON layout of that key contains). The default returns `Ok(None)` ("can't tell"), and the caller then lists as before. A store that overrides it must never answer `Some(false)` while a matching row's metadata, written out as JSON text, contains `needle`; a false `Some(true)` only costs the listing.
+
 Both traits are generic over storage backend. The default implementation uses a local in-memory store; custom implementations can target GPU-accelerated indexes or distributed stores.
 
 ## Custom `JudgmentProvider` Adapters

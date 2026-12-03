@@ -360,6 +360,24 @@ impl VectorStore for MockStore {
         Ok(0)
     }
 
+    /// Answers like the real store: a substring test on the metadata's JSON
+    /// text, over every row of those namespaces and types.
+    async fn any_metadata_contains(
+        &self,
+        namespaces: &[&str],
+        memory_types: &[&str],
+        needle: &str,
+    ) -> Result<Option<bool>> {
+        let rows = self.rows.lock().expect("mock store lock");
+        Ok(Some(rows.iter().any(|r| {
+            namespaces.contains(&r.namespace.as_str())
+                && memory_types.contains(&r.payload.memory_type.as_str())
+                && serde_json::to_string(&r.payload.metadata)
+                    .map(|text| text.contains(needle))
+                    .unwrap_or(true)
+        })))
+    }
+
     async fn list(
         &self,
         namespace: &str,
