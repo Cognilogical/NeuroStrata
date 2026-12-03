@@ -353,7 +353,7 @@ non-`Result` operations degrade that one operation (for example, a poisoned even
 snapshot skips one pulse while the dispatcher keeps running). Every poison emits `tracing::error!`
 naming the site. This policy does not yet cover the daemon's other shared-state locks (for example
 `src/buffer.rs`, the lexical index, and `TimeSeriesStore`), which still recover the guarded payload
-via `into_inner()`; converting them is follow-up work, not a guarantee this page makes today.
+via `into_inner()`; converting them is follow-up work, not a guarantee this page makes today. (neurostrata-k02x).
 
 ### `workflow`
 
