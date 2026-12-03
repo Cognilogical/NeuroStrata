@@ -878,9 +878,11 @@ impl CleanupOutcome {
 }
 
 /// Removes a named container if a sandbox run is cancelled or dropped before
-/// its own cleanup path completes. The guard OWNS the run permit: the
-/// synchronous, bounded removal finishes in `Drop` before the permit is
-/// released, so a new run can never start beside a still-live container.
+/// its own cleanup path completes. The guard OWNS the run permit: when
+/// armed, the synchronous, bounded removal runs in `Drop` before the
+/// permit is released, so a successful removal finishes before any new
+/// run can start. A failed removal is logged and the permit is released
+/// anyway, so the container may still be running when a later run starts.
 struct ContainerCleanupGuard {
     engine: String,
     name: String,
