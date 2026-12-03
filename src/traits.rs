@@ -241,12 +241,42 @@ pub struct DomainSearchOutcome {
 }
 
 /// The outcome of an in-house lexical search.
+///
+/// `incomplete` and `next_offset` were added to make bounded scans honest.
+/// This is an intentional source-breaking addition to a binary-internal type;
+/// downstream constructors and exhaustive matches must migrate to
+/// [`LexicalSearchOutcome::new`] and a wildcard arm.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct LexicalSearchOutcome {
     pub results: Vec<SearchResult>,
     /// True when a requested domain filter actually selected the rows.
     /// False covers both "no filter asked for" and the documented fallback.
     pub domain_filter_applied: bool,
+    /// True only when the candidate fetch filled its window, so the index may
+    /// still hold matches below this page. A short fetch is exhausted.
+    pub incomplete: bool,
+    /// Backend-specific diagnostic position for this page. On Tantivy the
+    /// backend scanned and consumed candidates up to this position; on fallback
+    /// stores it is the number of candidates returned. This is a diagnostic
+    /// count/position only — the MCP-side continuation uses the opaque
+    /// `snapshot` token plus `offset`, which freezes page boundaries against
+    /// concurrent writes and never advances past a candidate the caller did
+    /// not receive.
+    pub next_offset: usize,
+}
+
+impl LexicalSearchOutcome {
+    /// Construct a complete, first-page outcome. Callers that detect a bounded
+    /// scan set [`Self::incomplete`] and [`Self::next_offset`] explicitly.
+    pub fn new(results: Vec<SearchResult>, domain_filter_applied: bool) -> Self {
+        Self {
+            results,
+            domain_filter_applied,
+            incomplete: false,
+            next_offset: 0,
+        }
+    }
 }
 
 /// What an attempt to move a memory between namespaces found.
