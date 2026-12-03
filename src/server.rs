@@ -7015,7 +7015,8 @@ async fn handle_get_snapshot(
                 .unwrap_or(0);
             access_map.insert(r.id.clone(), cnt);
         }
-        // Sort communities by size DESC (spec §5.6: size DESC, community_id ASC for snapshot top-10).
+        // Sort communities by size DESC (spec §5.6: size DESC, community_id ASC for snapshot top-10),
+        // then row id, so summaries tied on both (a missing community_id reads as 0) keep one order.
         let mut sorted: Vec<&crate::traits::SearchResult> = communities_rows.iter().collect();
         sorted.sort_by(|a, b| {
             let size_a = a
@@ -7042,7 +7043,10 @@ async fn handle_get_snapshot(
                 .get("community_id")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            size_b.cmp(&size_a).then_with(|| id_a.cmp(&id_b))
+            size_b
+                .cmp(&size_a)
+                .then_with(|| id_a.cmp(&id_b))
+                .then_with(|| a.id.cmp(&b.id))
         });
         let top10: Vec<&crate::traits::SearchResult> = sorted.into_iter().take(10).collect();
 
@@ -23363,7 +23367,8 @@ mod tests {
 
     /// The same rows read back in a different order give the same snapshot:
     /// tied access counts in the top five, two claimed tasks of one priority,
-    /// two stale rows, and a community whose member domains tie.
+    /// two stale rows, a community whose member domains tie, and two
+    /// communities tied on size and community_id.
     #[tokio::test]
     async fn snapshot_is_the_same_whatever_order_the_store_reads_rows() {
         fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
@@ -23394,6 +23399,14 @@ mod tests {
                 }),
             ),
         ];
+        // No community_id: both read as 0 and tie on size too.
+        for (id, hub) in [("community-tie-a", "r-t1"), ("community-tie-b", "r-t2")] {
+            rows.push(row(
+                id,
+                "community_summary",
+                serde_json::json!({ "member_count": 1, "members": [], "hub_id": hub }),
+            ));
+        }
         for id in ["r-t1", "r-t2", "r-t3", "r-t4", "r-t5", "r-t6"] {
             rows.push(row(id, "rule", serde_json::json!({ "access_count": 3 })));
         }
@@ -23453,6 +23466,9 @@ mod tests {
                 positions.windows(2).all(|w| w[0] < w[1]),
                 "top five out of order: {text}"
             );
+            let tie_a = text.find("hubs: r-t1").expect("community-tie-a listed");
+            let tie_b = text.find("hubs: r-t2").expect("community-tie-b listed");
+            assert!(tie_a < tie_b, "tied communities out of id order: {text}");
             for left_out in ["r-t4", "r-t5", "r-t6"] {
                 assert!(
                     !text.contains(&format!("\"id\": \"{left_out}\"")),
