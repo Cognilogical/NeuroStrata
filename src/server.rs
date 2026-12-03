@@ -6949,8 +6949,10 @@ async fn get_snapshot_reading(
     // The doctor resolves every row's edges and counts ingested rows, so it
     // reads the whole namespace (it runs throttled: on a version change, every
     // 20th session, weekly) unless the snapshot already did. If that read
-    // fails, the snapshot still answers and the doctor is not recorded as run,
-    // so the next snapshot tries again.
+    // fails, the snapshot still answers and the doctor is not recorded as run.
+    // The session still counts, so a 20th-session trigger is spent: the doctor
+    // waits for its next trigger (the next 20th session, the weekly limit or a
+    // version change; the last two keep their state and so still fire).
     let full_rows;
     let doctor_rows: Option<&[SearchResult]> = if !trigger {
         None
@@ -30386,8 +30388,9 @@ mod snapshot_narrow_read_tests {
 
     /// When the doctor's whole-namespace read fails after a narrow read, the
     /// snapshot still answers, without a doctor report, and the doctor is not
-    /// recorded as run: the session is counted but last_run_ts stays, so the
-    /// next snapshot tries again.
+    /// recorded as run: the session is counted but last_run_ts stays. The
+    /// 20th-session trigger is spent, so the next snapshot (reads working
+    /// again) does not run the doctor; it waits for its next trigger.
     #[tokio::test]
     async fn a_failed_doctor_read_skips_the_doctor_and_keeps_the_snapshot() {
         let inner = test_store().await;
@@ -30412,6 +30415,25 @@ mod snapshot_narrow_read_tests {
         let state = &registry.metadata["doctor_state"];
         assert_eq!(state["session_counter"], json!(20));
         assert_eq!(state["last_run_ts"], json!(last_run_ts), "not recorded as run");
+
+        store.fail_full_lists.store(false, Ordering::SeqCst);
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the next snapshot answers");
+        assert!(reply.contains("probe::src/hot.rs#functions:hot@cc"), "{reply}");
+        assert_eq!(
+            store.full_lists.load(Ordering::SeqCst),
+            1,
+            "session 21 is no trigger, so the doctor does not read again"
+        );
+        let (_, registry) = dyn_store
+            .get(NS, &crate::registry::registry_row_id(NS))
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(state["session_counter"], json!(21));
+        assert_eq!(state["last_run_ts"], json!(last_run_ts), "the doctor did not run");
     }
 
     /// Two worktrees keep one active generation each and share a bare id; the
