@@ -509,6 +509,17 @@ pub async fn rollback_registry(
     before: Option<(Vec<f32>, MemoryPayload)>,
 ) -> Option<String> {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
+    rollback_registry_locked(store, namespace, before).await
+}
+
+/// Restore without taking the row lock. Callers already holding
+/// `REGISTRY_ROW_LOCK` from before-image read through commit use this so the
+/// restore cannot interleave with a concurrent registration.
+pub(crate) async fn rollback_registry_locked(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    before: Option<(Vec<f32>, MemoryPayload)>,
+) -> Option<String> {
     let registry_id = registry_row_id(namespace);
     let result = match before {
         Some((vector, payload)) => store
@@ -531,6 +542,18 @@ pub async fn write_registry(
     domains: &[String],
 ) -> Option<String> {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
+    write_registry_locked(store, emb, namespace, domains).await
+}
+
+/// Read-merge-write assuming the caller already holds `REGISTRY_ROW_LOCK`.
+/// A completion holds it from before-image capture through commit so a
+/// rollback cannot restore a snapshot over another writer's domain.
+pub(crate) async fn write_registry_locked(
+    store: &Arc<dyn VectorStore>,
+    emb: &Arc<dyn Embedder>,
+    namespace: &str,
+    domains: &[String],
+) -> Option<String> {
     let registry_id = registry_row_id(namespace);
     // Read existing row (metadata + vector) for merge. Fail the write on a
     // read error: merging `wanted_slugs` into an empty "existing" would

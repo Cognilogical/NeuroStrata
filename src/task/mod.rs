@@ -3428,12 +3428,13 @@ async fn clear_completion_event(store: &Arc<dyn VectorStore>, namespace: &str, t
 pub async fn replay_pending_completion_events(
     store: &Arc<dyn VectorStore>,
     bus: &Arc<crate::events::ThalamicBus>,
-) {
+) -> Vec<String> {
+    let mut emitted = Vec::<String>::new();
     let namespaces = match store.list_namespaces().await {
         Ok(namespaces) => namespaces,
         Err(e) => {
             tracing::warn!("completion outbox replay could not list namespaces: {}", e);
-            return;
+            return emitted;
         }
     };
     for namespace in namespaces {
@@ -3464,16 +3465,31 @@ pub async fn replay_pending_completion_events(
                 let _ = store.delete(&namespace, &row.id).await;
                 continue;
             }
-            let committed = matches!(
-                store.get(&namespace, task_id).await,
-                Ok(Some((_, parent)))
-                    if parent
+            // Determine whether the completion committed. Distinguish "parent
+            // is uncommitted" from "parent read failed": a transient read
+            // failure must retain the outbox row for a later retry rather than
+            // deleting a valid supersede pulse (finding 6).
+            let committed = match store.get(&namespace, task_id).await {
+                Ok(Some((_, parent))) => {
+                    let status = parent
                         .metadata
                         .get("task")
                         .and_then(|t| t.get("status"))
-                        .and_then(Value::as_str)
-                        == Some("done")
-            );
+                        .and_then(Value::as_str);
+                    match status {
+                        Some(s) => s == "done",
+                        None => false, // parent row without task status → not committed
+                    }
+                }
+                Ok(None) => false, // parent row absent → uncommitted
+                Err(e) => {
+                    tracing::warn!(
+                        "completion outbox replay: parent read failed for task {} in {}, retaining outbox row: {}",
+                        task_id, namespace, e
+                    );
+                    continue;
+                }
+            };
             if !committed {
                 // The completion rolled back or crashed before commit: the
                 // pulse must never be published for work that did not finish.
@@ -3488,9 +3504,11 @@ pub async fn replay_pending_completion_events(
                 },
                 &crate::events::RecursionToken::root(),
             );
+            emitted.push(task_id.to_string());
             let _ = store.delete(&namespace, &row.id).await;
         }
     }
+    emitted
 }
 
 async fn resolve_task_scope(
@@ -3613,18 +3631,16 @@ fn redact_free_text_fields(value: &mut Value) {
     }
 }
 
-/// Judge the caller's raw payload before namespace normalization, after the
-/// #411 amendment has had its way with free text: secrets in structured and
-/// identity fields still refuse the whole write, secrets in free text are
-/// scrubbed here so the handlers' existing redaction paths can store the
-/// text and list the replaced categories in their reply. A mixed payload
-/// still refuses, because the structured secret survives this pass.
+/// Judge the caller's raw payload before namespace normalization: secrets in structured
+/// and identity fields still refuse the whole write. Secrets in free text are scrubbed
+/// after structural secrets are checked, so handlers see original text and refuse.
+/// Mixed payloads (structured + free text secrets) still refuse.
 fn scan_raw_task_args(args: &Value, surface: &str) -> Option<String> {
-    let mut raw = args
+    // Scan original payload for secrets before any redaction or state changes.
+    let raw = args
         .as_object()
         .map(|obj| Value::Object(obj.clone()))
         .unwrap_or(Value::Null);
-    redact_free_text_fields(&mut raw);
     crate::secrets::scan_entry_point("", &raw, surface).map(|r| r.to_string())
 }
 
@@ -5154,6 +5170,13 @@ pub async fn handle_task_complete(
             // Only now, with the extraction durable: a cache failure is
             // reported and never undoes the acceptance.
             if let Some(domains) = pending_registry.take() {
+                // Hold the registry row lock across the before-image read and
+                // the write so a concurrent registration cannot land between
+                // them: the before-image then matches the state the write
+                // started from, and a later rollback that restores it (under
+                // the same lock) cannot erase a domain another writer
+                // registered in the gap (finding 2).
+                let registry_guard = crate::registry::REGISTRY_ROW_LOCK.lock().await;
                 // Capture the row as it stands before the write so a later
                 // failure can restore it: the registry is namespace-wide, and
                 // leaving a domain from a rolled-back completion would make
@@ -5164,6 +5187,9 @@ pub async fn handle_task_complete(
                 {
                     Ok(row) => row,
                     Err(e) => {
+                        // Release the lock before the rollback, which takes it
+                        // itself (the registry mutex is not reentrant).
+                        drop(registry_guard);
                         let failed = rollback_completion(
                             &store,
                             &namespace,
@@ -5181,13 +5207,20 @@ pub async fn handle_task_complete(
                         ));
                     }
                 };
-                if let Some(warning) =
-                    crate::registry::write_registry(&store, &emb, &namespace, &domains).await
-                {
+                // Record the before-image for rollback whenever the upsert may
+                // have changed the row -- both the clean path and the warning
+                // path (a verification miss after the write already landed).
+                // A read failure above returned early; here the row was
+                // writable, so the before-image is the right restore target
+                // (finding 4).
+                let warning =
+                    crate::registry::write_registry_locked(&store, &emb, &namespace, &domains)
+                        .await;
+                registry_undo = Some(RegistryUndo { before });
+                if let Some(warning) = warning {
                     registry_warnings.push(warning);
-                } else {
-                    registry_undo = Some(RegistryUndo { before });
                 }
+                drop(registry_guard);
             }
             memories = match list_now().await {
                 Ok(m) => m,

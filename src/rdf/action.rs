@@ -2369,6 +2369,25 @@ pub async fn stage_action(
                     });
                     continue;
                 };
+                // A staged follow-up is parked state owned by its parent's
+                // completion. An action that reopened it could be deleted by a
+                // parent rollback while its receipt stayed live, and an older
+                // daemon could claim the child before the parent committed.
+                let staged = target_rec
+                    .payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("follow_up_staged"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if staged {
+                    submission_failures.push(ActionSubmissionFailure {
+                        code: "staged_follow_up".to_string(),
+                        target: effect_target.clone(),
+                        message: "a staged follow-up cannot be transitioned until its parent completion commits".to_string(),
+                    });
+                    continue;
+                }
                 record_expected_active_row(
                     &mut expected_heads,
                     &mut seen_expected_rows,
@@ -2641,6 +2660,12 @@ pub async fn validate_action(
     }
 }
 
+/// Test-only signal: incremented immediately before apply_action takes the
+/// per-task locks, so a regression can prove it actually reached the lock
+/// rather than merely being slow during evaluation.
+#[cfg(test)]
+static TASK_LOCK_REACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub async fn apply_action(
     store: &crate::store::ladybug::LadybugStore,
     invocation: &ActionInvocation,
@@ -2674,6 +2699,8 @@ pub async fn apply_action(
     for id in &task_ids {
         locks.push(crate::task::claim_lock(id));
     }
+    #[cfg(test)]
+    TASK_LOCK_REACHED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut _held = Vec::with_capacity(locks.len());
     for lock in &locks {
         _held.push(lock.lock().await);
@@ -2812,6 +2839,22 @@ pub async fn revert_action(
 
     let active_receipt = ActionReceiptPayload::from_payload(&active_receipt_payload)
         .map_err(ActionError::Storage)?;
+
+    // Task handlers hold the per-task lock across load -> save. Revert takes
+    // the same locks across its read -> stage -> commit sequence, so a handler
+    // cannot save a stale payload over the restored status and history.
+    let mut task_ids = std::collections::BTreeSet::new();
+    for delta in &active_receipt.task_deltas {
+        task_ids.insert(delta.task_id.clone());
+    }
+    let mut locks = Vec::with_capacity(task_ids.len());
+    for id in &task_ids {
+        locks.push(crate::task::claim_lock(id));
+    }
+    let mut _held = Vec::with_capacity(locks.len());
+    for lock in &locks {
+        _held.push(lock.lock().await);
+    }
 
     let receipt_state = if active_receipt.reverted_by_receipt_id.is_some()
         || active_receipt.reverted_at.is_some()
@@ -8547,21 +8590,31 @@ mod tests {
             ]),
         };
 
-        // A handler holds the row lock across its load -> save window.
+        // A handler holds the row lock across its load -> save window. The
+        // test waits for apply_action to signal that it reached the lock
+        // before checking it is blocked, so a slow evaluation cannot make a
+        // broken (unlocked) implementation look correct by timing out.
         let task_lock = crate::task::claim_lock("task-1");
         let guard = task_lock.lock().await;
-        let blocked = tokio::time::timeout(
-            std::time::Duration::from_millis(150),
-            apply_action(&store, &inv, &DummyActionEmbedder),
-        )
-        .await;
+        let before = super::TASK_LOCK_REACHED.load(std::sync::atomic::Ordering::SeqCst);
+        let future = apply_action(&store, &inv, &DummyActionEmbedder);
+        tokio::pin!(future);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while super::TASK_LOCK_REACHED.load(std::sync::atomic::Ordering::SeqCst) <= before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("apply_action reached the shared task lock");
         assert!(
-            blocked.is_err(),
-            "the action waited on the shared task lock"
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut future)
+                .await
+                .is_err(),
+            "the action is still blocked on the held task lock"
         );
         drop(guard);
 
-        let outcome = apply_action(&store, &inv, &DummyActionEmbedder)
+        let outcome = future
             .await
             .expect("the action commits once the handler releases the lock");
         assert!(outcome.is_applied(), "{outcome:?}");

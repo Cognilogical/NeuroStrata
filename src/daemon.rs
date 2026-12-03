@@ -562,12 +562,28 @@ pub(crate) fn build_thalamic_bus(
     // a pulse lost between the parent's commit and `emit`, and a child parked
     // before that commit may still be staged after a stop. Both use durable
     // store state, not in-memory bus state, so neither needs the old process.
+    // A transient store error must not strand them until the next daemon
+    // restart: repeat the passes while either reports unfinished work.
     let replay_store = vector_store.clone();
     let replay_bus = bus.clone();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
-            crate::task::replay_pending_completion_events(&replay_store, &replay_bus).await;
-            crate::task::activate_committed_follow_ups(&replay_store).await;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let pulses =
+                    crate::task::replay_pending_completion_events(&replay_store, &replay_bus).await;
+                let children = crate::task::activate_committed_follow_ups(&replay_store).await;
+                if pulses.is_empty() && children.is_empty() {
+                    break;
+                }
+                tracing::warn!(
+                    "startup recovery pending: {} completion pulse(s), {} follow-up(s); retrying",
+                    pulses.len(),
+                    children.len()
+                );
+            }
         });
     }
     bus
