@@ -17990,6 +17990,38 @@ exit 0
         );
     }
 
+    /// Claimed tasks are listed highest priority first, whatever order the
+    /// rows arrive in: here priority order is the reverse of id and input
+    /// order, and two tasks share a priority to pin the id tie-break.
+    #[test]
+    fn snapshot_prefix_lists_claimed_tasks_by_priority_then_id() {
+        let claimed = |id: &str, priority: i64| {
+            task_row(
+                id,
+                json!({ "status": "in_progress", "assignee": "a", "priority": priority }),
+            )
+        };
+        let memories = vec![
+            claimed("myproj-a", 3),
+            claimed("myproj-b", 2),
+            claimed("myproj-d", 1),
+            claimed("myproj-c", 1),
+        ];
+        let prefix = snapshot_prefix(&memories);
+        let order: Vec<&str> = prefix
+            .lines()
+            .skip_while(|l| !l.starts_with("Claimed"))
+            .skip(1)
+            .take_while(|l| l.starts_with("  - "))
+            .filter_map(|l| l.trim_start_matches("  - ").split_whitespace().next())
+            .collect();
+        assert_eq!(
+            order,
+            ["myproj-c", "myproj-d", "myproj-b", "myproj-a"],
+            "{prefix}"
+        );
+    }
+
     #[test]
     fn snapshot_prefix_omits_retired_task_rows() {
         // A retired row is history. The gate does not judge it, so the

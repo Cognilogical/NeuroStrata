@@ -23437,6 +23437,29 @@ mod tests {
             "{}",
             texts[0]
         );
+        // The top five: the two rows read 10 times, then the first three of
+        // the six tied at 3 by id. r-t4..r-t6 tie with them and stay out.
+        // Checked in both read orders, before comparing the two texts.
+        let top_five = ["r-alpha", "r-beta", "r-t1", "r-t2", "r-t3"];
+        for text in &texts {
+            let positions: Vec<usize> = top_five
+                .iter()
+                .map(|id| {
+                    text.find(&format!("\"id\": \"{id}\""))
+                        .unwrap_or_else(|| panic!("{id} in the top five: {text}"))
+                })
+                .collect();
+            assert!(
+                positions.windows(2).all(|w| w[0] < w[1]),
+                "top five out of order: {text}"
+            );
+            for left_out in ["r-t4", "r-t5", "r-t6"] {
+                assert!(
+                    !text.contains(&format!("\"id\": \"{left_out}\"")),
+                    "{left_out} is not in the top five: {text}"
+                );
+            }
+        }
         assert_eq!(texts[0], texts[1]);
     }
 
