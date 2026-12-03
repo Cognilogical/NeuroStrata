@@ -60,7 +60,10 @@ pub struct SuiteReport {
 
 /// Sentinel used by `EvaluationReport::default` to mean "no candidate yet".
 /// It is never a real candidate identity: evaluation refuses it.
-pub const NO_CANDIDATE: &str = "bridge-placeholder";
+/// A candidate that was never explicitly set — used for the default
+/// evaluation report. Empty string means "no real candidate"; a caller who
+/// legitimately names their version `bridge-placeholder` is not rejected.
+pub const NO_CANDIDATE: &str = "";
 
 /// Evaluation report for a candidate model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,7 +86,7 @@ impl EvaluationReport {
     /// candidate — never the default sentinel or a blank identity.
     pub fn has_real_candidate(&self) -> bool {
         let candidate = self.candidate.trim();
-        !candidate.is_empty() && candidate != NO_CANDIDATE
+        !candidate.is_empty()
     }
 
     /// Compute gold metric (mean of suite metrics) — real, not fabricated.
@@ -207,8 +210,22 @@ impl Trainer {
     pub async fn train_candidate(&self, version: &ModelVersion) -> Result<()> {
         // A blank identity would join to the candidates directory itself and
         // overwrite shared artifacts, so refuse before creating any path.
-        if version.trim().is_empty() {
+        // Reject traversal/absolute components so `candidate_dir` cannot
+        // escape `model_cache/candidates` (path-traversal guard).
+        let trimmed = version.trim();
+        if trimmed.is_empty() {
             return Err(anyhow!("Training refused: blank candidate version"));
+        }
+        if trimmed == ".."
+            || trimmed == "."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+            || Path::new(trimmed).is_absolute()
+        {
+            return Err(anyhow!(
+                "Training refused: candidate version '{trimmed}' is not a safe single path component"
+            ));
         }
         if self.runtime.python.exists() && self.runtime.laya_train.exists() {
             // Delegate to external laya-train runtime.
@@ -241,14 +258,14 @@ impl Trainer {
 
             // Prefer real labeled pairs from train.jsonl; fall back to sibling
             // dataset files written by build_dedup_dataset
-            // (<learning-root>/dataset/{calibration,train}.jsonl), and only
+            // (<learning-root>/dataset/<version>/{calibration,train}.jsonl), and only
             // then to proxy pairs when no valid pairs exist anywhere.
             let dataset_dir = self
                 .runtime
                 .model_cache
                 .parent()
                 .and_then(|p| p.parent())
-                .map(|root| root.join("dataset"));
+                .map(|root| root.join("dataset").join(version));
             let train_jsonl = self.runtime.model_cache.join("train.jsonl");
             let mut pairs = read_calibration_pairs(&train_jsonl);
             if pairs.is_empty() {

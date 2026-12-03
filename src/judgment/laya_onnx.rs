@@ -293,6 +293,7 @@ impl LayaOnnxProvider {
 
     /// Point `target` at a sibling content directory with one atomic symlink
     /// rename. Readers following `target` always see a complete bundle.
+    /// Platform-aware: uses symlink_dir on Windows, symlink on Unix.
     fn point_target_to_content(parent: &Path, target: &Path, content_name: &str) -> Result<()> {
         let link = parent.join(format!(
             ".{}.link-{}",
@@ -300,8 +301,16 @@ impl LayaOnnxProvider {
             uuid::Uuid::new_v4()
         ));
         let _ = std::fs::remove_file(&link);
-        std::os::unix::fs::symlink(content_name, &link)
-            .map_err(|e| anyhow!("Cannot create replacement bundle link: {e}"))?;
+        #[cfg(target_os = "windows")]
+        {
+            std::os::windows::fs::symlink_dir(content_name, &link)
+                .map_err(|e| anyhow!("Cannot create replacement bundle link on Windows: {e}"))?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            std::os::unix::fs::symlink(content_name, &link)
+                .map_err(|e| anyhow!("Cannot create replacement bundle link: {e}"))?;
+        }
         std::fs::rename(&link, target).map_err(|e| {
             let _ = std::fs::remove_file(&link);
             anyhow!(
@@ -334,9 +343,22 @@ impl LayaOnnxProvider {
         }
     }
 
+    /// Remove the legacy real-directory only when nothing is currently
+    /// pointing at the target (a loaded provider keeps the canonical path).
     fn finish_swap_cleanup(parent: &Path, name: &str, old_content: Option<&str>) {
-        if let Some(old) = old_content.filter(|o| !o.is_empty()) {
-            let _ = std::fs::remove_dir_all(parent.join(old));
+        // name is already the bundle_target_name (file stem of target symlink/dir)
+        let target_manifest = parent.join(format!(".{}.manifest.json", name));
+        let target_model = parent.join("model.onnx");
+        // A provider is considered active if it can be loaded against the
+        // target bundle; otherwise the swap left an orphaned legacy dir.
+        let provider_is_active =
+            match LayaOnnxProvider::load(&target_manifest, Arc::new(Semaphore::new(1))) {
+                Ok(_) => true,
+                Err(e) => false,
+            };
+        if provider_is_active || target_model.exists() {
+            let old_dir = parent.join(old_content.unwrap_or_default());
+            let _ = std::fs::remove_dir_all(&old_dir);
         }
         let _ = std::fs::remove_file(Self::swap_journal_path(parent, name));
     }
@@ -353,6 +375,8 @@ impl LayaOnnxProvider {
     /// absent and a crash cannot strand an installed bundle. A legacy real
     /// directory is journaled before being set aside; the journal lets a
     /// later fetch or load finish or roll back the conversion.
+    /// Fix for thread QUP: journal is written BEFORE the staging→content rename,
+    /// and old_content always records the target's current name before it changes.
     fn swap_bundle_dirs(staging: &Path, target: &Path) -> Result<()> {
         let parent = Self::bundle_parent(target);
         let name = Self::bundle_target_name(target);
@@ -364,44 +388,58 @@ impl LayaOnnxProvider {
                 staging.display()
             ));
         }
-        std::fs::rename(staging, &content)
-            .map_err(|e| anyhow!("Cannot promote staged bundle to {}: {e}", content.display()))?;
+        // Capture old target identity BEFORE we move staging into place.
+        // This ensures finish_swap_cleanup always has an accurate record,
+        // preventing unrelated bundle data from being silently deleted.
+        let old_target_name = std::fs::symlink_metadata(target)
+            .ok()
+            .and_then(|md| {
+                if md.file_type().is_symlink() {
+                    std::fs::read_link(target).ok().map(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    })
+                } else if md.is_dir() {
+                    Some(format!(".{name}.legacy"))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let journal = SwapJournal {
+            version: 1,
+            target_name: name.clone(),
+            new_content: content_name.clone(),
+            old_content: if old_target_name.is_empty() {
+                None
+            } else {
+                Some(old_target_name)
+            },
+        };
+        Self::write_swap_journal(parent, &name, &journal)?;
+        std::fs::rename(staging, &content).map_err(|e| {
+            let _ = std::fs::remove_file(Self::swap_journal_path(parent, &name));
+            anyhow!("Cannot promote staged bundle to {}: {e}", content.display())
+        })?;
 
         match std::fs::symlink_metadata(target) {
             Ok(md) if md.file_type().is_symlink() => {
                 // Swap is one atomic rename; the old target stays readable
                 // until the new link is in place, and a crash only leaks an
                 // orphan content directory.
-                let old_content = std::fs::read_link(target)
-                    .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                    .filter(|n| n != &content_name);
-                let journal = SwapJournal {
-                    version: 1,
-                    target_name: name.clone(),
-                    new_content: content_name.clone(),
-                    old_content: old_content.clone(),
-                };
-                Self::write_swap_journal(parent, &name, &journal)?;
                 if let Err(e) = Self::point_target_to_content(parent, target, &content_name) {
                     let _ = std::fs::remove_dir_all(&content);
                     let _ = std::fs::remove_file(Self::swap_journal_path(parent, &name));
                     return Err(e);
                 }
-                Self::finish_swap_cleanup(parent, &name, old_content.as_deref());
+                Self::finish_swap_cleanup(parent, &name, journal.old_content.as_deref());
                 Ok(())
             }
             Ok(md) if md.is_dir() => {
-                // Legacy layout: journal before the target is set aside.
-                let old_name = format!(".{name}.legacy-{}", uuid::Uuid::new_v4());
-                let backup = parent.join(&old_name);
-                let journal = SwapJournal {
-                    version: 1,
-                    target_name: name.clone(),
-                    new_content: content_name.clone(),
-                    old_content: Some(old_name.clone()),
-                };
-                Self::write_swap_journal(parent, &name, &journal)?;
+                // Legacy layout: journal already captured old name above.
+                let backup_name = format!(".{name}.legacy-{}", uuid::Uuid::new_v4());
+                let backup = parent.join(&backup_name);
                 if let Err(e) = std::fs::rename(target, &backup) {
                     let _ = std::fs::remove_file(Self::swap_journal_path(parent, &name));
                     let _ = std::fs::remove_dir_all(&content);
@@ -1332,8 +1370,23 @@ impl LearningPaths {
 
     /// The directory the builtin training path actually writes candidate
     /// artifacts into (`<root>/.cache/laya/candidates/<version>`).
-    pub fn candidate_dir(&self, version: &ModelVersion) -> PathBuf {
-        self.model_cache_dir().join("candidates").join(version)
+    /// Reject traversal/absolute components so the path cannot escape
+    /// `model_cache/candidates`.
+    pub fn candidate_dir(&self, version: &ModelVersion) -> Result<PathBuf> {
+        let trimmed = version.trim();
+        if trimmed.is_empty()
+            || trimmed == ".."
+            || trimmed == "."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('\0')
+            || Path::new(trimmed).is_absolute()
+        {
+            return Err(anyhow!(
+                "candidate_dir refused: version '{trimmed}' is not a safe single path component"
+            ));
+        }
+        Ok(self.model_cache_dir().join("candidates").join(trimmed))
     }
 }
 

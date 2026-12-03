@@ -3615,11 +3615,12 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
 
     let policy = crate::learning::dataset::DistancePolicy::load_from(&paths.root_dir());
     policy.save_to(&paths.root_dir())?;
-    let dataset_report = crate::learning::dataset::build_dedup_dataset(
-        &paths.root_dir(),
-        &paths.root_dir().join("dataset"),
-    )
-    .await?;
+    // Thread 9: version-specific dataset dir so concurrent trainings for
+    // different versions do not overwrite shared `root/dataset` files.
+    let versioned_dataset_dir = paths.root_dir().join("dataset").join(&version);
+    let dataset_report =
+        crate::learning::dataset::build_dedup_dataset(&paths.root_dir(), &versioned_dataset_dir)
+            .await?;
 
     trainer.train_candidate(&version).await?;
     job_state = trainer.transition(
@@ -3708,6 +3709,39 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
         serde_json::to_string_pretty(&status)?,
     )?;
 
+    // Mirror promoted bundle to serving location so `learn train` (and serving) loads the correct bundle.
+    let root_model = paths
+        .root_dir()
+        .join("artifacts")
+        .join("laya-bundle")
+        .join("model.onnx");
+    let root_manifest = paths
+        .root_dir()
+        .join("artifacts")
+        .join("laya-bundle")
+        .join("manifest.json");
+    let _ = std::fs::create_dir_all(paths.root_dir().join("artifacts").join("laya-bundle"));
+    if manifest.active_version.is_some() {
+        // Copy active bundle files to serving location for live access.
+        let cand_bundle = paths.root_dir().join("candidates").join(&version);
+        let root_model = paths
+            .root_dir()
+            .join("artifacts")
+            .join("laya-bundle")
+            .join("model.onnx");
+        let root_manifest = paths
+            .root_dir()
+            .join("artifacts")
+            .join("laya-bundle")
+            .join("manifest.json");
+        if let Err(e) = std::fs::copy(cand_bundle.join("model.onnx"), &root_model) {
+            tracing::warn!(?e, "failed to copy promoted model to serving location");
+        }
+        if let Err(e) = std::fs::copy(cand_bundle.join("manifest.json"), &root_manifest) {
+            tracing::warn!(?e, "failed to copy promoted manifest to serving location");
+        }
+    }
+
     println!(
         "{}",
         serde_json::json!({
@@ -3723,7 +3757,7 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
             "train_jsonl": paths.train_jsonl(),
             "proxy_eval_jsonl": paths.proxy_eval_jsonl(),
             "base_model_dir": paths.base_model_dir(),
-            "candidate_dir": paths.candidate_dir(&version),
+            "candidate_dir": paths.candidate_dir(&version).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|e| format!("ERROR: {e}")),
         })
     );
     Ok(())
