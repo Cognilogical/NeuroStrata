@@ -6572,7 +6572,7 @@ pub async fn handle_task_complete(
             crate::domain::validate_id_for_read(link_id).map_err(|e| e.to_string())?;
             crate::domain::validate_id_for_namespace(link_id, &namespace)
                 .map_err(|e| e.to_string())?;
-            let (effective_link_id, existing_vector, mut payload) =
+            let (effective_link_id, existing_vector, payload) =
                 match crate::server::lookup_effective_row(store.as_ref(), &namespace, link_id).await
                 {
                     Ok(Some((effective, vector, payload))) => (effective, vector, payload),
