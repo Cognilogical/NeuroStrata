@@ -29,13 +29,17 @@ JSON
 printf '**P1** error swallowed on retry\nNo receipt.\n' > "$tmp/bold-p1.txt"
 printf '**P1** error swallowed on retry\nfiled #207\n' > "$tmp/bold-p1-filed.txt"
 printf '**P2** slow query path\nNo receipt.\n' > "$tmp/bold-p2.txt"
+# shellcheck disable=SC2016  # literal fixture: fence backticks never expand
 printf 'Nothing to see.\n```\n**P1 Badge** hidden finding\nfixed@deadbeef\n```\n' > "$tmp/fenced-only.txt"
 printf 'Nothing to see.\n~~~\n**P1 Badge** hidden finding\nfixed@deadbeef\n~~~\n' > "$tmp/tilde-fenced.txt"
 printf 'Nothing to see.\n~~~\n**P1 Badge** hidden finding\nfixed@deadbeef\n' > "$tmp/unclosed-fence.txt"
 printf '**P1 Badge** real finding\n    fixed@deadbeef\n' > "$tmp/indented-receipt.txt"
 printf '    **P1 Badge** indented finding\nfiled #207\n' > "$tmp/indented-marker.txt"
+# shellcheck disable=SC2016  # literal fixture: span backticks never expand
 printf '**P1 Badge** real finding\n``fixed@deadbeef``\n' > "$tmp/double-backtick-receipt.txt"
+# shellcheck disable=SC2016  # literal fixture: span backticks never expand
 printf '**P1 Badge** real finding\n`fixed@deadbeef`\n' > "$tmp/inline-code-receipt.txt"
+# shellcheck disable=SC2016  # literal fixture: fence backticks never expand
 printf '**P1 Badge** real finding\n```\nfixed@deadbeef\n```\n' > "$tmp/fenced-receipt.txt"
 
 # Problem badges are gating markers too (#201 merged with P1/P2 threads open).
@@ -330,6 +334,52 @@ if ! bash "$root/scripts/gate-receipt.sh" --fixtures-dir "$tmp/coauthor-receipt-
 fi
 if bash "$root/scripts/gate-receipt.sh" --fixtures-dir "$tmp/bystander-contributor-rejected" >/dev/null 2>&1; then
   echo "FAIL: an unrelated CONTRIBUTOR not in pr_authors cleared a finding" >&2
+  exit 1
+fi
+
+# The Actions token lacks read:org, so a PR author can arrive with
+# author_association NONE. A known PR author/committer still counts; an
+# unrelated NONE author must not, and a NONE PR author cannot rule:.
+mkdir -p "$tmp/pr-author-none-receipt-ok" "$tmp/unrelated-none-rejected" \
+  "$tmp/pr-author-none-ruled-rejected" "$tmp/pr-author-none-top-level-ok"
+for d in pr-author-none-receipt-ok unrelated-none-rejected pr-author-none-ruled-rejected; do
+  printf '[]\n' > "$tmp/$d/reviews.json"
+  printf '[]\n' > "$tmp/$d/issue-comments.json"
+  printf '{"shas":["abcdef1"],"issues":[],"pr_authors":["pr-opener","pr-coauthor"]}\n' > "$tmp/$d/valid-targets.json"
+done
+cat > "$tmp/pr-author-none-receipt-ok/threads.json" <<'JSON'
+[{"isResolved":false,"comments":[{"body":"**![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)** finding","author_association":"NONE"},{"body":"fixed@abcdef1","author_association":"NONE","author":"pr-opener"}]}]
+JSON
+cat > "$tmp/unrelated-none-rejected/threads.json" <<'JSON'
+[{"isResolved":false,"comments":[{"body":"**![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)** finding","author_association":"NONE"},{"body":"fixed@abcdef1","author_association":"NONE","author":"stranger"}]}]
+JSON
+cat > "$tmp/pr-author-none-ruled-rejected/threads.json" <<'JSON'
+[{"isResolved":false,"comments":[{"body":"**![P1 Badge](https://img.shields.io/badge/P1-orange?style=flat)** finding","author_association":"NONE"},{"body":"ruled: I accept my own residual","author_association":"NONE","author":"pr-opener"}]}]
+JSON
+printf '[]\n' > "$tmp/pr-author-none-top-level-ok/reviews.json"
+printf '[]\n' > "$tmp/pr-author-none-top-level-ok/threads.json"
+printf '{"shas":["abcdef1"],"issues":[],"pr_authors":["pr-opener"]}\n' > "$tmp/pr-author-none-top-level-ok/valid-targets.json"
+cat > "$tmp/pr-author-none-top-level-ok/issue-comments.json" <<'JSON'
+[{"body":"CHANGES-NEEDED as filed","author_association":"NONE","author":"bot"},{"body":"fixed@abcdef1","author_association":"NONE","author":"pr-opener"}]
+JSON
+if ! bash "$root/scripts/gate-receipt.sh" --fixtures-dir "$tmp/pr-author-none-receipt-ok" >/dev/null 2>&1; then
+  echo "FAIL: a NONE-association PR author's validated fixed@ receipt was rejected" >&2
+  exit 1
+fi
+if bash "$root/scripts/gate-receipt.sh" --fixtures-dir "$tmp/unrelated-none-rejected" >/dev/null 2>&1; then
+  echo "FAIL: an unrelated NONE account cleared a finding via the pr_authors fallback" >&2
+  exit 1
+fi
+if bash "$root/scripts/gate-receipt.sh" --fixtures-dir "$tmp/pr-author-none-ruled-rejected" >/dev/null 2>&1; then
+  echo "FAIL: a NONE-association PR author used ruled: without maintainer authority" >&2
+  exit 1
+fi
+# The PR-author fallback is authoritative for the top-level pool too.
+cat > "$tmp/pr-author-none-top-level-ok/issue-comments.json" <<'JSON'
+[{"body":"CHANGES-NEEDED as filed","author_association":"NONE","author":"bot"},{"body":"fixed@abcdef1","author_association":"NONE","author":"pr-opener"}]
+JSON
+if ! bash "$root/scripts/gate-receipt.sh" --fixtures-dir "$tmp/pr-author-none-top-level-ok" >/dev/null 2>&1; then
+  echo "FAIL: a NONE-association PR author's top-level receipt was rejected" >&2
   exit 1
 fi
 

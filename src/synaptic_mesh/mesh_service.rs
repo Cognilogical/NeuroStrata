@@ -71,44 +71,23 @@ pub fn resolve_node_id() -> String {
 /// Does this checkout have a commit yet? A fresh `init` has no HEAD until
 /// the first record lands, and `git push HEAD` on an unborn branch dies with
 /// a refspec stack trace that answers nothing. Cheap probe, empty-state
-/// courtesy only.
+/// courtesy only — and like every mesh git call it is bounded by the shared
+/// funnel (a hung git answers `false` at the timeout instead of wedging the
+/// caller).
 fn head_exists(root: &Path) -> bool {
-    std::process::Command::new("git")
-        .args([
-            "-C",
-            &root.to_string_lossy(),
-            "rev-parse",
-            "--verify",
-            "-q",
-            "HEAD",
-        ])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
+    super::storage::run(root, &["rev-parse", "--verify", "-q", "HEAD"])
+        .map(|out| out.status.success())
         .unwrap_or(false)
 }
 
 /// Does the configured remote have refs yet? Three answers, not two:
 /// `Some(false)` = reachable but EMPTY (bare repo nobody pushed to — a
 /// normal "team inbox not yet filled" state); `Some(true)` = has refs;
-/// `None` = could not ask (unreachable/auth) — and an unreachable remote
-/// must fall through to the real fetch so the failure SURFACES, per the
-/// spec's fail-soft rule ("an unreachable remote reports the failure").
+/// `None` = could not ask (unreachable/auth/timeout) — and an unreachable
+/// remote must fall through to the real fetch so the failure SURFACES, per
+/// the spec's fail-soft rule ("an unreachable remote reports the failure").
 fn remote_refs_present(root: &Path) -> Option<bool> {
-    let out = std::process::Command::new("git")
-        .args([
-            "-C",
-            &root.to_string_lossy(),
-            "ls-remote",
-            "--refs",
-            "origin",
-            "HEAD",
-        ])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()?;
+    let out = super::storage::run(root, &["ls-remote", "--refs", "origin", "HEAD"]).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -389,14 +368,11 @@ mod async_surface_tests {
 // --- slice 7 shared probes (status + recovery use the same truth) ----------
 
 /// Non-interactive git probe answering `None` when git could not be asked at
-/// all (the caller decides what omission means — usually a quiet skip).
+/// all or hit the shared timeout (the caller decides what omission means —
+/// usually a quiet skip). Delegates to the one bounded funnel in
+/// [`super::storage::run`].
 fn git(root: &Path, args: &[&str]) -> Option<std::process::Output> {
-    std::process::Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .ok()
+    super::storage::run(root, args).ok()
 }
 
 /// The checkout's dirty porcelain paths, mirroring import.rs's probe. The
@@ -897,29 +873,25 @@ pub fn handle_mesh_tool_call_with_base(name: &str, arguments: &Value, base_root:
     let mut svc = MeshService::new(project_root);
     let command = match name {
         "neurostrata_synaptic_mesh_init" => match arguments.get("name").and_then(|v| v.as_str()) {
-            Some(mesh_name) => SynapticMeshCommands::Init {
-                name: mesh_name.to_string(),
-                // `namespace` accepts one string or an array of strings;
-                // omitted = the current project namespace (init_mesh's
-                // default), never "share nothing".
-                namespace: arguments
-                    .get("namespace")
-                    .and_then(|v| match v {
-                        Value::Array(items) => Some(
-                            items
-                                .iter()
-                                .filter_map(|s| s.as_str().map(String::from))
-                                .collect::<Vec<String>>(),
-                        ),
-                        Value::String(s) => Some(vec![s.to_string()]),
-                        _ => None,
-                    })
-                    .unwrap_or_default(),
-                remote: arguments
-                    .get("remote")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-            },
+            Some(mesh_name) => {
+                // `namespace` accepts one string or a non-empty array of
+                // strings; the shared parser refuses every other shape before
+                // the mesh manifest is opened. Omitted still means the current
+                // project namespace (init_mesh's default).
+                let namespace =
+                    match super::import::parse_caller_namespaces(arguments.get("namespace")) {
+                        Ok(namespace) => namespace,
+                        Err(e) => return format!("error: {e}"),
+                    };
+                SynapticMeshCommands::Init {
+                    name: mesh_name.to_string(),
+                    namespace,
+                    remote: arguments
+                        .get("remote")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                }
+            }
             None => return "error: neurostrata_synaptic_mesh_init requires `name`".to_string(),
         },
         "neurostrata_synaptic_mesh_join" => match arguments.get("dir").and_then(|v| v.as_str()) {
@@ -1004,6 +976,40 @@ mod tests {
         assert_eq!(id, p_id, "first mesh id preserved");
         assert_eq!(dir, p_dir, "first mesh dir preserved");
         assert_eq!(id, first);
+    }
+
+    /// The sibling init parser now shares the pull parser: a non-string, a
+    /// non-string array element, and an empty array are refusals, never a
+    /// silent fallback to the project namespace.
+    #[test]
+    fn init_refuses_malformed_namespace_declarations() {
+        let base = std::env::temp_dir().join(format!("ns-mesh-ns-{}", uuid::Uuid::new_v4()));
+        let project = base.join("probe");
+        std::fs::create_dir_all(&project).unwrap();
+        for namespace in [
+            json!(42),
+            json!({}),
+            Value::Null,
+            json!(["probe", 42]),
+            json!([42]),
+            json!([]),
+            json!(""),
+            json!(" probe "),
+            json!("bad/ns"),
+        ] {
+            let reply = handle_mesh_tool_call_with_base(
+                "neurostrata_synaptic_mesh_init",
+                &json!({
+                    "name": "bad-mesh",
+                    "namespace": namespace,
+                    "project_root": project,
+                    "node_id": "n1"
+                }),
+                &base,
+            );
+            assert!(reply.contains("ERROR [NAMESPACE]"), "{namespace}: {reply}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The other half of the init contract: omitted `namespace` defaults to
@@ -1764,5 +1770,40 @@ mod tests {
         assert_eq!(age_of(60), "1m");
         assert_eq!(age_of(5400), "1h");
         assert_eq!(age_of(90000), "1d");
+    }
+
+    /// `head_exists` is a probe on the shared bounded funnel: a hung git
+    /// answers `false` after the timeout instead of wedging the caller.
+    #[cfg(unix)]
+    #[test]
+    fn head_exists_is_bounded_by_the_shared_git_timeout() {
+        use crate::synaptic_mesh::storage::git_test_support::{
+            assert_reaped, read_pid, EnvRestore, GitShim,
+        };
+        use std::time::{Duration, Instant};
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = scratch("head-hang");
+        let pid_file = root.join("git.pid");
+        let shim = GitShim::install("head-hang", &pid_file);
+        let _path = shim.activate();
+        let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "1");
+        std::fs::write(root.join(".hang-git"), b"").unwrap();
+
+        let started = Instant::now();
+        let exists = head_exists(&root);
+        let elapsed = started.elapsed();
+
+        assert!(!exists, "a timed-out probe must answer false");
+        // Worst legitimate path through the shared funnel: 1s configured
+        // bound + 1s reap grace + 2 x 1s per-stream drain grace = 4s; 5s
+        // leaves 1s of scheduling margin.
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the shared bound must fire fast, took {elapsed:?}"
+        );
+        assert_reaped(read_pid(&pid_file));
     }
 }
