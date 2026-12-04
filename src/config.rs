@@ -291,19 +291,33 @@ impl Config {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Could not read config at {}", path.display()))?;
         reject_legacy_pool_env()?;
-        let mut config: Config = serde_json::from_str(&content)?;
-
-        if let Some(mb) = config.storage_hygiene.legacy_buffer_pool_mb {
-            anyhow::bail!(
-                "{}",
-                legacy_pool_error(
-                    "storage_hygiene.buffer_pool_mb",
-                    "store.buffer_pool_bytes",
-                    &mb.to_string(),
-                    mb,
-                )
-            );
+        // Detect presence before serde collapses a JSON `null` into `None`:
+        // the retired key must fail whenever it is written, not only when it
+        // carries a number (#453 re-review).
+        let raw: serde_json::Value = serde_json::from_str(&content)?;
+        if let Some(legacy) = raw
+            .get("storage_hygiene")
+            .and_then(|hygiene| hygiene.get("buffer_pool_mb"))
+        {
+            match legacy.as_u64() {
+                Some(mb) => anyhow::bail!(
+                    "{}",
+                    legacy_pool_error(
+                        "storage_hygiene.buffer_pool_mb",
+                        "store.buffer_pool_bytes",
+                        &mb.to_string(),
+                        mb,
+                    )
+                ),
+                None => anyhow::bail!(
+                    "storage_hygiene.buffer_pool_mb={legacy} is no longer accepted; \
+                     replace it with store.buffer_pool_bytes=<bytes>; the megabyte \
+                     key must be removed even when its value is null"
+                ),
+            }
         }
+
+        let mut config: Config = serde_json::from_str(&content)?;
 
         if config.db_path.is_dir() {
             config.db_path = config.db_path.join("ladybug.db");
@@ -799,6 +813,14 @@ mod tests {
         fs::write(&path, both).unwrap();
         let err = Config::load_from(&path).unwrap_err().to_string();
         assert!(err.contains("store.buffer_pool_bytes=805306368"), "{err}");
+
+        // A present JSON null is still a present key: serde's Option would
+        // erase it, so presence is checked on the raw value.
+        let null_key = r#"{"db_path":"test.db","storage_hygiene":{"buffer_pool_mb":null}}"#;
+        fs::write(&path, null_key).unwrap();
+        let err = Config::load_from(&path).unwrap_err().to_string();
+        assert!(err.contains("storage_hygiene.buffer_pool_mb=null"), "{err}");
+        assert!(err.contains("no longer accepted"), "{err}");
     }
 
     /// The byte-only setting loads and is the only pool key that round-trips.
