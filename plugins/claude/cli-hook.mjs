@@ -115,9 +115,11 @@ function textResult(value) {
   return { rawText: null, outputIsText: false }
 }
 
+// Claude Code accepts hookSpecificOutput only on some events and rejects the
+// reply on others (SessionEnd, PreCompact); an empty one carries nothing.
 function noOpReply(name) {
   if (name === 'Stop' || name === 'SubagentStop') return { continue: true }
-  return { hookSpecificOutput: { hookEventName: name } }
+  return {}
 }
 
 async function contextReply(scope, name, nativeId) {
@@ -128,7 +130,7 @@ async function contextReply(scope, name, nativeId) {
     canonicalEventId(name, nativeId)
   )
   if (cycle.changed && cycle.frame) {
-    output.hookSpecificOutput.additionalContext = [cycle.frame]
+    output.hookSpecificOutput.additionalContext = cycle.frame
   }
   return output
 }
@@ -159,7 +161,7 @@ async function postToolUseReply(projectDir, event) {
     output.hookSpecificOutput.updatedToolOutput = cycle.replacementText
   }
   if (cycle.changed && cycle.frame) {
-    output.hookSpecificOutput.additionalContext = [cycle.frame]
+    output.hookSpecificOutput.additionalContext = cycle.frame
   }
   return output
 }
@@ -261,7 +263,7 @@ async function main() {
         )
       })
       if (cycle.changed && cycle.frame) {
-        output.hookSpecificOutput.additionalContext = [cycle.frame]
+        output.hookSpecificOutput.additionalContext = cycle.frame
       }
     }
     out = output
@@ -283,7 +285,7 @@ async function main() {
           continue: true,
           hookSpecificOutput: {
             hookEventName: 'Stop',
-            additionalContext: [cycle.frame]
+            additionalContext: cycle.frame
           }
         }
       }

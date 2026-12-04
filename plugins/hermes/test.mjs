@@ -921,6 +921,9 @@ test('working-set GC bundled API and default export remain available', async () 
     'evaluateWorkingSetEviction',
     'loadWorkingSet',
     'persistWorkingSet',
+    // #467: every shipped bundle must carry the locked mutation, not a stale
+    // pre-lock writer copied from an older core build.
+    'mutateSessionFileLocked',
     'isFileTouchTool',
     'sweepWorkingSet',
     'advanceWorkingSetTurn',

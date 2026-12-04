@@ -101,6 +101,54 @@ export declare function findProjectRoot(startDir?: string, home?: string): strin
 export declare function readHarnessConfig(harness: string, projectDir: string, runnerDir?: string): {
     namespace?: string;
 };
+interface SessionLockTestHooks {
+    afterLockCreated?: (info: {
+        lockPath: string;
+        breakPath: string;
+        token: string;
+    }) => void;
+    afterBreakAcquired?: (info: {
+        lockPath: string;
+        breakPath: string;
+        token: string;
+    }) => void;
+    beforeBreakRecheck?: (info: {
+        breakPath: string;
+    }) => void;
+    beforeBreakRename?: (info: {
+        breakPath: string;
+    }) => void;
+    beforeLockOpen?: (info: {
+        path: string;
+    }) => void;
+}
+export interface SessionFileLockTestHandle {
+    lockPath: string;
+    breakPath: string;
+    token: string;
+}
+/**
+ * Internal seams for the deterministic race tests in `test.mjs`. Production
+ * callers never touch this.
+ */
+export declare const __sessionFileLockTest: {
+    acquire(sessionPath: string, timeoutMs?: number): SessionFileLockTestHandle | null;
+    release(handle: SessionFileLockTestHandle): void;
+    /** Recover a stale marker using its current snapshot, for gate tests. */
+    recoverStaleBreak(breakPath: string): boolean;
+    setHooks(hooks: SessionLockTestHooks | null): void;
+};
+type SessionFileState = Record<string, unknown> | null;
+/**
+ * Read-modify-write `active_session.json` under the shared create_new/wx
+ * lock. `mutator` receives the parsed object (`null` when the file is
+ * missing) and returns the object to write, or `undefined` to leave the file
+ * unchanged. An unparsable file is never overwritten. `maxBytes` bounds the
+ * read: a file over the limit is refused untouched, which keeps a large or
+ * corrupt payload from being buffered or replaced. Returns whether the
+ * mutation ran (the write may still have failed, which is logged).
+ */
+export declare function mutateSessionFileLocked(projectRoot: string, sessionPath: string, mutator: (current: SessionFileState) => SessionFileState | undefined, maxBytes?: number): boolean;
 /**
  * The project folder a CLI hook runner resolves its namespace from. Claude
  * Code starts a new hook process per event, and the event's `cwd` follows
@@ -297,7 +345,7 @@ export declare function extractConceptualBridges(hits: unknown[]): ConceptualBri
  * the `conceptual_bridges` key, merging with any existing fields so the
  * `sessionContextHandler` can inject them as `[NeuroStrata Conceptual Bridges]`.
  */
-export declare function persistConceptualBridges(projectRoot: string, bridges: ConceptualBridge[]): void;
+export declare function persistConceptualBridges(projectRoot: string, bridges: ConceptualBridge[], home?: string): void;
 export declare const WORKING_SET_MAX_FRAME_BYTES = 4096;
 export declare const WORKING_SET_MAX_IDLE_TURNS = 3;
 export declare const WORKING_SET_STUB_MAX_BYTES = 192;
@@ -675,7 +723,7 @@ export declare const cachedSubagentPromptByTask: Map<string, string | null>;
  * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
  * activeSessionId and cachedTaskInjection.
  */
-export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId?: string | null): Promise<{
+export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId?: string | null, withPromptInjection?: boolean): Promise<{
     taskId: string | null;
     sessionId: string | null;
     promptInjection: string | null;

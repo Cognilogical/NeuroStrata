@@ -12,13 +12,15 @@
 # the thread it belongs to, so the script exits 1 instead of pooling receipts
 # across comments.
 #
-# Receipts: fixed@<sha> and filed #<issue> from the PR author or a maintainer
-# (OWNER / MEMBER / COLLABORATOR), never from an association-less account, and
-# never from the comment that carries the finding. ruled: <reason> is the one
-# receipt allowed in the finding's own body; it is maintainer-only. In --pr mode
-# fixed@ is a commit on the PR history and filed # must exist as an issue (a
-# pull-request number does not count); fixture and legacy modes enforce
-# authorship but cannot validate targets.
+# Receipts: fixed@<sha> and filed #<issue> from the PR author (or a PR commit
+# author/committer) or a maintainer (OWNER / MEMBER / COLLABORATOR), and never
+# from the comment that carries the finding. The GITHUB_TOKEN in Actions lacks
+# read:org, so a private-org PR author may report author_association NONE: a
+# known PR author/committer still counts, an unrelated NONE account never does.
+# ruled: <reason> is the one receipt allowed in the finding's own body; it is
+# maintainer-only. In --pr mode fixed@ is a commit on the PR history and filed #
+# must exist as an issue (a pull-request number does not count); fixture and
+# legacy modes enforce authorship but cannot validate targets.
 #
 # Accounting: each review thread (resolved or not) must carry receipts for its
 # own markers, and top-level review/comment bodies form a separate pool. One
@@ -116,11 +118,10 @@ jq_defs="${tokenizer_def}"'
     [scan("fixed@[0-9a-f]{7,}|filed[[:space:]]+#[0-9]+"; "i")
      | select(if $validate == 1 then receipt_ok else true end)] | length;
   def allowed:
-    (if ($mode == "pr" or ($pr_authors | length) > 0) then
-       (.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR"
-        or ((.author // "") as $a | $a != "" and (($pr_authors | index($a)) != null)))
-     else (.author_association != "NONE") end)
-    and (.author_association != "NONE");
+    if ($mode == "pr" or ($pr_authors | length) > 0) then
+      (.author_association | maint)
+      or ((.author // "") as $a | $a != "" and (($pr_authors | index($a)) != null))
+    else (.author_association != "NONE") end;
   def cstats($same_comment):
     . as $c
     | ($c.body | clean | mcount) as $m
