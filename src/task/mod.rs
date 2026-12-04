@@ -5095,18 +5095,10 @@ fn scan_resolved_scope(scope: &gate::GateScope, surface: &str) -> Option<String>
 /// Everything else (identity, scope, structured lists, memory content) stays
 /// under the whole-write refusal.
 fn redact_free_text_fields(value: &mut Value) {
-    const FREE_TEXT: &[&str] = &[
-        "title",
-        "description",
-        "note",
-        "reason",
-        "close_reason",
-        "project_description",
-    ];
     match value {
         Value::Object(map) => {
             for (key, val) in map.iter_mut() {
-                if FREE_TEXT.contains(&key.as_str()) {
+                if FREE_TEXT_KEYS.contains(&key.as_str()) {
                     if let Value::String(text) = val {
                         *text = crate::secrets::redact(text).0;
                         continue;
@@ -5125,16 +5117,54 @@ fn redact_free_text_fields(value: &mut Value) {
 }
 
 /// Judge the caller's raw payload before namespace normalization: secrets in structured
+/// Keys whose string values are free text under the amendment to #411: a
+/// secret there is replaced with `[REDACTED:<category>]` and the write still
+/// happens. Keys themselves are never rewritten -- a secret-shaped key is a
+/// credential the value scan would never see, so it still refuses the write.
+/// Everything else (identity, scope, structured lists, memory content) stays
+/// under the whole-write refusal.
+const FREE_TEXT_KEYS: &[&str] = &[
+    "title",
+    "description",
+    "note",
+    "reason",
+    "close_reason",
+    "project_description",
+];
+
+/// Return a copy of `value` with all free-text keys removed recursively.
+/// Used to build the structured-only view for secret scanning.
+fn strip_free_text_fields(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut new_map = Map::new();
+            for (key, val) in map {
+                if FREE_TEXT_KEYS.contains(&key.as_str()) {
+                    continue; // skip free-text keys
+                }
+                new_map.insert(key.clone(), strip_free_text_fields(val));
+            }
+            Value::Object(new_map)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strip_free_text_fields).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// Judge the caller's raw payload before namespace normalization: secrets in structured
 /// and identity fields still refuse the whole write. Secrets in free text are scrubbed
 /// after structural secrets are checked, so handlers see original text and refuse.
 /// Mixed payloads (structured + free text secrets) still refuse.
 fn scan_raw_task_args(args: &Value, surface: &str) -> Option<String> {
-    // Scan original payload for secrets before any redaction or state changes.
-    let raw = args
-        .as_object()
-        .map(|obj| Value::Object(obj.clone()))
-        .unwrap_or(Value::Null);
-    crate::secrets::scan_entry_point("", &raw, surface).map(|r| r.to_string())
+    // Build structured-only view (everything except free-text fields).
+    // Scan it first: any secret in structured fields refuses the whole write.
+    let structured = strip_free_text_fields(args);
+    if let Some(rejection) = crate::secrets::scan_entry_point("", &structured, surface) {
+        return Some(rejection.to_string());
+    }
+    // No structured secrets. Free-text fields will be redacted by the handlers
+    // (via `redact_into` / `check_title_redacted`). We do not refuse for them.
+    None
 }
 
 pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> String {
