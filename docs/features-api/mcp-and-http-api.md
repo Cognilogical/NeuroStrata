@@ -68,6 +68,7 @@ When a task is completed, or `neurostrata_task_update` moves it out of `in_progr
 
 - `neurostrata_Export_scip` — export SCIP code graph data.
 - `neurostrata_import_scip` — import SCIP code graph data.
+- `neurostrata_ingest_scip` — ingest a compiler-produced SCIP protobuf index (.scip) into a namespace, linking exact cross-file/cross-module definitions, references, and implementations onto code_ast symbols.
 - `neurostrata_graphql_query` — execute GraphQL queries against the ontology.
 - `neurostrata_sparql_query` — run SPARQL 1.1 ask offline.
 
