@@ -691,6 +691,7 @@
         "store::ladybug::tests::the_cap_guard_lock_excludes_a_second_handle",
         "store::ladybug::tests::publishing_a_generation_is_refused_when_the_store_is_full",
         "store::ladybug::tests::an_edge_batch_estimate_counts_every_target_and_the_metadata_rewrite",
+"mesh-git-timeout": {,
 "mesh-git-timeout": {
       "commands": [
         "cargo test --locked --bin neurostrata-mcp synaptic_mesh::storage::tests -- --test-threads=1",

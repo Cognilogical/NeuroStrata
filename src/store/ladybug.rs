@@ -6639,6 +6639,7 @@ impl LadybugStore {
             // A timed-out caller drops its Arc, but the writer keeps the OS
             // lock until the engine call returns (#453 re-review).
             let _cap_guard = cap_guard;
+
             // Bind this engine turn to the store's test-only fault plan, if one
             // is armed. Compiled out of production builds.
             #[cfg(test)]
@@ -15373,6 +15374,7 @@ impl VectorStore for LadybugStore {
         let retired_alias = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let retired_alias_in_turn = retired_alias.clone();
         let outcome = self.write_with_deadline_within_cap("writing a memory", Some(incoming_bytes), move |conn| {
+
             // Composite Rec #14: memory ids are globally unique (PRIMARY KEY), so
             // an upsert of an existing id into a DIFFERENT namespace would silently
             // relocate the row. The owner check runs inside the write turn, once,
@@ -16433,6 +16435,7 @@ impl VectorStore for LadybugStore {
         let incoming = estimate_bulk_delete_bytes(&[&namespace, &id], rows, edges);
         let outcome =
             self.write_with_deadline_recovery("deleting a memory", incoming, move |conn| {
+
             // Re-resolve inside the same writer turn as publication. The
             // outer lookup preserves staging-generation semantics; this
             // second lookup catches a repointed alias and refuses a protected
@@ -16447,6 +16450,7 @@ impl VectorStore for LadybugStore {
             };
 
             let safe_ns = escape_ladybug_string(&namespace);
+
 
             let exists = |candidate: &str| -> Result<bool> {
                 Ok(conn
@@ -17615,7 +17619,9 @@ impl VectorStore for LadybugStore {
             format!("m.namespace = '{safe_ns_for_estimate}' AND m.id STARTS WITH '{safe_prefix}'");
         let (rows, edges) = self.count_delete_targets(&predicate).await?;
         let incoming = estimate_bulk_delete_bytes(&[&namespace, &prefix], rows, edges);
-        self.write_with_deadline_recovery("aborting a staging generation", incoming, move |conn| {            // A publication marker means the durable state of this generation
+        self.write_with_deadline_recovery("aborting a staging generation", incoming, move |conn| {
+            // A publication marker means the durable state of this generation
+
             // is owned by recovery: its rows may be half-reconciled and a
             // failed rollback may already have left a `reconciling` phase for
             // startup to finish forward. Deleting rows or clearing the marker
