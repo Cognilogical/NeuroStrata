@@ -1044,24 +1044,7 @@ fn task_block_entry_id(line: &str) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
-/// Best-effort persistence of `.NeuroStrata/active_session.json` so harness
-/// plugins can inject Golden Rules and active task context on session startup
-/// (`sessionContextHandler`) even before the first tool call.
-pub fn persist_active_session_file(
-    project_root: &std::path::Path,
-    namespace: &str,
-    golden_rules: &[SearchResult],
-    active_task: Option<(&str, &MemoryPayload)>,
-) {
-    persist_active_session_file_with_home(
-        project_root,
-        namespace,
-        golden_rules,
-        active_task,
-        &session_home_dirs(),
-    );
-}
-
+#[cfg(test)]
 fn persist_active_session_file_with_home(
     project_root: &std::path::Path,
     namespace: &str,
@@ -2561,7 +2544,7 @@ async fn persist_active_session_file_async(
     }
 }
 
-/// [`persist_active_session_file`] under [`SESSION_FILE_LOCK`]. `claimed` is
+/// [`persist_session_file_dropping_stale`] under [`SESSION_FILE_LOCK`]. `claimed` is
 /// the row a claim has just saved, written as is. Otherwise a task is named
 /// only when its row is in progress at write time and its claim is in this
 /// worktree: the task the file already names (a claim that may have landed
