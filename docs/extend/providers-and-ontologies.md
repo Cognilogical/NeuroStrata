@@ -9,7 +9,7 @@ The `Embedder` trait is the pluggable interface for embedding generation. Implem
 
 ### Degradable batch embedding
 
-`embed_batch` is all-or-nothing: one refused input fails the batch. A provider that can refuse a *single* input (an oversized or malformed item answered with `400`/`413`) instead implements the optional seam
+`embed_batch` is all-or-nothing: one refused input fails the batch. A provider that can refuse a _single_ input (an oversized or malformed item answered with `400`/`413`) instead implements the optional seam
 
 - `async fn embed_batch_degradable(&self, texts: &[String]) -> Result<BatchEmbedOutcome>` — a batch embed that may degrade item by item
 
@@ -23,7 +23,9 @@ The `VectorStore` trait is the pluggable interface for vector persistence and si
 - `fn search(&self, query: &[f32], limit: usize) -> Result<Vec<(String, f32)>>` — nearest-neighbor search
 - `fn delete(&mut self, id: &str) -> Result<()>` — remove a vector
 
-`get_many(namespaces, ids)` returns the payloads of the rows with those ids in those namespaces, without their vectors, and leaves out ids with no row. Its default reads them one by one with `get`; a backend that can answer in one query should override it, as `LadybugStore` does. `get_snapshot` uses it to leave retired rules out of the session file's task block.
+`get_many(namespaces, ids)` returns the payloads of the rows with those ids in those namespaces, without their vectors, and leaves out ids with no row. Its default reads them one by one with `get`; a backend that can answer in one query should override it, as `LadybugStore` does. `get_snapshot` uses it to leave retired rules out of the session file's task block, and lexical snapshot continuations use it to recheck current visibility and access controls before rendering each page.
+
+`LexicalSearchOutcome` describes a bounded lexical candidate scan. Its `incomplete` flag signals that the bounded scan could not complete, whether because a candidate fetch filled its window or another scan bound prevented completion; a short, fully examined fetch is exhausted. `next_offset` is a backend-specific examined-candidate diagnostic position, not a returned-row count or the public MCP continuation contract. Public continuation is explicitly snapshot-based: the MCP layer freezes the filtered ranking and continues with an opaque `snapshot` plus `offset`, so custom stores do not expose backend cursor internals and concurrent writes cannot shift page boundaries.
 
 Stores that project edges into a graph additionally implement the optional seam
 
@@ -36,6 +38,8 @@ A second optional seam rebinds edges without rewriting the head:
 - `async fn rebind_declared_edges(&self, namespace: &str, id: &str, rel_type: &str, declared: &[String], keep: &[String]) -> Result<usize>` — materialise any missing outgoing `rel_type` edges to `keep`, then reconcile the rest; `declared` is the importing note's declaration list, positionally aligned with `keep`
 
 The default is again a no-op. `LadybugStore` creates edges under the same `extractor = 'upsert'` provenance as an upsert would, stamps each replacement edge's `metadata.edge_sources` entry through the same builder `upsert` uses (declaration index, declared and resolved targets, evidence id), and then runs `reconcile_declared_edges`. Content, identity metadata and history stay untouched; only the citation lists change. The vault importer uses it only for an unchanged declarer whose preferred exact target arrived in that import, so a byte-identical note can follow a newly named target without minting a content version and without losing the live edge's reference.
+
+`any_metadata_contains(namespaces, memory_types, needle)` is optional. It answers whether any row of those types in those namespaces has stored metadata text containing `needle`, and the guard uses it to skip listing rule rows when none carries `trigger_pattern` (it passes the quoted key, `"trigger_pattern"`, which every JSON layout of that key contains). The default returns `Ok(None)` ("can't tell"), and the caller then lists as before. A store that overrides it must never answer `Some(false)` while a matching row's metadata, written out as JSON text, contains `needle`; a false `Some(true)` only costs the listing.
 
 Both traits are generic over storage backend. The default implementation uses a local in-memory store; custom implementations can target GPU-accelerated indexes or distributed stores.
 

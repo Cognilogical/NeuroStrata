@@ -253,9 +253,16 @@ neurostrata-mcp learn rollback
 neurostrata-mcp learn reset
 ```
 
+`learn train VERSION` normalizes `VERSION` once (leading/trailing whitespace is trimmed) and uses that same identity for the candidate artifact, evaluation report, and promoted `active_version`. A blank normalized version is refused before any candidate artifact is written, and training for whitespace-equivalent versions is serialized. Promotion requires both the evaluation report and the loaded candidate bundle to declare that exact identity. Persisted active and previous-good versions are trimmed on load, so models promoted by older runs still gate. The serving provider reports the identical manifest identity, so a promoted model leaves shadow mode and can gate bare standalone writes. Evaluation refuses reports whose candidate is missing or the default placeholder.
+
+Dataset files are written under a version-specific directory so concurrent
+trainings for different versions never overwrite shared dataset files. After a
+successful promotion, the active bundle is copied into the serving location so
+`learn train` output and serving readers see the identical bundle.
+
 ### `laya`
 
-Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default.
+Fetches a pinned, checksum-verified Laya ONNX duplicate-judgment bundle into `artifacts/laya-bundle` by default. Downloads are staged in an isolated directory and validated there (declared identity and non-empty string `embedder_id`) before the target symlink is atomically re-pointed at the new content directory; readers never see a missing bundle, a failed or invalid fetch leaves any usable installed bundle untouched, concurrent fetches cannot interleave their files, and an interrupted legacy conversion is journaled for recovery on the next fetch or load.
 
 ```bash
 neurostrata-mcp laya [MODEL] [--out-dir <dir>]
@@ -341,6 +348,19 @@ neurostrata-mcp doc-gate [--root <path>] [--json]
 - **Exit `0`:** All tiers pass; required files present; no prohibited substrings.
 - **Exit `1`:** Manifest violation (missing required files, prohibited substrings, surface-diff failures).
 - `--json`: Machine-readable report for CI integration.
+
+#### Poisoned-lock policy
+
+In the subsystems converted under #415 — the blob store (`src/learning/blob_store.rs`), recall
+metrics (`src/recall_metrics.rs`), ingest jobs (`src/ingest_jobs.rs`), and the event bus
+(`src/events/bus.rs`) — shared state is acquired through `lock_or_err` in `src/util.rs`. In those
+subsystems a poisoned lock (a thread panicked while holding it) never panics the daemon and never
+adopts the half-mutated payload: `Result`-returning operations fail with `LockPoisoned`, and
+non-`Result` operations degrade that one operation (for example, a poisoned event-bus registry
+snapshot skips one pulse while the dispatcher keeps running). Every poison emits `tracing::error!`
+naming the site. This policy does not yet cover the daemon's other shared-state locks (for example
+`src/buffer.rs`, the lexical index, and `TimeSeriesStore`), which still recover the guarded payload
+via `into_inner()`; converting them is follow-up work, not a guarantee this page makes today. (neurostrata-k02x).
 
 ### `workflow`
 

@@ -381,7 +381,9 @@ async fn _with_watch(
                                 "include_code_ast": { "type": "boolean", "default": true, "description": "Include structural code AST memories even when memory_type is not explicitly set to structural." },
                                 "include_archived": { "type": "boolean", "description": "When true, include archived memories in search results." },
                                 "include_references": { "type": "boolean", "description": "When true, append edge_sources provenance citations for each returned memory. Defaults to false." },
-                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." }
+                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." },
+                                 "offset": { "type": "integer", "minimum": 0, "description": "Continuation index into a frozen lexical page. Submit with 'snapshot' from the lexical_page line; do not compute it yourself. Best-effort: process-local; valid only while unread rows below next_offset remain, within the snapshot's 120-second TTL and the cap of at most 8 snapshots." },
+                                 "snapshot": { "type": "string", "description": "Opaque continuation token from the lexical_page line. Binds the offset to a frozen result set so concurrent writes cannot shift page boundaries. Best-effort scope: process-local only; at most 8 snapshots retained, each with a 120-second TTL; eviction (oldest first) or process restart invalidates tokens. Stale or expired tokens are rejected with a restart-without-snapshot error for client recovery. No persistence of snapshot state across processes." }
                             },
                             "required": ["query", "namespace"]
                         }
@@ -485,7 +487,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced.",
+                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of up to 5 other live memories in the namespace whose text reads like the same claim (id, memory_type, first_sentence, similarity), [] when there are none; read each one whole and supersede or archive each one that states the same claim.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -571,7 +573,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked), a note appended to history (the Breath prompt lands here), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked), a note appended to history (the Breath prompt lands here), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -615,7 +617,8 @@ async fn _with_watch(
                                 "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
                                 "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                                 "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
-                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." }
+                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
+                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to true: each in_progress row carries subagent_prompt_injection, rebuilt from current memories with one search per task. Pass false when only the rows are needed (which task is active); the listing then runs no search." }
                             },
                             "required": ["namespace"]
                         }
@@ -1703,14 +1706,19 @@ async fn _with_watch(
                                 .get("namespace")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("global");
-                            let ns = resolve_namespace(&store, ns_raw).await;
+                            // The path is required input independent of the
+                            // catalog: check it before resolve_namespace spends
+                            // a namespace listing on a call that cannot run.
                             let scip_path = arguments
                                 .get("scip_path")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             if scip_path.is_empty() {
                                 result_text = "Error: scip_path is required".to_string();
+                            } else if let Err(e) = check_namespace_arg(ns_raw) {
+                                result_text = e;
                             } else {
+                                let ns = resolve_namespace(&store, ns_raw).await;
                                 match crate::parser::scip::ingest_scip_index(
                                     store.clone(),
                                     &ns,
@@ -2153,10 +2161,18 @@ async fn _with_watch(
                             // still records a receipt under "global" — MCP
                             // post-dispatch receipt completeness is 100%.
                             // Daemon REST/CLI are out of scope (spec §2).
-                            let ns_arg = args_ref
-                                .and_then(|a| a.get("namespace"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("global");
+                            //
+                            // An ABSENT argument keeps that global default. A
+                            // PRESENT malformed or non-string argument is a
+                            // refused address: resolve nothing and record
+                            // nothing, exactly as the handler did before it
+                            // touched the store.
+                            let ns_arg: Option<&str> = match args_ref {
+                                // No arguments object at all: the documented
+                                // default still gets its receipt.
+                                None => Some("global"),
+                                Some(a) => crate::domain::optional_namespace_arg(a, "global").ok(),
+                            };
                             let query_raw = args_ref
                                 .and_then(|a| {
                                     a.get("query")
@@ -2178,59 +2194,66 @@ async fn _with_watch(
                                 .and_then(Value::as_str)
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty());
-                            let ns = resolve_namespace(&store, ns_arg).await;
-                            // R7: the real handler response carries §5
-                            // next_actions/next_hop_calls with trigger ids and
-                            // action ids. Thread them into the receipt so task
-                            // validation can find applicable escalations with
-                            // no caller-supplied signals.
-                            let mut fields = crate::task::tool_receipts::attach_trigger_context(
-                                crate::task::tool_receipts::build_dispatch_receipt(
-                                    uuid::Uuid::new_v4().to_string(),
-                                    chrono::Utc::now().timestamp(),
-                                    crate::task::current_session_id(),
-                                    ns.clone(),
-                                    name.to_string(),
-                                    query_raw,
+                            // A malformed caller namespace was refused by the
+                            // handler before it touched the store; the receipt
+                            // layer must not resolve (and thereby list) that
+                            // namespace afterwards. There is nothing honest to
+                            // record for a call the handler never placed.
+                            if let Some(ns_arg) = ns_arg {
+                                let ns = resolve_namespace(&store, ns_arg).await;
+                                // R7: the real handler response carries §5
+                                // next_actions/next_hop_calls with trigger ids and
+                                // action ids. Thread them into the receipt so task
+                                // validation can find applicable escalations with
+                                // no caller-supplied signals.
+                                let mut fields = crate::task::tool_receipts::attach_trigger_context(
+                                    crate::task::tool_receipts::build_dispatch_receipt(
+                                        uuid::Uuid::new_v4().to_string(),
+                                        chrono::Utc::now().timestamp(),
+                                        crate::task::current_session_id(),
+                                        ns.clone(),
+                                        name.to_string(),
+                                        query_raw,
+                                        &result_text,
+                                        error_response.is_some(),
+                                        dispatch_started.elapsed().as_millis() as u64,
+                                    ),
                                     &result_text,
-                                    error_response.is_some(),
-                                    dispatch_started.elapsed().as_millis() as u64,
-                                ),
-                                &result_text,
-                            );
-                            // Task 11 Fix 2b: a failed taxonomy call carries no
-                            // handler `operation`, so recover the requested op
-                            // from args (bounded string only; no raw args stored).
-                            fields.operation =
-                                crate::task::tool_receipts::taxonomy_operation_fallback(
-                                    &fields.operation,
-                                    name == "neurostrata_taxonomy",
-                                    args_ref,
                                 );
-                            // R7 proof: mint a digest-only proof under the
-                            // trigger actually followed. `related` serves two
-                            // triggers with identical args, so only an
-                            // explicit `followed_trigger_id` (copied from the
-                            // prescribed `next_action.args`) can bind it; no
-                            // hint => abstain, never default. Reuse the
-                            // existing `followed_action_ids` field; no raw
-                            // args are written into the ledger.
-                            let followed_hint = args_ref
-                                .and_then(|a| a.get("followed_trigger_id"))
-                                .and_then(Value::as_str);
-                            if let Some((proof_id, followed_trigger)) = mint_followed_action_id(
-                                name,
-                                fields.operation.as_str(),
-                                args_ref,
-                                followed_hint,
-                                &ns,
-                            ) {
-                                fields.followed_action_ids = vec![proof_id];
-                                if fields.trigger_id.trim().is_empty() {
-                                    fields.trigger_id = followed_trigger;
+                                // Task 11 Fix 2b: a failed taxonomy call carries no
+                                // handler `operation`, so recover the requested op
+                                // from args (bounded string only; no raw args stored).
+                                fields.operation =
+                                    crate::task::tool_receipts::taxonomy_operation_fallback(
+                                        &fields.operation,
+                                        name == "neurostrata_taxonomy",
+                                        args_ref,
+                                    );
+                                // R7 proof: mint a digest-only proof under the
+                                // trigger actually followed. `related` serves two
+                                // triggers with identical args, so only an
+                                // explicit `followed_trigger_id` (copied from the
+                                // prescribed `next_action.args`) can bind it; no
+                                // hint => abstain, never default. Reuse the
+                                // existing `followed_action_ids` field; no raw
+                                // args are written into the ledger.
+                                let followed_hint = args_ref
+                                    .and_then(|a| a.get("followed_trigger_id"))
+                                    .and_then(Value::as_str);
+                                if let Some((proof_id, followed_trigger)) = mint_followed_action_id(
+                                    name,
+                                    fields.operation.as_str(),
+                                    args_ref,
+                                    followed_hint,
+                                    &ns,
+                                ) {
+                                    fields.followed_action_ids = vec![proof_id];
+                                    if fields.trigger_id.trim().is_empty() {
+                                        fields.trigger_id = followed_trigger;
+                                    }
                                 }
+                                crate::task::record_tool_receipt(&store, fields, caller_root).await;
                             }
-                            crate::task::record_tool_receipt(&store, fields, caller_root).await;
                         }
                     } else if matches!(
                         name,
@@ -2364,15 +2387,22 @@ pub(crate) async fn handle_data_connector(
     store: Arc<dyn VectorStore>,
     bus: Arc<crate::events::ThalamicBus>,
 ) -> String {
-    // Validate present namespace/principal: must be a non-blank string without surrounding whitespace
-    if let Some(ns) = arguments.get("namespace") {
-        match ns.as_str() {
-            None => return serde_json::json!({"ok": false, "error": "namespace must be a string"}).to_string(),
-            Some(s) if s.trim().is_empty() => return serde_json::json!({"ok": false, "error": "namespace must not be blank"}).to_string(),
-            Some(s) if s.trim() != s => return serde_json::json!({"ok": false, "error": "namespace must not have leading or trailing whitespace"}).to_string(),
-            _ => {}
+    // Validate the namespace argument before the connector or the store runs.
+    // The historical blank/padded detail is kept inside the typed refusal: the
+    // data-connector surface publishes those two sentences as its contract.
+    let namespace = match crate::domain::optional_namespace_arg(arguments, "global") {
+        Ok(ns) => ns,
+        Err(e) => {
+            let detail = match arguments.get("namespace").and_then(|v| v.as_str()) {
+                Some(s) if s.trim().is_empty() => "ERROR [NAMESPACE]: namespace must not be blank",
+                Some(s) if s.trim() != s => {
+                    "ERROR [NAMESPACE]: namespace must not have leading or trailing whitespace"
+                }
+                _ => return serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
+            };
+            return serde_json::json!({"ok": false, "error": detail}).to_string();
         }
-    }
+    };
     if let Some(pr) = arguments.get("principal") {
         match pr.as_str() {
             None => return serde_json::json!({"ok": false, "error": "principal must be a string"}).to_string(),
@@ -2381,10 +2411,6 @@ pub(crate) async fn handle_data_connector(
             _ => {}
         }
     }
-    let namespace = arguments
-        .get("namespace")
-        .and_then(|v| v.as_str())
-        .unwrap_or("global");
     let Some(args) = arguments.get("args") else {
         return serde_json::json!({"ok": false, "error": "args object required"}).to_string();
     };
@@ -3884,6 +3910,9 @@ async fn record_graph_query_for_caller_root(
     query_hint: &str,
     caller_root: Option<&str>,
 ) {
+    if check_namespace_arg(namespace).is_err() {
+        return;
+    }
     // Legacy queries[] row (+ test ledger entry) without a counter bump.
     crate::task::record_legacy_query_path(store, namespace, tool_name, query_hint, caller_root)
         .await;
@@ -4012,6 +4041,9 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
         Some(p) => p,
         None => return "Missing 'path' parameter.".to_string(),
     };
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
 
     // Spec §6 R6.2: no pre-dispatch ledger write here. Receipts for this tool
@@ -4354,10 +4386,58 @@ async fn handle_related(arguments: Value, store: Arc<dyn VectorStore>) -> String
         Some(n) => n,
         None => return "Missing 'id' parameter.".to_string(),
     };
+    // The caller namespace is checked strictly before resolve_namespace
+    // consults the catalog. A file-path seed is resolved by the path resolver
+    // below, so memory-id validation must wait until that step has run.
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let original_seed = seed;
+    let seed_is_path = is_file_path_seed(seed);
+    // A memory/task seed is an address, not a path, so it is checked before
+    // resolve_namespace consults the catalog. File-path seeds are validated by
+    // the path resolver below, which is the only thing that can judge them.
+    if !seed_is_path {
+        if let Err(e) = crate::domain::validate_id_for_read(seed) {
+            return e.to_string();
+        }
+    }
     let namespace = resolve_namespace(&store, namespace).await;
+    // A qualified seed names its owner; a foreign prefix must not be looked up
+    // (or traversed) through this namespace.
+    if !seed_is_path {
+        if let Err(e) = crate::domain::validate_id_for_namespace(seed, &namespace) {
+            return e.to_string();
+        }
+    }
     let store_for_meta = store.clone();
     let project_root = arguments.get("project_root").and_then(|v| v.as_str());
+
+    // A memory/task seed may name a row an older release stored under a
+    // noncanonical spelling. Resolve canonical-first with a raw fallback so
+    // traversal starts at the row that exists, not at a spelling that would
+    // return an empty page.
+    let effective_seed = if seed_is_path {
+        None
+    } else {
+        match lookup_effective_row(store.as_ref(), &namespace, seed).await {
+            Ok(Some((effective, _, _))) if effective != seed => Some(effective),
+            Ok(_) => None,
+            Err(e) => {
+                return serde_json::json!({
+                    "nodes": [],
+                    "edges": [],
+                    "evidence": [],
+                    "total": 0,
+                    "truncated": false,
+                    "unsupported": false,
+                    "seed": original_seed,
+                    "error": e.to_string(),
+                })
+                .to_string();
+            }
+        }
+    };
 
     let relations: Vec<String> = match arguments.get("relations") {
         Some(Value::Array(arr)) => arr
@@ -4444,6 +4524,10 @@ async fn handle_related(arguments: Value, store: Arc<dyn VectorStore>) -> String
     // Every failure below is fail closed: the traversal is never entered.
     let mut traversal_seed = original_seed.to_string();
     let mut resolved_seed_opt: Option<String> = None;
+    if let Some(effective) = effective_seed {
+        traversal_seed = effective.clone();
+        resolved_seed_opt = Some(effective);
+    }
     if is_file_path_seed(original_seed) {
         let registry_root =
             match crate::registry::cached_project_root(&store_for_meta, &namespace).await {
@@ -4904,6 +4988,23 @@ fn payload_fallback_hash(
     crate::learning::observation::PayloadHash(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+/// Which rows a memory is checked against for duplicates: procedures against
+/// procedures with the same trigger, everything else against domain memories.
+fn dedup_scope(payload: &MemoryPayload) -> crate::traits::DedupCandidateScope {
+    use crate::traits::DedupCandidateScope;
+    if payload.memory_type == "procedure" {
+        let trigger = payload
+            .metadata
+            .get("trigger")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        DedupCandidateScope::Procedure { trigger }
+    } else {
+        DedupCandidateScope::Domain
+    }
+}
+
 /// The write half of add_memory: init, embed, dedup check, upsert.
 /// task_complete's inline extraction runs this same pipeline (section 3.2,
 /// path 3) and the error strings stay identical across both callers.
@@ -4916,7 +5017,7 @@ pub(crate) async fn embed_dedup_and_upsert(
 ) -> Result<crate::judgment::policy::MemoryWriteReport, String> {
     use crate::judgment::canonical::canonical_duplicate_key;
     use crate::judgment::policy::{DedupDecision, DedupHint, MemoryWriteReport};
-    use crate::traits::{DedupCandidateScope, RawDistanceQuery};
+    use crate::traits::RawDistanceQuery;
 
     store.init(namespace).await.map_err(|e| {
         // The store's data-bearing identity refusal is
@@ -4937,18 +5038,7 @@ pub(crate) async fn embed_dedup_and_upsert(
     let incoming_key = canonical_duplicate_key(namespace, payload)
         .map_err(|e| format!("Failed to compute canonical key: {}", e))?;
 
-    // Determine scope.
-    let scope = if payload.memory_type == "procedure" {
-        let trigger = payload
-            .metadata
-            .get("trigger")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        DedupCandidateScope::Procedure { trigger }
-    } else {
-        DedupCandidateScope::Domain
-    };
+    let scope = dedup_scope(payload);
 
     let incoming_is_attempt = crate::attempt::is_failed_attempt(&payload.metadata);
 
@@ -5309,12 +5399,21 @@ async fn handle_add_memory(
         Some(n) => n,
         None => return "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace. NEVER default to 'global' unless instructed.".to_string(),
     };
+    // Format validation must precede any store access: resolve_namespace lists
+    // the catalog, so a rejected namespace would otherwise reach the store.
+    if let Err(e) = crate::domain::validate_namespace(namespace) {
+        return e.to_string();
+    }
+    if let Some(id) = arguments.get("id").and_then(|v| v.as_str()) {
+        if let Err(e) = crate::domain::validate_id(id) {
+            return e.to_string();
+        }
+    }
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
-
-    if namespace.contains('/') || namespace.contains('\\') {
-        return "ERROR [NAMESPACE]: The namespace cannot be a file path. It must be the exact project name (e.g., 'NeuroStrata'). Do not use slashes.".to_string();
-    }
 
     if namespace != "global" {
         if let Some(project_root) = arguments.get("project_root").and_then(|r| r.as_str()) {
@@ -6241,6 +6340,9 @@ async fn handle_get_snapshot(
         .get("namespace")
         .and_then(|n| n.as_str())
         .ok_or_else(|| "Missing 'namespace' parameter.".to_string())?;
+    if let Err(e) = check_namespace_arg(namespace) {
+        return Err(e);
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -6386,10 +6488,7 @@ async fn handle_get_snapshot(
     } else {
         crate::tools::procedure::procedures_due_strap(&all_memories, now)
     };
-    all_memories.retain(|r| match r.payload.metadata.get("valid_to") {
-        None => true,
-        Some(v) => v.is_null() || (v.as_i64().unwrap_or(0) > now),
-    });
+    all_memories.retain(|r| !crate::store::ladybug::is_retired_at(&r.payload.metadata, now));
     // Capability C: advisory freshness SLA scan over ALL active visible rows,
     // computed before the top-5 truncation. Never blocks anything.
     let stale_memory_rows = crate::task::gate::stale_memory_violations(&all_memories, now);
@@ -7163,6 +7262,9 @@ async fn handle_ingest_directory(
         Some(n) => n,
         None => return "ERROR: namespace missing.".to_string(),
     };
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -7278,7 +7380,19 @@ async fn handle_feedback_memory(arguments: Value, store: Arc<dyn VectorStore>) -
         Some(n) => n,
         None => return "ERROR: namespace missing.".to_string(),
     };
+    // A legacy row can be rated, but its address must be checked before the
+    // catalog read; a new write with a legacy shape is refused by the store.
+    // The caller namespace is strict; only the row id tolerates old shapes.
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
+    if let Err(e) = crate::domain::validate_id_for_read(&id) {
+        return e.to_string();
+    }
     let namespace = resolve_namespace(&store, namespace).await;
+    if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
+        return e.to_string();
+    }
     let namespace = namespace.as_str();
     let rating = match arguments.get("rating").and_then(|v| v.as_f64()) {
         Some(r) => r,
@@ -7288,8 +7402,8 @@ async fn handle_feedback_memory(arguments: Value, store: Arc<dyn VectorStore>) -
     if rating.is_nan() || rating.is_infinite() || rating < -1.0 || rating > 1.0 {
         return "ERROR: rating must be in [-1, 1].".to_string();
     }
-    match store.get(namespace, &id).await {
-        Ok(Some((vec, mut payload))) => {
+    match lookup_effective_row(store.as_ref(), namespace, &id).await {
+        Ok(Some((effective_id, vec, mut payload))) => {
             // Reject registry rows (F23-4).
             if crate::registry::is_registry_row(&payload.metadata) {
                 return "ERROR: cannot rate registry row.".to_string();
@@ -7313,8 +7427,11 @@ async fn handle_feedback_memory(arguments: Value, store: Arc<dyn VectorStore>) -
             } else {
                 0
             };
-            match store.upsert(namespace, &id, vec, payload).await {
-                Ok(_) => serde_json::json!({"ok":true,"id":id,"namespace":namespace,"feedback_score":rating,"feedback_count":new_count}).to_string(),
+            match store
+                .upsert(namespace, &effective_id, vec, payload)
+                .await
+            {
+                Ok(_) => serde_json::json!({"ok":true,"id":effective_id,"namespace":namespace,"feedback_score":rating,"feedback_count":new_count}).to_string(),
                 Err(e) => serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
             }
         }
@@ -7332,15 +7449,26 @@ async fn handle_validate_shapes(arguments: Value, store: Arc<dyn VectorStore>) -
         Some(n) => n.to_string(),
         None => return serde_json::json!({"ok":false,"error":"namespace missing"}).to_string(),
     };
+    if let Err(e) = check_namespace_arg(&namespace) {
+        return e;
+    }
+    if let Err(e) = crate::domain::validate_id_for_read(&id) {
+        return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+    }
     let namespace = resolve_namespace(&store, &namespace).await;
-    match store.get(&namespace, &id).await {
-        Ok(Some((_vec, payload))) => {
+    if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
+        return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+    }
+    match lookup_effective_row(store.as_ref(), &namespace, &id).await {
+        Ok(Some((effective_id, _vec, payload))) => {
             let violations = crate::rdf::shacl::validate_memory(&payload);
             let v: Vec<serde_json::Value> = violations
                 .iter()
                 .map(|x| serde_json::json!({"field":x.field,"why":x.why}))
                 .collect();
-            serde_json::json!({"ok":true,"id":id,"namespace":namespace,"violations":v,"count":v.len()}).to_string()
+            // The reply names the row that was read: a case-variant address
+            // addressing a canonical row must not echo the caller's spelling.
+            serde_json::json!({"ok":true,"id":effective_id,"namespace":namespace,"violations":v,"count":v.len()}).to_string()
         }
         Ok(None) => serde_json::json!({"ok":false,"error":"memory not found"}).to_string(),
         Err(e) => serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
@@ -7382,6 +7510,9 @@ async fn handle_ingest_bounded(
         _ => return json!({"ok": false, "error": "candidates must be an array"}).to_string(),
     };
 
+    if let Err(e) = check_namespace_arg(namespace_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace_raw).await;
     let Some(lb) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::LadybugStore>()
@@ -7508,6 +7639,36 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                 .to_string();
         }
     };
+    if let Err(e) = check_namespace_arg(&namespace) {
+        return e;
+    }
+    // The id target is an address, so it is parsed and validated before
+    // resolve_namespace consults the catalog. A malformed id must not cost a
+    // namespace listing (or reach any store read) first.
+    let memory_id_opt: Option<String> = arguments
+        .get("memory_id")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+    let memory_id_target: Option<String> = match &memory_id_opt {
+        Some(id) => {
+            // DR-2 is the address grammar; UUID is only the storage spelling.
+            // A malformed string is a typed ID refusal, and it is decided
+            // before resolve_namespace lists the catalog.
+            if let Err(e) = crate::domain::validate_id(id) {
+                // This handler's error contract is the JSON envelope, so the
+                // typed ID refusal travels inside it rather than as plain text.
+                return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+            }
+            match Uuid::parse_str(id) {
+                Ok(u) => Some(u.to_string()),
+                Err(e) => {
+                    return serde_json::json!({"ok":false,"error":format!("invalid memory_id: {e}")})
+                        .to_string();
+                }
+            }
+        }
+        None => None,
+    };
     let namespace = resolve_namespace(&store, &namespace).await;
     let namespace_str = namespace.as_str();
     let profile = arguments
@@ -7531,22 +7692,11 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
         return serde_json::json!({"ok":false,"error":format!("unsupported format: {format}")})
             .to_string();
     }
-    let memory_id_opt: Option<String> = arguments
-        .get("memory_id")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
     // Canonical export targets: an explicit memory_id exports exactly that
     // memory; a namespace without memory_id exports every memory in the
     // namespace (the MCP tool schema declares memory_id optional).
-    let id_targets: Vec<String> = match &memory_id_opt {
-        Some(id) => vec![match Uuid::parse_str(id) {
-            Ok(u) => u.to_string(),
-            Err(e) => {
-                return serde_json::json!({"ok":false,"error":format!("invalid memory_id: {e}")})
-                    .to_string();
-            }
-        }],
+    let id_targets: Vec<String> = match memory_id_target {
+        Some(id) => vec![id],
         None => match store.list(namespace_str, None, None).await {
             Ok(rows) => rows.into_iter().map(|r| r.id).collect(),
             Err(e) => return serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
@@ -7848,10 +7998,21 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
         }
     };
 
+    // DR-2 is the address grammar; UUID is only the storage spelling. A
+    // malformed string is a typed ID refusal, decided before the UUID parser
+    // and before resolve_namespace lists the catalog. The handler's error
+    // contract is the JSON envelope, so the typed refusal travels inside it.
+    if let Err(e) = crate::domain::validate_id(&memory_id) {
+        return serde_json::json!({"ok":false,"valid":false,"violations":[e.to_string()]})
+            .to_string();
+    }
     let id = match Uuid::parse_str(&memory_id) {
         Ok(u) => u,
         Err(e) => return serde_json::json!({"ok":false,"valid":false,"violations":[format!("invalid memory_id: {e}")]}).to_string(),
     };
+    if let Err(e) = check_namespace_arg(&namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, &namespace).await;
     let namespace = namespace.as_str();
     let id_str = id.to_string();
@@ -8081,12 +8242,11 @@ pub(crate) async fn handle_sparql_query(arguments: &Value, store: Arc<dyn Vector
         _ => sparesults::QueryResultsFormat::Json,
     };
 
-    let namespace = match arguments.get("namespace").and_then(|v| v.as_str()) {
-        Some(n) if !n.is_empty() => n.to_string(),
-        // No explicit namespace: resolve the project-root ("NeuroStrata")
-        // default the same way every other handler does.
-        _ => resolve_namespace(&store, "NeuroStrata").await,
+    let namespace_arg = match crate::domain::optional_namespace_arg(arguments, "NeuroStrata") {
+        Ok(n) => n,
+        Err(e) => return serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
     };
+    let namespace = resolve_namespace(&store, namespace_arg).await;
 
     let include_retired = arguments
         .get("include_retired")
@@ -8236,6 +8396,9 @@ pub(crate) async fn handle_twin_get(arguments: &Value, store: Arc<dyn VectorStor
         return serde_json::json!({"ok":false,"error":"twin_id required"}).to_string();
     };
     let req_version = arguments.get("version").and_then(|v| v.as_u64());
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     if let Some(v) = req_version {
         // Async history channel first; the rows fallback keeps a namespace
@@ -8371,6 +8534,9 @@ pub(crate) async fn handle_twin_set(
         vars.insert(k.clone(), f);
     }
 
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     let rows_raw = match store.list(&namespace, None, None).await {
         Ok(r) => r,
@@ -8564,6 +8730,9 @@ pub(crate) async fn handle_twin_diff(arguments: &Value, store: Arc<dyn VectorSto
     let Some(to_version) = arguments.get("to_version").and_then(|v| v.as_u64()) else {
         return serde_json::json!({"ok":false,"error":"to_version required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     match crate::digital_twin::twin_diff(
         store.as_ref(),
@@ -8591,6 +8760,9 @@ pub(crate) async fn handle_twin_list(arguments: &Value, store: Arc<dyn VectorSto
     let Some(ns_raw) = arguments.get("namespace").and_then(|v| v.as_str()) else {
         return serde_json::json!({"ok":false,"error":"namespace required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     let twins = crate::digital_twin::list_twins(store.as_ref(), &namespace).await;
     serde_json::json!({
@@ -8613,6 +8785,9 @@ pub(crate) async fn handle_export_rdf_star(
         .get("format")
         .and_then(|v| v.as_str())
         .unwrap_or("n-triples-star");
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     let rows_raw = match store.list(&namespace, None, None).await {
         Ok(r) => r,
@@ -8752,20 +8927,33 @@ pub(crate) async fn handle_provenance_for(
     let Some(memory_id) = arguments.get("memory_id").and_then(|v| v.as_str()) else {
         return serde_json::json!({"ok":false,"error":"memory_id required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
+    if let Err(e) = crate::domain::validate_id_for_read(memory_id) {
+        return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
-    match store.get(&namespace, memory_id).await {
-        Ok(Some((_, payload))) => {
+    if let Err(e) = crate::domain::validate_id_for_namespace(memory_id, &namespace) {
+        return serde_json::json!({"ok":false,"error":e.to_string()}).to_string();
+    }
+    match lookup_effective_row(store.as_ref(), &namespace, memory_id).await {
+        Ok(Some((effective_id, _, payload))) => {
             let prov = crate::rdf::provenance::extract_node_provenance(&payload.metadata, 0);
-            let warnings = crate::rdf::provenance::validate_node_provenance(memory_id, &prov);
+            let warnings = crate::rdf::provenance::validate_node_provenance(&effective_id, &prov);
             let edges = crate::store::ladybug::edge_specs(&payload.metadata);
             let edge_count = edges.len();
             let assertion_iri = crate::rdf::provenance::memory_assertion_iri(
-                &namespace, memory_id, "content", 0, 1,
+                &namespace,
+                &effective_id,
+                "content",
+                0,
+                1,
             );
             serde_json::json!({
                 "ok": true,
                 "namespace": namespace,
-                "memory_id": memory_id,
+                "memory_id": effective_id,
                 "provenance": prov,
                 "edge_count": edge_count,
                 "warnings": warnings,
@@ -8883,6 +9071,9 @@ pub(crate) async fn handle_graphql_query(arguments: &Value, store: Arc<dyn Vecto
                 .and_then(|v| v.as_str())
         })
         .unwrap_or("NeuroStrata");
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     // Introspection/SDL queries run on the sync executor; data queries ride the
     // async executor so both GraphQL entry points stay exercised in production.
@@ -8965,6 +9156,9 @@ pub(crate) async fn handle_action_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "action required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     let Some(lb_store) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::ladybug::LadybugStore>()
@@ -9207,6 +9401,9 @@ pub(crate) async fn handle_scenario_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "action required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     let Some(lb_store) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::ladybug::LadybugStore>()
@@ -9733,7 +9930,25 @@ pub(crate) async fn handle_object_view_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "id required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
+    if let Err(e) = crate::domain::validate_id_for_read(id_raw) {
+        return serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
+    if let Err(e) = crate::domain::validate_id_for_namespace(id_raw, &namespace) {
+        return serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+    }
+    // A pre-existing noncanonical row is addressed by the spelling that
+    // exists, so the view hydrates the live row and reports its effective id.
+    let effective_id = match lookup_effective_row(store.as_ref(), &namespace, id_raw).await {
+        Ok(Some((effective, _, _))) => effective,
+        Ok(None) => id_raw.to_string(),
+        Err(e) => {
+            return serde_json::json!({"ok": false, "error": e.to_string()}).to_string();
+        }
+    };
     let Some(lb_store) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::ladybug::LadybugStore>()
     else {
@@ -9742,7 +9957,7 @@ pub(crate) async fn handle_object_view_with_auth(
 
     let req = crate::graph_read::object_view::ObjectViewRequest {
         namespace,
-        id: id_raw.to_string(),
+        id: effective_id,
         scenario_id: arguments
             .get("scenario_id")
             .and_then(|v| v.as_str())
@@ -9820,6 +10035,9 @@ pub(crate) async fn handle_locate_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "namespace required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return serde_json::json!({"ok": false, "error": e}).to_string();
+    }
     let Some(query_raw) = arguments
         .get("query")
         .and_then(|v| v.as_str())
@@ -9893,6 +10111,9 @@ pub(crate) async fn handle_diff_tour_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "namespace required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return serde_json::json!({"ok": false, "error": e}).to_string();
+    }
 
     let changed_spans: Option<Vec<crate::graph_read::diff_tour::ChangedFileSpan>> = arguments
         .get("changed_spans")
@@ -9959,6 +10180,9 @@ pub(crate) async fn handle_insights_with_auth(
     else {
         return serde_json::json!({"ok": false, "error": "namespace required"}).to_string();
     };
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return serde_json::json!({"ok": false, "error": e}).to_string();
+    }
     let Some(action_raw) = arguments
         .get("action")
         .and_then(|v| v.as_str())
@@ -10101,6 +10325,9 @@ pub(crate) async fn handle_metrics_query(arguments: &Value, store: Arc<dyn Vecto
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(100) as usize;
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     // One series pointer: the persisted samples merged with the live series,
     // plus that series' rolling aggregate. Sweeps call this per series and
@@ -10272,6 +10499,9 @@ pub(crate) async fn handle_metrics_list(arguments: &Value, store: Arc<dyn Vector
         .get("namespace")
         .and_then(|v| v.as_str())
         .unwrap_or("NeuroStrata");
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::LadybugStore>()
@@ -10332,6 +10562,9 @@ pub(crate) async fn handle_chat_ask(
         .get("principal")
         .and_then(|v| v.as_str())
         .unwrap_or(&cfg.default_principal);
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
 
     let provider: Arc<dyn crate::rag_chat::LlmProvider> = if cfg.provider == "openai"
@@ -10388,6 +10621,9 @@ pub(crate) async fn handle_export_wasm_snapshot(
         .get("include_retired")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    if let Err(e) = check_namespace_arg(ns_raw) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, ns_raw).await;
     if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::LadybugStore>()
@@ -10427,6 +10663,9 @@ async fn handle_domain_registry(
         Some(n) => n.to_string(),
         None => return serde_json::json!({"ok":false,"error":{"code":"INVALID_SLUG","message":"namespace missing"}}).to_string(),
     };
+    if let Err(e) = check_namespace_arg(&namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, &namespace).await;
     let namespace = namespace.as_str();
     let action = arguments
@@ -10706,8 +10945,23 @@ async fn handle_supersede_memory(
         }
     }
 
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
+    // The id names the row this call will read, replace and retire, so it is
+    // checked before resolve_namespace consults the catalog. Reads tolerate the
+    // bare file paths earlier releases persisted; new writes stay strict.
+    if let Err(e) = crate::domain::validate_id_for_read(id) {
+        return e.to_string();
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
+    // A qualified id names the namespace that owns it. Without this guard a
+    // foreign-prefixed id stored its replacement here and only then failed the
+    // retirement lookup, leaving an orphaned successor in the wrong stratum.
+    if let Err(e) = crate::domain::validate_id_for_namespace(id, namespace) {
+        return e.to_string();
+    }
 
     // Retiring a row hides it from every future search, so the machine-wide
     // stratum keeps the same guard the destructive tools carry.
@@ -10720,11 +10974,13 @@ async fn handle_supersede_memory(
         return "ERROR [GLOBAL]: Refusing to supersede a memory in the machine-wide 'global' namespace. Rules there apply to every project on this machine. Pass allow_global=true only if you are certain, or supersede the project-local rule instead.".to_string();
     }
 
-    let (old_vector, mut old_payload) = match store.get(namespace, id).await {
-        Ok(Some(found)) => found,
-        Ok(None) => return format!("No memory with id {} in namespace {}.", id, namespace),
-        Err(e) => return format!("Failed to read memory {}: {}", id, e),
-    };
+    let (old_id, old_vector, mut old_payload) =
+        match lookup_effective_row(store.as_ref(), namespace, id).await {
+            Ok(Some((effective, vector, payload))) => (effective, vector, payload),
+            Ok(None) => return format!("No memory with id {} in namespace {}.", id, namespace),
+            Err(e) => return format!("Failed to read memory {}: {}", id, e),
+        };
+    let id = old_id.as_str();
 
     // Metadata must be a JSON object for lineage stamps. Legacy scalar/string
     // metadata silently produced success with no stamps, leaving the original
@@ -10736,16 +10992,12 @@ async fn handle_supersede_memory(
         );
     }
 
-    // Only refuse if the row is actually retired (valid_to set AND <= now).
-    // A still-live future expiry means the row is active and supersede should
-    // proceed; the scheduled expiry transfers to the replacement.
+    // Refuse a row that is already retired: an expiry at or before now, or a
+    // replacement already named in `superseded_by`. A still-live future
+    // expiry means the row is active and supersede should proceed; the
+    // scheduled expiry transfers to the replacement.
     let now = chrono::Utc::now().timestamp();
-    let is_already_retired = old_payload
-        .metadata
-        .get("valid_to")
-        .and_then(|v| v.as_i64())
-        .map(|vt| vt <= now)
-        .unwrap_or(false);
+    let is_already_retired = crate::store::ladybug::is_retired_at(&old_payload.metadata, now);
     if is_already_retired {
         return format!(
             "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
@@ -10909,6 +11161,10 @@ async fn handle_supersede_memory(
     // Write the replacement BEFORE retiring the original. If the second write
     // fails the namespace holds both versions, which is visible and repairable;
     // the other order would leave the rule retired with no successor.
+    let similar_query_vectors = [vector.clone(), old_vector.clone()];
+    let similar_scope = dedup_scope(&new_payload);
+    let old_content = old_payload.content.clone();
+    let old_is_task = old_payload.memory_type == "task";
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
         Err(e) => {
@@ -10925,12 +11181,7 @@ async fn handle_supersede_memory(
     // This is a lightweight CAS-style guard without new dependencies.
     match store.get(namespace, id).await {
         Ok(Some((_, re_read))) => {
-            let was_retired = re_read
-                .metadata
-                .get("valid_to")
-                .and_then(|v| v.as_i64())
-                .map(|vt| vt <= now)
-                .unwrap_or(false);
+            let was_retired = crate::store::ladybug::is_retired_at(&re_read.metadata, now);
             if was_retired {
                 // Another supersede raced us. We do NOT roll back: by the time
                 // this check runs the winner's successor is already active, and
@@ -11009,6 +11260,23 @@ async fn handle_supersede_memory(
         &RecursionToken::root(),
     );
 
+    // Looked up after both writes, so the store's own live-row filter already
+    // drops the retired original; both ids are still excluded by name. A task
+    // is work, not a claim, so there is nothing for it to duplicate.
+    let similar = if old_is_task {
+        (Vec::new(), None)
+    } else {
+        similar_live_memories(
+            &store,
+            namespace,
+            similar_query_vectors,
+            similar_scope,
+            [content, old_content.as_str()],
+            [id, new_id.as_str()],
+        )
+        .await
+    };
+
     let mut report = format!(
         "Superseded {} with {} in namespace {}. The old memory keeps its text and is no longer returned by search; it is still readable by id.",
         id, new_id, namespace
@@ -11076,7 +11344,128 @@ async fn handle_supersede_memory(
             content_lists.len()
         ));
     }
+    // Always present, and the last line, so a reader finds it in one place.
+    let (listed, lookup_error) = similar;
+    if let Some(e) = lookup_error {
+        report.push_str(&format!(
+            "\nThe lookup for other memories that state the same claim failed, so the list below may be incomplete: {}.",
+            e
+        ));
+    }
+    if !listed.is_empty() {
+        // Word overlap cannot tell "always X" from "never X": the agent reads
+        // each one whole before retiring anything.
+        report.push_str(
+            "\nThe live memories below share most of their words with this claim. Read each one whole (neurostrata_get_memory); supersede or archive each one that states the same claim, so no stale copy stays live.",
+        );
+    }
+    report.push_str(&format!(
+        "\nsimilar_memories: {}",
+        serde_json::Value::Array(listed)
+    ));
     report
+}
+
+/// Text similarity at or above which two memories count as the same claim:
+/// the token Jaccard bound add_memory's heuristic judge,
+/// find_duplicate_candidates and the conflict detector already use.
+const DUPLICATE_TEXT_SIMILARITY: f64 = 0.85;
+/// How many similar memories a supersede reply lists.
+const SIMILAR_MEMORIES_LISTED: usize = 5;
+/// Nearest rows scored for text similarity, from one vector query.
+const SIMILAR_MEMORIES_POOL: usize = 20;
+
+/// Live memories that read like the same claim as either text, best first.
+/// One vector query per text through the dedup candidate seam add_memory
+/// uses, so only live rows come back (not retired, archived, tasks or
+/// structural), then the duplicate bound on text similarity. Both texts are
+/// queried: stale copies sit near the old wording, and a rewrite can move the
+/// new wording far enough that they fall outside its pool.
+async fn similar_live_memories(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    vectors: [Vec<f32>; 2],
+    scope: crate::traits::DedupCandidateScope,
+    texts: [&str; 2],
+    exclude: [&str; 2],
+) -> (Vec<Value>, Option<String>) {
+    let mut candidates: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
+    // One failed query keeps what the other found; the error is reported.
+    let mut lookup_error = None;
+    for vector in vectors {
+        let found = store
+            .nearest_by_raw_distance(
+                namespace,
+                vector,
+                crate::traits::RawDistanceQuery {
+                    limit: SIMILAR_MEMORIES_POOL,
+                    scope: scope.clone(),
+                },
+            )
+            .await;
+        match found {
+            Ok(rows) => {
+                for c in rows {
+                    if !candidates.iter().any(|seen| seen.id == c.id) {
+                        candidates.push(c);
+                    }
+                }
+            }
+            Err(e) => lookup_error = Some(e.to_string()),
+        }
+    }
+    let mut scored: Vec<(f64, crate::traits::RawDistanceCandidate)> = candidates
+        .into_iter()
+        .filter(|c| !exclude.contains(&c.id.as_str()))
+        // Not offered for retiring: a row another instance wrote through the
+        // mesh is sovereign, and a failed-attempt record is evidence of one
+        // episode, not a copy of a claim (add_memory keeps the two apart too).
+        .filter(|c| c.payload.metadata.get("mesh").is_none())
+        .filter(|c| !crate::attempt::is_failed_attempt(&c.payload.metadata))
+        .filter_map(|c| {
+            let sim = texts
+                .iter()
+                .map(|t| f64::from(compute_token_jaccard(t, &c.payload.content)))
+                .fold(0.0, f64::max);
+            (sim >= DUPLICATE_TEXT_SIMILARITY).then_some((sim, c))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    let listed = scored
+        .into_iter()
+        .take(SIMILAR_MEMORIES_LISTED)
+        .map(|(sim, c)| {
+            json!({
+                "id": c.id,
+                "memory_type": c.payload.memory_type,
+                "first_sentence": first_sentence(&c.payload.content),
+                "similarity": (sim * 100.0).round() / 100.0,
+            })
+        })
+        .collect();
+    (listed, lookup_error)
+}
+
+/// The first sentence of a memory: its first line, cut after the first
+/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
+/// a cut).
+fn first_sentence(content: &str) -> String {
+    let line = content.trim().lines().next().unwrap_or("").trim_end();
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|sep| line.find(sep).map(|i| i + 1))
+        .min()
+        .unwrap_or(line.len());
+    let sentence = &line[..end];
+    if sentence.chars().count() > 200 {
+        format!("{}...", sentence.chars().take(200).collect::<String>())
+    } else {
+        sentence.to_string()
+    }
 }
 
 async fn handle_rebuild_lexical_index(arguments: Value, store: Arc<dyn VectorStore>) -> String {
@@ -11149,6 +11538,9 @@ async fn handle_rebuild_communities(
         Some(n) => n,
         None => return "ERROR [NAMESPACE]: 'namespace' is missing. You MUST explicitly provide the specific project namespace.".to_string(),
     };
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -11401,13 +11793,16 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
         Some(n) => n,
         None => return "ERROR [NAMESPACE]: 'namespace' is missing.".to_string(),
     };
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
     let threshold = arguments
         .get("threshold")
         .and_then(|v| v.as_f64())
-        .unwrap_or(0.85)
+        .unwrap_or(DUPLICATE_TEXT_SIMILARITY)
         .clamp(0.0, 1.0);
 
     let limit = arguments
@@ -11590,6 +11985,225 @@ fn finalize_search_report(report: String, arguments: &Value, results: &[SearchRe
     crate::search::append_search_contract_line(report, arguments, ids)
 }
 
+/// Stable lexical pages. The first page freezes the ranked rows in a bounded,
+/// short-lived snapshot; continuation reads from that snapshot so concurrent
+/// inserts, deletes and score changes cannot shift page boundaries.
+/// Process-local best-effort cache: TTL=120s, at most 8 snapshots retained,
+/// eviction/restart can invalidate tokens — caller must restart without
+/// 'snapshot' if snapshot is stale.
+/// Maximum ranked rows frozen per snapshot. Distinct from
+/// `LEXICAL_SNAPSHOT_MAX`, which caps how many snapshots are retained.
+const LEXICAL_SNAPSHOT_ROWS: usize = 1024;
+/// 120 second time-to-live for lexical page snapshots. Expired tokens are
+/// rejected with an error asking the caller to restart the search without
+/// 'snapshot'.
+const LEXICAL_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Maximum number of snapshots retained in the process-local cache. After 8
+/// snapshots, the oldest entry is evicted; this is a process-local bound with no
+/// distributed consistency guarantee. Not to be confused with
+/// `LEXICAL_SNAPSHOT_ROWS`, which caps rows within a single snapshot.
+const LEXICAL_SNAPSHOT_MAX: usize = 8;
+
+struct LexicalSnapshot {
+    token: String,
+    signature: u64,
+    rows: Vec<SearchResult>,
+    domain_filter_applied: bool,
+    index_exhausted: bool,
+    created: std::time::Instant,
+}
+
+static LEXICAL_SNAPSHOTS: std::sync::OnceLock<std::sync::Mutex<Vec<LexicalSnapshot>>> =
+    std::sync::OnceLock::new();
+static LEXICAL_SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn lexical_snapshots() -> &'static std::sync::Mutex<Vec<LexicalSnapshot>> {
+    LEXICAL_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Bind a snapshot to every argument except the continuation controls, so a
+/// caller cannot apply a page token to a different query or filter set.
+fn lexical_signature(arguments: &Value) -> u64 {
+    let mut clean = arguments.clone();
+    if let Some(obj) = clean.as_object_mut() {
+        obj.remove("offset");
+        obj.remove("snapshot");
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    clean.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn lexical_store_snapshot(
+    mut rows: Vec<SearchResult>,
+    signature: u64,
+    domain_filter_applied: bool,
+    index_exhausted: bool,
+) -> String {
+    rows.truncate(LEXICAL_SNAPSHOT_ROWS);
+    let seq = LEXICAL_SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = format!("lx-{seq:x}-{signature:x}");
+    let mut guard = lexical_snapshots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|s| s.created.elapsed() < LEXICAL_SNAPSHOT_TTL);
+    if guard.len() >= LEXICAL_SNAPSHOT_MAX {
+        guard.remove(0);
+    }
+    guard.push(LexicalSnapshot {
+        token: token.clone(),
+        signature,
+        rows,
+        domain_filter_applied,
+        index_exhausted,
+        created: std::time::Instant::now(),
+    });
+    token
+}
+
+fn lexical_load_snapshot(token: &str, signature: u64) -> Option<(Vec<SearchResult>, bool, bool)> {
+    let guard = lexical_snapshots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|s| {
+            s.token == token
+                && s.signature == signature
+                && s.created.elapsed() < LEXICAL_SNAPSHOT_TTL
+        })
+        .map(|s| (s.rows.clone(), s.domain_filter_applied, s.index_exhausted))
+}
+
+/// Handler-side filters are applied to the frozen ranking before the page is
+/// chosen, so the continuation never skips a row the caller never saw.
+fn lexical_row_passes(
+    result: &SearchResult,
+    facets_filter: &[String],
+    node_sets_filter: &[String],
+    node_set_mode: &str,
+    search_filters: &crate::search::SearchFilters,
+) -> bool {
+    if !facets_filter.is_empty() {
+        let facets =
+            crate::domain::compute_facets(&result.payload.memory_type, &result.payload.metadata);
+        if !facets_filter.iter().all(|f| facets.contains(f)) {
+            return false;
+        }
+    }
+    if !node_sets_filter.is_empty() {
+        let sets: Vec<String> = result
+            .payload
+            .metadata
+            .get("node_set")
+            .map(|v| {
+                if let Some(s) = v.as_str() {
+                    vec![s.to_string()]
+                } else if let Some(arr) = v.as_array() {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                } else {
+                    vec![]
+                }
+            })
+            .unwrap_or_default();
+        let ok = if node_set_mode == "all" {
+            node_sets_filter.iter().all(|f| sets.contains(f))
+        } else {
+            node_sets_filter.iter().any(|f| sets.contains(f))
+        };
+        if !ok {
+            return false;
+        }
+    }
+    crate::search::passes_filters(
+        &result.payload.memory_type,
+        &result.payload.metadata,
+        &result.payload.location,
+        search_filters,
+    )
+}
+
+/// Decide whether a lexical page over a frozen ranking owes a continuation.
+/// True only while unread frozen rows remain below the page cursor
+/// (`next_offset < ranked_len`). At a snapshot boundary — a short page
+/// (handler-side filters consumed the ranking) or a terminal consumed offset
+/// — this returns false; the caller receives an honest bounded-scan-exhausted
+/// reply instead of re-entering a frozen page that cannot make progress.
+fn lexical_has_unread_rows(ranked_len: usize, next_offset: usize) -> bool {
+    next_offset < ranked_len
+}
+
+/// Surface a truncated page with the cursor and the token that pins its
+/// boundaries. A token is omitted only when the bounded scan itself ended.
+fn append_lexical_page_line(
+    report: String,
+    incomplete: bool,
+    next_offset: usize,
+    token: Option<&str>,
+) -> String {
+    if !incomplete {
+        return report;
+    }
+    match token {
+        Some(token) => format!(
+            "{report}\n\nlexical_page: incomplete — more matches remain; retry with offset={next_offset} snapshot={token}"
+        ),
+        None => format!(
+            "{report}\n\nlexical_page: incomplete — bounded scan exhausted at offset={next_offset}; narrow the query to see further matches"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn revalidate_generic_lexical_snapshot_page(
+    store: &dyn VectorStore,
+    namespace: &str,
+    results: Vec<SearchResult>,
+    principal: &str,
+    include_tasks: bool,
+    include_archived: bool,
+    include_code_ast: bool,
+    domains: &[String],
+    check_domain: bool,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let ids = results.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    let mut fresh = std::collections::HashMap::new();
+    for (id, payload) in store.get_many(&[namespace], &ids).await? {
+        fresh.entry(id).or_insert(payload);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut kept = Vec::with_capacity(results.len());
+    for mut result in results {
+        let Some(payload) = fresh.get(&result.id).cloned() else {
+            continue;
+        };
+        if (!include_tasks && payload.memory_type == "task")
+            || (!include_code_ast
+                && (payload.memory_type == "code_ast" || payload.memory_type == "doc_section"))
+            || (!include_archived && crate::lexical::archived_flag(&payload.metadata))
+            || crate::registry::is_registry_row(&payload.metadata)
+            || crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata)
+            || crate::store::ladybug::is_retired_at(&payload.metadata, now)
+            || !crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+        {
+            continue;
+        }
+        if check_domain {
+            let row_domains = crate::domain::domain_keys(&payload.metadata);
+            if !domains.iter().any(|d| row_domains.contains(d)) {
+                continue;
+            }
+        }
+        result.payload = payload;
+        kept.push(result);
+    }
+    Ok(kept)
+}
+
 async fn handle_search_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
@@ -11615,6 +12229,9 @@ async fn handle_search_memory(
             )
         }
     };
+    if let Err(e) = check_namespace_arg(namespace) {
+        return e;
+    }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
 
@@ -11665,6 +12282,13 @@ async fn handle_search_memory(
     let fuzzy_max_distance = crate::config::Config::from_default_path()
         .map(|config| config.lexical_fuzzy_max_distance.min(2))
         .unwrap_or(2);
+    // Continuation cursor for a previously truncated lexical page. Callers
+    // pass back `next_offset` from the search_contract line.
+    let offset = arguments
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(usize::MAX as u64) as usize;
     let facets_filter: Vec<String> = arguments
         .get("facets")
         .map(|v| {
@@ -11817,41 +12441,65 @@ async fn handle_search_memory(
         .collect();
 
     if search_mode == "lexical" || search_mode == "lexical-inhouse" {
-        let outcome_res = if search_mode == "lexical" {
-            if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
-                .downcast_ref::<crate::store::LadybugStore>()
-            {
-                ls.search_tantivy_lexical_with_options(
-                    namespace,
-                    &query,
-                    FETCH_LIMIT,
-                    include_tasks,
-                    include_archived,
-                    &slugs,
-                    principal,
-                    search_filters.include_code_ast,
-                )
-                .await
-            } else {
-                store
-                    .search_lexical(
+        let signature = lexical_signature(&arguments);
+        let token_arg = arguments
+            .get("snapshot")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let (ranked, domain_filter_applied, index_exhausted, mut token) = if let Some(token) =
+            token_arg.as_deref()
+        {
+            // Continuation: read the frozen ranking instead of re-querying
+            // the live index, so page boundaries cannot shift underneath
+            // the caller. This also serves generic (non-Ladybug) stores.
+            let Some((rows, applied, exhausted)) = lexical_load_snapshot(token, signature) else {
+                return finalize_search_report(
+                        "ERROR [SNAPSHOT]: continuation token expired or belongs to a different search; restart without 'snapshot'.".to_string(),
+                        &arguments,
+                        &[],
+                    );
+            };
+            (rows, applied, exhausted, Some(token.to_string()))
+        } else {
+            let outcome_res = if search_mode == "lexical" {
+                if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::LadybugStore>()
+                {
+                    ls.search_tantivy_lexical_paged(
                         namespace,
                         &query,
-                        FETCH_LIMIT,
+                        0,
+                        LEXICAL_SNAPSHOT_ROWS,
                         include_tasks,
                         include_archived,
                         &slugs,
                         principal,
-                        fuzzy_max_distance,
+                        search_filters.include_code_ast,
                     )
                     .await
-            }
-        } else {
-            store
-                .search_lexical(
+                } else {
+                    store
+                        .search_lexical(
+                            namespace,
+                            &query,
+                            LEXICAL_SNAPSHOT_ROWS,
+                            include_tasks,
+                            include_archived,
+                            &slugs,
+                            principal,
+                            fuzzy_max_distance,
+                        )
+                        .await
+                }
+            } else if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+            {
+                crate::store::ladybug::search_lexical_paged(
+                    ls,
                     namespace,
                     &query,
-                    FETCH_LIMIT,
+                    0,
+                    LEXICAL_SNAPSHOT_ROWS,
                     include_tasks,
                     include_archived,
                     &slugs,
@@ -11859,78 +12507,154 @@ async fn handle_search_memory(
                     fuzzy_max_distance,
                 )
                 .await
-        };
-        let outcome = match outcome_res {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return crate::search::append_search_contract_line(
-                    format!("Failed to search the lexical index: {error}"),
-                    &arguments,
-                    vec![],
-                );
+            } else {
+                store
+                    .search_lexical(
+                        namespace,
+                        &query,
+                        LEXICAL_SNAPSHOT_ROWS,
+                        include_tasks,
+                        include_archived,
+                        &slugs,
+                        principal,
+                        fuzzy_max_distance,
+                    )
+                    .await
+            };
+            let outcome = match outcome_res {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return crate::search::append_search_contract_line(
+                        format!("Failed to search the lexical index: {error}"),
+                        &arguments,
+                        vec![],
+                    );
+                }
+            };
+            let mut rows = outcome.results;
+            rows.truncate(LEXICAL_SNAPSHOT_ROWS);
+            if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
+                for r in &mut rows {
+                    let boost = crate::graph_read::temporal::temporal_proximity_boost(
+                        q_ts,
+                        &r.payload.metadata,
+                    );
+                    if boost > 0.0 {
+                        r.score = (r.score - boost).max(0.0);
+                    }
+                }
+                rows.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
             }
+            let exhausted = !outcome.incomplete;
+            let token = if rows.len() > DEFAULT_LIMIT || !exhausted {
+                Some(lexical_store_snapshot(
+                    rows.clone(),
+                    signature,
+                    outcome.domain_filter_applied,
+                    exhausted,
+                ))
+            } else {
+                None
+            };
+            (rows, outcome.domain_filter_applied, exhausted, token)
         };
 
-        let mut results = outcome.results;
-        if !facets_filter.is_empty() {
-            results.retain(|r| {
-                let facets =
-                    crate::domain::compute_facets(&r.payload.memory_type, &r.payload.metadata);
-                facets_filter.iter().all(|f| facets.contains(f))
-            });
+        // Filter the frozen ranking before choosing the page. The cursor stops
+        // at the last candidate actually shown, so rejected or truncated rows
+        // are never silently skipped.
+        let mut cursor = offset.min(ranked.len());
+        let mut page = Vec::with_capacity(DEFAULT_LIMIT);
+        while cursor < ranked.len() && page.len() < DEFAULT_LIMIT {
+            let candidate = ranked[cursor].clone();
+            cursor += 1;
+            if lexical_row_passes(
+                &candidate,
+                &facets_filter,
+                &node_sets_filter,
+                &node_set_mode,
+                &search_filters,
+            ) {
+                page.push(candidate);
+            }
         }
-        if !node_sets_filter.is_empty() {
-            results.retain(|r| {
-                let sets: Vec<String> = r
-                    .payload
-                    .metadata
-                    .get("node_set")
-                    .map(|v| {
-                        if let Some(s) = v.as_str() {
-                            vec![s.to_string()]
-                        } else if let Some(arr) = v.as_array() {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        } else {
-                            vec![]
-                        }
-                    })
-                    .unwrap_or_default();
-                if node_set_mode == "all" {
-                    node_sets_filter.iter().all(|f| sets.contains(f))
-                } else {
-                    node_sets_filter.iter().any(|f| sets.contains(f))
+        let mut results = page;
+        let lexical_next_offset = if results.len() < DEFAULT_LIMIT {
+            ranked.len()
+        } else {
+            cursor
+        };
+        if token_arg.is_some() {
+            let revalidated = if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+            {
+                crate::store::ladybug::revalidate_lexical_snapshot_page(
+                    ls,
+                    namespace,
+                    results,
+                    principal,
+                    include_tasks,
+                    include_archived,
+                    search_filters.include_code_ast,
+                    &slugs,
+                    domain_filter_applied,
+                )
+                .await
+            } else {
+                revalidate_generic_lexical_snapshot_page(
+                    store.as_ref(),
+                    namespace,
+                    results,
+                    principal,
+                    include_tasks,
+                    include_archived,
+                    search_filters.include_code_ast,
+                    &slugs,
+                    domain_filter_applied,
+                )
+                .await
+            };
+            results = match revalidated {
+                Ok(rows) => rows,
+                Err(error) => {
+                    return finalize_search_report(
+                        format!("Failed to revalidate the lexical snapshot page: {error}"),
+                        &arguments,
+                        &[],
+                    );
                 }
-            });
-        }
-        if has_upgraded_filters {
-            results.retain(|r| {
-                crate::search::passes_filters(
-                    &r.payload.memory_type,
-                    &r.payload.metadata,
-                    &r.payload.location,
+            };
+            results.retain(|row| {
+                lexical_row_passes(
+                    row,
+                    &facets_filter,
+                    &node_sets_filter,
+                    &node_set_mode,
                     &search_filters,
                 )
             });
         }
-        if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
-            for r in &mut results {
-                let boost = crate::graph_read::temporal::temporal_proximity_boost(
-                    q_ts,
-                    &r.payload.metadata,
-                );
-                if boost > 0.0 {
-                    r.score = (r.score - boost).max(0.0);
-                }
-            }
-            results.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
+        let more_rows = lexical_has_unread_rows(ranked.len(), lexical_next_offset);
+        let lexical_incomplete = more_rows || !index_exhausted;
+        if lexical_incomplete && more_rows && token.is_none() {
+            token = Some(lexical_store_snapshot(
+                ranked.clone(),
+                signature,
+                domain_filter_applied,
+                index_exhausted,
+            ));
         }
-        results.truncate(DEFAULT_LIMIT);
+        if !more_rows {
+            token = None;
+        }
 
         if results.is_empty() {
             return finalize_search_report(
-                "No relevant memories found.".to_string(),
+                append_lexical_page_line(
+                    "No relevant memories found.".to_string(),
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
                 &arguments,
                 &results,
             );
@@ -11986,11 +12710,20 @@ async fn handle_search_memory(
             ));
         }
         if !domain_requested {
-            return finalize_search_report(report, &arguments, &results);
+            return finalize_search_report(
+                append_lexical_page_line(
+                    report,
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
+                &arguments,
+                &results,
+            );
         }
         let mode_line = if slugs.is_empty() {
             "domain filter: skipped — the domain did not normalize; the results are unfiltered (lexical)"
-        } else if outcome.domain_filter_applied {
+        } else if domain_filter_applied {
             "domain filter: applied (lexical)"
         } else {
             "domain filter: skipped — no row matched the domain; the results are unfiltered (lexical)"
@@ -11998,7 +12731,16 @@ async fn handle_search_memory(
         return format!(
             "{}\n\n{}",
             mode_line,
-            finalize_search_report(report, &arguments, &results)
+            finalize_search_report(
+                append_lexical_page_line(
+                    report,
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
+                &arguments,
+                &results
+            )
         );
     }
 
@@ -12354,6 +13096,37 @@ async fn handle_search_memory(
 /// spelling it was stored with; a genuinely new name is left exactly as the
 /// caller wrote it. Listing namespaces costs about two milliseconds, so this
 /// runs on every call rather than being cached and going stale.
+/// Validate a caller-supplied namespace with the canonical DR-1 rule before
+/// `resolve_namespace` consults the catalog (issue #412). Every server entry
+/// point calls this first; the resolver's case-insensitive result is still
+/// used for addressing, but malformed input never reaches a store read.
+pub(crate) fn check_namespace_arg(namespace: &str) -> Result<(), String> {
+    crate::domain::validate_namespace(namespace).map_err(|e| e.to_string())
+}
+
+/// Read the row a caller's id addresses, preferring the exact spelling this
+/// namespace would write and falling back to the spelling an older release
+/// stored. Returns the effective id together with the row so a read-modify-
+/// write handler can bind every following write, event and reply to the row it
+/// actually read instead of forking a canonical twin.
+pub(crate) async fn lookup_effective_row(
+    store: &dyn VectorStore,
+    namespace: &str,
+    id: &str,
+) -> anyhow::Result<Option<(String, Vec<f32>, crate::traits::MemoryPayload)>> {
+    let canonical = crate::domain::canonicalize_id_for_namespace(id, namespace)
+        .unwrap_or_else(|_| id.to_string());
+    if let Some((vector, payload)) = store.get(namespace, &canonical).await? {
+        return Ok(Some((canonical, vector, payload)));
+    }
+    if canonical != id {
+        if let Some((vector, payload)) = store.get(namespace, id).await? {
+            return Ok(Some((id.to_string(), vector, payload)));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) async fn resolve_namespace(store: &Arc<dyn VectorStore>, requested: &str) -> String {
     match store.list_namespaces().await {
         Ok(existing) => {
@@ -12460,35 +13233,46 @@ pub(crate) async fn set_metadata(
     new_metadata: serde_json::Value,
     principal: &str,
 ) -> anyhow::Result<MetadataOutcome> {
+    // Defense in depth: the daemon route validates the same two rules before
+    // resolution, but the CLI shares this function and must not be a way past
+    // them.
+    crate::domain::validate_id_for_read(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+    crate::domain::validate_id_for_namespace(id, namespace).map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Some(rejection) = scan_for_set_metadata(&new_metadata) {
         return Err(anyhow::anyhow!("{}", rejection));
     }
 
-    let (vector, mut payload) = match store.get(namespace, id).await? {
-        Some(found) => found,
-        None => return Ok(MetadataOutcome::NotFound),
-    };
-    if payload.user_id == "auto-ingestor" || id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+    let (effective_id, vector, mut payload) =
+        match lookup_effective_row(store, namespace, id).await? {
+            Some(found) => found,
+            None => return Ok(MetadataOutcome::NotFound),
+        };
+    // The row that was read decides, not the caller's spelling: an ingested
+    // row reached through a differently-cased prefix is still ingested.
+    if payload.user_id == "auto-ingestor"
+        || effective_id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
     {
         return Ok(MetadataOutcome::Ingested);
     }
 
     if !crate::rebac::can_write_memory(principal, &payload.user_id, &payload.metadata) {
         return Err(anyhow::anyhow!(
-            "access denied by ReBAC policy: '{principal}' may not update metadata on '{id}'"
+            "access denied by ReBAC policy: '{principal}' may not update metadata on '{effective_id}'"
         ));
     }
     if metadata_changes_ownership(&payload.user_id, &payload.metadata, &new_metadata) {
         let owner = crate::rebac::extract_resource_owner(&payload.user_id, &payload.metadata);
         if principal != "admin" && principal != owner {
             return Err(anyhow::anyhow!(
-                "access denied by ReBAC policy: only the owner or an admin may change ownership or visibility of '{id}'"
+                "access denied by ReBAC policy: only the owner or an admin may change ownership or visibility of '{effective_id}'"
             ));
         }
     }
 
     payload.metadata = new_metadata;
-    store.upsert(namespace, id, vector, payload).await?;
+    store
+        .upsert(namespace, &effective_id, vector, payload)
+        .await?;
     Ok(MetadataOutcome::Updated)
 }
 
@@ -12519,6 +13303,12 @@ pub(crate) async fn edit_memory(
     content: &str,
     location: &str,
 ) -> anyhow::Result<EditOutcome> {
+    // Defense in depth: /edit validates the address before resolution, but the
+    // CLI reaches this shared function directly. The id belongs to the old
+    // namespace; a foreign prefix must never be edited through it.
+    crate::domain::validate_id_for_read(id).map_err(|e| anyhow::anyhow!("{e}"))?;
+    crate::domain::validate_id_for_namespace(id, old_namespace)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     // Secret scan on the manual edit path: an edit is as permanent as an add.
     if let Some(rejection) =
         crate::secrets::scan_entry_point(content, &serde_json::json!({}), "edit_memory")
@@ -12526,11 +13316,15 @@ pub(crate) async fn edit_memory(
         return Err(anyhow::anyhow!("{}", rejection));
     }
 
-    let (vector, mut payload) = match store.get(old_namespace, id).await? {
-        Some(found) => found,
-        None => return Ok(EditOutcome::NotFound),
-    };
-    if payload.user_id == "auto-ingestor" || id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+    let (effective_id, vector, mut payload) =
+        match lookup_effective_row(store, old_namespace, id).await? {
+            Some(found) => found,
+            None => return Ok(EditOutcome::NotFound),
+        };
+    // The row that was read decides, not the caller's spelling: an ingested
+    // row reached through a differently-cased prefix is still ingested.
+    if payload.user_id == "auto-ingestor"
+        || effective_id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
     {
         return Ok(EditOutcome::Ingested);
     }
@@ -12546,9 +13340,13 @@ pub(crate) async fn edit_memory(
     payload.content = content.to_string();
     payload.location = location.to_string();
 
-    store.upsert(old_namespace, id, vector, payload).await?;
+    store
+        .upsert(old_namespace, &effective_id, vector, payload)
+        .await?;
     if old_namespace != new_namespace {
-        store.relocate(id, old_namespace, new_namespace).await?;
+        store
+            .relocate(&effective_id, old_namespace, new_namespace)
+            .await?;
     }
     Ok(EditOutcome::Edited)
 }
@@ -12856,14 +13654,9 @@ async fn build_guard_validator(
         .and_then(|v| v.as_str())
         .unwrap_or("global");
     // Validate namespace shape the same way handle_get_memory does, so the
-    // guard surface inherits the same project-vs-path rejection contract.
-    if namespace.contains('/') || namespace.contains('\\') || namespace.is_empty() {
-        return Err(format!(
-            "ERROR [NAMESPACE]: '{}' is not a valid namespace for guard_{}. \
-             Namespaces are exact project names (e.g., 'NeuroStrata') or 'global'.",
-            namespace, what
-        ));
-    }
+    // guard surface inherits the same DR-1 rejection contract.
+    crate::domain::validate_namespace(namespace)
+        .map_err(|e| format!("{} (requested by guard_{})", e, what))?;
     let validator = GuardValidator::new(store, embedder, namespace).await;
     Ok((validator, namespace.to_string()))
 }
@@ -13403,6 +14196,239 @@ mod tests {
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::guard::testkit::MockStore;
+
+    #[test]
+    fn lexical_page_line_surfaces_truncation_and_cursor() {
+        let complete = append_lexical_page_line("body".to_string(), false, 7, Some("lx-1"));
+        assert_eq!(complete, "body", "complete pages must stay byte-identical");
+        let truncated = append_lexical_page_line("body".to_string(), true, 7, Some("lx-1"));
+        assert!(
+            truncated.contains("incomplete")
+                && truncated.contains("offset=7")
+                && truncated.contains("snapshot=lx-1"),
+            "a truncated page must surface the verdict, offset and token: {truncated}"
+        );
+        let exhausted = append_lexical_page_line("body".to_string(), true, 7, None);
+        assert!(
+            exhausted.contains("bounded scan exhausted") && !exhausted.contains("snapshot="),
+            "an exhausted bounded scan must not offer an unusable cursor: {exhausted}"
+        );
+        let outcome = crate::traits::LexicalSearchOutcome::new(vec![], false);
+        assert!(!outcome.incomplete && outcome.next_offset == 0);
+    }
+
+    #[test]
+    fn lexical_snapshot_binds_token_to_search_arguments() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let token = lexical_store_snapshot(Vec::new(), signature, false, true);
+        assert!(lexical_load_snapshot(&token, signature).is_some());
+        assert!(
+            lexical_load_snapshot(&token, signature ^ 1).is_none(),
+            "a token from a different search must be refused"
+        );
+        let mut other = args.clone();
+        other["query"] = serde_json::json!("different");
+        assert!(lexical_load_snapshot(&token, lexical_signature(&other)).is_none());
+        let mut continuation = args.clone();
+        continuation["offset"] = serde_json::json!(5);
+        continuation["snapshot"] = serde_json::json!(token);
+        assert_eq!(
+            lexical_signature(&continuation),
+            signature,
+            "continuation controls must not change the signature"
+        );
+    }
+
+    #[test]
+    fn lexical_snapshot_pages_stably_under_concurrent_writes() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let rows = (0..7)
+            .map(|i| crate::traits::SearchResult {
+                id: format!("r{i}"),
+                score: i as f32,
+                payload: crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect::<Vec<_>>();
+        let token = lexical_store_snapshot(rows, signature, false, true);
+        // A second page is read from the frozen rows, independent of any write
+        // that changes the live ranking in the meantime.
+        let frozen = lexical_load_snapshot(&token, signature)
+            .expect("live token")
+            .0;
+        let page = frozen
+            .iter()
+            .skip(5)
+            .take(2)
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(page, vec!["r5".to_string(), "r6".to_string()]);
+    }
+
+    #[test]
+    fn lexical_snapshot_storage_enforces_row_bound() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let rows = (0..=LEXICAL_SNAPSHOT_ROWS)
+            .map(|i| SearchResult {
+                id: format!("row-{i}"),
+                score: i as f32,
+                payload: crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect::<Vec<_>>();
+        let first_id = rows[0].id.clone();
+        let final_retained_id = rows[1023].id.clone();
+        let token = lexical_store_snapshot(rows, signature, false, true);
+        let (stored, _, _) = lexical_load_snapshot(&token, signature).expect("live token");
+        assert_eq!(stored.len(), LEXICAL_SNAPSHOT_ROWS);
+        assert_eq!(stored.first().map(|row| &row.id), Some(&first_id));
+        assert_eq!(stored.last().map(|row| &row.id), Some(&final_retained_id));
+    }
+
+    #[tokio::test]
+    async fn lexical_snapshot_revalidates_visibility_without_rewinding_the_cursor() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("init namespace");
+        for index in 0..12 {
+            let content = format!("stable continuation row {index}");
+            let vector = StubEmbedder.embed(&content).await.expect("embed row");
+            store
+                .upsert(
+                    "probe",
+                    &format!("stable-{index}"),
+                    vector,
+                    payload(&content),
+                )
+                .await
+                .expect("seed lexical row");
+        }
+
+        let first_args = serde_json::json!({
+            "namespace": "probe",
+            "query": "stable",
+            "mode": "lexical"
+        });
+        let first =
+            handle_search_memory(first_args.clone(), Arc::new(StubEmbedder), store.clone()).await;
+        let token = first
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("snapshot="))
+            .unwrap_or_else(|| panic!("first page has a continuation token: {first}"))
+            .to_string();
+        let second_id = lexical_load_snapshot(&token, lexical_signature(&first_args))
+            .expect("live snapshot")
+            .0[5]
+            .id
+            .clone();
+        let (_, mut archived) = store
+            .get("probe", &second_id)
+            .await
+            .expect("read second row")
+            .expect("second row exists");
+        archived.metadata["archived"] = serde_json::json!(true);
+        let vector = StubEmbedder
+            .embed(&archived.content)
+            .await
+            .expect("embed archived row");
+        store
+            .upsert("probe", &second_id, vector, archived)
+            .await
+            .expect("archive row between pages");
+
+        let mut continuation_args = first_args;
+        continuation_args["offset"] = serde_json::json!(5);
+        continuation_args["snapshot"] = serde_json::json!(token);
+        let continuation =
+            handle_search_memory(continuation_args, Arc::new(StubEmbedder), store).await;
+        assert!(
+            !continuation.contains(&second_id),
+            "an archival between pages must hide the frozen row: {continuation}"
+        );
+        assert!(
+            continuation.contains("offset=10"),
+            "a revoked row is consumed from the frozen ranking, not retried: {continuation}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_lexical_snapshot_revalidates_archived_rows() {
+        let concrete = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = concrete.clone();
+        store.init("probe").await.expect("init namespace");
+        let args = serde_json::json!({
+            "namespace": "probe",
+            "query": "stable",
+            "mode": "lexical"
+        });
+        let mut rows = Vec::new();
+        for index in 0..12 {
+            let id = format!("stable-{index}");
+            let row_payload = payload(&format!("stable continuation row {index}"));
+            store
+                .upsert("probe", &id, vec![0.1; 4], row_payload.clone())
+                .await
+                .expect("seed generic row");
+            rows.push(SearchResult {
+                id,
+                score: 1.0,
+                payload: row_payload,
+                evidence: None,
+            });
+        }
+        let token = lexical_store_snapshot(rows, lexical_signature(&args), false, true);
+        let (_, mut archived) = store
+            .get("probe", "stable-5")
+            .await
+            .expect("read generic row")
+            .expect("generic row exists");
+        archived.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert("probe", "stable-5", vec![0.1; 4], archived)
+            .await
+            .expect("archive generic row between pages");
+
+        let mut continuation_args = args;
+        continuation_args["offset"] = serde_json::json!(5);
+        continuation_args["snapshot"] = serde_json::json!(token);
+        let continuation =
+            handle_search_memory(continuation_args, Arc::new(StubEmbedder), store).await;
+        assert!(
+            !continuation.contains("Memory ID: stable-5 ---"),
+            "generic continuation must hide a newly archived row: {continuation}"
+        );
+        assert!(
+            continuation.contains("Memory ID: stable-6 ---"),
+            "visible frozen neighbors remain on the page: {continuation}"
+        );
+        assert!(
+            continuation.contains("offset=10"),
+            "the generic cursor consumes the revoked frozen row: {continuation}"
+        );
+    }
+
     /// Focused MCP-surface tests for the watch shims (Task 5). Handlers stay
     /// thin; these prove delegation, J6 refusal, read-only status, and the
     /// ingest-success auto-registration hook through the real dispatch path.
@@ -16997,6 +18023,564 @@ mod tests {
         (store, id)
     }
 
+    #[tokio::test]
+    async fn site_refuses_illegal_namespace_guard() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let err = match build_guard_validator(
+            &serde_json::json!({ "namespace": "team:proj" }),
+            store,
+            Arc::new(StubEmbedder),
+            "validate",
+        )
+        .await
+        {
+            Ok(_) => panic!("the guard surface must refuse an illegal namespace"),
+            Err(e) => e,
+        };
+        assert!(err.starts_with("ERROR [NAMESPACE]"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn site_refuses_illegal_namespace_get_memory() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let text = crate::handlers::memory::handle_get_memory(
+            serde_json::json!({ "id": "mem-1", "namespace": "team:proj" }),
+            store,
+        )
+        .await;
+        assert!(text.starts_with("ERROR [NAMESPACE]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn handle_get_memory_refuses_illegal_namespace_before_any_store_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = crate::handlers::memory::handle_get_memory(
+            serde_json::json!({ "id": "mem-1", "namespace": "team:proj" }),
+            store,
+        )
+        .await;
+        assert!(text.starts_with("ERROR [NAMESPACE]"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "format validation must run before resolve_namespace consults the store"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_handlers_refuse_illegal_namespace_before_catalog_access() {
+        // Issue #412: memories_for_file and get_snapshot are read surfaces too;
+        // a malformed namespace must be refused before list_namespaces().
+        let bad = "team:proj";
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text =
+            handle_memories_for_file(json!({ "namespace": bad, "path": "src/a.rs" }), store).await;
+        assert!(text.starts_with("ERROR [NAMESPACE]"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "memories_for_file consulted catalog"
+        );
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let result = handle_get_snapshot(json!({ "namespace": bad }), store).await;
+        let err = result.expect_err("get_snapshot must refuse a malformed namespace");
+        assert!(err.starts_with("ERROR [NAMESPACE]"), "{err}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "get_snapshot consulted catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_handlers_refuse_malformed_ids_before_catalog_access() {
+        // `bad/id` is a legacy file-path shape the read bridge now accepts;
+        // a value with whitespace is malformed on every surface.
+        let bad_id = "bad id";
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply =
+            handle_validate_shapes(json!({ "namespace": "probe", "id": bad_id }), store).await;
+        assert!(reply.contains("ERROR [ID]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "validate_shapes consulted catalog"
+        );
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply =
+            handle_provenance_for(&json!({ "namespace": "probe", "memory_id": bad_id }), store)
+                .await;
+        assert!(reply.contains("ERROR [ID]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "provenance consulted catalog"
+        );
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let outcome = crate::handlers::archive_memory::archive_memory(
+            json!({ "namespace": "probe", "id": bad_id }),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(format!("{outcome:?}").contains("ERROR [ID]"), "{outcome:?}");
+        assert_eq!(mock.list_namespaces_calls(), 0, "archive consulted catalog");
+    }
+
+    #[tokio::test]
+    async fn malformed_namespaces_are_refused_before_catalog_access() {
+        // Server handlers are not CLI option parsers, so DR-1-valid names such
+        // as `--help` are not refused here. A genuinely malformed namespace
+        // (`:`, a space, a leading `.`) is refused before listing namespaces.
+        for bad in ["team:proj", ".hidden"] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = crate::handlers::memory::handle_get_memory(
+                json!({ "namespace": bad, "id": "mem-1" }),
+                store,
+            )
+            .await;
+            assert!(text.starts_with("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "{bad:?}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = handle_related(json!({ "namespace": bad, "id": "src/a.rs" }), store).await;
+            assert!(text.starts_with("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn graph_tools_refuse_a_malformed_namespace_before_catalog_access() {
+        for bad in ["team:proj", ".hidden"] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = handle_locate(
+                &json!({ "namespace": bad, "query": "checkout" }),
+                Arc::new(StubEmbedder),
+                store,
+            )
+            .await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "locate {bad:?}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = handle_diff_tour(&json!({ "namespace": bad }), store).await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "diff_tour {bad:?}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text =
+                handle_insights(&json!({ "namespace": bad, "action": "snapshot" }), store).await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "insights {bad:?}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = crate::handlers::taxonomy::handle_taxonomy_with_bus(
+                &json!({ "namespace": bad, "operation": "tree" }),
+                Arc::new(StubEmbedder),
+                store,
+                None,
+            )
+            .await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "taxonomy {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sparql_refuses_an_explicit_bad_namespace_before_catalog_access() {
+        // Only an absent namespace means "project-root default"; an explicit
+        // empty or malformed one is a refused address, decided before the
+        // catalog is read (and before the backend downcast).
+        for bad in ["", "team:proj"] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = handle_sparql_query(
+                &json!({ "query": "SELECT * WHERE {}", "namespace": bad }),
+                store,
+            )
+            .await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "{bad:?}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_handlers_refuse_a_non_string_namespace_before_execution() {
+        for shape in [json!(123), json!({}), json!([]), Value::Null] {
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = handle_sparql_query(
+                &json!({ "query": "SELECT * WHERE {}", "namespace": shape }),
+                store,
+            )
+            .await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "sparql {shape}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "sparql {shape}");
+            assert_eq!(mock.get_calls(), 0, "sparql {shape}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let text = crate::vault_ld::vault_sync::handle_vault_sync(
+                &json!({ "namespace": shape, "vault_path": ".", "action": "export" }),
+                store,
+                Arc::new(StubEmbedder),
+                None,
+                None,
+            )
+            .await;
+            assert!(text.contains("ERROR [NAMESPACE]"), "vault {shape}: {text}");
+            assert_eq!(mock.list_namespaces_calls(), 0, "vault {shape}");
+            assert_eq!(mock.get_calls(), 0, "vault {shape}");
+            assert_eq!(mock.upsert_calls(), 0, "vault {shape}");
+
+            let mock = Arc::new(crate::guard::testkit::MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let bus = Arc::new(crate::events::ThalamicBus::new(4));
+            let text = handle_data_connector(
+                &json!({
+                    "namespace": shape,
+                    "args": { "operation": "list_connectors" }
+                }),
+                store,
+                bus,
+            )
+            .await;
+            assert!(
+                text.contains("ERROR [NAMESPACE]"),
+                "connector {shape}: {text}"
+            );
+            assert_eq!(mock.list_calls(), 0, "connector {shape}");
+            assert_eq!(mock.upsert_calls(), 0, "connector {shape}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_qualified_prefix_is_not_an_address_in_this_namespace() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = crate::handlers::memory::handle_get_memory(
+            json!({ "namespace": "probe", "id": "other::src/a.rs" }),
+            store,
+        )
+        .await;
+        assert!(text.starts_with("ERROR [ID]"), "{text}");
+        assert!(text.contains("names namespace"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_canonical_row_is_readable_through_another_prefix_case() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "probe::row-1",
+                vec![0.0; 4],
+                payload("canonical row"),
+            )
+            .await
+            .unwrap();
+
+        let text = crate::handlers::memory::handle_get_memory(
+            json!({ "namespace": "probe", "id": "Probe::row-1" }),
+            store,
+        )
+        .await;
+        assert!(
+            text.contains("Memory ID: probe::row-1"),
+            "the reply names the live canonical id: {text}"
+        );
+        // The access count is incremented on a detached task.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            mock.incremented_ids(),
+            vec![("probe".to_string(), "probe::row-1".to_string())],
+            "the access count lands on the canonical row"
+        );
+        assert!(
+            mock.get("probe", "Probe::row-1").await.unwrap().is_none(),
+            "no raw twin is created by reading"
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_shapes_emits_the_effective_id_for_a_case_variant_address() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "probe::row-1",
+                vec![0.0; 4],
+                payload("always use podman"),
+            )
+            .await
+            .unwrap();
+
+        let text = handle_validate_shapes(
+            json!({ "namespace": "probe", "id": "Probe::row-1" }),
+            store.clone(),
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("json reply");
+        assert_eq!(reply["ok"], json!(true), "{text}");
+        assert_eq!(
+            reply["id"],
+            json!("probe::row-1"),
+            "the reply must name the row that was read, not the caller's spelling"
+        );
+        assert!(
+            store.get("probe", "Probe::row-1").await.unwrap().is_none(),
+            "validating must not create a differently-cased twin"
+        );
+    }
+
+    #[tokio::test]
+    async fn readers_refuse_a_foreign_prefix_before_lookup() {
+        // Seed a row under this namespace whose id claims another one, the
+        // legacy-shape/vault case the store can hold. A reader must refuse the
+        // address rather than find it here.
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "other::src/a.rs",
+                vec![0.0; 4],
+                payload("foreign-prefixed legacy row"),
+            )
+            .await
+            .unwrap();
+        // The seed is not a reader call: snapshot the write baseline so the
+        // assertions below are about what the three readers did.
+        let upserts_after_seed = mock.upsert_calls();
+        let gets_before = mock.get_calls();
+
+        let text = handle_validate_shapes(
+            json!({ "namespace": "probe", "id": "other::src/a.rs" }),
+            store.clone(),
+        )
+        .await;
+        assert!(text.contains("names namespace"), "{text}");
+
+        let text = handle_provenance_for(
+            &json!({ "namespace": "probe", "memory_id": "other::src/a.rs" }),
+            store.clone(),
+        )
+        .await;
+        assert!(text.contains("names namespace"), "{text}");
+
+        let text = handle_feedback_memory(
+            json!({
+                "namespace": "probe",
+                "id": "other::src/a.rs",
+                "rating": 1.0,
+            }),
+            store,
+        )
+        .await;
+        assert!(text.contains("names namespace"), "{text}");
+
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            3,
+            "each reader resolves the valid namespace exactly once"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            gets_before,
+            "a refused foreign prefix never reaches a row read"
+        );
+        assert_eq!(
+            mock.upsert_calls(),
+            upserts_after_seed,
+            "a refused foreign prefix never writes"
+        );
+    }
+
+    #[tokio::test]
+    async fn related_refuses_a_malformed_seed_before_catalog_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = handle_related(json!({ "namespace": "probe", "id": "bad id" }), store).await;
+        assert!(text.starts_with("ERROR [ID]"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a malformed seed must not consult the namespace catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_export_refuses_a_malformed_memory_id_before_catalog_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = handle_export_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": "not-a-uuid" }),
+            store,
+        )
+        .await;
+        assert!(text.contains("invalid memory_id"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a malformed memory_id must not consult the namespace catalog"
+        );
+
+        // A string the DR-2 grammar itself refuses is a typed ID error, not a
+        // UUID parse failure: the address never reaches the parser, and the
+        // refusal keeps the handler's JSON error envelope.
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = handle_export_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": "bad id" }),
+            store,
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("canonical export error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        let error = reply["error"].as_str().expect("error is a string");
+        assert!(error.starts_with("ERROR [ID]"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a DR-2-malformed memory_id must not consult the namespace catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_validation_refuses_a_dr2_malformed_memory_id_before_catalog_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": "bad id" }),
+            store,
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["valid"], json!(false), "{text}");
+        let violations = reply["violations"]
+            .as_array()
+            .expect("violations is an array");
+        assert_eq!(violations.len(), 1, "{text}");
+        let violation = violations[0].as_str().expect("violation is a string");
+        assert!(violation.starts_with("ERROR [ID]"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a DR-2-malformed memory_id must not consult the namespace catalog"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            0,
+            "a DR-2-malformed memory_id must not reach a row read"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_validation_refuses_a_non_uuid_memory_id_before_store_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let text = handle_validate_canonical_rdf(
+            &json!({ "namespace": "probe", "memory_id": "not-a-uuid" }),
+            store,
+        )
+        .await;
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation error is JSON");
+        assert_eq!(reply["ok"], json!(false), "{text}");
+        assert_eq!(reply["valid"], json!(false), "{text}");
+        let violations = reply["violations"]
+            .as_array()
+            .expect("violations is an array");
+        assert_eq!(violations.len(), 1, "{text}");
+        let violation = violations[0].as_str().expect("violation is a string");
+        assert!(violation.contains("invalid memory_id"), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a non-UUID memory_id must not consult the namespace catalog"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            0,
+            "a non-UUID memory_id must not reach a row read"
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_validation_accepts_a_valid_memory_id_unchanged() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload("canonical validation probe");
+        p.metadata = serde_json::json!({ "created_at": "2026-01-01T00:00:00+00:00" });
+        let vector = StubEmbedder
+            .embed("canonical validation probe")
+            .await
+            .unwrap();
+        store
+            .upsert("probe", &id, vector, p)
+            .await
+            .expect("seed row");
+        let text =
+            handle_validate_canonical_rdf(&json!({ "namespace": "probe", "memory_id": id }), store)
+                .await;
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation reply is JSON");
+        assert_eq!(reply["ok"], json!(true), "{text}");
+        assert_eq!(reply["valid"], json!(true), "{text}");
+        assert_eq!(reply["memory_id"], json!(id), "{text}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            1,
+            "the valid path resolves once"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            1,
+            "the valid path reads the row exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_add_memory_refuses_illegal_namespace_before_any_store_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "a memory that must never be written",
+                "namespace": "team:proj",
+                "project_root": "/tmp",
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR [NAMESPACE]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "format validation must run before resolve_namespace consults the store"
+        );
+    }
+
     // ── Capability C remediation: production presentation surfaces ────────
     async fn store_with_deprecated_rule(namespace: &str) -> (Arc<dyn VectorStore>, String) {
         let dir = std::env::temp_dir().join(format!("ns-capc-{}", uuid::Uuid::new_v4()));
@@ -17159,7 +18743,7 @@ mod tests {
         p.agent_name = Some("a".to_string());
         p.metadata = serde_json::json!({"locations":[{"path":"src/lib.rs"}]});
         store
-            .upsert("ns", "file:src/lib.rs", vec![0.0; 4], p)
+            .upsert("ns", "ns::file:src/lib.rs", vec![0.0; 4], p)
             .await
             .expect("seed file node");
 
@@ -17201,8 +18785,14 @@ mod tests {
         assert!(rel_v.get("error").is_none(), "{rel_v}");
         assert!(abs_v.get("error").is_none(), "{abs_v}");
         assert_eq!(abs_v["seed"], serde_json::json!(abs_seed));
-        assert_eq!(abs_v["resolved_seed"], serde_json::json!("file:src/lib.rs"));
-        assert_eq!(rel_v["resolved_seed"], serde_json::json!("file:src/lib.rs"));
+        assert_eq!(
+            abs_v["resolved_seed"],
+            serde_json::json!("ns::file:src/lib.rs")
+        );
+        assert_eq!(
+            rel_v["resolved_seed"],
+            serde_json::json!("ns::file:src/lib.rs")
+        );
         assert!(
             !rel_v["nodes"].as_array().unwrap().is_empty(),
             "relative seed must reach the file node: {rel_v}"
@@ -18367,7 +19957,7 @@ mod tests {
         store
             .upsert(
                 "probe",
-                "file:sub/a.rs",
+                "probe::file:sub/a.rs",
                 vec![0.0; 4],
                 seed_file("sub/a.rs"),
             )
@@ -18377,16 +19967,20 @@ mod tests {
             serde_json::from_str(&handle_related(args.clone(), store.clone()).await).unwrap();
         assert_eq!(
             v["resolved_seed"],
-            serde_json::json!("file:sub/a.rs"),
+            serde_json::json!("probe::file:sub/a.rs"),
             "{v}"
         );
         // Both stored: today's spelling (below the caller's root) still wins.
         store
-            .upsert("probe", "file:a.rs", vec![0.0; 4], seed_file("a.rs"))
+            .upsert("probe", "probe::file:a.rs", vec![0.0; 4], seed_file("a.rs"))
             .await
             .expect("seed");
         let v: Value = serde_json::from_str(&handle_related(args, store.clone()).await).unwrap();
-        assert_eq!(v["resolved_seed"], serde_json::json!("file:a.rs"), "{v}");
+        assert_eq!(
+            v["resolved_seed"],
+            serde_json::json!("probe::file:a.rs"),
+            "{v}"
+        );
     }
 
     #[test]
@@ -18974,6 +20568,92 @@ mod tests {
         assert_eq!(kept.content, "Path: src/a.rs", "and unchanged");
     }
 
+    #[tokio::test]
+    async fn an_ingested_node_is_not_edited_through_a_case_variant() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let mut node = payload("Path: src/a.rs");
+        node.user_id = "auto-ingestor".to_string();
+        store
+            .upsert("probe", "probe::src/a.rs", vec![0.0; 4], node)
+            .await
+            .unwrap();
+        let upserts_after_seed = mock.upsert_calls();
+
+        // The caller spells the prefix the way a human would; the row lives
+        // under the namespace's exact spelling. The outcome is still Ingested,
+        // not NotFound, and nothing is rewritten.
+        let outcome = edit_memory(
+            &*store,
+            &StubEmbedder,
+            "probe",
+            "Probe::src/a.rs",
+            "probe",
+            "hand-written",
+            "",
+        )
+        .await
+        .expect("edit");
+
+        assert_eq!(outcome, EditOutcome::Ingested);
+        assert_eq!(
+            mock.upsert_calls(),
+            upserts_after_seed,
+            "an ingested row is never rewritten"
+        );
+        let (_, kept) = store
+            .get("probe", "probe::src/a.rs")
+            .await
+            .unwrap()
+            .expect("still there");
+        assert_eq!(kept.content, "Path: src/a.rs", "and unchanged");
+        assert!(
+            store
+                .get("probe", "Probe::src/a.rs")
+                .await
+                .unwrap()
+                .is_none(),
+            "no differently-cased twin is created"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_metadata_reports_an_ingested_row_through_a_case_variant() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let mut node = payload("Path: src/a.rs");
+        node.user_id = "auto-ingestor".to_string();
+        store
+            .upsert("probe", "probe::src/a.rs", vec![0.0; 4], node)
+            .await
+            .unwrap();
+        let upserts_after_seed = mock.upsert_calls();
+
+        let outcome = set_metadata(
+            &*store,
+            "probe",
+            "Probe::src/a.rs",
+            serde_json::json!({ "fixed": true }),
+            "admin",
+        )
+        .await
+        .expect("set_metadata");
+
+        assert_eq!(outcome, MetadataOutcome::Ingested);
+        assert_eq!(
+            mock.upsert_calls(),
+            upserts_after_seed,
+            "an ingested row is never rewritten"
+        );
+        assert_eq!(
+            mock.metadata_of("probe", "probe::src/a.rs")
+                .unwrap()
+                .get("fixed"),
+            None,
+            "the replacement metadata did not land"
+        );
+    }
+
     fn new_id_from(message: &str) -> String {
         // "Superseded <old> with <new> in namespace <ns>."
         message
@@ -18982,6 +20662,123 @@ mod tests {
             .and_then(|rest| rest.split(' ').next())
             .expect("the reply names the replacement")
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn supersede_retires_a_pre_existing_noncanonical_row_without_forking() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "Probe::rule-1",
+                vec![0.0; 4],
+                payload("always use podman"),
+            )
+            .await
+            .unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": "Probe::rule-1",
+                "namespace": "probe",
+                "content": "always use docker",
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded Probe::rule-1"), "{reply}");
+        let (_, retired) = store
+            .get("probe", "Probe::rule-1")
+            .await
+            .unwrap()
+            .expect("the raw row is retired in place");
+        assert!(retired.metadata.get("valid_to").is_some(), "{retired:?}");
+        assert_eq!(
+            retired.metadata["superseded_by"],
+            json!(new_id_from(&reply))
+        );
+        assert!(
+            store.get("probe", "probe::rule-1").await.unwrap().is_none(),
+            "the canonical spelling must not be created as a fork"
+        );
+    }
+
+    #[tokio::test]
+    async fn supersede_refuses_a_malformed_id_before_catalog_access() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": "bad id",
+                "namespace": "probe",
+                "content": "always use docker",
+            }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("ERROR [ID]"), "got {}", reply);
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a malformed id must not consult the namespace catalog"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            0,
+            "a malformed id must not read the store"
+        );
+        assert_eq!(mock.upsert_calls(), 0, "nothing may be stored");
+    }
+
+    #[tokio::test]
+    async fn supersede_refuses_a_foreign_prefix_before_any_store_write() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "rule-1",
+                vec![0.0; 4],
+                payload("always use podman"),
+            )
+            .await
+            .unwrap();
+        let writes_before = mock.upsert_calls();
+        let reads_before = mock.get_calls();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": "other::rule-1",
+                "namespace": "probe",
+                "content": "always use docker",
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("names namespace"), "got {}", reply);
+        assert_eq!(
+            mock.upsert_calls(),
+            writes_before,
+            "a foreign-prefixed id must not store a replacement"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            reads_before,
+            "a foreign-prefixed id must not read the store"
+        );
+        let (_, old) = store
+            .get("probe", "rule-1")
+            .await
+            .unwrap()
+            .expect("the original row is untouched");
+        assert_eq!(old.content, "always use podman");
     }
 
     /// The bi-temporal contract: the old wording survives, stamped with the
@@ -19217,6 +21014,360 @@ mod tests {
         assert!(again.contains("already superseded"), "got {}", again);
     }
 
+    /// A row that already names its replacement, with no `valid_to`, is
+    /// history too: superseding it again would give it a second successor.
+    #[tokio::test]
+    async fn a_row_that_names_its_replacement_cannot_be_superseded() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let (vector, mut row) = store.get("probe", &old_id).await.unwrap().unwrap();
+        row.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
+        store.upsert("probe", &old_id, vector, row).await.unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "second" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("already superseded"), "got {reply}");
+        let (_, kept) = store.get("probe", &old_id).await.unwrap().unwrap();
+        assert_eq!(kept.metadata["superseded_by"], "rule-newer");
+    }
+
+    /// The snapshot drops a replaced row the same way search does, even
+    /// when the row has no `valid_to`.
+    #[tokio::test]
+    async fn snapshot_leaves_out_a_row_that_names_its_replacement() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload("always use the replaced build flag");
+        p.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
+        store
+            .upsert(
+                "probe",
+                &id,
+                StubEmbedder.embed("replaced flag").await.unwrap(),
+                p,
+            )
+            .await
+            .unwrap();
+
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
+            .await
+            .expect("snapshot succeeds");
+        assert!(
+            text.contains("always use podman"),
+            "live rule shown: {text}"
+        );
+        assert!(
+            !text.contains("replaced build flag"),
+            "replaced rule hidden: {text}"
+        );
+    }
+
+    async fn seed_rule(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        content: &str,
+        metadata: serde_json::Value,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload(content);
+        p.metadata = metadata;
+        store
+            .upsert(
+                namespace,
+                &id,
+                StubEmbedder.embed(content).await.unwrap(),
+                p,
+            )
+            .await
+            .expect("seed a rule");
+        id
+    }
+
+    fn similar_entries_from(reply: &str) -> Vec<serde_json::Value> {
+        let line = reply
+            .lines()
+            .last()
+            .and_then(|l| l.strip_prefix("similar_memories: "))
+            .unwrap_or_else(|| panic!("the reply always ends with similar_memories: {}", reply));
+        serde_json::from_str(line).expect("similar_memories is a JSON array")
+    }
+
+    fn similar_ids_from(reply: &str) -> Vec<String> {
+        similar_entries_from(reply)
+            .iter()
+            .map(|m| {
+                m["id"]
+                    .as_str()
+                    .expect("each entry names its id")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The incident: one rule lived in several copies, and correcting one left
+    /// the rest live and stale. The reply names the live copies so the agent
+    /// can fix them in the same turn.
+    #[tokio::test]
+    async fn supersede_lists_live_memories_that_state_the_same_claim() {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let old_text =
+            "build every container image with podman and never call another container engine in this repository";
+        let new_text = "build and test every container image with podman and never call another container engine in this repository";
+        let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
+        // A copy of the claim being corrected, and a copy of the corrected wording.
+        let copy_of_old = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} today"),
+            serde_json::json!({}),
+        )
+        .await;
+        let copy_of_new = seed_rule(
+            &store,
+            "probe",
+            &format!("{new_text} now"),
+            serde_json::json!({}),
+        )
+        .await;
+        let unrelated = seed_rule(
+            &store,
+            "probe",
+            "the daemon listens on loopback port 34343 for local clients only",
+            serde_json::json!({}),
+        )
+        .await;
+        let retired = seed_rule(
+            &store,
+            "probe",
+            new_text,
+            serde_json::json!({ "valid_to": 1, "superseded_by": "someone-else" }),
+        )
+        .await;
+        let archived = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} ever"),
+            serde_json::json!({ "archived": true }),
+        )
+        .await;
+        let from_the_mesh = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} here"),
+            serde_json::json!({ "mesh": { "lifecycle_state": "active" } }),
+        )
+        .await;
+        let failed_attempt = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} again"),
+            serde_json::json!({ "attempt": {
+                "approach": "build with podman", "outcome": "failed",
+                "failure_mode": "timeout", "context": "under load" } }),
+        )
+        .await;
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": new_text, "reason": "tests too" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+
+        let listed = similar_ids_from(&reply);
+        assert!(
+            listed.contains(&copy_of_old),
+            "copy of the old claim: {}",
+            reply
+        );
+        assert!(
+            listed.contains(&copy_of_new),
+            "copy of the new claim: {}",
+            reply
+        );
+        for absent in [
+            &unrelated,
+            &retired,
+            &archived,
+            &from_the_mesh,
+            &failed_attempt,
+        ] {
+            assert!(
+                !listed.contains(absent),
+                "{} must not be listed: {}",
+                absent,
+                reply
+            );
+        }
+        assert!(
+            reply.contains("supersede or archive"),
+            "the reply tells the agent what to do with them: {}",
+            reply
+        );
+        for entry in similar_entries_from(&reply) {
+            assert_eq!(entry["memory_type"], "rule");
+            let expected = if entry["id"] == copy_of_old.as_str() {
+                format!("{old_text} today")
+            } else {
+                format!("{new_text} now")
+            };
+            assert_eq!(entry["first_sentence"], expected.as_str());
+            let sim = entry["similarity"]
+                .as_f64()
+                .expect("similarity is a number");
+            assert!((0.85..=1.0).contains(&sim), "similarity {} in bound", sim);
+        }
+    }
+
+    /// The stub embedder sums bytes by position modulo 4, so shuffling the
+    /// characters within each residue class keeps the vector. Each class turns
+    /// by a different amount, so the words do not survive as a shifted whole.
+    fn same_vector_scramble(text: &str, k: usize) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = chars.clone();
+        for r in 0..4 {
+            let idx: Vec<usize> = (r..chars.len()).step_by(4).collect();
+            for (j, &i) in idx.iter().enumerate() {
+                out[i] = chars[idx[(j + k + 7 * r) % idx.len()]];
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// A rewrite can move the new wording away from the stale copies: rows
+    /// that sit on the new text's vector fill its whole candidate pool, and
+    /// the copy of the old claim is found only through the old text's vector.
+    #[tokio::test]
+    async fn supersede_lists_copies_of_the_old_claim_after_a_rewrite() {
+        let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfOld).await;
+        assert_eq!(listed, vec![copy], "got {}", reply);
+    }
+
+    /// The mirror case: rows on the old text's vector fill its pool, and a
+    /// copy of the new wording is found only through the new text's vector.
+    #[tokio::test]
+    async fn supersede_lists_copies_of_the_new_claim_after_a_rewrite() {
+        let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfNew).await;
+        assert_eq!(listed, vec![copy], "got {}", reply);
+    }
+
+    enum RewriteCopy {
+        OfOld,
+        OfNew,
+    }
+
+    /// Supersedes a rule with a rewrite after seeding one copy of `which`
+    /// claim and enough fillers on the other claim's vector to fill its
+    /// candidate pool. Returns the listed ids, the copy's id and the reply.
+    async fn similar_after_rewrite(which: RewriteCopy) -> (Vec<String>, String, String) {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let old_text =
+            "build every container image with podman and never call another container engine in this repository";
+        let new_text = "container images in this repository are built and tested only with podman and no other container engine is ever invoked by any script";
+        let (copied, crowded) = match which {
+            RewriteCopy::OfOld => (old_text, new_text),
+            RewriteCopy::OfNew => (new_text, old_text),
+        };
+        let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
+        let copy = seed_rule(&store, "probe", copied, serde_json::json!({})).await;
+        for k in 1..=SIMILAR_MEMORIES_POOL + 1 {
+            let filler = same_vector_scramble(crowded, k);
+            assert_eq!(
+                StubEmbedder.embed(&filler).await.unwrap(),
+                StubEmbedder.embed(crowded).await.unwrap()
+            );
+            for text in [old_text, new_text] {
+                assert!(
+                    f64::from(compute_token_jaccard(text, &filler)) < DUPLICATE_TEXT_SIMILARITY,
+                    "a filler must not read like either claim: {filler}"
+                );
+            }
+            seed_rule(&store, "probe", &filler, serde_json::json!({})).await;
+        }
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": new_text }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+        (similar_ids_from(&reply), copy, reply)
+    }
+
+    #[test]
+    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
+        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
+        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
+        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
+        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
+        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
+        let long = "a".repeat(250);
+        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
+    }
+
+    /// Explicit zero: the field is there even when nothing matches.
+    #[tokio::test]
+    async fn supersede_with_no_similar_memories_lists_none() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        seed_rule(
+            &store,
+            "probe",
+            "the daemon listens on loopback port 34343 for local clients only",
+            serde_json::json!({}),
+        )
+        .await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use docker" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("\nsimilar_memories: []"), "got {}", reply);
+        assert!(similar_ids_from(&reply).is_empty());
+        assert!(!reply.contains("supersede or archive"), "got {}", reply);
+    }
+
+    /// The row being corrected and its replacement state the claim by
+    /// construction; listing them would only be noise. The retired original is
+    /// also dropped by the store's live-row filter, so the new row, live and
+    /// word for word the same, is the exclusion this pins.
+    #[tokio::test]
+    async fn supersede_never_lists_the_old_or_the_new_row() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use podman" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        let listed = similar_ids_from(&reply);
+        assert!(!listed.contains(&old_id), "old row listed: {}", reply);
+        assert!(
+            !listed.contains(&new_id_from(&reply)),
+            "new row listed: {}",
+            reply
+        );
+        assert!(listed.is_empty(), "got {}", reply);
+    }
+
     /// Retiring a row hides it from every project on the machine, so the global
     /// stratum takes the same guard the destructive tools carry.
     #[tokio::test]
@@ -19295,6 +21446,82 @@ mod tests {
         assert!(reply.contains("Deferred GOVERNS edge[0]"), "{}", reply);
         assert!(reply.contains("src/not-ingested.rs"), "{}", reply);
         assert!(reply.contains("missing"), "{}", reply);
+    }
+
+    /// End to end through the handlers an agent calls: a ruling note gets the
+    /// nudge, the memory the nudge asks for is saved with add_memory, and
+    /// completing the task it waits on lists that memory.
+    #[tokio::test]
+    async fn a_ruling_saved_as_the_nudge_asks_is_listed_when_its_task_completes() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the work" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create replies with json");
+        let id = created["id"].as_str().expect("id").to_string();
+        crate::task::handle_task_claim(
+            serde_json::json!({ "namespace": "probe", "id": id, "assignee": "agent-a" }),
+            store.clone(),
+        )
+        .await;
+
+        let updated = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": id, "note": "Owner: reply only, filed #465" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let updated: Value = serde_json::from_str(&updated).expect("update replies with json");
+        let nudge = updated["ruling_nudge"]
+            .as_str()
+            .expect("a ruling note gets the nudge");
+        assert!(nudge.contains("memory_type rule or fact"), "{nudge}");
+
+        let added = handle_add_memory(
+            serde_json::json!({
+                "content": "Reply only on #465; the split is filed upstream.",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "waits_on": id }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        let ruling_id = added
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .unwrap_or_else(|| panic!("add_memory saved the ruling: {added}"))
+            .trim()
+            .to_string();
+
+        let completed = crate::task::handle_task_complete(
+            serde_json::json!({
+                "namespace": "probe",
+                "id": id,
+                "memory": { "content": "the lesson of this work" }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the task completes");
+        let completed: Value =
+            serde_json::from_str(&completed).expect("complete replies with json");
+        let listed: Vec<&str> = completed["waiting_memories"]
+            .as_array()
+            .expect("waiting_memories is a list")
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(listed, vec![ruling_id.as_str()], "{completed}");
     }
 
     #[tokio::test]
@@ -21436,6 +23663,53 @@ mod tests {
         assert_eq!(response["result"], serde_json::json!({}), "{response}");
     }
 
+    /// A malformed or non-string namespace on a GRAPH_TOOLS call is refused by
+    /// the handler before any store access; the post-dispatch receipt layer
+    /// must not resolve the caller's argument afterwards either. It used to
+    /// coerce every non-string to "global" and resolve it, turning a refused
+    /// call into a catalog read the handler never made.
+    #[tokio::test]
+    async fn graph_tool_receipt_skips_resolution_for_a_non_string_namespace() {
+        for namespace in [serde_json::json!(123), serde_json::Value::Null] {
+            let mock = Arc::new(MockStore::new());
+            let store: Arc<dyn VectorStore> = mock.clone();
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({
+                    "name": "neurostrata_sparql_query",
+                    "arguments": {
+                        "namespace": namespace,
+                        "query": "SELECT ?s WHERE { ?s ?p ?o }"
+                    }
+                })),
+            };
+            let (bus, _seen) = recording_bus();
+            let response =
+                process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus)
+                    .await;
+            let text = response["result"]["content"][0]["text"]
+                .as_str()
+                .expect("content text");
+            assert!(
+                text.contains("namespace") && text.contains("string"),
+                "the handler must refuse the shape first: {text}"
+            );
+            assert_eq!(
+                mock.list_namespaces_calls(),
+                0,
+                "{namespace}: the receipt layer resolved a refused namespace"
+            );
+            assert_eq!(
+                mock.get_calls(),
+                0,
+                "{namespace}: a refused call must not read a row"
+            );
+        }
+    }
+
     /// An explicit `id: null` is a request id, not the notification marker
     /// (which is an *omitted* `id`): dispatch answers it with an error that
     /// echoes `"id": null` instead of suppressing the reply.
@@ -21619,6 +23893,216 @@ mod tests {
         );
         let reason = abstained["suppressed_reason"].as_str().unwrap_or("");
         assert!(reason.contains("diff_text"), "reason was {reason:?}");
+    }
+
+    #[tokio::test]
+    async fn search_memory_schema_declares_lexical_continuation() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        let properties = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_search_memory")
+            .expect("search_memory tool is listed")["inputSchema"]["properties"]
+            .clone();
+        assert!(
+            properties.get("offset").is_some() && properties.get("snapshot").is_some(),
+            "schema-driven clients need both continuation controls: {properties}"
+        );
+        let snapshot_desc = properties
+            .get("snapshot")
+            .and_then(|v| v["description"].as_str())
+            .unwrap_or("");
+        assert!(
+            snapshot_desc.contains("120")
+                && snapshot_desc.contains("8")
+                && snapshot_desc.contains("process-local"),
+            "snapshot description must explicitly contain 120, 8, and process-local semantics"
+        );
+    }
+
+    /// Discriminating regression: terminal consumed snapshot with
+    /// `index_exhausted=false` must emit bounded-scan exhaustion and NO usable
+    /// snapshot token; the following terminal offset cannot re-emit the same
+    /// cursor. This exercises the pure helper `lexical_has_unread_rows` and
+    /// the page-line form via `append_lexical_page_line`.
+    #[test]
+    fn lexical_unread_rows_terminal_boundary_returns_none() {
+        // Terminal consumed: next_offset == ranked_len → no unread rows.
+        assert!(
+            !crate::server::lexical_has_unread_rows(3, 3),
+            "terminal consumed snapshot must yield no unread rows"
+        );
+        // Emitted page line with token=None must contain the exhaustion verdict
+        // and NOT carry a snapshot token.
+        let report = "body".to_string();
+        let page_line = crate::server::append_lexical_page_line(report, true, 3, None);
+        assert!(
+            page_line.contains("bounded scan exhausted"),
+            "exhaustion line must be emitted: {page_line}"
+        );
+        assert!(
+            !page_line.contains("snapshot="),
+            "exhaustion line must not carry a snapshot token: {page_line}"
+        );
+    }
+
+    /// Control case: unread frozen rows still emit a continuation token.
+    #[test]
+    fn lexical_unread_rows_control_unread_returns_some() {
+        // Unread frozen rows remain: next_offset < ranked_len → unread rows.
+        assert!(
+            crate::server::lexical_has_unread_rows(5, 2),
+            "unread frozen rows must report unread"
+        );
+        // Emitted page line with token=Some must carry the snapshot and the
+        // "more matches remain" verdict.
+        let report = "body".to_string();
+        let page_line = crate::server::append_lexical_page_line(report, true, 2, Some("lx-xxx"));
+        assert!(
+            page_line.contains("more matches remain"),
+            "progress line must be emitted: {page_line}"
+        );
+        assert!(
+            page_line.contains("snapshot=lx-xxx"),
+            "snapshot token must appear in progress line: {page_line}"
+        );
+    }
+
+    /// Handler-level regression: terminal consumed frozen snapshot with
+    /// index_exhausted=false emits bounded exhaustion and NO snapshot token.
+    #[tokio::test]
+    async fn handler_terminal_consumed_snapshot_emit_exhaustion_no_token() {
+        let (store, _) = store_with_one_rule("handler-test-ns-1").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+
+        // Build a snapshot with 3 rows and index_exhausted=false, then drive
+        // the handler with a terminal offset (offset == ranked.len()).
+        let args = serde_json::json!({
+            "query": "terminal test",
+            "namespace": "handler-test-ns-1",
+            "mode": "lexical"
+        });
+        let signature = crate::server::lexical_signature(&args);
+        let rows: Vec<SearchResult> = (0..3)
+            .map(|i| SearchResult {
+                id: format!("r{}", i),
+                score: 1.0 - i as f32 * 0.1,
+                payload: crate::traits::MemoryPayload {
+                    content: format!("row {}", i),
+                    user_id: "tester".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect();
+        let token = crate::server::lexical_store_snapshot(rows, signature, false, false);
+
+        let mut cont_args = args.clone();
+        cont_args["snapshot"] = serde_json::json!(token);
+        cont_args["offset"] = serde_json::json!(3); // terminal consumed
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_search_memory",
+                "arguments": cont_args
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+
+        let response_text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !response_text.contains("snapshot="),
+            "terminal consumed snapshot must not carry a snapshot token; response was: {response_text}"
+        );
+        assert!(
+            response_text.contains("bounded scan exhausted"),
+            "exhaustion verdict must be emitted; response was: {response_text}"
+        );
+    }
+
+    /// Handler-level regression: unread-row control emits snapshot token.
+    #[tokio::test]
+    async fn handler_unread_row_control_emit_snapshot() {
+        let (store, _) = store_with_one_rule("handler-test-ns-2").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+
+        // Build a snapshot with 8 rows and index_exhausted=false, then drive
+        // the handler with offset=0 so unread rows remain below the page.
+        let args = serde_json::json!({
+            "query": "unread test",
+            "namespace": "handler-test-ns-2",
+            "mode": "lexical"
+        });
+        let signature = crate::server::lexical_signature(&args);
+        let rows: Vec<SearchResult> = (0..8)
+            .map(|i| SearchResult {
+                id: format!("r{}", i),
+                score: 1.0 - i as f32 * 0.05,
+                payload: crate::traits::MemoryPayload {
+                    content: format!("row {}", i),
+                    user_id: "tester".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect();
+        let token = crate::server::lexical_store_snapshot(rows, signature, false, false);
+
+        let mut cont_args = args.clone();
+        cont_args["snapshot"] = serde_json::json!(token);
+        cont_args["offset"] = serde_json::json!(0);
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_search_memory",
+                "arguments": cont_args
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+
+        let response_text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            response_text.contains("snapshot="),
+            "unread-row control must emit a snapshot token; response was: {response_text}"
+        );
+        assert!(
+            response_text.contains("more matches remain"),
+            "progress line must indicate more matches remain; response was: {response_text}"
+        );
     }
 
     /// Every tool the surface exposes, in the order tools/list returns them.
@@ -23813,6 +26297,76 @@ mod tests {
         );
     }
 
+    /// A SCIP ingest with no path cannot run: the required argument is
+    /// refused before `resolve_namespace` spends a catalog listing on it.
+    #[tokio::test]
+    async fn scip_ingest_refuses_a_missing_path_before_catalog_access() {
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_ingest_scip",
+                "arguments": { "namespace": "probe" }
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let reply =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert_eq!(text, "Error: scip_path is required");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a missing scip_path must not consult the namespace catalog"
+        );
+    }
+
+    /// A graph tool whose handler refused a malformed namespace never reached
+    /// the store; the post-dispatch receipt layer must not resolve (list) that
+    /// namespace afterwards either.
+    #[tokio::test]
+    async fn graph_receipt_skips_resolution_when_the_namespace_was_refused() {
+        let root = std::env::temp_dir().join(format!("ns-mcp-bad-ns-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join(".git")).expect("worktree marker");
+        let mock = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_related",
+                "arguments": {
+                    "namespace": "team:proj",
+                    "id": "rule-1",
+                    "project_root": root.display().to_string()
+                }
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let reply =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.starts_with("ERROR [NAMESPACE]"),
+            "the handler must refuse the namespace: {reply}"
+        );
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "the receipt layer must not resolve a namespace the handler refused"
+        );
+    }
+
     /// End-to-end MCP path: tools/call → dispatch → handler → JSON with recalled.
     /// Uses the branch-tolerant pattern from disabled_mode_is_a_no_op.
     #[tokio::test]
@@ -25258,6 +27812,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn feedback_on_a_pre_existing_noncanonical_row_does_not_fork() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        store
+            .upsert(
+                "probe",
+                "Probe::row-1",
+                vec![0.0; 4],
+                payload("raw spelling"),
+            )
+            .await
+            .unwrap();
+        let upserts_after_seed = mock.upsert_calls();
+
+        let text = handle_feedback_memory(
+            json!({ "namespace": "probe", "id": "Probe::row-1", "rating": 0.5 }),
+            store.clone(),
+        )
+        .await;
+        assert!(text.contains("\"ok\":true"), "{text}");
+        assert!(text.contains("\"id\":\"Probe::row-1\""), "{text}");
+        assert_eq!(
+            mock.upsert_calls(),
+            upserts_after_seed + 1,
+            "exactly one write lands"
+        );
+        assert!(
+            store.get("probe", "probe::row-1").await.unwrap().is_none(),
+            "the canonical spelling must not be created as a fork"
+        );
+        let (_, payload) = store
+            .get("probe", "Probe::row-1")
+            .await
+            .unwrap()
+            .expect("the raw row carries the rating");
+        assert_eq!(payload.metadata["feedback_score"], json!(0.5));
+    }
+
+    #[tokio::test]
     async fn test_handle_search_memory_applies_search_filters() {
         let dir = std::env::temp_dir().join(format!("ns-sf-{}", uuid::Uuid::new_v4()));
         let store: Arc<dyn crate::traits::VectorStore> =
@@ -25974,6 +28567,9 @@ async fn handle_distill(arguments: Value, store: Arc<dyn VectorStore>) -> String
         Some(n) if !n.trim().is_empty() => n.to_string(),
         _ => return "ERROR: 'namespace' is required and cannot be empty.".to_string(),
     };
+    if let Err(e) = check_namespace_arg(&namespace_raw) {
+        return e;
+    }
     let namespace = crate::server::resolve_namespace(&store, &namespace_raw).await;
 
     // J22 path containment.

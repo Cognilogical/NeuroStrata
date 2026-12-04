@@ -3817,6 +3817,689 @@ mod tests {
         );
     }
 
+    /// A pool id such as `sales/eu` is not a DR-2 bare id, so every
+    /// persistence path must address the same hashed row instead of minting an
+    /// invalid composite.
+    #[tokio::test]
+    async fn slash_pool_id_persists_one_valid_stable_storage_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store init"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_pool_slash";
+        store.init(ns).await.expect("init ns");
+        let port = LadybugMemoryPort::new(store.clone());
+
+        let schema = DataPoolSchema {
+            connector_id: "memory_pool".to_string(),
+            pool_id: "sales/eu".to_string(),
+            access_mode: DataPoolAccessMode::ReadWrite,
+            entity_types: vec!["item".to_string()],
+            max_slice_rows: 25,
+            max_slice_bytes: 2048,
+            description: "EU sales".to_string(),
+        };
+        let expected_id = crate::domain::generated_id(
+            &format!("__data_pool__:{ns}:memory_pool:sales/eu"),
+            &["data_pool", ns, "memory_pool", "sales/eu"],
+        );
+
+        let mut records = HashMap::new();
+        records.insert("mem://sales".to_string(), vec![json!({"v": 0})]);
+        port.register_data_pool(ns, &schema, Some(&records), Some(ns))
+            .await
+            .expect("register pool");
+
+        // A schema-only update must land on the same row and retain records.
+        port.register_data_pool(ns, &schema, None, Some(ns))
+            .await
+            .expect("update pool schema");
+
+        let snapshot = crate::connectors::WriteBackSnapshot {
+            prior_records: vec![json!({"v": 0})],
+            pointer_records: vec![json!({"v": 0}), json!({"v": 1})],
+            idempotency: HashMap::new(),
+        };
+        port.register_pool_writeback(ns, &schema, "mem://sales", &snapshot, Some(ns))
+            .await
+            .expect("write back pool");
+
+        let receipt = ExternalEffectReceipt {
+            pointer_id: "ptr_sales".to_string(),
+            connector_id: "memory_pool".to_string(),
+            pool_id: "sales/eu".to_string(),
+            operation: "append".to_string(),
+            idempotency_key: "idem-sales-eu".to_string(),
+            applied: true,
+            prior_source_sha256: "prior".to_string(),
+            prior_source_sha256_legacy: String::new(),
+            new_source_sha256: "new".to_string(),
+            details: "applied".to_string(),
+        };
+        port.register_pool_effect_receipt(ns, &schema, "dedup-sales-eu", &receipt, Some(ns))
+            .await
+            .expect("persist effect receipt");
+        let loaded = port
+            .pool_effect_receipt(ns, &schema, "dedup-sales-eu")
+            .await
+            .expect("read effect receipt")
+            .expect("effect receipt exists");
+        assert_eq!(loaded.idempotency_key, "idem-sales-eu");
+
+        let rows = store_impl
+            .list(ns, None, Some("data_pointer"))
+            .await
+            .expect("list pool rows");
+        let pool_rows: Vec<_> = rows
+            .iter()
+            .filter(|row| row.payload.metadata.get("pool_schema").is_some())
+            .collect();
+        assert_eq!(pool_rows.len(), 1, "all pool paths must share one row");
+        let row_id = pool_rows[0].id.clone();
+        assert_eq!(row_id, expected_id);
+        assert!(crate::domain::validate_id(&row_id).is_ok(), "{row_id}");
+        assert!(row_id.chars().count() <= crate::domain::MAX_ID_CHARS);
+        assert!(row_id.starts_with(crate::domain::GENERATED_ID_PREFIX));
+
+        let (schema_loaded, records_loaded) = port
+            .list_data_pools(ns, Some("memory_pool"), Some(ns))
+            .await
+            .expect("list pools")
+            .into_iter()
+            .find(|(schema, _)| schema.pool_id == "sales/eu")
+            .expect("pool visible");
+        assert_eq!(schema_loaded.connector_id, "memory_pool");
+        let stored = records_loaded
+            .expect("records retained across update and write-back")
+            .get("mem://sales")
+            .cloned()
+            .expect("pointer records retained");
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[1], json!({"v": 1}));
+    }
+
+    /// A store written before the hashed fallback holds the pool under the raw
+    /// composite, which DR-2 refuses. That row cannot be re-keyed (the engine
+    /// refuses a primary-key SET), so every pool path must resolve it and
+    /// update it where it sits, carrying its records and effect receipts
+    /// forward. A schema-only registration must not orphan those receipts and
+    /// later write-backs/receipts must land on the same single row: no
+    /// duplicate identity, no lost idempotency, no effect replay.
+    #[tokio::test]
+    async fn legacy_slash_pool_row_is_updated_in_place_with_records_and_receipts() {
+        async fn seed_legacy_row(
+            store: &LadybugStore,
+            namespace: &str,
+            id: &str,
+            payload: &MemoryPayload,
+        ) {
+            let query = format!(
+                "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '{}', location_lines: '', metadata: '{}'}})",
+                crate::store::ladybug::escape_ladybug_string(id),
+                crate::store::ladybug::escape_ladybug_string(namespace),
+                crate::store::ladybug::escape_ladybug_string(&payload.content),
+                crate::store::ladybug::escape_ladybug_string(&payload.user_id),
+                crate::store::ladybug::escape_ladybug_string(&payload.memory_type),
+                crate::store::ladybug::escape_ladybug_string(&payload.location),
+                crate::store::ladybug::escape_ladybug_string(&payload.metadata.to_string()),
+            );
+            store
+                .with_conn(move |conn| {
+                    conn.query(&query)?;
+                    Ok(())
+                })
+                .await
+                .expect("seed the legacy pool row");
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store init"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_pool_legacy";
+        store.init(ns).await.expect("init ns");
+
+        let schema = DataPoolSchema {
+            connector_id: "memory_pool".to_string(),
+            pool_id: "sales/eu".to_string(),
+            access_mode: DataPoolAccessMode::ReadWrite,
+            entity_types: vec!["item".to_string()],
+            max_slice_rows: 25,
+            max_slice_bytes: 2048,
+            description: "EU sales".to_string(),
+        };
+        let legacy_id = format!("__data_pool__:{ns}:memory_pool:sales/eu");
+        let expected_id =
+            crate::domain::generated_id(&legacy_id, &["data_pool", ns, "memory_pool", "sales/eu"]);
+        assert_ne!(legacy_id, expected_id);
+        assert!(crate::domain::validate_id(&legacy_id).is_err());
+        assert!(crate::domain::validate_id(&expected_id).is_ok());
+
+        let legacy_receipt = |key: &str| ExternalEffectReceipt {
+            pointer_id: "ptr_sales".to_string(),
+            connector_id: "memory_pool".to_string(),
+            pool_id: "sales/eu".to_string(),
+            operation: "append".to_string(),
+            idempotency_key: key.to_string(),
+            applied: true,
+            prior_source_sha256: "prior".to_string(),
+            prior_source_sha256_legacy: String::new(),
+            new_source_sha256: "new".to_string(),
+            details: "applied".to_string(),
+        };
+        let seeded_receipt = legacy_receipt("idem-legacy");
+        let legacy_payload = MemoryPayload {
+            content: format!("data pool memory_pool:sales/eu ({})", schema.description),
+            user_id: ns.to_string(),
+            memory_type: "data_pointer".to_string(),
+            agent_name: None,
+            location: "memory_pool:sales/eu".to_string(),
+            location_lines: String::new(),
+            metadata: json!({
+                "eligibility": "private",
+                "pool_schema": serde_json::to_value(&schema).expect("schema json"),
+                "pool_records": {"mem://sales": [{"v": 0}]},
+                "pool_idempotency": {"dedup-legacy": seeded_receipt},
+                "source": {
+                    "kind": "data_connector_pool",
+                    "ref": "memory_pool:sales/eu"
+                }
+            }),
+        };
+        seed_legacy_row(store_impl.as_ref(), ns, &legacy_id, &legacy_payload).await;
+
+        // A fresh port stands in for a fresh kernel: nothing about the legacy
+        // identity may survive in process memory.
+        let port = LadybugMemoryPort::new(store.clone());
+        port.register_data_pool(ns, &schema, None, Some(ns))
+            .await
+            .expect("schema-only registration resolves the legacy row");
+
+        let pool_rows = |rows: Vec<crate::traits::SearchResult>| {
+            rows.into_iter()
+                .filter(|row| row.payload.metadata.get("pool_schema").is_some())
+                .collect::<Vec<_>>()
+        };
+        let rows = pool_rows(
+            store_impl
+                .list(ns, None, Some("data_pointer"))
+                .await
+                .expect("list pool rows"),
+        );
+        assert_eq!(rows.len(), 1, "registration must not add a second row");
+        assert_eq!(
+            rows[0].id, legacy_id,
+            "the pre-existing row keeps the identity it was stored under"
+        );
+        assert!(
+            store_impl
+                .get(ns, &expected_id)
+                .await
+                .expect("read hashed id")
+                .is_none(),
+            "no hashed duplicate may be minted for an existing legacy row"
+        );
+        assert!(
+            store_impl
+                .get(ns, &legacy_id)
+                .await
+                .expect("read legacy id")
+                .is_some(),
+            "the legacy row must be updated in place, not shadowed"
+        );
+
+        // The schema-only pass must have retained the records and receipts
+        // that were bound to the legacy row.
+        let (_, records_after_register) = port
+            .list_data_pools(ns, Some("memory_pool"), Some(ns))
+            .await
+            .expect("list pools")
+            .into_iter()
+            .find(|(schema, _)| schema.pool_id == "sales/eu")
+            .expect("pool visible under its logical id");
+        let retained = records_after_register
+            .expect("records retained across the in-place update")
+            .get("mem://sales")
+            .cloned()
+            .expect("legacy pointer records retained");
+        assert_eq!(retained, vec![json!({"v": 0})]);
+        let idempotency = port
+            .pool_idempotency(ns, &schema)
+            .await
+            .expect("read idempotency after the in-place update");
+        assert_eq!(
+            idempotency
+                .get("dedup-legacy")
+                .map(|r| r.idempotency_key.as_str()),
+            Some("idem-legacy"),
+            "the legacy row must keep the effect receipt that prevents replay"
+        );
+
+        // A second fresh port proves the resolution is durable, then every
+        // later path must keep addressing the same single legacy row.
+        let fresh = LadybugMemoryPort::new(store.clone());
+        let snapshot = crate::connectors::WriteBackSnapshot {
+            prior_records: vec![json!({"v": 0})],
+            pointer_records: vec![json!({"v": 0}), json!({"v": 1})],
+            idempotency: HashMap::from([(
+                "dedup-writeback".to_string(),
+                legacy_receipt("idem-writeback"),
+            )]),
+        };
+        fresh
+            .register_pool_writeback(ns, &schema, "mem://sales", &snapshot, Some(ns))
+            .await
+            .expect("write back the legacy pool row");
+        fresh
+            .register_pool_effect_receipt(
+                ns,
+                &schema,
+                "dedup-effect",
+                &legacy_receipt("idem-effect"),
+                Some(ns),
+            )
+            .await
+            .expect("persist an effect receipt on the legacy pool row");
+
+        let rows = pool_rows(
+            store_impl
+                .list(ns, None, Some("data_pointer"))
+                .await
+                .expect("list pool rows"),
+        );
+        assert_eq!(rows.len(), 1, "write-back must land on the same single row");
+        assert_eq!(rows[0].id, legacy_id);
+
+        let (_, records_after_writeback) = fresh
+            .list_data_pools(ns, Some("memory_pool"), Some(ns))
+            .await
+            .expect("list pools")
+            .into_iter()
+            .find(|(schema, _)| schema.pool_id == "sales/eu")
+            .expect("pool visible after write-back");
+        let written = records_after_writeback
+            .expect("records after write-back")
+            .get("mem://sales")
+            .cloned()
+            .expect("write-back pointer retained");
+        assert_eq!(written, vec![json!({"v": 0}), json!({"v": 1})]);
+        let idempotency = fresh
+            .pool_idempotency(ns, &schema)
+            .await
+            .expect("read idempotency after write-back");
+        for (dedup_key, idem) in [
+            ("dedup-legacy", "idem-legacy"),
+            ("dedup-writeback", "idem-writeback"),
+            ("dedup-effect", "idem-effect"),
+        ] {
+            assert_eq!(
+                idempotency
+                    .get(dedup_key)
+                    .map(|r| r.idempotency_key.as_str()),
+                Some(idem),
+                "receipt {dedup_key} must survive on the one legacy row"
+            );
+        }
+        assert_eq!(
+            fresh
+                .pool_effect_receipt(ns, &schema, "dedup-effect")
+                .await
+                .expect("read effect receipt")
+                .expect("effect receipt exists")
+                .idempotency_key,
+            "idem-effect"
+        );
+    }
+
+    /// Build a pool schema for the dual-state fixtures.
+    fn dual_state_schema(
+        pool_id: &str,
+        access_mode: DataPoolAccessMode,
+        description: &str,
+    ) -> DataPoolSchema {
+        DataPoolSchema {
+            connector_id: "memory_pool".to_string(),
+            pool_id: pool_id.to_string(),
+            access_mode,
+            entity_types: vec!["item".to_string()],
+            max_slice_rows: 25,
+            max_slice_bytes: 2048,
+            description: description.to_string(),
+        }
+    }
+
+    /// A pool registry payload carrying the given records.
+    fn dual_state_row(
+        schema: &DataPoolSchema,
+        user_id: &str,
+        records: serde_json::Value,
+        retired: bool,
+    ) -> MemoryPayload {
+        let mut metadata = json!({
+            "eligibility": "private",
+            "pool_schema": serde_json::to_value(schema).expect("schema json"),
+            "pool_records": records,
+            "source": {
+                "kind": "data_connector_pool",
+                "ref": format!("{}:{}", schema.connector_id, schema.pool_id)
+            }
+        });
+        if retired {
+            metadata["retired"] = json!(true);
+        }
+        MemoryPayload {
+            content: format!(
+                "data pool {}:{} ({})",
+                schema.connector_id, schema.pool_id, schema.description
+            ),
+            user_id: user_id.to_string(),
+            memory_type: "data_pointer".to_string(),
+            agent_name: None,
+            location: format!("{}:{}", schema.connector_id, schema.pool_id),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    /// Seed one registry row under an exact physical id, so a test can build
+    /// the half-migrated states a store written by an earlier release leaves.
+    async fn seed_dual_state_row(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '{}', location_lines: '', metadata: '{}'}})",
+            crate::store::ladybug::escape_ladybug_string(id),
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            crate::store::ladybug::escape_ladybug_string(&payload.content),
+            crate::store::ladybug::escape_ladybug_string(&payload.user_id),
+            crate::store::ladybug::escape_ladybug_string(&payload.memory_type),
+            crate::store::ladybug::escape_ladybug_string(&payload.location),
+            crate::store::ladybug::escape_ladybug_string(&payload.metadata.to_string()),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the pool registry row");
+    }
+
+    /// P1 dual state: a half-migrated store holds both the hashed row and the
+    /// row an earlier release wrote under the raw composite. One row speaks for
+    /// the pool — the hashed one, exactly as `resolve_data_pool_row` resolves
+    /// the pair — for listing and for connector hydration.
+    #[tokio::test]
+    async fn dual_pool_state_lists_and_hydrates_only_the_hashed_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store init"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_pool_dual_active";
+        store.init(ns).await.expect("init ns");
+
+        let legacy_id = format!("__data_pool__:{ns}:memory_pool:sales/eu");
+        let hashed_id =
+            crate::domain::generated_id(&legacy_id, &["data_pool", ns, "memory_pool", "sales/eu"]);
+        assert_ne!(legacy_id, hashed_id);
+        assert!(crate::domain::validate_id(&legacy_id).is_err());
+        assert!(crate::domain::validate_id(&hashed_id).is_ok());
+
+        let hashed_schema = dual_state_schema(
+            "sales/eu",
+            DataPoolAccessMode::ReadWrite,
+            "hashed generation",
+        );
+        let legacy_schema = dual_state_schema(
+            "sales/eu",
+            DataPoolAccessMode::ReadOnly,
+            "legacy generation",
+        );
+        seed_dual_state_row(
+            &store_impl,
+            ns,
+            &hashed_id,
+            &dual_state_row(
+                &hashed_schema,
+                ns,
+                json!({"mem://sales": [{"v": 1}]}),
+                false,
+            ),
+        )
+        .await;
+        seed_dual_state_row(
+            &store_impl,
+            ns,
+            &legacy_id,
+            &dual_state_row(
+                &legacy_schema,
+                ns,
+                json!({"mem://sales": [{"v": 0}]}),
+                false,
+            ),
+        )
+        .await;
+
+        let port = LadybugMemoryPort::new(store.clone());
+        let listed = port
+            .list_data_pools(ns, Some("memory_pool"), Some(ns))
+            .await
+            .expect("list pools");
+        assert_eq!(
+            listed.len(),
+            1,
+            "a dual-state store must list one row per pool: {listed:?}"
+        );
+        assert_eq!(listed[0].0.description, "hashed generation");
+        assert_eq!(listed[0].0.access_mode, DataPoolAccessMode::ReadWrite);
+        let records = listed[0].1.as_ref().expect("hashed records");
+        assert_eq!(
+            records.get("mem://sales"),
+            Some(&vec![json!({"v": 1})]),
+            "the listed records must come from the hashed row"
+        );
+
+        // Hydration reads that same list, so a fresh kernel seeds the connector
+        // from the hashed row only.
+        let kernel = AgentKernel::new(
+            store.clone(),
+            Arc::new(ThalamicBus::new(64)),
+            dir.path().to_path_buf(),
+        );
+        let now = now_epoch();
+        kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "register_pointer",
+                    "record": {
+                        "pointer_id": "ptr_sales_dual",
+                        "connector_id": "memory_pool",
+                        "pool_id": "sales/eu",
+                        "pointer_uri": "mem://sales",
+                        "entity_type": "item",
+                        "expected_source_sha256": null,
+                        "captured_at_secs": now,
+                        "max_staleness_secs": 3600
+                    }
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("register pointer");
+        let slice = kernel
+            .execute_connector_command(
+                ns,
+                &json!({
+                    "operation": "resolve_pointer",
+                    "req": {"pointer_id": "ptr_sales_dual", "offset": 0, "limit": 10, "max_bytes": 1024},
+                    "now_secs": now
+                }),
+                Some(ns),
+            )
+            .await
+            .expect("resolve the hydrated slice");
+        let rows = slice
+            .get("records")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .expect("slice records");
+        assert_eq!(
+            rows,
+            vec![json!({"v": 1})],
+            "hydration must seed the connector from the hashed row"
+        );
+    }
+
+    /// P1 dual state: a retired hashed row is authoritative even when an active
+    /// legacy row still exists. The pool must not appear as active, and write
+    /// paths must keep refusing it rather than falling through to the shadow.
+    #[tokio::test]
+    async fn retired_hashed_pool_hides_an_active_legacy_shadow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store init"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_pool_dual_retired";
+        store.init(ns).await.expect("init ns");
+
+        let legacy_id = format!("__data_pool__:{ns}:memory_pool:sales/eu");
+        let hashed_id =
+            crate::domain::generated_id(&legacy_id, &["data_pool", ns, "memory_pool", "sales/eu"]);
+        let hashed_schema = dual_state_schema(
+            "sales/eu",
+            DataPoolAccessMode::ReadWrite,
+            "retired hashed generation",
+        );
+        let legacy_schema = dual_state_schema(
+            "sales/eu",
+            DataPoolAccessMode::ReadWrite,
+            "active legacy generation",
+        );
+        seed_dual_state_row(
+            &store_impl,
+            ns,
+            &hashed_id,
+            &dual_state_row(&hashed_schema, ns, json!({"mem://sales": [{"v": 1}]}), true),
+        )
+        .await;
+        seed_dual_state_row(
+            &store_impl,
+            ns,
+            &legacy_id,
+            &dual_state_row(
+                &legacy_schema,
+                ns,
+                json!({"mem://sales": [{"v": 0}]}),
+                false,
+            ),
+        )
+        .await;
+
+        let port = LadybugMemoryPort::new(store.clone());
+        let listed = port
+            .list_data_pools(ns, Some("memory_pool"), Some(ns))
+            .await
+            .expect("list pools");
+        assert!(
+            listed.is_empty(),
+            "a retired hashed row must hide the active legacy shadow: {listed:?}"
+        );
+
+        let snapshot = crate::connectors::WriteBackSnapshot {
+            prior_records: vec![json!({"v": 0})],
+            pointer_records: vec![json!({"v": 0}), json!({"v": 1})],
+            idempotency: HashMap::new(),
+        };
+        let error = port
+            .register_pool_writeback(ns, &legacy_schema, "mem://sales", &snapshot, Some(ns))
+            .await
+            .expect_err("the retired hashed row must still gate the write-back");
+        assert!(
+            format!("{error}").contains("retired"),
+            "the refusal must name retirement, not the shadow: {error}"
+        );
+        assert!(
+            port.pool_idempotency(ns, &legacy_schema)
+                .await
+                .expect("read idempotency")
+                .is_empty(),
+            "the retired hashed row owns the receipts, so nothing may be read back"
+        );
+    }
+
+    /// P1 dual state: ReBAC is decided on the authoritative row. A caller who
+    /// cannot read the hashed row must not see a readable legacy shadow.
+    #[tokio::test]
+    async fn rebac_denied_hashed_pool_does_not_expose_a_readable_legacy_shadow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl =
+            Arc::new(LadybugStore::for_testing(dir.path().join("db"), 4).expect("store init"));
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_pool_dual_rebac";
+        store.init(ns).await.expect("init ns");
+
+        let legacy_id = format!("__data_pool__:{ns}:memory_pool:sales/eu");
+        let hashed_id =
+            crate::domain::generated_id(&legacy_id, &["data_pool", ns, "memory_pool", "sales/eu"]);
+        let hashed_schema = dual_state_schema(
+            "sales/eu",
+            DataPoolAccessMode::ReadWrite,
+            "hashed generation",
+        );
+        let legacy_schema = dual_state_schema(
+            "sales/eu",
+            DataPoolAccessMode::ReadWrite,
+            "legacy generation",
+        );
+        // An empty ACL reads as "any authenticated principal may view", so the
+        // denial has to be spelled out: only alice may read the hashed row.
+        let mut hashed_row = dual_state_row(
+            &hashed_schema,
+            "alice",
+            json!({"mem://sales": [{"v": 1}]}),
+            false,
+        );
+        hashed_row.metadata["visible_to"] = json!(["alice"]);
+        seed_dual_state_row(&store_impl, ns, &hashed_id, &hashed_row).await;
+        seed_dual_state_row(
+            &store_impl,
+            ns,
+            &legacy_id,
+            &dual_state_row(
+                &legacy_schema,
+                "bob",
+                json!({"mem://sales": [{"v": 0}]}),
+                false,
+            ),
+        )
+        .await;
+
+        let port = LadybugMemoryPort::new(store.clone());
+        let denied = port
+            .list_data_pools(ns, Some("memory_pool"), Some("bob"))
+            .await
+            .expect("list pools as bob");
+        assert!(
+            denied.is_empty(),
+            "a denied hashed row must not expose the readable legacy shadow: {denied:?}"
+        );
+
+        let owner = port
+            .list_data_pools(ns, Some("memory_pool"), Some("alice"))
+            .await
+            .expect("list pools as alice");
+        assert_eq!(owner.len(), 1, "the hashed row's owner still sees the pool");
+        assert_eq!(owner[0].0.description, "hashed generation");
+        assert_eq!(
+            owner[0].1.as_ref().expect("records").get("mem://sales"),
+            Some(&vec![json!({"v": 1})])
+        );
+    }
+
     /// Review 700fdbe0#r4650486569: a persistence conflict must restore the
     /// connector's pre-effect state so the rejected mutation cannot leak from
     /// a reused kernel.
