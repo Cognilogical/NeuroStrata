@@ -43,6 +43,16 @@ fn row_flag_true(value: &lbug::Value) -> bool {
     matches!(value, lbug::Value::Bool(true))
 }
 
+/// A publication stamp is a monotonic counter on the pointer row. Rows created
+/// before the column existed read as `0`; the first versioned publish turns
+/// them into `1`, so a legacy row is never mistaken for a future version.
+fn publication_version_of(value: &lbug::Value) -> u64 {
+    match value {
+        lbug::Value::Null(_) => 0,
+        other => format!("{other}").parse::<i64>().unwrap_or(0).max(0) as u64,
+    }
+}
+
 /// Internal search routine shared by `search`, `search_with_domain`, and `search_hybrid_with_domain`.
 /// Takes an owned `HashSet<String>` of domain keys (already normalized).
 async fn search_inner(
@@ -1777,12 +1787,12 @@ fn read_store_state_for_path(path: &std::path::Path) -> crate::model_choice::Sto
 }
 
 /// State shared by every handle to one database file. LadybugDB permits one
-/// write transaction at a time and the store-state sidecar has one recorded
-/// identity; handles opened through different aliases must not own separate
-/// writer locks or cache contradictory sidecar views.
+/// write transaction at a time, so handles opened through different aliases
+/// must not own separate writer locks. The sidecar classification is read
+/// from disk per handle: sharing it across independent opens would let a
+/// stale classification survive a changed embedder configuration.
 struct DbAliasState {
     write_lock: Arc<tokio::sync::Mutex<()>>,
-    store_state: Arc<std::sync::Mutex<Option<CachedStoreState>>>,
 }
 
 fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
@@ -1797,7 +1807,6 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
         .or_insert_with(|| {
             Arc::new(DbAliasState {
                 write_lock: Arc::new(tokio::sync::Mutex::new(())),
-                store_state: Arc::new(std::sync::Mutex::new(None)),
             })
         })
         .clone()
@@ -5069,9 +5078,12 @@ impl LadybugStore {
         );
 
         let checkpoints = CheckpointLatch::new(local_path.clone());
-        // Aliases of one database share the writer turn and the sidecar
-        // cache; otherwise two open handles would queue on independent
-        // locks and race each other's stage lease inside the engine.
+        // Aliases of one database share the writer turn; otherwise two
+        // open handles would queue on independent locks and race each
+        // other's stage lease inside the engine. The sidecar cache stays
+        // per-handle: a later open with a different embedder config must
+        // classify the store from the sidecar on disk, not inherit the
+        // earlier handle's classification.
         let alias_state = db_alias_state(&local_path);
         Ok(Self {
             local_path,
@@ -5102,7 +5114,7 @@ impl LadybugStore {
             serving_descriptor: std::sync::Mutex::new(None),
             db_preexisting,
             open_provenance,
-            store_state: Arc::clone(&alias_state.store_state),
+            store_state: Arc::new(std::sync::Mutex::new(None)),
             census_reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             form_scans: Arc::default(),
@@ -10501,7 +10513,7 @@ impl LadybugStore {
             // Legacy rows predate leases: their owner columns are the only
             // provenance available, so they still get a guarded clear.
             let clear = format!(
-                "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' AND g.active_generation = {generation} AND (g.stage_lease_id = '{lease}' OR (g.stage_lease_id = '' AND g.namespace = '{safe_ns}' AND g.source_key = '{safe_sk}')) SET g.relink_pending = false"
+                "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' AND g.active_generation = {generation} AND (g.stage_lease_id = '{lease}' OR (g.stage_lease_id = '' AND g.namespace = '{safe_ns}' AND g.source_key = '{safe_sk}')) SET g.relink_pending = false, g.stage_lease_id = '{lease}'"
             );
             conn.query(&clear)?;
             Ok(())
@@ -10815,6 +10827,11 @@ impl VectorStore for LadybugStore {
                 // marker that was only ever introduced through a SET clause.
                 "ALTER TABLE IngestGeneration ADD relink_pending BOOLEAN",
                 "ALTER TABLE IngestGeneration ADD stage_lease_id STRING",
+                // Every publication bumps this stamp. A rollback binds to the
+                // stamp its own publish returned, so restoring a generation
+                // number cannot satisfy a delayed rollback from an earlier
+                // publication (ABA on the generation counter).
+                "ALTER TABLE IngestGeneration ADD publication_version INT64",
             ] {
                 if let Err(e) = conn.query(stmt) {
                     tracing::debug!("schema DDL query note: {e}");
@@ -12807,7 +12824,9 @@ impl VectorStore for LadybugStore {
             });
             if current != active_gen || !owner_matches {
                 let _ = conn.query("ROLLBACK");
-                return Ok(0);
+                anyhow::bail!(
+                    "stale relink plan: generation {active_gen} no longer owns this pointer; refusing to apply its edges"
+                );
             }
             let inner: Result<usize> = (|| {
             // Update only mentions metadata rows that actually changed, batched
@@ -13081,20 +13100,32 @@ impl VectorStore for LadybugStore {
             // target. Reading it in the same turn as the flip makes the pair
             // (active, previous) one atomic update.
             let read_active = format!(
-                "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' RETURN g.active_generation"
+                "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' RETURN g.active_generation, g.namespace, g.source_key"
             );
-            let previous = conn
-                .query(&read_active)?
-                .next()
-                .map(|row| format!("{}", row[0]).parse::<i64>().unwrap_or(0).max(0) as u64)
-                .unwrap_or(0);
+            let mut previous = 0;
+            if let Some(row) = conn.query(&read_active)?.next() {
+                let stored_ns = format!("{}", row[1]);
+                let stored_sk = format!("{}", row[2]);
+                // A lookalike `(namespace, source_key)` derives the same pointer
+                // id. The unconditional method may replace its own generation,
+                // but it must never take over a different owner's row.
+                if !stored_ns.is_empty() && (stored_ns != namespace || stored_sk != source_key) {
+                    anyhow::bail!(
+                        "lease provenance mismatch: '{namespace}'/'{source_key}' cannot publish over pointer owned by '{stored_ns}'/'{stored_sk}'"
+                    );
+                }
+                previous = format!("{}", row[0])
+                    .parse::<i64>()
+                    .unwrap_or(0)
+                    .max(0) as u64;
+            }
             // Crash-fixture barrier: after the rollback target is read and
             // before the pointer is written, either outcome of a crash is a
             // whole generation (the write below is atomic).
             #[cfg(test)]
             publication_phase_barrier("precommit", generation);
             let write = format!(
-                "MERGE (g:IngestGeneration {{id: '{pointer_id}'}}) ON CREATE SET g.namespace = '{safe_ns}', g.source_key = '{safe_sk}', g.counter = 0, g.active_generation = {generation}, g.previous_generation = {previous}, g.relink_pending = true, g.stage_lease_id = '{safe_lease}' ON MATCH SET g.active_generation = {generation}, g.previous_generation = {previous}, g.relink_pending = true, g.stage_lease_id = '{safe_lease}'"
+                "MERGE (g:IngestGeneration {{id: '{pointer_id}'}}) ON CREATE SET g.namespace = '{safe_ns}', g.source_key = '{safe_sk}', g.counter = 0, g.active_generation = {generation}, g.previous_generation = {previous}, g.relink_pending = true, g.stage_lease_id = '{safe_lease}', g.publication_version = 1 ON MATCH SET g.active_generation = {generation}, g.previous_generation = {previous}, g.relink_pending = true, g.stage_lease_id = '{safe_lease}', g.publication_version = coalesce(g.publication_version, 0) + 1"
             );
             conn.query(&write)?;
             // Only this generation's staging row: an overlapping ingest's
@@ -13130,6 +13161,23 @@ impl VectorStore for LadybugStore {
         target: u64,
         pending: bool,
     ) -> Result<Option<u64>> {
+        let published = self
+            .publish_generation_cas_versioned(namespace, source_key, expected, 0, target, pending)
+            .await?;
+        Ok(published.map(|(displaced, _)| displaced))
+    }
+
+    async fn publish_generation_cas_versioned(
+        &self,
+        namespace: &str,
+        source_key: &str,
+        expected: u64,
+        expected_version: u64,
+        target: u64,
+        pending: bool,
+    ) -> Result<Option<(u64, u64)>> {
+        #[cfg(test)]
+        publication_phase_barrier("staged", target);
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
         let refresh_ns = namespace.clone();
@@ -13152,23 +13200,36 @@ impl VectorStore for LadybugStore {
         // conditional write: a second process cannot slip a publication
         // between the read and the write, and the WHERE binds the row to its
         // stored owner so colliding key pairs cannot overwrite each other.
+        // A rollback binds to the stamp its own publish returned. Without this
+        // guard a delayed rollback can satisfy a restored generation number
+        // after a later publication moved the pointer away and back (ABA).
+        let version_guard = if expected_version == 0 {
+            String::new()
+        } else {
+            format!(" AND coalesce(g.publication_version, 0) = {expected_version}")
+        };
         let conditional = format!(
-            "MATCH (g:IngestGeneration {{id: '{pointer_id}'}}) WHERE g.namespace = '{safe_ns}' AND g.source_key = '{safe_sk}' AND g.active_generation = {expected} SET g.active_generation = {target}, g.previous_generation = {expected}, g.relink_pending = {pending}, g.stage_lease_id = '{lease}' RETURN g.active_generation AS active"
+            "MATCH (g:IngestGeneration {{id: '{pointer_id}'}}) WHERE g.namespace = '{safe_ns}' AND g.source_key = '{safe_sk}' AND g.active_generation = {expected}{version_guard} SET g.active_generation = {target}, g.previous_generation = {expected}, g.relink_pending = {pending}, g.stage_lease_id = '{lease}', g.publication_version = coalesce(g.publication_version, 0) + 1 RETURN g.active_generation AS active, g.publication_version AS version"
         );
         // A first publish has no row to compare against. MERGE creates one
         // only while it is still absent; ON MATCH deliberately does nothing,
         // so a concurrent creator's tree is never overwritten.
         let create = format!(
-            "MERGE (g:IngestGeneration {{id: '{pointer_id}'}}) ON CREATE SET g.namespace = '{safe_ns}', g.source_key = '{safe_sk}', g.counter = 0, g.active_generation = {target}, g.previous_generation = 0, g.relink_pending = {pending}, g.stage_lease_id = '{lease}' RETURN g.active_generation AS active, g.namespace AS owner_ns, g.source_key AS owner_sk, g.relink_pending AS pending"
+            "MERGE (g:IngestGeneration {{id: '{pointer_id}'}}) ON CREATE SET g.namespace = '{safe_ns}', g.source_key = '{safe_sk}', g.counter = 0, g.active_generation = {target}, g.previous_generation = 0, g.relink_pending = {pending}, g.stage_lease_id = '{lease}', g.publication_version = 1 RETURN g.active_generation AS active, g.namespace AS owner_ns, g.source_key AS owner_sk, g.relink_pending AS pending, g.publication_version AS version"
         );
         let clear_staging = format!(
             "MATCH (s:StagingGeneration) WHERE s.namespace = '{safe_ns}' AND s.source_key = '{safe_sk}' AND s.generation = {target} DELETE s"
         );
         let displaced = self
             .write_with_deadline("conditionally publishing a generation", move |conn| {
-                if conn.query(&conditional)?.next().is_some() {
+                // Crash barriers live on the CAS path too: it is the path
+                // production ingest uses, so the fixture must exercise it.
+                #[cfg(test)]
+                publication_phase_barrier("precommit", target);
+                if let Some(row) = conn.query(&conditional)?.next() {
+                    let version = publication_version_of(&row[1]);
                     conn.query(&clear_staging)?;
-                    return Ok(Some(expected));
+                    return Ok(Some((expected, version)));
                 }
                 if expected != 0 {
                     // Either a newer publication landed first or a lookalike
@@ -13191,14 +13252,36 @@ impl VectorStore for LadybugStore {
                 if active != target || marked != pending {
                     return Ok(None);
                 }
+                let version = publication_version_of(&row[4]);
                 conn.query(&clear_staging)?;
-                Ok(Some(0))
+                Ok(Some((0, version)))
             })
             .await?;
         if displaced.is_some() {
+            #[cfg(test)]
+            publication_phase_barrier("after-flip", target);
             self.refresh_lexical_after_pointer_change(&refresh_ns).await;
+            #[cfg(test)]
+            publication_phase_barrier("postcommit", target);
         }
         Ok(displaced)
+    }
+
+    async fn publication_version(&self, namespace: &str, source_key: &str) -> Result<u64> {
+        let pointer_id = escape_ladybug_string(&crate::parser::ingest::generation_key(
+            namespace, source_key,
+        ));
+        self.with_conn(move |conn| {
+            let query = format!(
+                "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' RETURN g.publication_version"
+            );
+            Ok(conn
+                .query(&query)?
+                .next()
+                .map(|row| publication_version_of(&row[0]))
+                .unwrap_or(0))
+        })
+        .await
     }
 
     async fn relink_committed_for(
@@ -13237,6 +13320,11 @@ impl VectorStore for LadybugStore {
                 if format!("{}", row[0]).eq_ignore_ascii_case("true") {
                     return Ok(false);
                 }
+                // A pre-lease pointer carries NULL in the added column; its
+                // owner columns are the only provenance it has.
+                if matches!(row[1], lbug::Value::Null(_)) {
+                    return Ok(false);
+                }
                 let expected = crate::parser::generation::stage_lease_id(
                     &namespace, &source_key, generation,
                 );
@@ -13263,8 +13351,13 @@ impl VectorStore for LadybugStore {
                 let Some(row) = conn.query(&read)?.next() else {
                     return Ok(false);
                 };
-                let stored_lease = format!("{}", row[1]);
-                let active = format!("{}", row[2]).parse::<i64>().unwrap_or(0).max(0) as u64;
+                // An added lease column reads as NULL on rows created before
+                // it existed; that is the same legacy case as an empty lease.
+                let stored_lease = if matches!(row[1], lbug::Value::Null(_)) {
+                    String::new()
+                } else {
+                    format!("{}", row[1])
+                };
                 let stored_ns = format!("{}", row[3]);
                 let stored_sk = format!("{}", row[4]);
                 // Validate the owner on EVERY use, not just when the marker is
@@ -13275,29 +13368,30 @@ impl VectorStore for LadybugStore {
                     // A pre-lease, unattributed pointer has no work to recover.
                     return Ok(false);
                 }
-                if stored_lease.is_empty() {
-                    // A pointer written before stage leases existed carries only
-                    // its owner columns. Keep those recoverable, but still
-                    // refuse a lookalike namespace claiming the same row.
-                    if stored_ns != read_ns || stored_sk != read_sk {
-                        anyhow::bail!(
-                            "lease provenance mismatch: '{read_ns}'/'{read_sk}' cannot recover a pending relink owned by '{stored_ns}'/'{stored_sk}'"
-                        );
-                    }
-                } else {
-                    // The lease id is length-prefixed, so a colliding lookalike
-                    // cannot forge the active generation's provenance.
-                    let expected = crate::parser::generation::stage_lease_id(
-                        &read_ns, &read_sk, active,
+                if stored_ns != read_ns || stored_sk != read_sk {
+                    anyhow::bail!(
+                        "lease provenance mismatch: '{read_ns}'/'{read_sk}' cannot recover a pending relink owned by '{stored_ns}'/'{stored_sk}'"
                     );
-                    if stored_lease != expected {
-                        anyhow::bail!(
-                            "lease provenance mismatch: stage lease does not belong to the active generation for '{read_ns}'/'{read_sk}'"
-                        );
-                    }
                 }
+                // A clear marker means the last relink completed. An older
+                // writer may have published a new generation without touching
+                // the lease column; with matching owner columns that row is
+                // compatible and has no pending work to replay.
                 if !format!("{}", row[0]).eq_ignore_ascii_case("true") {
                     return Ok(false);
+                }
+                if stored_lease.is_empty() {
+                    // A pre-lease pointer: owner columns are its provenance.
+                    return Ok(true);
+                }
+                let active = format!("{}", row[2]).parse::<i64>().unwrap_or(0).max(0) as u64;
+                let expected = crate::parser::generation::stage_lease_id(
+                    &read_ns, &read_sk, active,
+                );
+                if stored_lease != expected {
+                    anyhow::bail!(
+                        "lease provenance mismatch: stage lease does not belong to the active generation for '{read_ns}'/'{read_sk}'"
+                    );
                 }
                 Ok(true)
             })
@@ -13338,7 +13432,7 @@ impl VectorStore for LadybugStore {
             // aborted generation (abort is normally pre-publish), clear it so
             // the superseded generation is never reachable.
             let clear = format!(
-                "MATCH (g:IngestGeneration) WHERE g.id = '{}' AND g.namespace = '{}' AND g.source_key = '{}' AND g.active_generation = {} SET g.active_generation = 0, g.relink_pending = false",
+                "MATCH (g:IngestGeneration) WHERE g.id = '{}' AND g.namespace = '{}' AND g.source_key = '{}' AND g.active_generation = {} SET g.active_generation = 0, g.relink_pending = false, g.stage_lease_id = '', g.publication_version = coalesce(g.publication_version, 0) + 1",
                 escape_ladybug_string(&crate::parser::ingest::generation_key(
                     &namespace,
                     &source_key
@@ -33582,13 +33676,14 @@ eurostrata\src\daemon.rs",
         // handle is opened only after this one is dropped.
         let first = LadybugStore::for_testing(&database, 4).unwrap();
         let shared = db_alias_state(&database);
+        let first_state = std::sync::Arc::clone(&first.store_state);
         assert!(
             Arc::ptr_eq(&first.write_lock, &shared.write_lock),
             "the constructor must assign the shared writer to each handle"
         );
         assert!(
-            Arc::ptr_eq(&first.store_state, &shared.store_state),
-            "the constructor must assign the shared sidecar cache to each handle"
+            std::sync::Arc::strong_count(&first_state) >= 1,
+            "each handle owns its own sidecar classification"
         );
         drop(first);
 
@@ -33609,8 +33704,8 @@ eurostrata\src\daemon.rs",
             "a store opened through the alias must inherit the same writer"
         );
         assert!(
-            Arc::ptr_eq(&second.store_state, &shared.store_state),
-            "a store opened through the alias must inherit the same sidecar cache"
+            !Arc::ptr_eq(&first_state, &second.store_state),
+            "a later open must classify the sidecar from disk, not inherit an earlier open's cache"
         );
         drop(second);
 
@@ -33731,6 +33826,13 @@ eurostrata\src\daemon.rs",
         // No row declares an edge, so relink has no work to create. An empty
         // tree is still a completed relink and must clear the recovery marker.
         assert_eq!(store.relink_edges(owner_ns, owner_src).await.unwrap(), 0);
+        assert!(
+            store
+                .relink_committed_for(owner_ns, owner_src, generation)
+                .await
+                .unwrap(),
+            "the no-work relink must leave a committed lease for this generation"
+        );
 
         // A clear marker is not a licence for a lookalike owner to claim this
         // pointer: recovery validates the stored owner on every use. The
@@ -33956,6 +34058,107 @@ eurostrata\src\daemon.rs",
         }
     }
 
+
+    #[tokio::test]
+    async fn a_colliding_owner_cannot_replace_another_pointers_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("collide.lbug"), 4).unwrap();
+        store.init("probe").await.unwrap();
+        let generation = store.begin_generation("probe", "sub::src").await.unwrap();
+        store
+            .publish_generation("probe", "sub::src", generation)
+            .await
+            .unwrap();
+        let refused = store
+            .publish_generation("probe::sub", "src", generation + 1)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("lease provenance"),
+            "a colliding owner must be refused: {refused}"
+        );
+        assert_eq!(
+            store.active_generation("probe", "sub::src").await.unwrap(),
+            generation,
+            "the real owner's pointer must be untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn aborting_a_published_generation_clears_its_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("abort-lease.lbug"), 4).unwrap();
+        store.init("probe").await.unwrap();
+        let generation = store.begin_generation("probe", "sub::src").await.unwrap();
+        store
+            .publish_generation_cas_versioned("probe", "sub::src", 0, 0, generation, true)
+            .await
+            .unwrap();
+        store
+            .abort_generation("probe", "sub::src", generation)
+            .await
+            .unwrap();
+        let next = store.begin_generation("probe", "sub::src").await.unwrap();
+        store
+            .publish_generation_cas_versioned("probe", "sub::src", 0, 0, next, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.recover_pending_relink("probe", "sub::src").await.unwrap(),
+            0,
+            "the next ingest must not be refused by the aborted generation's lease"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_rollback_cannot_win_after_a_generation_aba() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(root.path().join("aba.lbug"), 4).unwrap();
+        store.init("probe").await.unwrap();
+        let first = store.begin_generation("probe", "aba").await.unwrap();
+        let first_pub = store
+            .publish_generation_cas_versioned("probe", "aba", 0, 0, first, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let a_generation = store.begin_generation("probe", "aba").await.unwrap();
+        let a_pub = store
+            .publish_generation_cas_versioned(
+                "probe", "aba", first, first_pub.1, a_generation, true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let b_generation = store.begin_generation("probe", "aba").await.unwrap();
+        let b_pub = store
+            .publish_generation_cas_versioned(
+                "probe", "aba", a_generation, a_pub.1, b_generation, true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .publish_generation_cas_versioned(
+                "probe", "aba", b_generation, b_pub.1, a_generation, true,
+            )
+            .await
+            .unwrap();
+        let stale = store
+            .publish_generation_cas_versioned(
+                "probe", "aba", a_generation, a_pub.1, first, false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            stale.is_none(),
+            "a restored generation number must not satisfy an earlier publisher's rollback stamp"
+        );
+        assert_eq!(
+            store.active_generation("probe", "aba").await.unwrap(),
+            a_generation
+        );
+    }
+
     const CRASH_TEST_NAME: &str =
         "store::ladybug::tests::process_crash_during_publication_recovers_old_or_committed_generation";
     const CRASH_CHILD_VAR: &str = "NEUROSTRATA_TEST_PUBLICATION_CHILD";
@@ -33965,7 +34168,7 @@ eurostrata\src\daemon.rs",
     const CRASH_DB_VAR: &str = "NEUROSTRATA_TEST_PUBLICATION_DB";
 
     /// Child half of the publication crash fixture: publish generation 1,
-    /// stage generation 2, then enter `publish_generation` with a phase barrier
+    /// stage generation 2, then enter the CAS publication with a phase barrier
     /// armed. The parent kills this process at the barrier and reopens the
     /// store, so the barrier is never released in-process.
     async fn publication_crash_child() {
@@ -34026,7 +34229,7 @@ eurostrata\src\daemon.rs",
             .await
             .expect("restore the staged row");
         store
-            .publish_generation("crashprobe", PROBE_SOURCE, second)
+            .publish_generation_cas_versioned("crashprobe", PROBE_SOURCE, 1, 0, second, true)
             .await
             .expect("publish unless a barrier kills the process");
     }

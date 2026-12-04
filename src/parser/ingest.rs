@@ -2020,11 +2020,18 @@ async fn fail_enrichment(
     vector_store: &Arc<dyn VectorStore>,
     embedder: &Arc<dyn Embedder>,
     namespace: &str,
+    holder: &str,
     error: &str,
 ) {
-    if let Err(fail) =
-        crate::registry::enrichment_fail(vector_store, Some(embedder), namespace, "ingest", error)
-            .await
+    if let Err(fail) = crate::registry::enrichment_fail_owned(
+        vector_store,
+        Some(embedder),
+        namespace,
+        "ingest",
+        error,
+        Some(holder),
+    )
+    .await
     {
         tracing::warn!("enrichment registry update failed: {fail}");
     }
@@ -2039,19 +2046,30 @@ async fn publish_for_ingest(
     namespace: &str,
     source_key: &str,
     expected: u64,
+    expected_version: u64,
     target: u64,
     pending: bool,
     fallback_displaced: u64,
-) -> anyhow::Result<Option<u64>> {
+) -> anyhow::Result<Option<(u64, u64)>> {
     if vector_store.supports_atomic_publication().await {
         vector_store
-            .publish_generation_cas(namespace, source_key, expected, target, pending)
+            .publish_generation_cas_versioned(
+                namespace,
+                source_key,
+                expected,
+                expected_version,
+                target,
+                pending,
+            )
             .await
     } else {
+        // A backend without a CAS publishes unconditionally. It is safe only
+        // for one writer, but its rollback must use the same seam or the
+        // failed generation stays active with unrepaired edges.
         vector_store
             .publish_generation(namespace, source_key, target)
             .await?;
-        Ok(Some(fallback_displaced))
+        Ok(Some((fallback_displaced, 0)))
     }
 }
 
@@ -2132,7 +2150,7 @@ pub async fn ingest_directory(
             // pointer and generation state: refuse before any staging.
             let message =
                 format!("refusing to ingest namespace '{namespace}' source '{source_key}': {e}");
-            fail_enrichment(&vector_store, &embedder, namespace, &message).await;
+            fail_enrichment(&vector_store, &embedder, namespace, &source_key, &message).await;
             return Err(anyhow::anyhow!(message));
         }
         recovery_failed = true;
@@ -2775,8 +2793,10 @@ pub async fn ingest_directory(
     //
     // `None` covers an unchanged ingest (no pointer move) and a first publish
     // (the displaced generation is 0): neither has a prior tree to restore.
-    let displaced_generation = if unchanged {
-        None
+    // The stamp returned by the flip is this publication's identity: a later
+    // rollback must match it, not just the generation number it displaced.
+    let (displaced_generation, publication_stamp) = if unchanged {
+        (None, 0)
     } else {
         // The expectation is the generation this ingest staged FROM, captured
         // before staging. Rereading the pointer here would let a concurrent
@@ -2788,13 +2808,14 @@ pub async fn ingest_directory(
             namespace,
             &source_key,
             expected,
+            0,
             generation,
             true,
             prev_gen,
         )
         .await
         {
-            Ok(Some(displaced)) => Some(displaced),
+            Ok(Some((displaced, stamp))) => (Some(displaced), stamp),
             Ok(None) => {
                 // A newer ingest published first. Our staged snapshot is
                 // stale: abort it and leave the newer tree live.
@@ -2811,7 +2832,7 @@ pub async fn ingest_directory(
                     "stored the nodes of namespace {} but generation {} is stale: a newer generation published first, so the staged nodes were discarded and the newer tree left active",
                     namespace, generation
                 );
-                fail_enrichment(&vector_store, &embedder, namespace, &message).await;
+                fail_enrichment(&vector_store, &embedder, namespace, &source_key, &message).await;
                 return Err(anyhow::anyhow!(message));
             }
             Err(e) => {
@@ -2828,6 +2849,7 @@ pub async fn ingest_directory(
                             namespace,
                             &source_key,
                             generation,
+                            0,
                             prev_gen,
                             true,
                             generation,
@@ -2885,7 +2907,7 @@ pub async fn ingest_directory(
                     "stored the nodes of namespace {} but could not make generation {} active: {}{}",
                     namespace, generation, e, note
                 );
-                fail_enrichment(&vector_store, &embedder, namespace, &message).await;
+                fail_enrichment(&vector_store, &embedder, namespace, &source_key, &message).await;
                 return Err(anyhow::anyhow!(message));
             }
         }
@@ -2915,12 +2937,21 @@ pub async fn ingest_directory(
                     Ok(()) => format!("discarded staging generation {generation}"),
                     Err(e) => format!("could not discard staging generation {generation}: {e}"),
                 };
-                return Err(anyhow::anyhow!(
+                let message = anyhow::anyhow!(
                     "namespace {} is unchanged since active generation {prev_gen} but could not relink the edges its memories declare, so rules do not reach their code; the unchanged active generation {prev_gen} is untouched and its staging generation was never published; cleanup: {}; relink error: {}",
                     namespace,
                     cleanup_note,
                     relink_error
-                ));
+                );
+                fail_enrichment(
+                    &vector_store,
+                    &embedder,
+                    namespace,
+                    &source_key,
+                    &format!("{message}"),
+                )
+                .await;
+                return Err(message);
             }
             // A relink whose write timed out may still commit in its blocking
             // worker. When it did, the edges it wrote belong to the generation
@@ -2949,17 +2980,19 @@ pub async fn ingest_directory(
                     // actually displaced. Keep its pending marker when an
                     // earlier recovery failed, so a later ingest retries the
                     // relink the crashed process could not finish.
-                    match vector_store
-                        .publish_generation_cas(
-                            namespace,
-                            &source_key,
-                            generation,
-                            displaced,
-                            recovery_failed,
-                        )
-                        .await
+                    match publish_for_ingest(
+                        &vector_store,
+                        namespace,
+                        &source_key,
+                        generation,
+                        publication_stamp,
+                        displaced,
+                        recovery_failed || relink_committed,
+                        generation,
+                    )
+                    .await
                     {
-                        Ok(Some(_)) => {
+                        Ok(Some((_, restore_stamp))) => {
                             let mut relink_note = String::new();
                             if relink_committed {
                                 match vector_store.relink_edges(namespace, &source_key).await {
@@ -2970,18 +3003,29 @@ pub async fn ingest_directory(
                                     Err(e) => {
                                         // The restored generation still needs
                                         // recovery: leave a matching marker on it.
-                                        let _ = vector_store
-                                            .publish_generation_cas(
-                                                namespace,
-                                                &source_key,
-                                                displaced,
-                                                displaced,
-                                                true,
-                                            )
-                                            .await;
-                                        relink_note = format!(
+                                        match publish_for_ingest(
+                                            &vector_store,
+                                            namespace,
+                                            &source_key,
+                                            displaced,
+                                            restore_stamp,
+                                            displaced,
+                                            true,
+                                            displaced,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(_)) => {}
+                                            Ok(None) => relink_note.push_str(&format!(
+                                                "; could not mark restored generation {displaced} pending: a newer generation owns the pointer"
+                                            )),
+                                            Err(mark_error) => relink_note.push_str(&format!(
+                                                "; could not mark restored generation {displaced} pending: {mark_error}"
+                                            )),
+                                        }
+                                        relink_note.push_str(&format!(
                                             "; could not relink restored generation {displaced}: {e}"
-                                        );
+                                        ));
                                     }
                                 }
                             }
@@ -2994,39 +3038,66 @@ pub async fn ingest_directory(
                                 Ok(()) => format!("aborted generation {generation}"),
                                 Err(e) => format!("could not abort generation {generation}: {e}"),
                             };
-                            return Err(anyhow::anyhow!(
+                            let message = anyhow::anyhow!(
                                 "stored the nodes of namespace {} but could not relink the edges its memories declare, so rules do not reach their code; rollback restored generation {}; {}{}; relink error: {}",
                                 namespace,
                                 displaced,
                                 abort_note,
                                 relink_note,
                                 relink_error
-                            ));
+                            );
+                            fail_enrichment(
+                                &vector_store,
+                                &embedder,
+                                namespace,
+                                &source_key,
+                                &format!("{message}"),
+                            )
+                            .await;
+                            return Err(message);
                         }
                         Ok(None) => {
                             // Another ingest owns the pointer now. Aborting
                             // would clear a generation that is not ours, so
                             // leave both the pointer and its tree intact.
-                            return Err(anyhow::anyhow!(
+                            let message = anyhow::anyhow!(
                                 "stored the nodes of namespace {} but could not relink the edges its memories declare, so rules do not reach their code; a newer generation is active so stale rollback target {} was left untouched and generation {} was not aborted; relink error: {}",
                                 namespace,
                                 displaced,
                                 generation,
                                 relink_error
-                            ));
+                            );
+                            fail_enrichment(
+                                &vector_store,
+                                &embedder,
+                                namespace,
+                                &source_key,
+                                &format!("{message}"),
+                            )
+                            .await;
+                            return Err(message);
                         }
                         Err(restore_error) => {
                             // Restore failed, so the pointer may still name
                             // generation N. Aborting N clears the active
                             // pointer and leaves every reader with no tree.
-                            return Err(anyhow::anyhow!(
+                            let message = anyhow::anyhow!(
                                 "stored the nodes of namespace {} but could not relink the edges its memories declare, so rules do not reach their code; could not restore generation {}: {}; generation {} was not aborted so its active pointer stays intact; relink error: {}",
                                 namespace,
                                 displaced,
                                 restore_error,
                                 generation,
                                 relink_error
-                            ));
+                            );
+                            fail_enrichment(
+                                &vector_store,
+                                &embedder,
+                                namespace,
+                                &source_key,
+                                &format!("{message}"),
+                            )
+                            .await;
+                            return Err(message);
                         }
                     }
                 }
@@ -3049,12 +3120,21 @@ pub async fn ingest_directory(
                             "could not abort generation {generation}: {e}; the namespace may still serve generation {generation} without its rule edges"
                         ),
                     };
-                    return Err(anyhow::anyhow!(
+                    let message = anyhow::anyhow!(
                         "stored the nodes of namespace {} but could not relink the edges its memories declare, so rules do not reach their code; rollback with no prior generation to restore: {}; relink error: {}",
                         namespace,
                         abort_note,
                         relink_error
-                    ));
+                    );
+                    fail_enrichment(
+                        &vector_store,
+                        &embedder,
+                        namespace,
+                        &source_key,
+                        &format!("{message}"),
+                    )
+                    .await;
+                    return Err(message);
                 }
             }
         }
@@ -6288,6 +6368,7 @@ use super::x;"#;
         fail_relink: std::sync::atomic::AtomicBool,
         fail_restore: std::sync::atomic::AtomicBool,
         fail_abort: std::sync::atomic::AtomicBool,
+        abort_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl crate::traits::AsAny for RelinkAndRollbackFailingStore {
@@ -6390,6 +6471,8 @@ use super::x;"#;
             source_key: &str,
             generation: u64,
         ) -> anyhow::Result<()> {
+            self.abort_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if generation == 2 && self.fail_abort.load(std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("injected rollback abort failure (test double)");
             }
@@ -6776,6 +6859,7 @@ use super::x;"#;
             fail_relink: std::sync::atomic::AtomicBool::new(false),
             fail_restore: std::sync::atomic::AtomicBool::new(false),
             fail_abort: std::sync::atomic::AtomicBool::new(false),
+            abort_calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let store: Arc<dyn VectorStore> = failing.clone();
         store
@@ -6851,6 +6935,11 @@ use super::x;"#;
                 .expect("read")
                 .is_empty(),
             "the failed abort also leaves generation 2's rows in place"
+        );
+        assert_eq!(
+            failing.abort_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a failed restore must not even attempt to abort the active generation"
         );
 
         std::fs::remove_dir_all(&dir).ok();

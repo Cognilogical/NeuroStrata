@@ -655,6 +655,36 @@ pub trait VectorStore: Send + Sync + AsAny {
         )
     }
 
+    /// Monotonic publication stamp of the pointer, `0` for a store without
+    /// versioning. Ingest reads the stamp returned by its own publication and
+    /// requires it again in rollback: a generation number can be restored by a
+    /// later publisher, so the number alone cannot distinguish that ABA replay
+    /// from the publication the rollback belongs to.
+    async fn publication_version(&self, _namespace: &str, _source_key: &str) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Compare-and-swap on both the active generation and its publication
+    /// version. `expected_version` of `0` means "no version constraint" for
+    /// callers that only know the generation. Returns the displaced generation
+    /// and the stamp of this publication, so a rollback can bind to this exact
+    /// transition. The default routes stores without a versioned CAS through
+    /// the generation-only method; their single-writer fallback stays intact.
+    async fn publish_generation_cas_versioned(
+        &self,
+        namespace: &str,
+        source_key: &str,
+        expected: u64,
+        expected_version: u64,
+        target: u64,
+        pending: bool,
+    ) -> Result<Option<(u64, u64)>> {
+        let displaced = self
+            .publish_generation_cas(namespace, source_key, expected, target, pending)
+            .await?;
+        Ok(displaced.map(|generation| (generation, 0)))
+    }
+
     /// Whether a relink for `generation` committed: the pointer's pending
     /// marker is clear and its recorded lease belongs to that generation.
     /// A relink that timed out may still commit in its blocking worker, so
