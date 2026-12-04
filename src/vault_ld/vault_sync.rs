@@ -644,13 +644,7 @@ pub async fn export_vault_with_limits(
     // kinds of still-active Markdown exports to `.retired`.
     let active_ids: BTreeSet<String> = memories
         .iter()
-        .filter(|m| {
-            let metadata = &m.payload.metadata;
-            !crate::store::ladybug::is_retired_at(metadata, now)
-                && metadata
-                    .get("superseded_by")
-                    .map_or(true, serde_json::Value::is_null)
-        })
+        .filter(|m| !crate::store::ladybug::is_retired_at(&m.payload.metadata, now))
         .map(|m| m.id.clone())
         .collect();
 
@@ -659,13 +653,7 @@ pub async fn export_vault_with_limits(
     let filtered: Vec<SearchResult> = memories
         .into_iter()
         .filter(|m| rebac::can_read_memory(principal, &m.payload.user_id, &m.payload.metadata))
-        .filter(|m| {
-            let metadata = &m.payload.metadata;
-            !crate::store::ladybug::is_retired_at(metadata, now)
-                && metadata
-                    .get("superseded_by")
-                    .map_or(true, serde_json::Value::is_null)
-        })
+        .filter(|m| !crate::store::ladybug::is_retired_at(&m.payload.metadata, now))
         .collect();
 
     // Convert to VaultNotes
@@ -6791,10 +6779,9 @@ mod tests {
             changed.canonical_sha256 = changed.fingerprint();
             std::fs::write(vault.join("note-1.md"), changed.to_markdown()).expect("write note");
 
-            let result =
-                import_vault(vault_config(&root, &vault, ns), store.clone(), embedder)
-                    .await
-                    .expect("import");
+            let result = import_vault(vault_config(&root, &vault, ns), store.clone(), embedder)
+                .await
+                .expect("import");
             assert!(result.errors.is_empty(), "{:?}", result.errors);
 
             let (_, head) = store

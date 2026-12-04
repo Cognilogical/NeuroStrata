@@ -190,6 +190,65 @@ fn redactions_json(found: &[&'static str]) -> Value {
         .collect::<Vec<_>>())
 }
 
+/// The `ruling_nudge` reply field of `task_update`: a note that reads like a
+/// decision is only in the task's history, which search never reads, so the
+/// reply asks for it as a memory. Null for any other note.
+fn ruling_nudge(task_id: &str, note: Option<&str>) -> Value {
+    match note {
+        Some(n) if !crate::task::intent::detect_ruling_signals(n).is_empty() => json!(format!(
+            "If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, \
+             in this namespace) so recall can find it; task notes are not searched. If it waits on work, set metadata.waits_on to that \
+             task's id (this task: {task_id}); completing that task then lists it."
+        )),
+        _ => Value::Null,
+    }
+}
+
+/// The `waiting_memories` reply field of `task_complete`: live rule and fact
+/// rows whose `metadata.waits_on` names the completed task (one id or a
+/// list), each as `{id, first_sentence}`. Filters the namespace listing the
+/// completion already holds; reads nothing more.
+fn waiting_memories(memories: &[SearchResult], task_id: &str, now: i64) -> Vec<Value> {
+    memories
+        .iter()
+        .filter(|m| matches!(m.payload.memory_type.as_str(), "rule" | "fact"))
+        .filter(|m| match m.payload.metadata.get("waits_on") {
+            Some(Value::String(s)) => s == task_id,
+            Some(Value::Array(ids)) => ids.iter().any(|v| v.as_str() == Some(task_id)),
+            _ => false,
+        })
+        .filter(|m| {
+            m.payload
+                .metadata
+                .get("superseded_by")
+                .is_none_or(Value::is_null)
+                && !crate::store::ladybug::is_retired_at(&m.payload.metadata, now)
+                && !crate::lexical::archived_flag(&m.payload.metadata)
+                // An unresolved mesh variant is disputed, not a decision.
+                && !crate::synaptic_mesh::conflict::is_conflicting(&m.payload)
+        })
+        .map(|m| json!({ "id": m.id, "first_sentence": first_sentence(&m.payload.content) }))
+        .collect()
+}
+
+/// The first sentence of a memory: its first line, cut after the first
+/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
+/// a cut).
+fn first_sentence(content: &str) -> String {
+    let line = content.trim().lines().next().unwrap_or("").trim_end();
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|sep| line.find(sep).map(|i| i + 1))
+        .min()
+        .unwrap_or(line.len());
+    let sentence = &line[..end];
+    if sentence.chars().count() > 200 {
+        format!("{}...", sentence.chars().take(200).collect::<String>())
+    } else {
+        sentence.to_string()
+    }
+}
+
 const BASE36: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// How many fresh suffixes to try before declaring a collision problem.
 const ID_ATTEMPTS: usize = 64;
@@ -5143,6 +5202,7 @@ pub async fn handle_task_update(
         "task": task_summary(&id, &task.payload, false),
         "graph_queries_count": graph_queries_count,
         "graph_lookup_nudge": Value::Null,
+        "ruling_nudge": ruling_nudge(&id, note.as_deref()),
         "redactions": redactions_json(&redactions),
     }))
 }
@@ -6046,6 +6106,7 @@ pub async fn handle_task_complete(
     )
     .await;
 
+    let waiting = waiting_memories(&memories, &id, now);
     let mut reply = json!({
         "task": task_summary(&id, &completed.payload, false),
         "extracted_memory_ids": extracted,
@@ -6054,6 +6115,13 @@ pub async fn handle_task_complete(
         "transition": { "from": from_status.as_str(), "to": "done" },
         "redactions": redactions_json(&redactions),
     });
+    if !waiting.is_empty() {
+        reply["retire_hint"] = json!(
+            "These memories waited on this task. Keep only what stays true: replace each with \
+             neurostrata_supersede_memory, or retire it with neurostrata_archive_memory."
+        );
+    }
+    reply["waiting_memories"] = json!(waiting);
     reply["learning_hook"] = serde_json::to_value(&learning_report)
         .unwrap_or_else(|_| json!({ "errors": ["serialize learning hook report"] }));
     if !registry_warnings.is_empty() {
@@ -11507,6 +11575,40 @@ exit 0
         assert_eq!(history[0]["note"], "3 of 5: parser done");
     }
 
+    #[tokio::test]
+    async fn task_update_note_with_a_ruling_carries_a_nudge() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "Owner: reply only, filed #465" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let nudge = parsed["ruling_nudge"]
+            .as_str()
+            .expect("a ruling note carries a nudge");
+        assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+        assert!(nudge.contains("waits_on"), "{nudge}");
+    }
+
+    #[tokio::test]
+    async fn task_update_plain_note_has_null_ruling_nudge() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "3 of 5: parser done" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed.get("ruling_nudge"), Some(&Value::Null));
+    }
+
     /// R7 fix round 1: the count-based nudge is retired but its two wire
     /// fields stay present, so existing `task_update` consumers keep parsing
     /// the same shape. The nudge itself is null, never a manufactured warning.
@@ -16183,6 +16285,166 @@ exit 0
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0].as_str(), Some(mem_id.as_str()));
         assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
+    }
+
+    /// Writes a decision row with the given metadata; returns its id.
+    async fn put_decision(
+        store: &Arc<dyn VectorStore>,
+        memory_type: &str,
+        content: &str,
+        metadata: Value,
+    ) -> String {
+        let mem_id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed(content).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                &mem_id,
+                vector,
+                MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: memory_type.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap();
+        mem_id
+    }
+
+    async fn complete_with_lesson(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "reason": "shipped",
+                "memory": { "content": "the lesson of this work" }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("completes");
+        serde_json::from_str(&reply).expect("json reply")
+    }
+
+    #[tokio::test]
+    async fn completing_a_task_lists_memories_waiting_on_it() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        claim(&store, &id).await;
+
+        let rule = put_decision(
+            &store,
+            "rule",
+            "Reply only on #465. Revisit after the merge.",
+            json!({ "waits_on": id.as_str() }),
+        )
+        .await;
+        let fact = put_decision(
+            &store,
+            "fact",
+            "The race is out of scope",
+            json!({ "waits_on": [id.as_str()] }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "waits elsewhere",
+            json!({ "waits_on": other.as_str() }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "already retired",
+            json!({ "waits_on": id.as_str(), "valid_to": 1 }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "fact",
+            "already archived",
+            json!({ "waits_on": id.as_str(), "archived": true }),
+        )
+        .await;
+        // The older tombstone shape: a non-zero number.
+        put_decision(
+            &store,
+            "fact",
+            "archived the old way",
+            json!({ "waits_on": id.as_str(), "archived": 1 }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "already superseded",
+            json!({ "waits_on": id.as_str(), "superseded_by": "newer" }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "unresolved mesh variant",
+            json!({ "waits_on": id.as_str(), "mesh": { "conflict": true } }),
+        )
+        .await;
+
+        let parsed = complete_with_lesson(&store, &id).await;
+        let mut listed: Vec<(String, String)> = parsed["waiting_memories"]
+            .as_array()
+            .expect("waiting_memories is a list")
+            .iter()
+            .map(|m| {
+                (
+                    m["id"].as_str().unwrap().to_string(),
+                    m["first_sentence"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        listed.sort();
+        let mut expected = vec![
+            (rule, "Reply only on #465.".to_string()),
+            (fact, "The race is out of scope".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(listed, expected);
+        let hint = parsed["retire_hint"]
+            .as_str()
+            .expect("hint when something waits");
+        assert!(hint.contains("neurostrata_supersede_memory"), "{hint}");
+        assert!(hint.contains("neurostrata_archive_memory"), "{hint}");
+    }
+
+    #[test]
+    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
+        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
+        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
+        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
+        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
+        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
+        let long = "a".repeat(250);
+        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
+    }
+
+    #[tokio::test]
+    async fn completing_a_task_with_nothing_waiting_returns_an_empty_list() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        let parsed = complete_with_lesson(&store, &id).await;
+        assert_eq!(parsed.get("waiting_memories"), Some(&json!([])));
+        assert!(parsed.get("retire_hint").is_none());
     }
 
     #[tokio::test]
