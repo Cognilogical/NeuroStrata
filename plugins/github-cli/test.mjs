@@ -673,7 +673,8 @@ test('working-set GC sessionStart preToolUse and agentStop preserve native shape
       'permissionDecision'
     ])
     assert.equal(pre.permissionDecision, 'allow')
-    assert.deepEqual(pre.modifiedArgs, args)
+    // A claim records the harness's own session id.
+    assert.deepEqual(pre.modifiedArgs, { ...args, session_id: 'ses-github-gc' })
 
     const denied = runGithubReply(
       {
