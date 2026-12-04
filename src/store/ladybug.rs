@@ -16868,7 +16868,7 @@ impl VectorStore for LadybugStore {
                 // is untouched. The pair (active, previous) is read and written
                 // in the same turn, so the rollback target is exact.
                 let read_active = format!(
-                    "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' RETURN g.active_generation, g.previous_generation"
+                    "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' RETURN g.active_generation, g.previous_generation, g.namespace, g.source_key"
                 );
                 if let Some(row) = conn.query(&read_active)?.next() {
                     let parse = |cell: Option<&lbug::Value>| {
@@ -16877,9 +16877,19 @@ impl VectorStore for LadybugStore {
                     };
                     previous = parse(row.get(0));
                     prior_previous = parse(row.get(1));
+                    let stored_ns = row.get(2).map(|v| format!("{v}")).unwrap_or_default();
+                    let stored_sk = row.get(3).map(|v| format!("{v}")).unwrap_or_default();
+                    // A lookalike `(namespace, source_key)` derives the same pointer
+                    // id. The unconditional method may replace its own generation,
+                    // but it must never take over a different owner's row.
+                    if !stored_ns.is_empty() && (stored_ns != namespace || stored_sk != source_key) {
+                        anyhow::bail!(
+                            "lease provenance mismatch: '{namespace}'/'{source_key}' cannot publish over pointer owned by '{stored_ns}'/'{stored_sk}'"
+                        );
+                    }
                 }
                 let write = format!(
-                    "MERGE (g:IngestGeneration {{id: '{pointer_id}'}}) ON CREATE SET g.namespace = '{safe_ns}', g.source_key = '{safe_sk}', g.counter = 0, g.active_generation = {generation}, g.previous_generation = {previous} ON MATCH SET g.active_generation = {generation}, g.previous_generation = {previous}"
+                    "MERGE (g:IngestGeneration {{id: '{pointer_id}'}}) ON CREATE SET g.namespace = '{safe_ns}', g.source_key = '{safe_sk}', g.counter = 0, g.active_generation = {generation}, g.previous_generation = {previous}, g.relink_pending = true, g.stage_lease_id = '{safe_lease}', g.publication_version = 1 ON MATCH SET g.active_generation = {generation}, g.previous_generation = {previous}, g.relink_pending = true, g.stage_lease_id = '{safe_lease}', g.publication_version = coalesce(g.publication_version, 0) + 1"
                 );
                 conn.query(&write)?;
                 flipped = true;
