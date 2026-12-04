@@ -867,7 +867,12 @@ fn scan_task_row_payload(
     if let Some(agent) = agent_name {
         scan_meta.insert("agent_name".to_string(), json!(agent));
     }
-    crate::secrets::scan_entry_point(content, &Value::Object(scan_meta), surface)
+    // Apply the hybrid secret contract: strip free-text keys recursively so
+    // structured secrets refuse the write, while free-text secrets pass to
+    // the handler redaction paths. Content is free text by definition.
+    let metadata = Value::Object(scan_meta);
+    let structured = strip_free_text_fields(&metadata);
+    crate::secrets::scan_entry_point("", &structured, surface)
         .map(|rejection| rejection.to_string())
 }
 
