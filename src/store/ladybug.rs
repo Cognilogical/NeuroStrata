@@ -16869,6 +16869,14 @@ impl VectorStore for LadybugStore {
         self.list_rows(namespace, None, None, Some("pinned")).await
     }
 
+    async fn list_metadata_containing(
+        &self,
+        namespace: &str,
+        needle: &str,
+    ) -> Result<Vec<SearchResult>> {
+        self.list_rows(namespace, None, None, Some(needle)).await
+    }
+
     /// One query, at most one row back. Metadata is stored as the
     /// `serde_json` text of the row's metadata, which writes object keys
     /// unescaped, so a key's name is a substring of that text; `list_pinned`
