@@ -6463,8 +6463,8 @@ fn select_domain_strap<'a>(
 
 /// Whether rows read with `SNAPSHOT_BULK_TYPES` left out (apart from rows
 /// mentioning `SNAPSHOT_BULK_KEYS`) give the same top five and domain strap
-/// as the whole namespace. `rows` are the visible rows; the check applies the
-/// valid_to cut itself.
+/// as the whole namespace. `rows` are the visible rows; the check leaves out
+/// retired rows itself.
 ///
 /// A left-out row has no access_count and no valid_from, so it counts as 0
 /// for both. The top five cannot reach one when at least five rows outside
