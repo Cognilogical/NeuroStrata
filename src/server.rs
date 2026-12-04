@@ -21044,15 +21044,26 @@ mod tests {
         let mut p = payload("always use the replaced build flag");
         p.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
         store
-            .upsert("probe", &id, StubEmbedder.embed("replaced flag").await.unwrap(), p)
+            .upsert(
+                "probe",
+                &id,
+                StubEmbedder.embed("replaced flag").await.unwrap(),
+                p,
+            )
             .await
             .unwrap();
 
         let text = handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
             .await
             .expect("snapshot succeeds");
-        assert!(text.contains("always use podman"), "live rule shown: {text}");
-        assert!(!text.contains("replaced build flag"), "replaced rule hidden: {text}");
+        assert!(
+            text.contains("always use podman"),
+            "live rule shown: {text}"
+        );
+        assert!(
+            !text.contains("replaced build flag"),
+            "replaced rule hidden: {text}"
+        );
     }
 
     async fn seed_rule(
@@ -21184,7 +21195,13 @@ mod tests {
             "copy of the new claim: {}",
             reply
         );
-        for absent in [&unrelated, &retired, &archived, &from_the_mesh, &failed_attempt] {
+        for absent in [
+            &unrelated,
+            &retired,
+            &archived,
+            &from_the_mesh,
+            &failed_attempt,
+        ] {
             assert!(
                 !listed.contains(absent),
                 "{} must not be listed: {}",

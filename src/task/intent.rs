@@ -142,18 +142,42 @@ const RULING_MARKERS: &[&str] = &[
 /// what `NEGATION_PREFIXES` covers, anywhere in the clause rather than only
 /// at its start.
 const RULING_NEGATIONS: &[&str] = &[
-    "never", "not", "no", "don't", "didn't", "hasn't", "haven't", "isn't", "wasn't", "nothing",
-    "can't", "cannot", "couldn't", "won't", "wouldn't", "shouldn't",
+    "never",
+    "not",
+    "no",
+    "don't",
+    "didn't",
+    "hasn't",
+    "haven't",
+    "isn't",
+    "wasn't",
+    "nothing",
+    "can't",
+    "cannot",
+    "couldn't",
+    "won't",
+    "wouldn't",
+    "shouldn't",
 ];
 
 /// The clause around a marker: back to the last line, sentence, comma,
 /// semicolon, colon or dash boundary.
 fn ruling_clause_start(text: &str, idx: usize) -> usize {
-    ["\n", ". ", "? ", "! ", ", ", "; ", ": ", " - ", " \u{2014} "]
-        .iter()
-        .filter_map(|sep| text[..idx].rfind(sep).map(|p| p + sep.len()))
-        .max()
-        .unwrap_or(0)
+    [
+        "\n",
+        ". ",
+        "? ",
+        "! ",
+        ", ",
+        "; ",
+        ": ",
+        " - ",
+        " \u{2014} ",
+    ]
+    .iter()
+    .filter_map(|sep| text[..idx].rfind(sep).map(|p| p + sep.len()))
+    .max()
+    .unwrap_or(0)
 }
 
 /// `text` with every apostrophe form written as ASCII `'`: text pasted from
@@ -314,7 +338,10 @@ mod tests {
         let sigs = detect_ruling_signals("we never decided before. Now decided: keep it");
         assert_eq!(sigs.len(), 1);
         assert!(sigs[0].excerpt.starts_with("decided: keep it"));
-        for note in ["Not decided yet? Now decided: keep it", "Not decided yet! Now decided: keep it"] {
+        for note in [
+            "Not decided yet? Now decided: keep it",
+            "Not decided yet! Now decided: keep it",
+        ] {
             let sigs = detect_ruling_signals(note);
             assert_eq!(sigs.len(), 1, "{note}");
             assert!(sigs[0].excerpt.starts_with("decided: keep it"), "{note}");

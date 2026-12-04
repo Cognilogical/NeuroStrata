@@ -6779,10 +6779,9 @@ mod tests {
             changed.canonical_sha256 = changed.fingerprint();
             std::fs::write(vault.join("note-1.md"), changed.to_markdown()).expect("write note");
 
-            let result =
-                import_vault(vault_config(&root, &vault, ns), store.clone(), embedder)
-                    .await
-                    .expect("import");
+            let result = import_vault(vault_config(&root, &vault, ns), store.clone(), embedder)
+                .await
+                .expect("import");
             assert!(result.errors.is_empty(), "{:?}", result.errors);
 
             let (_, head) = store

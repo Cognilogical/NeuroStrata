@@ -737,27 +737,67 @@ mod tests {
         let mock = Arc::new(MockStore::new());
         let store: Arc<dyn VectorStore> = mock.clone();
         for i in 0..40 {
-            seed(&store, "proj", &format!("plain-{i}"), "rule", json!({ "source": "seed" })).await;
+            seed(
+                &store,
+                "proj",
+                &format!("plain-{i}"),
+                "rule",
+                json!({ "source": "seed" }),
+            )
+            .await;
         }
-        seed(&store, "proj", "a-fact", "fact", guard_fields("a-fact", "docker")).await;
-        seed(&store, "elsewhere", "other-ns", "guard_rule", guard_fields("other-ns", "docker")).await;
+        seed(
+            &store,
+            "proj",
+            "a-fact",
+            "fact",
+            guard_fields("a-fact", "docker"),
+        )
+        .await;
+        seed(
+            &store,
+            "elsewhere",
+            "other-ns",
+            "guard_rule",
+            guard_fields("other-ns", "docker"),
+        )
+        .await;
         let mut wordy = rule_row("wordy", 0.0, "rule").payload;
         wordy.content = "explains what a trigger_pattern is".to_string();
-        wordy.metadata = json!({ "superseded_reason": "a guard rule fires on trigger_pattern alone" });
-        store.upsert("proj", "wordy", vec![0.0; 4], wordy).await.unwrap();
+        wordy.metadata =
+            json!({ "superseded_reason": "a guard rule fires on trigger_pattern alone" });
+        store
+            .upsert("proj", "wordy", vec![0.0; 4], wordy)
+            .await
+            .unwrap();
 
         assert!(candidates(store.clone(), "proj").await.is_empty());
-        assert_eq!(mock.list_calls(), 0, "no rule row carries the key, so nothing is listed");
+        assert_eq!(
+            mock.list_calls(),
+            0,
+            "no rule row carries the key, so nothing is listed"
+        );
 
-        seed(&store, "global", "g-guard", "guard_rule", guard_fields("g-guard", "rm -rf")).await;
-        assert_eq!(candidates(store.clone(), "proj").await, vec!["g-guard".to_string()]);
-        assert_eq!(mock.list_calls(), 4, "one listing per rule type in proj and global");
+        seed(
+            &store,
+            "global",
+            "g-guard",
+            "guard_rule",
+            guard_fields("g-guard", "rm -rf"),
+        )
+        .await;
+        assert_eq!(
+            candidates(store.clone(), "proj").await,
+            vec!["g-guard".to_string()]
+        );
+        assert_eq!(
+            mock.list_calls(),
+            4,
+            "one listing per rule type in proj and global"
+        );
     }
 
-    async fn checked_and_listed(
-        store: &Arc<dyn VectorStore>,
-        namespace: &str,
-    ) -> (String, String) {
+    async fn checked_and_listed(store: &Arc<dyn VectorStore>, namespace: &str) -> (String, String) {
         use crate::guard::testkit::StubEmbedder;
         let checked = SemanticEvaluator::new(store.clone(), Arc::new(StubEmbedder), namespace)
             .candidate_rules()
@@ -790,7 +830,10 @@ mod tests {
             ("bash", "docker run alpine"),
             ("bash", "rm -rf /tmp/x"),
             ("write", "scripts/helper.py"),
-            ("edit", "{\"old_string\":\"a\",\"new_string\":\"git push --force\"}"),
+            (
+                "edit",
+                "{\"old_string\":\"a\",\"new_string\":\"git push --force\"}",
+            ),
             ("read", "src/lib.rs"),
         ];
         let probe = |store: Arc<dyn VectorStore>, ns: &'static str| async move {
@@ -811,10 +854,30 @@ mod tests {
                 vec![
                     ("proj", "fact-1", "fact", json!({ "source": "seed" })),
                     ("proj", "plain-rule", "rule", json!({ "source": "seed" })),
-                    ("proj", "half-rule", "rule", json!({ "id": "half-rule", "version": 1 })),
-                    ("proj", "fact-with-fields", "fact", guard_fields("fact-with-fields", "docker")),
-                    ("elsewhere", "other-ns-rule", "guard_rule", guard_fields("other-ns-rule", "docker")),
-                    ("global", "global-fact", "decision", json!({ "note": "no rules here" })),
+                    (
+                        "proj",
+                        "half-rule",
+                        "rule",
+                        json!({ "id": "half-rule", "version": 1 }),
+                    ),
+                    (
+                        "proj",
+                        "fact-with-fields",
+                        "fact",
+                        guard_fields("fact-with-fields", "docker"),
+                    ),
+                    (
+                        "elsewhere",
+                        "other-ns-rule",
+                        "guard_rule",
+                        guard_fields("other-ns-rule", "docker"),
+                    ),
+                    (
+                        "global",
+                        "global-fact",
+                        "decision",
+                        json!({ "note": "no rules here" }),
+                    ),
                     // The word, even quoted with a colon, inside a string
                     // value: a note about the guard, not a guard rule.
                     (
@@ -833,15 +896,31 @@ mod tests {
         retired["valid_to"] = json!(1);
         let mut nested = json!({ "source": "seed" });
         nested["note"] = json!({ "trigger_pattern": "docker" });
-        states.push(("retired rule with fields", vec![("proj", "retired-rule", "rule", retired)]));
-        states.push(("key nested, not a rule", vec![("proj", "nested-rule", "rule", nested)]));
+        states.push((
+            "retired rule with fields",
+            vec![("proj", "retired-rule", "rule", retired)],
+        ));
+        states.push((
+            "key nested, not a rule",
+            vec![("proj", "nested-rule", "rule", nested)],
+        ));
         states.push((
             "global guard rule",
-            vec![("global", "g-guard", "guard_rule", guard_fields("g-guard", "rm -rf"))],
+            vec![(
+                "global",
+                "g-guard",
+                "guard_rule",
+                guard_fields("g-guard", "rm -rf"),
+            )],
         ));
         states.push((
             "project rule with fields",
-            vec![("proj", "p-rule", "rule", guard_fields("p-rule", "docker|.py"))],
+            vec![(
+                "proj",
+                "p-rule",
+                "rule",
+                guard_fields("p-rule", "docker|.py"),
+            )],
         ));
 
         for (step, (label, rows)) in states.into_iter().enumerate() {
@@ -849,10 +928,22 @@ mod tests {
                 seed(&store, ns, id, memory_type, metadata).await;
             }
             if step < 2 {
-                assert_eq!(probe(store.clone(), "proj").await, Some(false), "{label}: check says no");
-                assert_eq!(probe(store.clone(), "global").await, Some(false), "{label}: check says no");
+                assert_eq!(
+                    probe(store.clone(), "proj").await,
+                    Some(false),
+                    "{label}: check says no"
+                );
+                assert_eq!(
+                    probe(store.clone(), "global").await,
+                    Some(false),
+                    "{label}: check says no"
+                );
             } else {
-                assert_eq!(probe(store.clone(), "proj").await, Some(true), "{label}: check says yes");
+                assert_eq!(
+                    probe(store.clone(), "proj").await,
+                    Some(true),
+                    "{label}: check says yes"
+                );
             }
             for ns in ["proj", "global", "other"] {
                 let (checked, listed) = checked_and_listed(&store, ns).await;
@@ -864,11 +955,16 @@ mod tests {
                     let old = GuardValidator::new(store.clone(), Arc::new(StubEmbedder), ns)
                         .await
                         .listing_every_time();
-                    let new = serde_json::to_string(&new.validate(action, payload, "/tmp", false).await)
-                        .unwrap();
-                    let old = serde_json::to_string(&old.validate(action, payload, "/tmp", false).await)
-                        .unwrap();
-                    assert_eq!(new, old, "{label}, {ns}, {action} {payload}: verdicts differ");
+                    let new =
+                        serde_json::to_string(&new.validate(action, payload, "/tmp", false).await)
+                            .unwrap();
+                    let old =
+                        serde_json::to_string(&old.validate(action, payload, "/tmp", false).await)
+                            .unwrap();
+                    assert_eq!(
+                        new, old,
+                        "{label}, {ns}, {action} {payload}: verdicts differ"
+                    );
                 }
             }
         }
@@ -945,8 +1041,12 @@ mod tests {
         for phase in ["as recorded", "with a global guard rule"] {
             if phase != "as recorded" {
                 let mut payload = rule_row("equiv-global-rule", 0.0, "guard_rule").payload;
-                payload.metadata = guard_fields("equiv-global-rule", "git push --force|cargo publish|.py");
-                store.init("global").await.expect("open the global namespace");
+                payload.metadata =
+                    guard_fields("equiv-global-rule", "git push --force|cargo publish|.py");
+                store
+                    .init("global")
+                    .await
+                    .expect("open the global namespace");
                 if let Err(e) = store
                     .upsert("global", "equiv-global-rule", vec![0.0; dims], payload)
                     .await
@@ -966,7 +1066,10 @@ mod tests {
                 let started = std::time::Instant::now();
                 let old = listed.validate(tool, payload, "", false).await;
                 listed_ms += started.elapsed().as_secs_f64() * 1000.0;
-                let (new, old) = (serde_json::to_string(&new).unwrap(), serde_json::to_string(&old).unwrap());
+                let (new, old) = (
+                    serde_json::to_string(&new).unwrap(),
+                    serde_json::to_string(&old).unwrap(),
+                );
                 assert_eq!(new, old, "{phase}: {ns} {tool} verdicts differ");
                 if new.contains("DeterministicReject") {
                     rejects += 1;
