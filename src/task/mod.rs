@@ -190,6 +190,65 @@ fn redactions_json(found: &[&'static str]) -> Value {
         .collect::<Vec<_>>())
 }
 
+/// The `ruling_nudge` reply field of `task_update`: a note that reads like a
+/// decision is only in the task's history, which search never reads, so the
+/// reply asks for it as a memory. Null for any other note.
+fn ruling_nudge(task_id: &str, note: Option<&str>) -> Value {
+    match note {
+        Some(n) if !crate::task::intent::detect_ruling_signals(n).is_empty() => json!(format!(
+            "If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, \
+             in this namespace) so recall can find it; task notes are not searched. If it waits on work, set metadata.waits_on to that \
+             task's id (this task: {task_id}); completing that task then lists it."
+        )),
+        _ => Value::Null,
+    }
+}
+
+/// The `waiting_memories` reply field of `task_complete`: live rule and fact
+/// rows whose `metadata.waits_on` names the completed task (one id or a
+/// list), each as `{id, first_sentence}`. Filters the namespace listing the
+/// completion already holds; reads nothing more.
+fn waiting_memories(memories: &[SearchResult], task_id: &str, now: i64) -> Vec<Value> {
+    memories
+        .iter()
+        .filter(|m| matches!(m.payload.memory_type.as_str(), "rule" | "fact"))
+        .filter(|m| match m.payload.metadata.get("waits_on") {
+            Some(Value::String(s)) => s == task_id,
+            Some(Value::Array(ids)) => ids.iter().any(|v| v.as_str() == Some(task_id)),
+            _ => false,
+        })
+        .filter(|m| {
+            m.payload
+                .metadata
+                .get("superseded_by")
+                .is_none_or(Value::is_null)
+                && !crate::store::ladybug::is_retired_at(&m.payload.metadata, now)
+                && !crate::lexical::archived_flag(&m.payload.metadata)
+                // An unresolved mesh variant is disputed, not a decision.
+                && !crate::synaptic_mesh::conflict::is_conflicting(&m.payload)
+        })
+        .map(|m| json!({ "id": m.id, "first_sentence": first_sentence(&m.payload.content) }))
+        .collect()
+}
+
+/// The first sentence of a memory: its first line, cut after the first
+/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
+/// a cut).
+fn first_sentence(content: &str) -> String {
+    let line = content.trim().lines().next().unwrap_or("").trim_end();
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|sep| line.find(sep).map(|i| i + 1))
+        .min()
+        .unwrap_or(line.len());
+    let sentence = &line[..end];
+    if sentence.chars().count() > 200 {
+        format!("{}...", sentence.chars().take(200).collect::<String>())
+    } else {
+        sentence.to_string()
+    }
+}
+
 const BASE36: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// How many fresh suffixes to try before declaring a collision problem.
 const ID_ATTEMPTS: usize = 64;
@@ -779,6 +838,83 @@ const TASK_BLOCK_ENTRIES_HEADER: &str = "- Auto-Retrieved Governing Rules & Grap
 /// The line that opens the conceptual bridges in a rendered task block.
 const TASK_BLOCK_BRIDGES_HEADER: &str = "### Cross-Domain Bridges";
 
+/// The retirement checks search applies to a memory row: not superseded,
+/// not past its `valid_to`, not archived.
+fn is_live_memory(row: &MemoryPayload, now: i64) -> bool {
+    row.metadata.get("superseded_by").is_none_or(Value::is_null)
+        && !crate::store::ladybug::is_retired_at(&row.metadata, now)
+        && !crate::lexical::archived_flag(&row.metadata)
+}
+
+/// `task_decisions` for `task_claim` and `task_get`: the live rule and fact
+/// memories of the namespace whose `metadata.waits_on` or
+/// `metadata.extracted_from` names `task_id` (one id or an array of ids),
+/// with their whole content, sorted by id. A ruling reaches search only when
+/// the question reuses its words; listing it by the task's key makes it reach
+/// whoever picks the task up.
+async fn task_decisions(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+) -> Result<Vec<Value>, String> {
+    // The id as it appears inside the stored metadata JSON text.
+    let encoded = serde_json::to_string(task_id).map_err(|e| e.to_string())?;
+    let rows = store
+        .list_metadata_containing(namespace, encoded.trim_matches('"'))
+        .await
+        .map_err(|e| e.to_string())?;
+    let names_task = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => s == task_id,
+        Some(Value::Array(ids)) => ids.iter().any(|t| t.as_str() == Some(task_id)),
+        _ => false,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let mut tied: Vec<&SearchResult> = rows
+        .iter()
+        .filter(|r| matches!(r.payload.memory_type.as_str(), "rule" | "fact"))
+        .filter(|r| {
+            names_task(r.payload.metadata.get("waits_on"))
+                || names_task(r.payload.metadata.get("extracted_from"))
+        })
+        .filter(|r| is_live_memory(&r.payload, now))
+        // An unresolved mesh variant is disputed, not a decision; search
+        // leaves it out too.
+        .filter(|r| !crate::synaptic_mesh::conflict::is_conflicting(&r.payload))
+        .collect();
+    tied.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(tied
+        .into_iter()
+        .map(|r| json!({ "id": r.id, "memory_type": r.payload.memory_type, "content": r.payload.content }))
+        .collect())
+}
+
+/// Puts `task_decisions` on a claim or get reply: always present, `[]` when
+/// nothing is tied to the task; a failed read adds `task_decisions_error`.
+async fn add_task_decisions(
+    reply: &mut Value,
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+) {
+    let decisions = task_decisions(store, namespace, task_id).await;
+    if let Some(obj) = reply.as_object_mut() {
+        match decisions {
+            Ok(list) => {
+                obj.insert("task_decisions".to_string(), json!(list));
+            }
+            Err(e) => {
+                obj.insert("task_decisions".to_string(), json!([]));
+                obj.insert(
+                    "task_decisions_error".to_string(),
+                    json!(format!(
+                        "could not read the memories tied to this task: {e}"
+                    )),
+                );
+            }
+        }
+    }
+}
+
 /// The active task's payload with the entries of its cached
 /// `subagent_prompt_injection` left out that quote a memory retired since the
 /// claim (superseded, expired or archived): memory entries naming it and
@@ -823,11 +959,7 @@ pub(crate) async fn task_payload_without_retired_entries(
         return payload.clone();
     };
     let now = chrono::Utc::now().timestamp();
-    let is_live = |row: &MemoryPayload| {
-        row.metadata.get("superseded_by").is_none_or(Value::is_null)
-            && !crate::store::ladybug::is_retired_at(&row.metadata, now)
-            && !crate::handlers::archive_memory::is_archived(row)
-    };
+    let is_live = |row: &MemoryPayload| is_live_memory(row, now);
     // An id is dropped only when no row found for it passes; the same id can
     // exist once in the task's namespace and once in `global`. Golden entries
     // are held to the test that picked them (`collect_golden_rules`), the
@@ -4437,7 +4569,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                     return e;
                 }
             }
-            let body = json!({
+            let mut body = json!({
                 "id": id,
                 "namespace": namespace,
                 "status": from.as_str(),
@@ -4445,6 +4577,11 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                 "note": "already claimed by this session",
                 "task": task_summary(&id, &task.payload, false),
             });
+            // Unlike the notes, the holder may not have these yet: a ruling
+            // can be tied to the task after the first claim. A read: other
+            // claims need not wait for it.
+            drop(_claim_guard);
+            add_task_decisions(&mut body, &store, &namespace, &id).await;
             return encode(&body);
         }
         KernelClaimDecision::RefuseLiveHolder => {
@@ -4632,6 +4769,8 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         "auto_retrieved_context": hits_json,
         "subagent_prompt_injection": subagent_prompt,
     });
+    drop(_claim_guard);
+    add_task_decisions(&mut reply, &store, &namespace, &id).await;
     if let Some(hint) = hint_root
         .as_deref()
         .and_then(|root| crate::root_marker::root_hint(&namespace, root))
@@ -5063,6 +5202,7 @@ pub async fn handle_task_update(
         "task": task_summary(&id, &task.payload, false),
         "graph_queries_count": graph_queries_count,
         "graph_lookup_nudge": Value::Null,
+        "ruling_nudge": ruling_nudge(&id, note.as_deref()),
         "redactions": redactions_json(&redactions),
     }))
 }
@@ -5142,7 +5282,9 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
     }
     let retired = gate::is_retired(&task.payload.metadata, chrono::Utc::now().timestamp());
     label_history_row(&mut summary, &task.payload, retired);
-    encode(&json!({ "id": id, "namespace": namespace, "task": summary }))
+    let mut reply = json!({ "id": id, "namespace": namespace, "task": summary });
+    add_task_decisions(&mut reply, &store, &namespace, &id).await;
+    encode(&reply)
 }
 
 pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> String {
@@ -5964,6 +6106,7 @@ pub async fn handle_task_complete(
     )
     .await;
 
+    let waiting = waiting_memories(&memories, &id, now);
     let mut reply = json!({
         "task": task_summary(&id, &completed.payload, false),
         "extracted_memory_ids": extracted,
@@ -5972,6 +6115,13 @@ pub async fn handle_task_complete(
         "transition": { "from": from_status.as_str(), "to": "done" },
         "redactions": redactions_json(&redactions),
     });
+    if !waiting.is_empty() {
+        reply["retire_hint"] = json!(
+            "These memories waited on this task. Keep only what stays true: replace each with \
+             neurostrata_supersede_memory, or retire it with neurostrata_archive_memory."
+        );
+    }
+    reply["waiting_memories"] = json!(waiting);
     reply["learning_hook"] = serde_json::to_value(&learning_report)
         .unwrap_or_else(|_| json!({ "errors": ["serialize learning hook report"] }));
     if !registry_warnings.is_empty() {
@@ -11425,6 +11575,40 @@ exit 0
         assert_eq!(history[0]["note"], "3 of 5: parser done");
     }
 
+    #[tokio::test]
+    async fn task_update_note_with_a_ruling_carries_a_nudge() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "Owner: reply only, filed #465" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let nudge = parsed["ruling_nudge"]
+            .as_str()
+            .expect("a ruling note carries a nudge");
+        assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+        assert!(nudge.contains("waits_on"), "{nudge}");
+    }
+
+    #[tokio::test]
+    async fn task_update_plain_note_has_null_ruling_nudge() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "3 of 5: parser done" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed.get("ruling_nudge"), Some(&Value::Null));
+    }
+
     /// R7 fix round 1: the count-based nudge is retired but its two wire
     /// fields stay present, so existing `task_update` consumers keep parsing
     /// the same shape. The nudge itself is null, never a manufactured warning.
@@ -13463,6 +13647,205 @@ exit 0
         };
         assert_eq!(row("the old work")["retired"], json!(true), "{list}");
         assert_eq!(row("the shelved work")["archived"], json!(true), "{list}");
+    }
+
+    async fn put_tied_memory(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        memory_type: &str,
+        content: &str,
+        metadata: Value,
+    ) {
+        store
+            .upsert(
+                "MyProj",
+                id,
+                StubEmbedder.embed(content).await.unwrap(),
+                MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: memory_type.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .expect("seed a memory");
+    }
+
+    fn decision_ids(reply: &Value) -> Vec<String> {
+        reply["task_decisions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("task_decisions missing: {reply}"))
+            .iter()
+            .map(|d| d["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Decisions reach the agent by key: every live rule or fact naming the
+    /// task in waits_on or extracted_from (one id or an array) is listed whole;
+    /// rows naming another task, retired, archived or of another type are not.
+    #[tokio::test]
+    async fn task_get_lists_memories_tied_to_the_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        let long = format!("the ruling, whole: {}", "keep every word. ".repeat(60));
+        let past = chrono::Utc::now().timestamp() - 60;
+        let rows = [
+            ("d1", "rule", long.as_str(), json!({ "waits_on": id })),
+            (
+                "d2",
+                "rule",
+                "waits, array",
+                json!({ "waits_on": [other, id] }),
+            ),
+            (
+                "d3",
+                "fact",
+                "extracted, string",
+                json!({ "extracted_from": id }),
+            ),
+            (
+                "d4",
+                "fact",
+                "extracted, array",
+                json!({ "extracted_from": [id] }),
+            ),
+            (
+                "x1",
+                "rule",
+                "another task",
+                json!({ "waits_on": other, "extracted_from": [other] }),
+            ),
+            (
+                "x2",
+                "rule",
+                "a longer id",
+                json!({ "waits_on": format!("{id}x") }),
+            ),
+            (
+                "x3",
+                "rule",
+                "retired",
+                json!({ "waits_on": id, "valid_to": past }),
+            ),
+            (
+                "x4",
+                "fact",
+                "archived",
+                json!({ "extracted_from": [id], "archived": true }),
+            ),
+            // The older tombstone shape: a non-zero number.
+            (
+                "x4b",
+                "fact",
+                "archived the old way",
+                json!({ "extracted_from": [id], "archived": 1 }),
+            ),
+            (
+                "x5",
+                "rule",
+                "superseded",
+                json!({ "waits_on": id, "superseded_by": "d1" }),
+            ),
+            (
+                "x6",
+                "context",
+                "a log line",
+                json!({ "extracted_from": [id] }),
+            ),
+            ("x7", "rule", "mentions only", json!({ "related_to": [id] })),
+            (
+                "x8",
+                "rule",
+                "unresolved mesh variant",
+                json!({ "waits_on": id, "mesh": { "conflict": true } }),
+            ),
+        ];
+        for (row_id, memory_type, content, metadata) in rows {
+            put_tied_memory(&store, row_id, memory_type, content, metadata).await;
+        }
+
+        let reply: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+        )
+        .expect("task_get replies with json");
+        assert_eq!(decision_ids(&reply), ["d1", "d2", "d3", "d4"], "{reply}");
+        let first = &reply["task_decisions"][0];
+        assert_eq!(
+            first["content"],
+            json!(long),
+            "whole content, not a snippet"
+        );
+        assert_eq!(first["memory_type"], json!("rule"));
+        assert!(reply.get("task_decisions_error").is_none(), "{reply}");
+    }
+
+    /// A claim lists the tied memories too, and a repeat claim by the holder
+    /// lists them again: a ruling can be tied to the task after the claim.
+    #[tokio::test]
+    async fn task_claim_lists_memories_tied_to_the_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        put_tied_memory(
+            &store,
+            "d1",
+            "rule",
+            "ruled before the claim",
+            json!({ "waits_on": [id] }),
+        )
+        .await;
+        let args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" });
+        let fresh: Value =
+            serde_json::from_str(&handle_task_claim(args.clone(), store.clone()).await).unwrap();
+        assert_eq!(fresh["transition"]["to"], json!("in_progress"), "{fresh}");
+        assert_eq!(decision_ids(&fresh), ["d1"], "{fresh}");
+        assert_eq!(
+            fresh["task_decisions"][0]["content"],
+            json!("ruled before the claim")
+        );
+
+        put_tied_memory(
+            &store,
+            "d2",
+            "fact",
+            "ruled during the work",
+            json!({ "extracted_from": id }),
+        )
+        .await;
+        let repeat: Value =
+            serde_json::from_str(&handle_task_claim(args, store.clone()).await).unwrap();
+        assert_eq!(
+            repeat["note"],
+            json!("already claimed by this session"),
+            "{repeat}"
+        );
+        assert_eq!(decision_ids(&repeat), ["d1", "d2"], "{repeat}");
+    }
+
+    #[tokio::test]
+    async fn task_with_no_tied_memories_lists_none() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+        )
+        .unwrap();
+        assert_eq!(read["task_decisions"], json!([]), "{read}");
+        assert!(read.get("task_decisions_error").is_none(), "{read}");
+        let claimed: Value = serde_json::from_str(
+            &handle_task_claim(
+                json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
+                store,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(claimed["task_decisions"], json!([]), "{claimed}");
+        assert!(claimed.get("task_decisions_error").is_none(), "{claimed}");
     }
 
     #[tokio::test]
@@ -15902,6 +16285,166 @@ exit 0
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0].as_str(), Some(mem_id.as_str()));
         assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
+    }
+
+    /// Writes a decision row with the given metadata; returns its id.
+    async fn put_decision(
+        store: &Arc<dyn VectorStore>,
+        memory_type: &str,
+        content: &str,
+        metadata: Value,
+    ) -> String {
+        let mem_id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed(content).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                &mem_id,
+                vector,
+                MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: memory_type.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap();
+        mem_id
+    }
+
+    async fn complete_with_lesson(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "reason": "shipped",
+                "memory": { "content": "the lesson of this work" }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("completes");
+        serde_json::from_str(&reply).expect("json reply")
+    }
+
+    #[tokio::test]
+    async fn completing_a_task_lists_memories_waiting_on_it() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        claim(&store, &id).await;
+
+        let rule = put_decision(
+            &store,
+            "rule",
+            "Reply only on #465. Revisit after the merge.",
+            json!({ "waits_on": id.as_str() }),
+        )
+        .await;
+        let fact = put_decision(
+            &store,
+            "fact",
+            "The race is out of scope",
+            json!({ "waits_on": [id.as_str()] }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "waits elsewhere",
+            json!({ "waits_on": other.as_str() }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "already retired",
+            json!({ "waits_on": id.as_str(), "valid_to": 1 }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "fact",
+            "already archived",
+            json!({ "waits_on": id.as_str(), "archived": true }),
+        )
+        .await;
+        // The older tombstone shape: a non-zero number.
+        put_decision(
+            &store,
+            "fact",
+            "archived the old way",
+            json!({ "waits_on": id.as_str(), "archived": 1 }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "already superseded",
+            json!({ "waits_on": id.as_str(), "superseded_by": "newer" }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "unresolved mesh variant",
+            json!({ "waits_on": id.as_str(), "mesh": { "conflict": true } }),
+        )
+        .await;
+
+        let parsed = complete_with_lesson(&store, &id).await;
+        let mut listed: Vec<(String, String)> = parsed["waiting_memories"]
+            .as_array()
+            .expect("waiting_memories is a list")
+            .iter()
+            .map(|m| {
+                (
+                    m["id"].as_str().unwrap().to_string(),
+                    m["first_sentence"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        listed.sort();
+        let mut expected = vec![
+            (rule, "Reply only on #465.".to_string()),
+            (fact, "The race is out of scope".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(listed, expected);
+        let hint = parsed["retire_hint"]
+            .as_str()
+            .expect("hint when something waits");
+        assert!(hint.contains("neurostrata_supersede_memory"), "{hint}");
+        assert!(hint.contains("neurostrata_archive_memory"), "{hint}");
+    }
+
+    #[test]
+    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
+        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
+        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
+        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
+        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
+        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
+        let long = "a".repeat(250);
+        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
+    }
+
+    #[tokio::test]
+    async fn completing_a_task_with_nothing_waiting_returns_an_empty_list() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        let parsed = complete_with_lesson(&store, &id).await;
+        assert_eq!(parsed.get("waiting_memories"), Some(&json!([])));
+        assert!(parsed.get("retire_hint").is_none());
     }
 
     #[tokio::test]

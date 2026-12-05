@@ -26,6 +26,9 @@ use serde_json::Value;
 /// representation some rows still carry. A literal `true` or any non-zero
 /// integer is archived; `false`, zero, strings, arrays, objects, and null are
 /// not. See issue #404.
+///
+/// The `as_u64` fallback matters: serde_json keeps values above `i64::MAX` as
+/// `u64`, so an `as_i64`-only read would treat such a tombstone as live.
 pub(crate) fn archived_flag(metadata: &Value) -> bool {
     match metadata.get("archived") {
         Some(Value::Bool(flag)) => *flag,
@@ -40,7 +43,9 @@ pub(crate) fn archived_flag(metadata: &Value) -> bool {
 
 // v3 switches `content`, `symbol`, and `location` to the `"code_text"` custom
 // code-aware sub-tokenizer analyzer (`neurostrata-5xjo`).
-pub const INDEX_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-tantivy-v3");
+// v4 re-encodes the archive tombstone as a nonzero i64; persisted v3 boolean
+// tombstones must be rebuilt on open.
+pub const INDEX_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-tantivy-v4");
 
 /// Custom Tantivy tokenizer that splits code identifiers on path/namespace
 /// separators, snake_case underscores, camelCase/PascalCase boundaries, and
@@ -239,9 +244,16 @@ pub fn tokenize_code_for_tantivy(text: &str) -> String {
 /// `parse_query` as syntax and the search failed with a propagated parse error
 /// instead of returning matches.
 fn quote_tokenized_query(tokenized: &str) -> String {
-    tokenized
+    let escaped = tokenized.replace('\\', "\\\\").replace('"', "\\\"");
+    // An odd number of quotes is malformed input. Do not let the parser drop
+    // the unmatched fragment and broaden the query: keep the whole text as
+    // one literal phrase so every token is required.
+    if tokenized.chars().filter(|c| *c == '"').count() % 2 == 1 {
+        return format!("\"{escaped}\"");
+    }
+    escaped
         .split_whitespace()
-        .map(|term| format!("\"{}\"", term.replace('\\', "\\\\").replace('"', "\\\"")))
+        .map(|term| format!("\"{term}\""))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -635,6 +647,7 @@ impl TantivyLexicalIndex {
         Ok(())
     }
 
+    #[cfg(test)]
     /// Rebuild from slice (namespace, id, payload) — commit once (§4).
     pub fn rebuild(&self, rows: &[(String, String, MemoryPayload)]) -> Result<usize> {
         self.rebuild_scoped(rows, None)
@@ -736,6 +749,7 @@ impl TantivyLexicalIndex {
         }
     }
 
+    #[cfg(test)]
     /// Search (§4 / §5.4), without a generation filter.
     ///
     /// Production callers use [`Self::search_with_active_generations`] so
@@ -907,7 +921,10 @@ impl TantivyLexicalIndex {
         }
         let filtered_query = BooleanQuery::new(clauses);
 
-        let fetch_limit = (limit.max(1) * 8) as usize;
+        // A caller-supplied fetch window must not overflow or turn into an
+        // unbounded TopDocs collection. Saturate first, then cap the work.
+        const MAX_TANTIVY_FETCH_ROWS: usize = 65_536;
+        let fetch_limit = limit.max(1).saturating_mul(8).min(MAX_TANTIVY_FETCH_ROWS);
         let searcher = self.reader.searcher();
         let top_docs = TopDocs::with_limit(fetch_limit).order_by_score();
         let hits: Vec<(f32, tantivy::DocAddress)> = searcher.search(&filtered_query, &top_docs)?;
@@ -1020,6 +1037,21 @@ mod tests {
     use super::*;
     use crate::traits::MemoryPayload;
     use serde_json::json;
+
+    #[test]
+    fn archived_flag_recognizes_unsigned_tombstone_beyond_i64() {
+        let unsigned = json!({"archived": u64::MAX});
+        assert!(
+            archived_flag(&unsigned),
+            "a nonzero unsigned archive flag above i64::MAX must stay a tombstone"
+        );
+    }
+
+    #[test]
+    fn archived_flag_keeps_zero_unsigned_flag_live() {
+        let unsigned = json!({"archived": 0_u64});
+        assert!(!archived_flag(&unsigned));
+    }
 
     fn dummy_payload(content: &str, symbol: Option<&str>) -> MemoryPayload {
         MemoryPayload {
@@ -1772,5 +1804,230 @@ mod tests {
             ["rule-row".to_string()].into_iter().collect(),
             "include_code_ast=false must exclude code_ast and doc_section rows"
         );
+    }
+    fn payload_with_valid_to(content: &str, valid_to: i64) -> MemoryPayload {
+        MemoryPayload {
+            content: content.to_string(),
+            user_id: "test-user".to_string(),
+            memory_type: "memory".to_string(),
+            agent_name: None,
+            location: "/src/lib.rs".to_string(),
+            location_lines: "1-10".to_string(),
+            metadata: json!({"valid_from": 100, "valid_to": valid_to, "archived": 0}),
+        }
+    }
+
+    fn now_unix() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    fn mutex_payload() -> MemoryPayload {
+        dummy_payload("guarded by a mutex lock", Some("std::sync::Mutex"))
+    }
+
+    #[test]
+    fn test_search_generation_filter_applies_before_top_docs() {
+        // The old shape put competitors in namespace A and searched namespace B.
+        // The query already scopes by namespace, so A never entered TopDocs and
+        // the assertion could pass even if filtering happened after collection.
+        // Put the competitors in the SAME searched namespace and exclude them
+        // with the generation clause instead: a post-collection filter would
+        // let 24 higher-scoring rows exhaust the limit*8 window and starve the
+        // one eligible row.
+        let idx = TantivyLexicalIndex::open_in_ram().unwrap();
+        for i in 0..24 {
+            let p = payload_typed("sharedtoken sharedtoken sharedtoken", "memory");
+            idx.upsert_memory("ns", &format!("t::9::loser{i}"), &p)
+                .unwrap();
+        }
+        let kept = payload_typed(
+            "sharedtoken diluted by many unrelated filler words that lengthen this document considerably beyond the others",
+            "memory",
+        );
+        idx.upsert_memory("ns", "t::3::keep", &kept).unwrap();
+
+        let active = std::collections::HashSet::from([3_u64]);
+        let hits = idx
+            .search_with_active_generations(
+                "ns",
+                "sharedtoken",
+                2,
+                true,
+                true,
+                None,
+                Some(&active),
+                true,
+            )
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == "t::3::keep"),
+            "generation filter must run before TopDocs, got: {:?}",
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn archived_encoding_bumps_index_version_and_forces_rebuild() {
+        assert!(
+            INDEX_VERSION.ends_with("-tantivy-v4"),
+            "the archived-encoding change must invalidate v3 indexes, got: {INDEX_VERSION}"
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "ns-lexical-version-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index_version.txt"), "0.0.0-tantivy-v3\n").unwrap();
+        std::fs::write(dir.join("stale-tombstone-marker"), b"v3").unwrap();
+        let idx = TantivyLexicalIndex::open_or_create(&dir).expect("reopened index");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("index_version.txt"))
+                .unwrap()
+                .trim(),
+            INDEX_VERSION,
+            "opening a stale index must rewrite the version marker"
+        );
+        assert!(
+            !dir.join("stale-tombstone-marker").exists(),
+            "a v3 index must be cleared so boolean tombstones are re-encoded"
+        );
+        drop(idx);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_future_valid_to_stays_visible_until_it_expires() {
+        // A memory whose valid_to lies in the future has not retired yet: an
+        // ordinary search (as_of: None, as search_tantivy_lexical always
+        // passes) must return it, while an already-expired one must not.
+        let idx = TantivyLexicalIndex::open_in_ram().unwrap();
+        let now = now_unix();
+        let live = payload_with_valid_to("expiring token future row", now + 86_400);
+        idx.upsert_memory("ns", "expires-later", &live).unwrap();
+        let dead = payload_with_valid_to("expiring token past row", now - 86_400);
+        idx.upsert_memory("ns", "already-expired", &dead).unwrap();
+
+        let hits = idx
+            .search("ns", "expiring token", 10, true, true, None)
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.id == "expires-later"),
+            "future valid_to must stay visible in an ordinary search, got: {:?}",
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            !hits.iter().any(|h| h.id == "already-expired"),
+            "past valid_to must be hidden in an ordinary search, got: {:?}",
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_search_parser_hostile_boolean_words_are_literal() {
+        let idx = TantivyLexicalIndex::open_in_ram().unwrap();
+        let p = dummy_payload("fish and chips or peas supper", None);
+        idx.upsert_memory("ns", "bool-row", &p).unwrap();
+        // Seed a row containing the literal word `or` plus one that does
+        // not, so a single-term `OR` query proves the word is indexed as
+        // text rather than consumed as empty query syntax.
+        idx.upsert_memory("ns", "or-row", &dummy_payload("or connective token", None))
+            .unwrap();
+        idx.upsert_memory("ns", "chips-row", &dummy_payload("chips only token", None))
+            .unwrap();
+        let hits = idx
+            .search("ns", "OR", 10, true, true, None)
+            .expect("a boolean word must parse as an ordinary literal term");
+        assert!(
+            hits.iter().any(|h| h.id == "or-row"),
+            "OR must match a row containing the literal word, got: {:?}",
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
+        );
+        assert!(
+            !hits.iter().any(|h| h.id == "chips-row"),
+            "OR must not be consumed as an empty operator that matches every row, got: {:?}",
+            hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_search_parser_hostile_leading_plus_minus_are_literal() {
+        let idx = TantivyLexicalIndex::open_in_ram().unwrap();
+        // `mutex-row` carries `Mutex` in its symbol but never the text
+        // `+Mutex`, so matching it proves no must-match operator survived.
+        idx.upsert_memory("ns", "mutex-row", &mutex_payload())
+            .unwrap();
+        // Prove the neutralization itself: every token handed to Tantivy is
+        // quote-wrapped, so a leading `+`/`-` can never be read as syntax.
+        let neutralized = quote_tokenized_query(&tokenize_code_for_tantivy("+Mutex"));
+        assert!(
+            neutralized
+                .split_whitespace()
+                .all(|term| term.starts_with('"') && term.ends_with('"')),
+            "leading '+' must stay inside a quoted literal, got: {neutralized:?}"
+        );
+        // Distinguish literal handling from Tantivy's `+term` operator: under
+        // operator semantics the second term is optional, so a row carrying
+        // only `zzzonlytoken` would be excluded. Neutralized literals are OR'd,
+        // so it must be present.
+        idx.upsert_memory("ns", "zzz-row", &dummy_payload("zzzonlytoken", None))
+            .unwrap();
+        let q = "+Mutex zzzonlytoken";
+        let hits = idx
+            .search("ns", q, 10, true, true, None)
+            .unwrap_or_else(|e| panic!("query {q:?} must not error: {e}"));
+        let ids = hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+        assert!(
+            ids.contains(&"zzz-row".to_string()),
+            "leading '+' must be literal, not a required-term operator: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn test_search_parser_hostile_unbalanced_quote() {
+        let idx = TantivyLexicalIndex::open_in_ram().unwrap();
+        idx.upsert_memory("ns", "quote-row", &dummy_payload("say hello loudly", None))
+            .unwrap();
+        // A row matching only the first word: if the parser drops the
+        // unmatched quoted token and broadens the query, this row leaks in.
+        idx.upsert_memory("ns", "say-only-row", &dummy_payload("say", None))
+            .unwrap();
+        let hits = idx
+            .search("ns", "say \"hello", 10, true, true, None)
+            .expect("unbalanced-quote search must not error");
+        let ids = hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+        assert!(
+            ids.contains(&"quote-row".to_string()),
+            "intended row lost: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"say-only-row".to_string()),
+            "a malformed quote must not broaden the query to unrelated rows: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn test_search_plain_multiword_query_result_set_pin() {
+        // Ordinary multi-word behaviour is unchanged by the fix (this
+        // test is green on the unmodified tree and must stay green).
+        let idx = TantivyLexicalIndex::open_in_ram().unwrap();
+        idx.upsert_memory("ns", "p1", &dummy_payload("alpha beta gamma", None))
+            .unwrap();
+        idx.upsert_memory("ns", "p2", &dummy_payload("alpha beta delta", None))
+            .unwrap();
+        idx.upsert_memory("ns", "p3", &dummy_payload("unrelated omega", None))
+            .unwrap();
+        let hits = idx
+            .search("ns", "alpha beta", 10, true, true, None)
+            .unwrap();
+        let mut ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["p1", "p2"]);
     }
 }
