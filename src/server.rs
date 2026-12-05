@@ -2892,7 +2892,7 @@ async fn handle_context_plan(
     if let Err(reason) = req.policy.enforce() {
         return serde_json::json!({"ok": false, "error": reason}).to_string();
     }
-    let plan = service.plan_with_items(&req, items, budget, max_items);
+    let plan = service.plan_with_items(&req, Vec::new(), items, budget, max_items);
     let mut plan = plan;
     plan.schema_version = CONTEXT_PLAN_SCHEMA_VERSION.to_string();
     plan.applied_scope = effective_ns.to_string();

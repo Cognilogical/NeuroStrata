@@ -4371,7 +4371,7 @@ static CLAIM_LOCKS: OnceLock<StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()
 /// all claim traffic in the shipped topology. The store's upsert API has no
 /// conditional write to build a CAS on, so the process lock is the smallest
 /// honest atomicity mechanism.
-fn claim_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn claim_lock(task_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     let registry = CLAIM_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
     let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, lock| lock.strong_count() > 0);

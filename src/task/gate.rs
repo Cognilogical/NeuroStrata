@@ -566,7 +566,14 @@ pub fn evaluate_scoped(
                     .and_then(|t| t.get("grandfathered"))
                     .and_then(|g| g.as_bool())
                     .unwrap_or(false);
-                if !grandfathered && !extraction_exists(memories, &row.id, now) {
+                // A parked follow-up is staged by a completion that has not
+                // committed yet: it is not real done work until activated, so
+                // it must not block the gate as an unextracted completion.
+                let staged_follow_up = meta
+                    .and_then(|t| t.get("follow_up_staged"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !grandfathered && !staged_follow_up && !extraction_exists(memories, &row.id, now) {
                     let violation = Violation {
                         id: row.id.clone(),
                         kind: "done_without_extraction",

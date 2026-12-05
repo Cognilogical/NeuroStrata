@@ -235,20 +235,7 @@ async fn search_inner(
     let outcome = store
         .with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            let vec_str = format!(
-                "[{}]",
-                // R16: defense-in-depth (no native bind in lbug 0.20.4).
-                // Always emit decimal (e.g. 0 → 0.0) so ARRAY_DISTANCE
-                // binder never sees pure-integer arrays.
-                vector.iter().map(|f| {
-                    let s = format!("{}", f);
-                    if s.contains('.') || s.contains('e') || s.contains('E') {
-                        s
-                    } else {
-                        format!("{}.0", s)
-                    }
-                }).collect::<Vec<_>>().join(",")
-            );
+            let vec_str = cypher_float_array(&vector);
             let now = chrono::Utc::now().timestamp();
 
             // Active generations for this namespace, resolved per source so a
@@ -1506,6 +1493,8 @@ impl OpenProvenance {
 
 pub struct LadybugStore {
     local_path: PathBuf,
+    /// Resolved hard cap on the store's bytes (#414); 0 means no cap.
+    max_db_bytes: u64,
     dimensions: usize,
     db: Arc<Database>,
     dirty: Arc<Dirty>,
@@ -1970,6 +1959,15 @@ impl Dirty {
     }
 }
 
+/// Byte-denominated limits resolved once from `store.*` in the config and the
+/// environment (#414). 0 means no cap for `max_db_bytes` and engine sizing for
+/// `buffer_pool_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoreLimits {
+    pub buffer_pool_bytes: u64,
+    pub max_db_bytes: u64,
+}
+
 /// Marks the store dirty when a blocking write ends, whatever the outcome.
 ///
 /// Constructed inside the blocking task immediately before the statement runs,
@@ -1986,99 +1984,538 @@ impl Drop for MarkDirtyOnDrop {
     }
 }
 
-/// Normal open: checksums on, and replay failures throw. The throw is the whole
-/// point -- with it off the engine swallows a failed verification, opens anyway
-/// and silently drops every record it could not authenticate, which is exactly
-/// the outcome this code exists to make visible.
-fn verifying_config() -> SystemConfig {
-    with_buffer_pool(SystemConfig::default().throw_on_wal_replay_failure(true))
-}
+/// Default pool: measured on a copy of a 739 MB store, three passes over every
+/// namespace, 384 MB queries ran as fast as the engine default (within
+/// run-to-run noise) and cut peak memory by about 15%; 256 MB was 15 to 30%
+/// slower and 192 MB about 50% slower.
+pub(crate) const DEFAULT_BUFFER_POOL_BYTES: u64 = 384 * 1024 * 1024;
 
 /// Smallest buffer pool the daemon will run with. Measured on a copy of a
 /// 705 MB store: 96 MB and up completed every query, 64 MB failed 8 of 12
 /// with "Unable to allocate memory! The buffer pool is full". The floor sits
 /// above the last size that worked because the largest query depends on the
 /// data, which grows.
-const MIN_BUFFER_POOL_MB: u64 = 128;
+pub(crate) const MIN_BUFFER_POOL_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The pool size in force, for the error message that tells a caller what to
 /// change. 0 means the engine sized it.
-static BUFFER_POOL_MB_IN_USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BUFFER_POOL_BYTES_IN_USE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
-/// What size, in MB, to give the buffer pool, and what to say about it.
-/// `configured` is `storage_hygiene.buffer_pool_mb`; `env` is
-/// `NEUROSTRATA_BUFFER_POOL_MB`, which wins when it parses. 0 means "let the
-/// engine decide". Anything else below the floor is raised to it.
-fn resolve_buffer_pool_mb(configured: u64, env: Option<&str>) -> (u64, Option<String>) {
-    let mut note = None;
-    let wanted = match env.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(v) => match v.parse::<u64>() {
-            Ok(n) => n,
+/// Resolve `store.buffer_pool_bytes` and `store.max_db_bytes` with the
+/// environment overrides applied (#414). `NEUROSTRATA_BUFFER_POOL_BYTES` and
+/// `NEUROSTRATA_MAX_DB_BYTES` win when they parse; an unparseable value warns
+/// and falls back to the config. Pool 0 and cap 0 both mean "no bound".
+/// The megabyte variable has no seat at this table: [`crate::config::reject_legacy_pool_env`]
+/// fails closed on it before any store is opened.
+fn resolve_store_limits(
+    configured_pool_bytes: Option<u64>,
+    configured_max_db_bytes: Option<u64>,
+    env_pool: Option<&str>,
+    env_cap: Option<&str>,
+) -> (StoreLimits, Vec<String>) {
+    let mut notes = Vec::new();
+
+    let configured_pool = configured_pool_bytes.unwrap_or(DEFAULT_BUFFER_POOL_BYTES);
+    let mut pool = match env_pool.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => match value.parse::<u64>() {
+            Ok(bytes) => bytes,
             Err(_) => {
-                note = Some(format!(
-                    "NEUROSTRATA_BUFFER_POOL_MB={v:?} is not a number of megabytes; using {configured} from the config"
+                notes.push(format!(
+                    "NEUROSTRATA_BUFFER_POOL_BYTES={value:?} is not a number of bytes; using {configured_pool} from the config"
                 ));
-                configured
+                configured_pool
             }
         },
-        None => configured,
+        None => configured_pool,
     };
-    if wanted == 0 {
-        return (0, note);
-    }
-    if wanted < MIN_BUFFER_POOL_MB {
-        note = Some(format!(
-            "a buffer pool of {wanted} MB is below the {MIN_BUFFER_POOL_MB} MB floor (queries fail under it); using {MIN_BUFFER_POOL_MB} MB"
+    if pool != 0 && pool < MIN_BUFFER_POOL_BYTES {
+        notes.push(format!(
+            "a buffer pool of {pool} bytes is below the {MIN_BUFFER_POOL_BYTES} byte floor \
+             (queries fail under it); using {MIN_BUFFER_POOL_BYTES} bytes"
         ));
-        return (MIN_BUFFER_POOL_MB, note);
+        pool = MIN_BUFFER_POOL_BYTES;
     }
-    (wanted, note)
+
+    let configured_cap = configured_max_db_bytes.unwrap_or(0);
+    let cap = match env_cap.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => match value.parse::<u64>() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                notes.push(format!(
+                    "NEUROSTRATA_MAX_DB_BYTES={value:?} is not a number of bytes; using {configured_cap} from the config"
+                ));
+                configured_cap
+            }
+        },
+        None => configured_cap,
+    };
+
+    (
+        StoreLimits {
+            buffer_pool_bytes: pool,
+            max_db_bytes: cap,
+        },
+        notes,
+    )
 }
 
-/// Caps the engine's buffer pool per `storage_hygiene.buffer_pool_mb` and
-/// `NEUROSTRATA_BUFFER_POOL_MB`. Said once per process, so the log shows what
-/// the daemon is running with.
-fn with_buffer_pool(cfg: SystemConfig) -> SystemConfig {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    // `load`, not `from_default_path`: opening a store must not create a config
-    // file as a side effect. A missing file is the normal case and says nothing.
-    let default_mb = crate::storage::StorageHygieneConfig::default().buffer_pool_mb;
-    let configured = match crate::config::Config::default_path() {
-        Ok(path) if !path.exists() => default_mb,
-        _ => match crate::config::Config::load() {
-            Ok(c) => c.storage_hygiene.buffer_pool_mb,
-            Err(e) => {
-                tracing::warn!(
-                    "could not read the config for buffer_pool_mb, using {default_mb}: {e}"
-                );
-                default_mb
-            }
-        },
-    };
-    let env = std::env::var("NEUROSTRATA_BUFFER_POOL_MB").ok();
-    let (mb, note) = resolve_buffer_pool_mb(configured, env.as_deref());
-    BUFFER_POOL_MB_IN_USE.store(mb, std::sync::atomic::Ordering::Relaxed);
-    SAID.call_once(|| {
-        if let Some(n) = &note {
-            eprintln!("WARNING: {n}");
+/// The configured byte limits. A missing config file is the normal case and
+/// says nothing; an unreadable one warns and leaves the defaults in force.
+fn configured_store_limits() -> (Option<u64>, Option<u64>) {
+    match crate::config::Config::default_path() {
+        Ok(path) if !path.exists() => (None, None),
+        Ok(path) => {
+            let config = crate::config::Config::load().unwrap_or_else(|e| {
+                panic!(
+                    "could not read {} for store limits, refusing to open without the configured                      cap: {e}. Fix the config, or remove it to use the built-in defaults.",
+                    path.display()
+                )
+            });
+            (config.store.buffer_pool_bytes, config.store.max_db_bytes)
         }
-        if mb == 0 {
-            eprintln!("Buffer pool: sized by the engine (storage_hygiene.buffer_pool_mb = 0)");
+        Err(e) => panic!(
+            "could not determine the config path for store limits, refusing to open uncapped: {e}"
+        ),
+    }
+}
+
+/// Resolve the limits from config plus environment, recording the pool in use
+/// for error messages and saying the effective settings once per process.
+fn resolved_store_limits() -> StoreLimits {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    // Fail closed even when a caller bypasses config loading: the legacy
+    // variable must never reach an engine config.
+    crate::config::reject_legacy_pool_env()
+        .expect("the buffer pool is byte-denominated only (#414)");
+    let (configured_pool, configured_cap) = configured_store_limits();
+    let env_pool = std::env::var("NEUROSTRATA_BUFFER_POOL_BYTES").ok();
+    let env_cap = std::env::var("NEUROSTRATA_MAX_DB_BYTES").ok();
+    let (limits, notes) = resolve_store_limits(
+        configured_pool,
+        configured_cap,
+        env_pool.as_deref(),
+        env_cap.as_deref(),
+    );
+    BUFFER_POOL_BYTES_IN_USE.store(
+        limits.buffer_pool_bytes,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    SAID.call_once(|| {
+        for note in &notes {
+            eprintln!("WARNING: {note}");
+        }
+        if limits.buffer_pool_bytes == 0 {
+            eprintln!("Buffer pool: sized by the engine (store.buffer_pool_bytes = 0)");
         } else {
-            eprintln!("Buffer pool: capped at {mb} MB");
+            eprintln!("Buffer pool: capped at {} bytes", limits.buffer_pool_bytes);
+        }
+        if limits.max_db_bytes == 0 {
+            eprintln!("Store size cap: none (store.max_db_bytes = 0)");
+        } else {
+            eprintln!("Store size cap: {} bytes", limits.max_db_bytes);
         }
     });
-    if mb == 0 {
-        cfg
-    } else {
-        cfg.buffer_pool_size(buffer_pool_bytes(mb))
-    }
+    limits
 }
 
-/// Convert MB to the engine's byte count without wrapping. An absurd configured
-/// value saturates; it must never wrap to 0 and silently disable the cap.
-fn buffer_pool_bytes(mb: u64) -> u64 {
-    mb.saturating_mul(1024 * 1024)
+/// The engine refuses a `max_db_size` below 8 MiB, so the backstop never goes
+/// under this even when the cap does.
+const ENGINE_MIN_DB_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The largest power of two a `u64` can hold. `u64::next_power_of_two` panics
+/// above `1 << 63`, so the backstop's round-up saturates here.
+const MAX_POWER_OF_TWO_U64: u64 = 1 << 63;
+
+/// The engine's `max_db_size` backstop: a store that is already above a newly
+/// lowered cap must still open so it can be read, archived, and pruned. A cap
+/// of 0 leaves the engine's own default alone. The engine rejects a
+/// `max_db_size` that is not a power of two, so the chosen size is rounded up.
+/// `next_power_of_two` panics above `1 << 63`, so the round-up saturates at
+/// that largest power-of-two `u64` instead of overflowing on a wild byte count.
+fn size_cap_backstop(cap: u64, current_store_bytes: u64) -> Option<u64> {
+    (cap != 0).then(|| {
+        cap.max(current_store_bytes)
+            .max(ENGINE_MIN_DB_BYTES)
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_POWER_OF_TWO_U64)
+    })
+}
+
+/// Apply the resolved limits to a `SystemConfig`. Separation from
+/// [`resolved_store_limits`] keeps the policy testable without touching the
+/// process environment.
+fn with_limits_on(
+    mut cfg: SystemConfig,
+    limits: StoreLimits,
+    current_store_bytes: u64,
+) -> SystemConfig {
+    if limits.buffer_pool_bytes > 0 {
+        cfg = cfg.buffer_pool_size(limits.buffer_pool_bytes);
+    }
+    if let Some(backstop) = size_cap_backstop(limits.max_db_bytes, current_store_bytes) {
+        cfg = cfg.max_db_size(backstop);
+    }
+    cfg
+}
+
+/// Normal open: checksums on, and replay failures throw. The throw is the whole
+/// point -- with it off the engine swallows a failed verification, opens anyway
+/// and silently drops every record it could not authenticate, which is exactly
+/// the outcome this code exists to make visible.
+fn verifying_config() -> SystemConfig {
+    engine_config_for(resolved_store_limits(), 0)
+}
+
+/// The production open's config: like [`verifying_config`], but the size-cap
+/// backstop knows the store's current bytes so an over-cap store still opens.
+fn verifying_config_for(local_path: &std::path::Path) -> SystemConfig {
+    engine_config_for(resolved_store_limits(), current_store_bytes_at(local_path))
+}
+
+fn with_store_limits_at(cfg: SystemConfig, current_store_bytes: u64) -> SystemConfig {
+    with_limits_on(cfg, resolved_store_limits(), current_store_bytes)
+}
+
+/// The engine config a store is opened with for explicit [`StoreLimits`].
+/// Production passes the resolved limits; tests pass explicit ones so the two
+/// enforcement layers can be exercised without process-global config or
+/// environment.
+fn engine_config_for(limits: StoreLimits, current_store_bytes: u64) -> SystemConfig {
+    with_limits_on(
+        SystemConfig::default().throw_on_wal_replay_failure(true),
+        limits,
+        current_store_bytes,
+    )
+}
+
+/// The store's current on-disk footprint: the database plus both write-ahead
+/// log sides, measured from the filesystem so an uncheckpointed write counts.
+/// Errors are returned, never read as zero: on the admission path a failed
+/// measurement must refuse a capped write, not admit it (#453 review).
+fn measure_store_bytes_at(local_path: &std::path::Path) -> std::io::Result<u64> {
+    let db_bytes = match std::fs::metadata(local_path) {
+        Ok(metadata) => metadata.len(),
+        // A fresh store has no database file yet; that is a real zero.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let (active, frozen) = try_wal_pair_sizes(local_path)?;
+    Ok(db_bytes.saturating_add(active).saturating_add(frozen))
+}
+
+/// Lenient measurement for open/config and tests: an unmeasurable store is
+/// reported as empty there because those paths do not admit writes. The
+/// admission path uses [`measure_store_bytes_at`] and fails closed.
+fn current_store_bytes_at(local_path: &std::path::Path) -> u64 {
+    measure_store_bytes_at(local_path).unwrap_or(0)
+}
+
+/// Inclusive boundary: a write that lands exactly on the cap fits; one byte
+/// past it does not. A cap of 0 never refuses.
+fn would_exceed_cap(current: u64, incoming: u64, cap: u64) -> bool {
+    cap != 0 && current.saturating_add(incoming) > cap
+}
+
+/// Sidecar lock for the byte-cap admission. The in-process writer turn only
+/// orders clones of one `LadybugStore`; a second handle (or a second process)
+/// has its own turn, so the check needs an OS-held file lock to be
+/// authoritative across handles too (#453 review).
+fn cap_lock_path_for(local_path: &std::path::Path) -> std::path::PathBuf {
+    canonical_store_path(local_path).with_extension("store-cap.lock")
+}
+
+/// Resolve symlinks and `..` components before deriving a shared sidecar
+/// path. A database that does not exist yet has no canonical form, so the
+/// nearest existing ancestor is resolved and the missing tail appended; two
+/// aliases of a fresh store then still agree on one lock.
+fn canonical_store_path(local_path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(local_path) {
+        return canonical;
+    }
+    let mut ancestor = local_path.parent();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(dir) = ancestor {
+        if let Ok(base) = std::fs::canonicalize(dir) {
+            let mut resolved = base;
+            for part in tail.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        if let Some(name) = dir.file_name() {
+            tail.push(name.to_os_string());
+        }
+        ancestor = dir.parent();
+    }
+    local_path.to_path_buf()
+}
+
+/// Refuse before any write, naming both the current size and the cap. The only
+/// supported remedies are raising the cap or deleting one hallucinated id via
+/// the CLI; bulk deletion and DB removal are never suggested (#453 review).
+fn store_full_error(current: u64, incoming: u64, cap: u64) -> anyhow::Error {
+    anyhow::anyhow!(
+        "ERROR [STORE_FULL]: the store holds {current} bytes and this write needs about \
+         {incoming} more, past the {cap} byte max_db_bytes cap; raise store.max_db_bytes \
+         (NEUROSTRATA_MAX_DB_BYTES) and restart. If a specific row is a known hallucination, \
+         delete only that single id with `neurostrata-mcp delete`; bulk deletion and removing \
+         the store are not supported"
+    )
+}
+
+/// One database page of headroom per row (#453): a fixed 256-byte allowance
+/// under-counted page, index and WAL growth, so an estimate that fit could
+/// still push the exact byte boundary past the cap.
+const ROW_OVERHEAD_BYTES: u64 = 4096;
+/// Embedding index bookkeeping in addition to the four stored bytes per float.
+const VECTOR_INDEX_BYTES_PER_FLOAT: u64 = 8;
+/// One graph edge row plus its provenance columns.
+const EDGE_ROW_OVERHEAD_BYTES: u64 = 256;
+
+/// Conservative row-size estimate for the pre-write check: the vector's floats
+/// and index entry, every persisted text field, serialized metadata, and a
+/// full page of engine bookkeeping.
+fn estimate_memory_write_bytes(
+    vector_len: usize,
+    id: &str,
+    namespace: &str,
+    payload: &MemoryPayload,
+) -> u64 {
+    let vector = (vector_len as u64).saturating_mul(4 + VECTOR_INDEX_BYTES_PER_FLOAT);
+    let id = id.len() as u64;
+    let namespace = namespace.len() as u64;
+    let content = payload.content.len() as u64;
+    let user_id = payload.user_id.len() as u64;
+    let memory_type = payload.memory_type.len() as u64;
+    let agent_name = payload
+        .agent_name
+        .as_deref()
+        .map_or(0, |name| name.len() as u64);
+    let location = payload.location.len() as u64 + payload.location_lines.len() as u64;
+    let metadata = serde_json::to_vec(&payload.metadata)
+        .map(|bytes| bytes.len() as u64)
+        .unwrap_or(0);
+    vector
+        .saturating_add(id)
+        .saturating_add(namespace)
+        .saturating_add(content)
+        .saturating_add(user_id)
+        .saturating_add(memory_type)
+        .saturating_add(agent_name)
+        .saturating_add(location)
+        .saturating_add(metadata)
+        .saturating_add(ROW_OVERHEAD_BYTES)
+}
+
+/// Estimate for an ordinary row write whose fields are known as plain strings
+/// (counters, access counts, metric samples, intake receipts).
+fn estimate_field_row_bytes(fields: &[&str]) -> u64 {
+    fields.iter().fold(ROW_OVERHEAD_BYTES, |total, field| {
+        total.saturating_add(field.len() as u64)
+    })
+}
+
+/// Conservative WAL growth for a mutation that deletes or rewrites existing
+/// rows: every touched row gets a page, plus the identifier strings the
+/// statement carries. Used by maintenance admission and by the rollback
+/// backfill; only writes that must survive an already-over-cap store use the
+/// exempt recovery path (#453 re-review).
+fn estimate_maintenance_wal_bytes(fields: &[&str], rows: usize) -> u64 {
+    fields.iter().fold(
+        ROW_OVERHEAD_BYTES.saturating_mul(rows.max(1) as u64),
+        |total, field| total.saturating_add(field.len() as u64),
+    )
+}
+
+/// A bulk delete pays for every row it removes and every edge detached from
+/// those rows, not for one nominal row (#453 re-review).
+fn estimate_bulk_delete_bytes(fields: &[&str], rows: u64, edges: u64) -> u64 {
+    estimate_maintenance_wal_bytes(fields, rows.saturating_add(edges).max(1) as usize)
+}
+
+/// Conservative cost of replaying `targets` edge rows plus the metadata
+/// rewrite that carries their provenance. Used before relinking, rebinding
+/// and reconciliation so a growing write cannot pass admission on the cost
+/// of the declarer row alone (#453 follow-up).
+fn estimate_edge_targets_bytes<'a>(
+    rel_type: &str,
+    source: &str,
+    targets: impl Iterator<Item = &'a str>,
+) -> u64 {
+    // The leading allowance is the metadata row rewritten to carry the
+    // provenance; each target then gets its own edge row and full page.
+    targets.fold(ROW_OVERHEAD_BYTES, |total, target| {
+        total
+            .saturating_add(rel_type.len() as u64)
+            .saturating_add(source.len() as u64)
+            .saturating_add(target.len() as u64)
+            .saturating_add(EDGE_ROW_OVERHEAD_BYTES)
+            .saturating_add(ROW_OVERHEAD_BYTES)
+    })
+}
+
+/// Relink replays edges whose source is a real memory id, not a constant.
+/// Counting only the target under-counts long source ids (#453 re-review).
+fn estimate_edge_pairs_bytes<'a>(
+    rel_type: &str,
+    edges: impl Iterator<Item = (&'a str, &'a str)>,
+) -> u64 {
+    edges.fold(ROW_OVERHEAD_BYTES, |total, (source, target)| {
+        total
+            .saturating_add(rel_type.len() as u64)
+            .saturating_add(source.len() as u64)
+            .saturating_add(target.len() as u64)
+            .saturating_add(EDGE_ROW_OVERHEAD_BYTES)
+            .saturating_add(ROW_OVERHEAD_BYTES)
+    })
+}
+
+/// A `governs` stub is a full Memory row with a zero embedding, not just an
+/// edge: account for it before the write, not after (#453 review).
+fn estimate_stub_row_bytes(dimensions: usize, namespace: &str, declared: &str) -> u64 {
+    let path = crate::parser::ingest::normalize_node_path(declared);
+    let stub_id = crate::parser::ingest::qualified_id(namespace, &path);
+    let metadata = serde_json::json!({ "stub": true, "absolute_path": path });
+    let metadata_len = serde_json::to_vec(&metadata)
+        .map(|bytes| bytes.len() as u64)
+        .unwrap_or(0);
+    (dimensions as u64)
+        .saturating_mul(4 + VECTOR_INDEX_BYTES_PER_FLOAT)
+        .saturating_add(stub_id.len() as u64)
+        .saturating_add(namespace.len() as u64)
+        .saturating_add(declared.len() as u64)
+        .saturating_add(metadata_len)
+        .saturating_add(ROW_OVERHEAD_BYTES)
+}
+
+/// Full byte cost of one upsert: the row after canonicalization/enrichment,
+/// every declared edge row with its `edge_sources` provenance, every mention
+/// edge the enriched payload creates, and every stub node it may materialize
+/// (#453 review, #453 re-review).
+fn estimate_upsert_write_bytes(
+    vector_len: usize,
+    id: &str,
+    namespace: &str,
+    payload: &MemoryPayload,
+    dimensions: usize,
+    mentions: &[String],
+) -> u64 {
+    let mut total = estimate_memory_write_bytes(vector_len, id, namespace, payload);
+    let provenance_source = EdgeProvenanceSource::from_row(
+        &payload.metadata,
+        &payload.location,
+        &payload.location_lines,
+        &payload.content,
+    );
+    for spec in edge_specs(&payload.metadata) {
+        total = total
+            .saturating_add(spec.rel_type.len() as u64)
+            .saturating_add(spec.target_id.len() as u64)
+            .saturating_add(id.len() as u64)
+            .saturating_add(namespace.len() as u64)
+            .saturating_add(EDGE_ROW_OVERHEAD_BYTES);
+        // The write repeats the declaration and resolution strings (and the
+        // source path and hash) in `metadata.edge_sources` on the declarer.
+        let (_, entry) = edge_provenance_entry(
+            id,
+            &spec.rel_type,
+            spec.declaration_index,
+            &spec.target_id,
+            &spec.target_id,
+            "self_to_target",
+            &provenance_source,
+        );
+        total = total.saturating_add(
+            serde_json::to_vec(&entry)
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or(0),
+        );
+        if spec.rel_type == "GOVERNS"
+            && payload.memory_type == "rule"
+            && !spec
+                .target_id
+                .contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        {
+            total = total.saturating_add(estimate_stub_row_bytes(
+                dimensions,
+                namespace,
+                &spec.target_id,
+            ));
+        }
+    }
+    // The mention pass creates one RELATES_TO row per enriched mention. Each
+    // edge also persists its `source` (the namespace) and `evidence_id` (the
+    // declaring id), so both strings belong in the estimate (#453 re-review).
+    total
+        .saturating_add(estimate_edge_targets_bytes(
+            "RELATES_TO",
+            id,
+            mentions.iter().map(String::as_str),
+        ))
+        .saturating_add(namespace.len() as u64 * mentions.len() as u64)
+}
+
+fn estimate_action_write_bytes(
+    writes: &[crate::rdf::action::StagedMemoryWrite],
+    edge_deltas: &[crate::rdf::action::EdgeDelta],
+    namespace: &str,
+) -> u64 {
+    let rows = writes.iter().fold(0u64, |total, write| {
+        total.saturating_add(estimate_memory_write_bytes(
+            write.vector.len(),
+            &write.id,
+            namespace,
+            &write.payload,
+        ))
+    });
+    let with_deltas = edge_deltas.iter().fold(rows, |total, edge| {
+        total
+            .saturating_add(edge.source.len() as u64)
+            .saturating_add(edge.relation.len() as u64)
+            .saturating_add(edge.target.len() as u64)
+            .saturating_add(namespace.len() as u64)
+            .saturating_add(EDGE_ROW_OVERHEAD_BYTES)
+            // A materialized edge row costs a full page like every other
+            // edge estimate in this module, not only the edge allowance.
+            .saturating_add(ROW_OVERHEAD_BYTES)
+    });
+    // Every payload-declared edge whose target already exists is materialized
+    // by `conn_upsert_action_row`. At admission we cannot yet know which
+    // targets resolve, so count all of them (#453 re-review).
+    writes.iter().fold(with_deltas, |total, write| {
+        let provenance_source = EdgeProvenanceSource::from_row(
+            &write.payload.metadata,
+            &write.payload.location,
+            &write.payload.location_lines,
+            &write.payload.content,
+        );
+        edge_specs(&write.payload.metadata)
+            .into_iter()
+            .fold(total, |total, spec| {
+                let (_, entry) = edge_provenance_entry(
+                    &write.id,
+                    &spec.rel_type,
+                    spec.declaration_index,
+                    &spec.target_id,
+                    &spec.target_id,
+                    "self_to_target",
+                    &provenance_source,
+                );
+                total
+                    .saturating_add(spec.rel_type.len() as u64)
+                    .saturating_add(spec.target_id.len() as u64)
+                    .saturating_add(write.id.len() as u64)
+                    .saturating_add(namespace.len() as u64)
+                    .saturating_add(ROW_OVERHEAD_BYTES)
+                    .saturating_add(EDGE_ROW_OVERHEAD_BYTES)
+                    .saturating_add(
+                        serde_json::to_vec(&entry)
+                            .map(|bytes| bytes.len() as u64)
+                            .unwrap_or(0),
+                    )
+            })
+    })
 }
 
 /// An engine error that says the buffer pool was too small, with what to do
@@ -2088,11 +2525,16 @@ fn explain_engine_error(e: anyhow::Error) -> anyhow::Error {
     if !text.contains("buffer pool is full") {
         return e;
     }
-    let mb = BUFFER_POOL_MB_IN_USE.load(std::sync::atomic::Ordering::Relaxed);
+    let bytes = BUFFER_POOL_BYTES_IN_USE.load(std::sync::atomic::Ordering::Relaxed);
+    let in_use = if bytes == 0 {
+        "engine-sized".to_string()
+    } else {
+        format!("{bytes} bytes")
+    };
     anyhow::anyhow!(
-        "{text} -- the database engine's buffer pool ({mb} MB) is too small for this query. \
-         Raise storage_hygiene.buffer_pool_mb in ~/.config/neurostrata/config.json, or set \
-         NEUROSTRATA_BUFFER_POOL_MB; 0 lets the engine size it, at the cost of memory."
+        "{text} -- the database engine's buffer pool ({in_use}) is too small for this query. \
+         Raise store.buffer_pool_bytes in ~/.config/neurostrata/config.json, or set \
+         NEUROSTRATA_BUFFER_POOL_BYTES; 0 lets the engine size it, at the cost of memory."
     )
 }
 
@@ -2209,7 +2651,7 @@ fn stop_checkpoints_after_pool_failure(
          ladybug.db, so checkpoints are off until one succeeds or the process restarts; writes \
          still reach the write-ahead log, which is why storage status now reports \
          checkpoints_stopped and counts skipped checkpoints in checkpoint_skips. Raise \
-         NEUROSTRATA_BUFFER_POOL_MB (or storage_hygiene.buffer_pool_mb; 0 lets the engine size it) \
+         NEUROSTRATA_BUFFER_POOL_BYTES (or store.buffer_pool_bytes; 0 lets the engine size it) \
          and restart to checkpoint them. See docs/ops/checkpoint-latch.md."
     );
 }
@@ -2274,69 +2716,94 @@ fn guarded_checkpoint(conn: &Connection, latch: &CheckpointLatch) -> CheckpointR
 }
 
 #[cfg(test)]
-mod buffer_pool_tests {
+mod store_limits_tests {
     use super::*;
 
-    #[test]
-    fn a_huge_value_saturates_instead_of_wrapping_to_zero() {
-        assert_eq!(buffer_pool_bytes(384), 384 * 1024 * 1024);
-        assert_eq!(buffer_pool_bytes(u64::MAX), u64::MAX);
-        assert_ne!(buffer_pool_bytes(u64::MAX), 0);
-    }
+    const MIB: u64 = 1024 * 1024;
 
-    #[test]
-    fn the_config_value_is_used_when_the_environment_says_nothing() {
-        assert_eq!(resolve_buffer_pool_mb(384, None), (384, None));
-        assert_eq!(resolve_buffer_pool_mb(384, Some("  ")), (384, None));
+    fn limits(pool: Option<u64>, cap: Option<u64>) -> (StoreLimits, Vec<String>) {
+        resolve_store_limits(pool, cap, None, None)
     }
 
     #[test]
     fn the_environment_wins_over_the_config() {
-        assert_eq!(resolve_buffer_pool_mb(384, Some("512")), (512, None));
-        assert_eq!(resolve_buffer_pool_mb(384, Some(" 640 ")), (640, None));
+        let (resolved, notes) = resolve_store_limits(
+            Some(512 * MIB),
+            Some(1024 * MIB),
+            Some("805306368"),
+            Some("2147483648"),
+        );
+        assert_eq!(resolved.buffer_pool_bytes, 768 * MIB);
+        assert_eq!(resolved.max_db_bytes, 2048 * MIB);
+        assert!(notes.is_empty(), "{notes:?}");
+
+        let (resolved, notes) =
+            resolve_store_limits(Some(512 * MIB), None, Some(" 671088640 "), Some(""));
+        assert_eq!(resolved.buffer_pool_bytes, 640 * MIB);
+        assert_eq!(resolved.max_db_bytes, 0);
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
-    fn zero_hands_the_sizing_back_to_the_engine() {
-        assert_eq!(resolve_buffer_pool_mb(0, None), (0, None));
-        assert_eq!(resolve_buffer_pool_mb(384, Some("0")), (0, None));
-    }
-
-    #[test]
-    fn a_value_below_the_floor_is_raised_and_said_so() {
-        let (mb, note) = resolve_buffer_pool_mb(64, None);
-        assert_eq!(mb, MIN_BUFFER_POOL_MB);
-        assert!(note.unwrap().contains("floor"));
-        let (mb, _) = resolve_buffer_pool_mb(384, Some("96"));
-        assert_eq!(mb, MIN_BUFFER_POOL_MB);
-        assert_eq!(
-            resolve_buffer_pool_mb(MIN_BUFFER_POOL_MB, None),
-            (MIN_BUFFER_POOL_MB, None)
+    fn an_unparseable_environment_value_falls_back_to_the_config() {
+        let (resolved, notes) = resolve_store_limits(
+            Some(512 * MIB),
+            Some(1024 * MIB),
+            Some("lots"),
+            Some("2GiB"),
+        );
+        assert_eq!(resolved.buffer_pool_bytes, 512 * MIB);
+        assert_eq!(resolved.max_db_bytes, 1024 * MIB);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("NEUROSTRATA_BUFFER_POOL_BYTES")),
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("NEUROSTRATA_MAX_DB_BYTES")),
+            "{notes:?}"
         );
     }
 
     #[test]
-    fn an_environment_value_that_is_not_a_number_falls_back_to_the_config() {
-        let (mb, note) = resolve_buffer_pool_mb(384, Some("lots"));
-        assert_eq!(mb, 384);
-        assert!(note.unwrap().contains("NEUROSTRATA_BUFFER_POOL_MB"));
+    fn zero_means_no_cap_and_the_default_pool_is_bytes() {
+        let (resolved, notes) = limits(None, None);
+        assert_eq!(resolved.buffer_pool_bytes, DEFAULT_BUFFER_POOL_BYTES);
+        assert_eq!(DEFAULT_BUFFER_POOL_BYTES, 384 * MIB);
+        assert_eq!(resolved.max_db_bytes, 0);
+        assert!(notes.is_empty(), "{notes:?}");
+
+        let (resolved, notes) =
+            resolve_store_limits(Some(1024 * MIB), Some(1024 * MIB), Some("0"), Some("0"));
+        assert_eq!(
+            resolved.buffer_pool_bytes, 0,
+            "0 hands the pool to the engine"
+        );
+        assert_eq!(resolved.max_db_bytes, 0, "0 means no cap");
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
-    fn the_default_is_above_the_floor() {
-        let default_mb = crate::storage::StorageHygieneConfig::default().buffer_pool_mb;
-        assert!(default_mb >= MIN_BUFFER_POOL_MB, "{default_mb}");
+    fn a_pool_below_the_floor_is_raised_and_said_so() {
+        let (resolved, notes) = limits(Some(64 * MIB), None);
+        assert_eq!(resolved.buffer_pool_bytes, MIN_BUFFER_POOL_BYTES);
+        assert_eq!(MIN_BUFFER_POOL_BYTES, 128 * MIB);
+        assert!(notes.iter().any(|n| n.contains("floor")), "{notes:?}");
+
+        let (resolved, notes) = limits(Some(MIN_BUFFER_POOL_BYTES), None);
+        assert_eq!(resolved.buffer_pool_bytes, MIN_BUFFER_POOL_BYTES);
+        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
     fn an_older_config_without_the_key_gets_the_default() {
-        let cfg: crate::storage::StorageHygieneConfig =
-            serde_json::from_str(r#"{"checkpoint_interval_secs": 5}"#).unwrap();
-        assert_eq!(cfg.checkpoint_interval_secs, 5);
-        assert_eq!(
-            cfg.buffer_pool_mb,
-            crate::storage::StorageHygieneConfig::default().buffer_pool_mb
-        );
+        let config: crate::config::Config =
+            serde_json::from_str(r#"{"db_path":"test.db"}"#).unwrap();
+        assert_eq!(config.store, crate::config::StoreConfig::default());
+        let (resolved, _) = limits(config.store.buffer_pool_bytes, config.store.max_db_bytes);
+        assert_eq!(resolved.buffer_pool_bytes, DEFAULT_BUFFER_POOL_BYTES);
+        assert_eq!(resolved.max_db_bytes, 0);
     }
 
     #[test]
@@ -2346,52 +2813,100 @@ mod buffer_pool_tests {
         );
         let text = explain_engine_error(full).to_string();
         assert!(text.contains("The buffer pool is full"), "{text}");
-        assert!(text.contains("storage_hygiene.buffer_pool_mb"), "{text}");
-        assert!(text.contains("NEUROSTRATA_BUFFER_POOL_MB"), "{text}");
+        assert!(text.contains("store.buffer_pool_bytes"), "{text}");
+        assert!(text.contains("NEUROSTRATA_BUFFER_POOL_BYTES"), "{text}");
 
         let other = explain_engine_error(anyhow::anyhow!("Parser exception: nope")).to_string();
         assert_eq!(other, "Parser exception: nope");
     }
 
-    /// A pool far under the floor must fail with the explained error, not
-    /// silently return nothing. Needs a COPY of a database (never the live one):
-    ///   NS_PROBE_DB=<dir with a copy of ladybug.db> cargo test --release \
-    ///   --bin neurostrata-mcp a_pool_too_small_for_the_data_fails_with_advice -- --ignored
-    #[tokio::test]
-    #[ignore]
-    async fn a_pool_too_small_for_the_data_fails_with_advice() {
-        use crate::traits::VectorStore;
-        let dir = std::path::PathBuf::from(std::env::var("NS_PROBE_DB").expect("NS_PROBE_DB"));
-        let cfg = SystemConfig::default()
-            .buffer_pool_size(64 * 1024 * 1024)
-            .throw_on_wal_replay_failure(true);
-        let store =
-            LadybugStore::with_system_config(&dir.join("ladybug.db"), 768, cfg).expect("open");
-        let namespaces = store.list_namespaces().await.expect("namespaces");
-        let mut advised = 0;
-        for ns in &namespaces {
-            if let Err(e) = store.search(ns, vec![0.05; 768], 5, false, false).await {
-                let text = e.to_string();
-                if text.contains("storage_hygiene.buffer_pool_mb") {
-                    advised += 1;
-                }
-            }
-        }
+    /// Owner ruling 2026-11-27 (#414): the megabyte variable is not a setting.
+    /// It is rejected with the exact byte replacement and cannot size the pool;
+    /// the byte-denominated path keeps working.
+    #[test]
+    fn a_legacy_megabyte_env_value_is_rejected_and_never_sets_the_pool() {
+        let err = crate::config::legacy_pool_env_error("768");
+        assert!(err.contains("NEUROSTRATA_BUFFER_POOL_MB"), "{err}");
         assert!(
-            advised > 0,
-            "no search failed with the advice; the pool may be big enough here"
+            err.contains("NEUROSTRATA_BUFFER_POOL_BYTES=805306368"),
+            "{err}"
+        );
+        assert!(crate::config::reject_legacy_pool_env_at(Some(" 768 ")).is_err());
+        assert!(crate::config::reject_legacy_pool_env_at(Some("lots")).is_err());
+        assert!(crate::config::reject_legacy_pool_env_at(None).is_ok());
+        assert!(crate::config::reject_legacy_pool_env_at(Some("")).is_ok());
+
+        let (limits, notes) = resolve_store_limits(Some(512 * MIB), None, Some("805306368"), None);
+        assert_eq!(limits.buffer_pool_bytes, 768 * MIB);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// The env-reading wrapper itself is under test here, not only the pure
+    /// `_at` helper: if `reject_legacy_pool_env` stopped reading
+    /// `NEUROSTRATA_BUFFER_POOL_MB` or stopped forwarding its value, the
+    /// assertions below fail. Serialized and scoped: the variable is
+    /// process-wide, so the previous value is restored before the lock is
+    /// released.
+    #[test]
+    fn the_legacy_env_lookup_itself_rejects_a_set_megabyte_value() {
+        static LEGACY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _serial = LEGACY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var("NEUROSTRATA_BUFFER_POOL_MB").ok();
+        std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB");
+        assert!(
+            crate::config::reject_legacy_pool_env().is_ok(),
+            "an unset legacy variable is not an error"
+        );
+        std::env::set_var("NEUROSTRATA_BUFFER_POOL_MB", "768");
+        let err = crate::config::reject_legacy_pool_env()
+            .expect_err("the real env lookup must reject a set megabyte value");
+        assert!(
+            err.to_string()
+                .contains("NEUROSTRATA_BUFFER_POOL_BYTES=805306368"),
+            "{err}"
+        );
+        match previous {
+            Some(value) => std::env::set_var("NEUROSTRATA_BUFFER_POOL_MB", value),
+            None => std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB"),
+        }
+    }
+
+    /// PR #453 review: assert the value that reaches the engine, not just the
+    /// pure backstop helper. `SystemConfig` has no getters, so its Debug form
+    /// is the observable surface of the config passed to `Database`.
+    #[test]
+    fn with_limits_on_installs_the_backstop_and_pool_in_the_engine_config() {
+        let limits = StoreLimits {
+            buffer_pool_bytes: 512 * MIB,
+            max_db_bytes: 20 * MIB,
+        };
+        let cfg = with_limits_on(SystemConfig::default(), limits, 24 * MIB);
+        let shown = format!("{cfg:?}");
+        assert!(
+            shown.contains(&format!("max_db_size: {}", 32 * MIB)),
+            "the engine must receive the computed backstop: {shown}"
+        );
+        assert!(
+            shown.contains(&format!("buffer_pool_size: {}", 512 * MIB)),
+            "the engine must receive the resolved pool: {shown}"
         );
     }
+}
+
+#[cfg(test)]
+mod checkpoint_latch_tests {
+    use super::*;
 
     /// A WAL too large for the pool to checkpoint, as one big relink leaves it:
     /// without the stop, each write's post-commit checkpoint and each periodic
     /// checkpoint failed again and grew the file each time.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_checkpoint_out_of_pool_is_not_retried() {
         use crate::traits::VectorStore;
         // `checkpoint_failures` is process-global, and the latch tests assert
         // it does not move for a skip (#211).
-        let _guard = super::checkpoint_latch_tests::counter_lock();
+        let _guard = counter_lock();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("ladybug.db");
         let pool = |mb: u64| {
@@ -2490,11 +3005,6 @@ mod buffer_pool_tests {
         eprintln!("close changed ladybug.db by {on_close} bytes");
         assert_eq!(on_close, 0, "closing the store retried the checkpoint");
     }
-}
-
-#[cfg(test)]
-mod checkpoint_latch_tests {
-    use super::*;
 
     /// `checkpoint_failures` is process-global, so a test that reads it must
     /// not run beside the one test that deliberately fails checkpoints. A
@@ -2837,10 +3347,11 @@ fn unverified_replay_checksums_for(local_path: &std::path::Path) -> bool {
 /// semantic deserialization failure hidden behind the initial `checkWALHeader`
 /// mismatch still surfaces before a lenient retry can consume a frozen WAL.
 fn wal_header_checksums_config_for(local_path: &std::path::Path) -> SystemConfig {
-    with_buffer_pool(
+    with_store_limits_at(
         SystemConfig::default()
             .throw_on_wal_replay_failure(true)
             .enable_checksums(unverified_replay_checksums_for(local_path)),
+        current_store_bytes_at(local_path),
     )
 }
 
@@ -2852,10 +3363,11 @@ fn wal_header_checksums_config_for(local_path: &std::path::Path) -> SystemConfig
 /// engine's `Deserializer` to mis-parse the 8-byte checksum framing after the
 /// header and discard every record.
 fn unverified_replay_config_for(local_path: &std::path::Path) -> SystemConfig {
-    with_buffer_pool(
+    with_store_limits_at(
         SystemConfig::default()
             .throw_on_wal_replay_failure(false)
             .enable_checksums(unverified_replay_checksums_for(local_path)),
+        current_store_bytes_at(local_path),
     )
 }
 
@@ -3330,14 +3842,21 @@ fn observe_wal_side(
     }
 }
 
-/// True byte sizes of both WAL sides, taken at one instant.
-fn wal_pair_sizes(local_path: &std::path::Path) -> (u64, u64) {
-    let len = |side: WalSide| {
-        std::fs::metadata(side.path(local_path))
-            .map(|m| m.len())
-            .unwrap_or(0)
+/// True byte sizes of both WAL sides at one instant. An absent side is zero;
+/// any other stat error is returned so capped admission cannot treat a live
+/// WAL as smaller than it is (#453 review).
+fn try_wal_pair_sizes(local_path: &std::path::Path) -> std::io::Result<(u64, u64)> {
+    let len = |side: WalSide| match std::fs::metadata(side.path(local_path)) {
+        Ok(metadata) => Ok(metadata.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
     };
-    (len(WalSide::Active), len(WalSide::Frozen))
+    Ok((len(WalSide::Active)?, len(WalSide::Frozen)?))
+}
+
+/// Lenient WAL sizes for the accounting and checkpoint paths.
+fn wal_pair_sizes(local_path: &std::path::Path) -> (u64, u64) {
+    try_wal_pair_sizes(local_path).unwrap_or((0, 0))
 }
 
 fn wal_side_set(side: WalSide) -> crate::store::wal_accounting::SideSet {
@@ -4212,7 +4731,12 @@ fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database> {
             .unwrap_or_else(verifying_config),
         ArmMode::WalHeaderChecksums => wal_header_checksums_config_for(request.local_path),
         ArmMode::LenientTail => unverified_replay_config_for(request.local_path),
-        ArmMode::VerifiedReopen | ArmMode::QuarantineReopen => verifying_config(),
+        // The reopen must know the store's real current bytes, not 0: an
+        // over-cap store still has to open so it can be read and pruned, and
+        // a backstop sized from 0 would refuse it (#414 Fix 2A).
+        ArmMode::VerifiedReopen | ArmMode::QuarantineReopen => {
+            verifying_config_for(request.local_path)
+        }
     };
     Ok(Database::new(request.local_path, config)?)
 }
@@ -4583,8 +5107,8 @@ impl Drop for LadybugStore {
                 "WARNING: closing with checkpoints stopped after a buffer-pool failure. The writes \
                  stay in the write-ahead log, so the next open replays them and reports an unclean \
                  shutdown. That report is expected here: restart with a larger pool \
-                 (NEUROSTRATA_BUFFER_POOL_MB or storage_hygiene.buffer_pool_mb; 0 lets the engine \
-                 size it) and the log is checkpointed. See docs/ops/checkpoint-latch.md."
+                 (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 lets the \
+                 engine size it) and the log is checkpointed. See docs/ops/checkpoint-latch.md."
             );
             return;
         }
@@ -4989,7 +5513,18 @@ impl LadybugStore {
             .max_db_size(max_db_size)
             .buffer_pool_size(buffer_pool_size)
             .throw_on_wal_replay_failure(true);
-        Self::with_system_config(local_path, dimensions, cfg)
+        // Keep the test harness's explicit, small footprint: the production
+        // store limits (including the 384 MiB default pool) deliberately do
+        // not apply here.
+        Self::with_system_config_and_limits(
+            local_path,
+            dimensions,
+            cfg,
+            StoreLimits {
+                buffer_pool_bytes: 0,
+                max_db_bytes: 0,
+            },
+        )
     }
 
     /// Test-only: replace a row's metadata exactly as given, bypassing the
@@ -5005,7 +5540,7 @@ impl LadybugStore {
         let namespace = namespace.to_string();
         let id = id.to_string();
         let metadata = serde_json::to_string(&metadata)?;
-        self.write_with_deadline("test raw metadata overwrite", move |conn| {
+        self.write_with_deadline_unmetered("test raw metadata overwrite", move |conn| {
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' SET m.metadata = '{}'",
                 escape_ladybug_string(&namespace),
@@ -5024,7 +5559,9 @@ impl LadybugStore {
         if std::env::var("NEUROSTRATA_TEST_DB_CONFIG").is_ok() {
             return Self::for_testing(local_path, dimensions);
         }
-        Self::with_system_config(local_path, dimensions, verifying_config())
+        let local_path = local_path.into();
+        let initial_config = verifying_config_for(&local_path);
+        Self::with_system_config(local_path, dimensions, initial_config)
     }
 
     /// Open the database with a custom `SystemConfig`. Production paths go
@@ -5036,6 +5573,20 @@ impl LadybugStore {
         local_path: impl Into<PathBuf>,
         dimensions: usize,
         initial_config: SystemConfig,
+    ) -> Result<Self> {
+        Self::with_system_config_and_limits(
+            local_path,
+            dimensions,
+            initial_config,
+            resolved_store_limits(),
+        )
+    }
+
+    fn with_system_config_and_limits(
+        local_path: impl Into<PathBuf>,
+        dimensions: usize,
+        initial_config: SystemConfig,
+        limits: StoreLimits,
     ) -> Result<Self> {
         let local_path = local_path.into();
 
@@ -5073,9 +5624,9 @@ impl LadybugStore {
             eprintln!(
                 "If that process logged `checkpoints_stopped` or a checkpoint running out of \
                  buffer pool, it stopped checkpointing on purpose and this log is what it left. \
-                 Restart with a larger pool (NEUROSTRATA_BUFFER_POOL_MB or \
-                 storage_hygiene.buffer_pool_mb; 0 lets the engine size it) so the replay is \
-                 checkpointed; see docs/ops/checkpoint-latch.md."
+                 Restart with a larger pool (NEUROSTRATA_BUFFER_POOL_BYTES or \
+                 store.buffer_pool_bytes; 0 lets the engine size it) so the replay is \
+                 checkpointed; see docs/features-api/ops/checkpoint-latch.md."
             );
         }
         let pre = (
@@ -5118,6 +5669,7 @@ impl LadybugStore {
         let alias_state = db_alias_state(&local_path);
         Ok(Self {
             local_path,
+            max_db_bytes: limits.max_db_bytes,
             dimensions,
             db: Arc::new(db),
             dirty: Arc::new(Dirty::default()),
@@ -5684,9 +6236,12 @@ impl LadybugStore {
         let (create_node_table, create_rel_tables) = memory_table_ddl(dimensions);
         let stamp = self.locked_unknown_stamp();
         let _ = self
-            .write_with_deadline("re-attesting an empty LockedUnknown store", move |conn| {
-                stamp.attest_and_stamp(conn, dimensions, &create_node_table, &create_rel_tables)
-            })
+            .write_with_deadline_unmetered(
+                "re-attesting an empty LockedUnknown store",
+                move |conn| {
+                    stamp.attest_and_stamp(conn, dimensions, &create_node_table, &create_rel_tables)
+                },
+            )
             .await;
     }
 
@@ -5723,6 +6278,13 @@ impl LadybugStore {
         if !self.serving_matches_configured(&serving) {
             return Ok(false);
         }
+        // The migration writes an identity sidecar and can grow the WAL;
+        // an under-cap store must refuse it rather than cross the cap.
+        let incoming = estimate_field_row_bytes(&[
+            &self.local_path.to_string_lossy(),
+            &format!("{serving:?}"),
+            &self.dimensions.to_string(),
+        ]);
         let migration = LockedUnknownMigration {
             store_state: Arc::clone(&self.store_state),
             local_path: self.local_path.clone(),
@@ -5730,8 +6292,9 @@ impl LadybugStore {
             dimensions: self.dimensions,
         };
         let outcome = self
-            .write_with_deadline(
+            .write_with_deadline_within_cap(
                 "migrating a data-bearing LockedUnknown store",
+                Some(incoming),
                 move |conn| migration.migrate_data_bearing(conn),
             )
             .await?;
@@ -5973,6 +6536,17 @@ impl LadybugStore {
         Ok(())
     }
 
+    /// Compatibility entry point for the store-busy contract from main: same
+    /// bounded turn and dirty-on-dispatch semantics, with no byte-cap estimate.
+    /// New growing writes must use [`Self::write_with_deadline_within_cap`].
+    async fn write_with_deadline<T, F>(&self, what: &'static str, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
+    {
+        self.write_with_deadline_unmetered(what, f).await
+    }
+
     /// Runs a write with a deadline, so a caller is told the database is busy
     /// rather than left holding a connection that never answers. Engine-level
     /// lock waits of two and a half minutes were measured while a burst of
@@ -5990,7 +6564,69 @@ impl LadybugStore {
     ///: each waited its 30s, gave up, and handed the
     /// turn to the next. Held by the task, the turn is released when the work
     /// actually finishes, so a caller giving up costs a wait instead.
-    async fn write_with_deadline<T, F>(&self, what: &'static str, f: F) -> Result<T>
+    ///
+    /// This variant is EXPLICITLY unmetered: it is only for deletion,
+    /// maintenance and open-time writes that must work on an over-cap store.
+    /// Every growing write uses [`Self::write_with_deadline_within_cap`] with
+    /// a conservative incoming estimate (#453 follow-up).
+    async fn write_with_deadline_unmetered<T, F>(&self, what: &'static str, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
+    {
+        self.write_with_deadline_admitted(what, None, false, f)
+            .await
+    }
+
+    /// Strict cap admission. A write that would push an under-cap store past
+    /// `max_db_bytes` is refused before it reaches the engine.
+    async fn write_with_deadline_within_cap<T, F>(
+        &self,
+        what: &'static str,
+        incoming_bytes: Option<u64>,
+        f: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
+    {
+        self.write_with_deadline_admitted(what, incoming_bytes, false, f)
+            .await
+    }
+
+    /// Cap admission for writes that must remain possible on an already
+    /// over-cap store (single-id deletion, schema init, hygiene repair).
+    /// Their WAL growth is still accounted for while the store is under the
+    /// cap; once it is over, refusing them would prevent recovery (#453 review).
+    async fn write_with_deadline_recovery<T, F>(
+        &self,
+        what: &'static str,
+        incoming_bytes: u64,
+        f: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
+    {
+        self.write_with_deadline_admitted(what, Some(incoming_bytes), true, f)
+            .await
+    }
+
+    /// [`Self::write_with_deadline_unmetered`] with the `max_db_bytes` admission check
+    /// taken inside the *same* exclusive writer turn as the write itself.
+    ///
+    /// Checking before the turn (as a plain pre-flight does) lets two
+    /// concurrent writers each observe the same headroom and both proceed,
+    /// overshooting the cap (#414 Fix 2B). Here the second writer cannot read
+    /// the store's size until the first writer's turn is released, so the
+    /// serialized check sees the bytes the first write left behind.
+    async fn write_with_deadline_admitted<T, F>(
+        &self,
+        what: &'static str,
+        incoming_bytes: Option<u64>,
+        recovery: bool,
+        f: F,
+    ) -> Result<T>
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
@@ -5998,6 +6634,19 @@ impl LadybugStore {
         let write_lock = Arc::clone(&self.write_lock);
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
+        let local_path = self.local_path.clone();
+        let max_db_bytes = self.max_db_bytes;
+        let cap_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refused_flag = Arc::clone(&cap_refused);
+        // A zero cap is "no bound": admission, its measurement, and the
+        // cross-process cap sidecar must not gate (or fail) an uncapped
+        // write, e.g. in a directory where the sidecar cannot be created.
+        let incoming_bytes = if max_db_bytes == 0 {
+            None
+        } else {
+            incoming_bytes
+        };
+        let cap_lock_path = incoming_bytes.map(|_| cap_lock_path_for(&local_path));
         let dirty = Arc::clone(&self.dirty);
 
         // One deadline covers both the wait for the writer's turn and the
@@ -6014,9 +6663,69 @@ impl LadybugStore {
             // has been started yet.
             let mut turn = write_lock.lock_owned().await;
 
-            // The turn orders our own writers; the background checkpoint and
-            // any other process are outside it, so a refusal can still arrive.
-            // Those clear in milliseconds, so wait and try again rather than
+            // Serialize the measurement against every handle and process that
+            // honours this cap. The in-process turn alone cannot order a second
+            // `LadybugStore` opened on the same path (#453 review). An Arc clone
+            // travels into the blocking task, so a caller that gives up at the
+            // deadline cannot release the OS lock while the detached engine
+            // write is still running.
+            let cap_guard = if let Some(lock_path) = cap_lock_path {
+                match tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+                    let file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .read(true)
+                        .write(true)
+                        .open(&lock_path)?;
+                    fs2::FileExt::lock_exclusive(&file)?;
+                    Ok(file)
+                })
+                .await
+                {
+                    Ok(Ok(file)) => Some(std::sync::Arc::new(file)),
+                    Ok(Err(e)) => {
+                        return Err(anyhow::anyhow!(
+                            "ERROR [STORE_FULL]: cannot hold the cross-process cap lock ({e})"
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(anyhow::anyhow!(
+                            "ERROR [STORE_FULL]: the cap-lock task failed ({e})"
+                        ))
+                    }
+                }
+            } else {
+                None
+            };
+
+            // The authoritative cap check: both the turn and the file lock are
+            // exclusive, so the current bytes cannot change between the check
+            // and the write below.
+            if let Some(incoming) = incoming_bytes {
+                // Fail closed: an unreadable database or WAL must never be
+                // treated as empty at the admission point (#453 review).
+                let current = measure_store_bytes_at(&local_path).map_err(|e| {
+                    anyhow::anyhow!(
+                        "ERROR [STORE_FULL]: cannot measure the store before a capped \
+                         write ({e}); refusing rather than assuming it is empty"
+                    )
+                })?;
+                // Recovery writes still pay for WAL growth while the store is
+                // under the cap. A store already at (or over) the cap must
+                // accept schema init and repair writes or it can never be
+                // opened or repaired again (#453 re-review).
+                let at_or_over_cap = max_db_bytes != 0 && current >= max_db_bytes;
+                if (!recovery || !at_or_over_cap)
+                    && would_exceed_cap(current, incoming, max_db_bytes)
+                {
+                    refused_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(store_full_error(current, incoming, max_db_bytes));
+                }
+            }
+
+            // The turn orders our own writers and the file lock orders every
+            // other handle that honours the cap. A background checkpoint can
+            // still collide at the engine, so wait and retry rather than
             // handing the caller a failure it can do nothing about.
             let mut attempt = 0;
             loop {
@@ -6025,6 +6734,7 @@ impl LadybugStore {
                     latch.clone(),
                     Some(Arc::clone(&dirty)),
                     turn,
+                    cap_guard.clone(),
                     f.clone(),
                 )
                 .await?;
@@ -6046,7 +6756,8 @@ impl LadybugStore {
         })
         .await;
 
-        if outcome.is_err() {
+        let refused = cap_refused.load(std::sync::atomic::Ordering::Relaxed);
+        if outcome.is_err() && !refused {
             WRITES_ABANDONED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(message) = outcome.as_ref().err().and_then(store_busy_message) {
                 tracing::debug!("write turn ended busy: {message}");
@@ -6058,6 +6769,9 @@ impl LadybugStore {
             );
         }
 
+        // Dirty marking moved into the blocking task: a caller that gave up
+        // while queued started no statement, so it marks nothing; a cap
+        // refusal likewise never reaches the engine.
         outcome
     }
 
@@ -6073,6 +6787,7 @@ impl LadybugStore {
         latch: CheckpointLatch,
         dirty: Option<Arc<Dirty>>,
         turn: tokio::sync::OwnedMutexGuard<()>,
+        cap_guard: Option<Arc<std::fs::File>>,
         f: F,
     ) -> Result<(tokio::sync::OwnedMutexGuard<()>, Result<T>)>
     where
@@ -6081,6 +6796,11 @@ impl LadybugStore {
     {
         ENGINE_CALLS_STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tokio::task::spawn_blocking(move || {
+            // The cap guard is owned by THIS task, not by the awaited future.
+            // A timed-out caller drops its Arc, but the writer keeps the OS
+            // lock until the engine call returns (#453 re-review).
+            let _cap_guard = cap_guard;
+
             // Bind this engine turn to the store's test-only fault plan, if one
             // is armed. Compiled out of production builds.
             #[cfg(test)]
@@ -8100,6 +8820,25 @@ fn norm_path(
         .collect()
 }
 
+/// A Cypher float-array literal for `vector`. There is no native bind in
+/// lbug 0.20.4, so vectors are spelled into the query; every element is
+/// written with a decimal point (0 as 0.0) because the ARRAY_DISTANCE binder
+/// refuses a pure-integer array.
+fn cypher_float_array(vector: &[f32]) -> String {
+    let elements: Vec<String> = vector
+        .iter()
+        .map(|f| {
+            let s = format!("{}", f);
+            if s.contains('.') || s.contains('e') || s.contains('E') {
+                s
+            } else {
+                format!("{}.0", s)
+            }
+        })
+        .collect();
+    format!("[{}]", elements.join(","))
+}
+
 pub(crate) fn escape_ladybug_string(s: &str) -> String {
     s.replace("\\", "\\\\").replace("'", "\\'")
 }
@@ -8468,6 +9207,52 @@ impl LadybugStore {
             .await
     }
 
+    /// Length of the metadata column a counter write will rewrite in full.
+    /// A failed read is an error: admission must not estimate it as empty.
+    async fn metadata_len_for_estimate(&self, namespace: &str, id: &str) -> Result<u64> {
+        let safe_ns = escape_ladybug_string(namespace);
+        let safe_id = escape_ladybug_string(id);
+        self.with_conn(move |conn| {
+            let query = format!(
+                "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
+                 RETURN m.metadata"
+            );
+            let mut rows = conn.query(&query)?;
+            Ok(rows
+                .next()
+                .map(|row| format!("{}", row[0]).len() as u64)
+                .unwrap_or(0))
+        })
+        .await
+    }
+
+    /// Count the rows a delete predicate will remove and the edges attached
+    /// to them. The counts feed a conservative admission estimate before the
+    /// write; a read failure propagates rather than shrinking the estimate.
+    async fn count_delete_targets(&self, predicate: &str) -> Result<(u64, u64)> {
+        let predicate = predicate.to_string();
+        self.with_conn(move |conn| {
+            let count = |query: String| -> Result<u64> {
+                let mut rows = conn.query(&query)?;
+                Ok(rows
+                    .next()
+                    .map(|row| format!("{}", row[0]).parse::<u64>().unwrap_or(0))
+                    .unwrap_or(0))
+            };
+            let rows = count(format!(
+                "MATCH (m:Memory) WHERE {predicate} RETURN count(*)"
+            ))?;
+            let outgoing = count(format!(
+                "MATCH (m:Memory)-[r]->(:Memory) WHERE {predicate} RETURN count(*)"
+            ))?;
+            let incoming = count(format!(
+                "MATCH (:Memory)-[r]->(m:Memory) WHERE {predicate} RETURN count(*)"
+            ))?;
+            Ok((rows, outgoing.saturating_add(incoming)))
+        })
+        .await
+    }
+
     async fn delete_generation_inner(
         &self,
         namespace: &str,
@@ -8478,7 +9263,13 @@ impl LadybugStore {
             anyhow::bail!("generation 0 is not generation-scoped");
         }
         let namespace_owned = namespace.to_string();
-        self.write_with_deadline("pruning a superseded generation", move |conn| {
+        let safe_ns = escape_ladybug_string(namespace);
+        let prefix = crate::parser::ingest::generation_scoped_id(namespace, generation, "");
+        let safe_prefix = escape_ladybug_string(&prefix);
+        let predicate = format!("m.namespace = '{safe_ns}' AND m.id STARTS WITH '{safe_prefix}'");
+        let (rows, edges) = self.count_delete_targets(&predicate).await?;
+        let incoming = estimate_bulk_delete_bytes(&[namespace, &prefix], rows, edges);
+        self.write_with_deadline_recovery("pruning a superseded generation", incoming, move |conn| {
             // Both checks run INSIDE the write turn. A publication or rollback
             // (`publish_generation`) takes the same writer lock, so it cannot
             // move the pointer between the check and the delete. The checked
@@ -8614,9 +9405,34 @@ impl LadybugStore {
         // unprunable forever; the live set below then excludes generations
         // whose ingest is genuinely still running.
         let ns_cleanup = namespace.to_string();
-        self.write_with_deadline("clearing abandoned staging markers", move |conn| {
-            clear_abandoned_staging(conn, &ns_cleanup, chrono::Utc::now().timestamp())
-        })
+        // The cleanup deletes every marker past the TTL, not one nominal
+        // row: count them with the same predicate the delete uses and pay
+        // for each at admission.
+        let cutoff = chrono::Utc::now()
+            .timestamp()
+            .saturating_sub(STAGING_TTL_SECS);
+        let stale_markers = self
+            .with_conn({
+                let namespace = namespace.to_string();
+                move |conn| {
+                    let query = format!(
+                        "MATCH (s:StagingGeneration) WHERE s.namespace = '{}' AND s.created_at < {cutoff} RETURN count(*)",
+                        escape_ladybug_string(&namespace)
+                    );
+                    let mut rows = conn.query(&query)?;
+                    Ok(rows
+                        .next()
+                        .map(|row| format!("{}", row[0]).parse::<u64>().unwrap_or(0))
+                        .unwrap_or(0))
+                }
+            })
+            .await?;
+        let incoming = estimate_maintenance_wal_bytes(&[&namespace], stale_markers.max(1) as usize);
+        self.write_with_deadline_recovery(
+            "clearing abandoned staging markers",
+            incoming,
+            move |conn| clear_abandoned_staging(conn, &ns_cleanup, chrono::Utc::now().timestamp()),
+        )
         .await?;
         let ns_for_staging = namespace.to_string();
         let staging = self
@@ -8648,18 +9464,32 @@ impl LadybugStore {
         // value is current.
         if !backfill.is_empty() {
             let ns_backfill = namespace.to_string();
-            self.write_with_deadline("recording recovered rollback targets", move |conn| {
-                for (source, generation) in backfill.iter() {
-                    let key = crate::parser::ingest::generation_key(&ns_backfill, source);
-                    let query = format!(
-                        "MATCH (g:IngestGeneration) WHERE g.id = '{}' AND g.previous_generation = 0 SET g.previous_generation = {}",
-                        escape_ladybug_string(&key),
-                        generation
-                    );
-                    conn.query(&query)?;
-                }
-                Ok(())
-            })
+            // Each recovered target rewrites one pointer row. Count every
+            // statement's identifier and generation digits, not a single flat
+            // allowance, so a large backfill cannot slip under the cap.
+            let mut fields: Vec<String> = Vec::with_capacity(backfill.len() * 2);
+            for (source, generation) in &backfill {
+                fields.push(crate::parser::ingest::generation_key(&ns_backfill, source));
+                fields.push(generation.to_string());
+            }
+            let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+            let incoming = estimate_maintenance_wal_bytes(&field_refs, backfill.len());
+            self.write_with_deadline_within_cap(
+                "recording recovered rollback targets",
+                Some(incoming),
+                move |conn| {
+                    for (source, generation) in backfill.iter() {
+                        let key = crate::parser::ingest::generation_key(&ns_backfill, source);
+                        let query = format!(
+                            "MATCH (g:IngestGeneration) WHERE g.id = '{}' AND g.previous_generation = 0 SET g.previous_generation = {}",
+                            escape_ladybug_string(&key),
+                            generation
+                        );
+                        conn.query(&query)?;
+                    }
+                    Ok(())
+                },
+            )
             .await?;
         }
         for generation in generations.iter().rev().take(keep) {
@@ -9246,9 +10076,13 @@ impl LadybugStore {
         ids: &[String],
     ) -> Result<(usize, usize, usize)> {
         self.run_hygiene_chunks_with(namespace, ids, |ns, chunk| async move {
-            self.write_with_deadline("repairing namespace hygiene", move |conn| {
-                hygiene_repair_chunk(conn, &ns, &chunk)
-            })
+            let fields = chunk.iter().map(String::as_str).collect::<Vec<_>>();
+            let incoming = estimate_maintenance_wal_bytes(&fields, chunk.len());
+            self.write_with_deadline_recovery(
+                "repairing namespace hygiene",
+                incoming,
+                move |conn| hygiene_repair_chunk(conn, &ns, &chunk),
+            )
             .await
         })
         .await
@@ -9512,6 +10346,34 @@ impl LadybugStore {
             .remove_where(namespace, predicate);
     }
 
+    /// `VectorStore::search` with explicit `include_code_ast` gating: when it
+    /// is false, ingested code and document rows (`code_ast`, `doc_section`)
+    /// are left out before the candidate budget is spent, so they never take
+    /// a slot another memory could have filled.
+    pub async fn search_with_code_ast(
+        &self,
+        namespace: &str,
+        vector: Vec<f32>,
+        limit: usize,
+        include_code_ast: bool,
+    ) -> Result<Vec<SearchResult>> {
+        let outcome = search_inner(
+            self,
+            namespace,
+            vector,
+            limit,
+            false,
+            false,
+            include_code_ast,
+            HashSet::new(),
+            None,
+            true,
+            crate::traits::SearchMode::Default,
+        )
+        .await?;
+        Ok(outcome.results)
+    }
+
     /// Search with domain expansion, explicit `include_code_ast` gating, and
     /// configurable `SearchMode` (`Default` vs `Hybrid` RRF).
     pub async fn search_hybrid_with_domain(
@@ -9655,6 +10517,11 @@ impl LadybugStore {
 
     pub fn local_path(&self) -> &std::path::Path {
         &self.local_path
+    }
+
+    /// The store's current on-disk footprint (database plus both WAL sides).
+    pub fn current_store_bytes(&self) -> u64 {
+        current_store_bytes_at(&self.local_path)
     }
 
     pub fn metrics(&self) -> &crate::time_series::TimeSeriesStore {
@@ -10169,7 +11036,19 @@ impl LadybugStore {
             // the write takes ownership, so query_metrics sees one continuous
             // series across the flush boundary.
             let _merged = self.metrics.range(&key, 0, i64::MAX, &samples);
-            self.write_with_deadline("flushing time-series metrics", move |conn| {
+            // #453: a metrics flush inserts a new node per sample, so it must
+            // pay for its rows at admission like any other growing write.
+            let incoming = samples.iter().fold(0u64, |total, sample| {
+                let labels =
+                    serde_json::to_string(&sample.labels).unwrap_or_else(|_| "{}".to_string());
+                total.saturating_add(estimate_field_row_bytes(&[
+                    &sample.id, &ns, &kind_str, &name, &labels,
+                ]))
+            });
+            self.write_with_deadline_within_cap(
+                "flushing time-series metrics",
+                Some(incoming),
+                move |conn| {
                 let safe_ns = escape_ladybug_string(&ns);
                 let safe_kind = escape_ladybug_string(&kind_str);
                 let safe_name = escape_ladybug_string(&name);
@@ -10185,7 +11064,8 @@ impl LadybugStore {
                     conn.query(&q)?;
                 }
                 Ok(())
-            })
+            },
+            )
             .await?;
             self.metrics.mark_flushed(&key, max_seq);
             total_written += count;
@@ -13882,8 +14762,13 @@ impl LadybugStore {
         let location = payload.location.clone();
         let location_lines = payload.location_lines.clone();
         let metadata = payload.metadata.to_string();
+        // An in-place update rewrites the row's payload fields in full, so
+        // it is a growing write for the cap even though it creates no row:
+        // admit it with the payload's estimate instead of the unmetered
+        // compatibility wrapper.
+        let incoming = estimate_memory_write_bytes(0, id, namespace, payload);
         let updated = self
-            .write_with_deadline("updating a legacy row", move |conn| {
+            .write_with_deadline_within_cap("updating a legacy row", Some(incoming), move |conn| {
                 let safe_ns = escape_ladybug_string(&namespace_owned);
                 let safe_id = escape_ladybug_string(&id_owned);
                 let exists = conn
@@ -14015,6 +14900,155 @@ fn legacy_row_still_present(conn: &Connection, namespace: &str, id: &str) -> Res
     Ok(result.next().is_some())
 }
 
+impl LadybugStore {
+    /// The write behind `append_record` and `put_record`: one write turn,
+    /// no store reads before it.
+    ///
+    /// `upsert` reads the store before it writes: a legacy-alias lookup, an
+    /// ontology refresh (a typed scan of the namespace) and the symbol list
+    /// for mention detection. A machine-made record with no edges, topology or
+    /// domain has nothing for the first two to resolve, and on a large store
+    /// the ontology read alone took 114-127 ms of a 170-373 ms audit write
+    /// (median of 9). The bus that writes these records drops a subscriber at
+    /// 250 ms. Mention detection is skipped on purpose: a machine-made
+    /// record's text is not about the code its words happen to match, so it
+    /// gets no `mentions` and no mention-detector edges, and an update in
+    /// place removes any it carried. Metadata `upsert` would resolve first is
+    /// refused rather than stored unresolved.
+    async fn write_machine_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+        replace: bool,
+    ) -> Result<()> {
+        crate::domain::validate_id_for_namespace(id, namespace)?;
+        let id = crate::domain::canonicalize_id_for_namespace(id, namespace)?;
+        crate::domain::validate_namespace(namespace)?;
+        crate::domain::validate_id(&id)?;
+        if namespace == QUARANTINE_NAMESPACE {
+            anyhow::bail!("namespace '_quarantine' is reserved for store migration");
+        }
+        if let Some(key) = [
+            "related_to",
+            "contained_by",
+            "governs",
+            "extracted_from",
+            "depends_on",
+            "topology",
+            "domain",
+            "mentions",
+        ]
+        .iter()
+        .find(|key| payload.metadata.get(**key).is_some())
+        {
+            anyhow::bail!("a machine-made record does not resolve metadata.{key}; use upsert");
+        }
+        // `upsert` refreshes the namespace's ontology after writing these two.
+        if payload.memory_type == "action_type" || id == crate::registry::registry_row_id(namespace)
+        {
+            anyhow::bail!("an action type or registry row refreshes the ontology; use upsert");
+        }
+        self.guard_first_write()?;
+        self.check_data_bearing_identity()?;
+        let first_write_flip = self.first_write_flip();
+
+        let mut payload = payload;
+        if payload.metadata.is_object() {
+            crate::domain::materialize_facets_bitemporal(
+                &payload.memory_type,
+                &mut payload.metadata,
+                chrono::Utc::now().timestamp(),
+            );
+        }
+        let safe_id = escape_ladybug_string(&id);
+        let safe_ns = escape_ladybug_string(namespace);
+        let fields = [
+            ("content", escape_ladybug_string(&payload.content)),
+            ("user_id", escape_ladybug_string(&payload.user_id)),
+            ("memory_type", escape_ladybug_string(&payload.memory_type)),
+            (
+                "agent_name",
+                escape_ladybug_string(payload.agent_name.as_deref().unwrap_or("unknown")),
+            ),
+            ("location", escape_ladybug_string(&payload.location)),
+            (
+                "location_lines",
+                escape_ladybug_string(&payload.location_lines),
+            ),
+            (
+                "metadata",
+                escape_ladybug_string(&serde_json::to_string(&payload.metadata)?),
+            ),
+        ];
+        let vec_str = cypher_float_array(&vector);
+        let create = format!(
+            "CREATE (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}', {}, embedding: {vec_str}}})",
+            fields
+                .iter()
+                .map(|(k, v)| format!("{k}: '{v}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let update = format!(
+            "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) SET {}, m.embedding = {vec_str}",
+            fields
+                .iter()
+                .map(|(k, v)| format!("m.{k} = '{v}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let owner_query =
+            format!("MATCH (m:Memory {{id: '{safe_id}'}}) RETURN m.namespace LIMIT 1");
+        let drop_mentions = format!(
+            "MATCH (a:Memory {{id: '{safe_id}'}})-[r:RELATES_TO]->(b:Memory) WHERE r.extractor = 'mention-detector' DELETE r"
+        );
+        let namespace_owned = namespace.to_string();
+        let what = if replace {
+            "writing a record"
+        } else {
+            "appending a record"
+        };
+        self.write_with_deadline(what, move |conn| {
+            if replace {
+                let owner = conn
+                    .query(&owner_query)?
+                    .next()
+                    .map(|row| format!("{}", row[0]));
+                match owner {
+                    Some(owner) if owner != namespace_owned => anyhow::bail!(
+                        "cross-namespace id collision: record belongs to namespace '{owner}', cannot write it into '{namespace_owned}'"
+                    ),
+                    Some(_) => {
+                        // Links first: if this fails, the row is unchanged.
+                        conn.query(&drop_mentions)?;
+                        conn.query(&update)?;
+                    }
+                    None => {
+                        conn.query(&create)?;
+                    }
+                }
+            } else {
+                conn.query(&create)?;
+            }
+            first_write_flip.flip_store_state_to_data();
+            Ok(())
+        })
+        .await?;
+        self.metrics.record(
+            namespace,
+            crate::telemetry::anomaly::MetricKind::MemoryCount,
+            "upsert",
+            chrono::Utc::now().timestamp(),
+            1.0,
+            std::collections::BTreeMap::new(),
+        );
+        self.lexical_apply_doc(Self::lexical_doc(namespace, &id, &payload));
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl VectorStore for LadybugStore {
     async fn init(&self, namespace: &str) -> Result<()> {
@@ -14139,7 +15173,17 @@ impl VectorStore for LadybugStore {
         // Use write_with_deadline so the write lock is held INSIDE the
         // spawn_blocking closure (see R5). Holding an async lock across
         // with_conn releases it on timeout while the C++ call is still running.
-        let outcome = self.write_with_deadline("initializing schema", move |conn| {
+        // Schema DDL uses `CREATE ... IF NOT EXISTS`, so re-init on an existing
+        // store grows nothing; only a fresh (zero-byte) store pays for the
+        // catalog pages. The authoritative check still re-measures inside the
+        // writer turn, so this only chooses the estimate, never the verdict.
+        let incoming = if current_store_bytes_at(&self.local_path) == 0 {
+            estimate_maintenance_wal_bytes(&[], 2)
+        } else {
+            0
+        };
+        let outcome =
+            self.write_with_deadline_recovery("initializing schema", incoming, move |conn| {
 
             // An interrupted rename swap must be resumed or rolled back before
             // a fresh `Memory` table can be created; otherwise this open would
@@ -14893,6 +15937,19 @@ impl VectorStore for LadybugStore {
         // The stub materializer needs the embedding width for its zero vector;
         // captured here so the closure stays `FnOnce + Send + 'static`.
         let dimensions = self.dimensions;
+        // #414/#453: estimate AFTER canonicalization/enrichment so the facets,
+        // mentions, declared edges and stub nodes actually written are all
+        // counted. The authoritative cap check runs inside the writer turn.
+        let incoming_bytes = estimate_upsert_write_bytes(
+            vector.len(),
+            &id,
+            &namespace,
+            &payload,
+            dimensions,
+            &mentions_for_write,
+        );
+        // No pre-flight here: capacity can be freed between a measurement and
+        // the writer turn. The authoritative check inside the turn decides.
         let zero_vec = zero_vector_str(dimensions);
         // Keep a payload copy: the lexical id must be the one the write turn
         // actually chose, which can differ from the id resolved before it.
@@ -14904,7 +15961,8 @@ impl VectorStore for LadybugStore {
         // alias cache must be dropped before its next lookup.
         let retired_alias = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let retired_alias_in_turn = retired_alias.clone();
-        let outcome = self.write_with_deadline("writing a memory", move |conn| {
+        let outcome = self.write_with_deadline_within_cap("writing a memory", Some(incoming_bytes), move |conn| {
+
             // Composite Rec #14: memory ids are globally unique (PRIMARY KEY), so
             // an upsert of an existing id into a DIFFERENT namespace would silently
             // relocate the row. The owner check runs inside the write turn, once,
@@ -15074,20 +16132,7 @@ impl VectorStore for LadybugStore {
             let safe_location_lines = escape_ladybug_string(&payload.location_lines);
             let safe_metadata = escape_ladybug_string(&serde_json::to_string(&payload.metadata)?);
 
-            let vec_str = format!(
-                "[{}]",
-                // R16: defense-in-depth (no native bind in lbug 0.20.4).
-                // Always emit decimal (e.g. 0 → 0.0) so ARRAY_DISTANCE
-                // binder never sees pure-integer arrays.
-                vector.iter().map(|f| {
-                    let s = format!("{}", f);
-                    if s.contains('.') || s.contains('e') || s.contains('E') {
-                        s
-                    } else {
-                        format!("{}.0", s)
-                    }
-                }).collect::<Vec<_>>().join(",")
-            );
+            let vec_str = cypher_float_array(&vector);
 
             if row_exists {
                 // Update only the row this namespace owns. A foreign row with
@@ -15480,6 +16525,34 @@ impl VectorStore for LadybugStore {
         outcome
     }
 
+    /// One `CREATE` in one write turn, for a fresh machine-made record. The
+    /// engine refuses an id that already exists, so this can never overwrite
+    /// or move a row. See `write_machine_record` for what it skips.
+    async fn append_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        self.write_machine_record(namespace, id, vector, payload, false)
+            .await
+    }
+
+    /// The same one-turn write for a machine-made record under a fixed id:
+    /// the row is updated in place when this namespace owns it, created when
+    /// no row has the id, and refused when another namespace owns it.
+    async fn put_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        self.write_machine_record(namespace, id, vector, payload, true)
+            .await
+    }
+
     /// CAS-by-write-turn: the read and the write happen inside one turn, and
     /// the store's single-writer lock serialises it against every other writer
     /// (in-process and, via the database file lock, cross-process). Concurrent
@@ -15489,7 +16562,15 @@ impl VectorStore for LadybugStore {
         let namespace = namespace.to_string();
         let id = id.to_string();
         let key = key.to_string();
-        self.write_with_deadline("recording a metadata counter", move |conn| {
+        // #453: a metadata counter rewrite is a growing write; it shares the
+        // byte-cap admission instead of slipping through as maintenance.
+        let metadata_len = self.metadata_len_for_estimate(&namespace, &id).await?;
+        let incoming =
+            estimate_field_row_bytes(&[&namespace, &id, &key]).saturating_add(metadata_len);
+        self.write_with_deadline_within_cap(
+            "recording a metadata counter",
+            Some(incoming),
+            move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_id = escape_ladybug_string(&id);
             let read = format!(
@@ -15521,7 +16602,8 @@ impl VectorStore for LadybugStore {
             );
             conn.query(&write)?;
             Ok(())
-        })
+        },
+        )
         .await
     }
 
@@ -15650,20 +16732,7 @@ impl VectorStore for LadybugStore {
 
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            let vec_str = format!(
-                "[{}]",
-                // R16: defense-in-depth (no native bind in lbug 0.20.4).
-                // Always emit decimal (e.g. 0 → 0.0) so ARRAY_DISTANCE
-                // binder never sees pure-integer arrays.
-                vector.iter().map(|f| {
-                    let s = format!("{}", f);
-                    if s.contains('.') || s.contains('e') || s.contains('E') {
-                        s
-                    } else {
-                        format!("{}.0", s)
-                    }
-                }).collect::<Vec<_>>().join(",")
-            );
+            let vec_str = cypher_float_array(&vector);
             let now = chrono::Utc::now().timestamp();
 
             const FETCH_MULTIPLIER: usize = 10;
@@ -15947,7 +17016,16 @@ impl VectorStore for LadybugStore {
             None
         };
         let index_namespace = namespace.clone();
-        let outcome = self.write_with_deadline("deleting a memory", move |conn| {
+        let index_id = id.clone();
+        let safe_ns_for_estimate = escape_ladybug_string(&namespace);
+        let safe_id_for_estimate = escape_ladybug_string(&id);
+        let predicate =
+            format!("m.namespace = '{safe_ns_for_estimate}' AND m.id = '{safe_id_for_estimate}'");
+        let (rows, edges) = self.count_delete_targets(&predicate).await?;
+        let incoming = estimate_bulk_delete_bytes(&[&namespace, &id], rows, edges);
+        let outcome =
+            self.write_with_deadline_recovery("deleting a memory", incoming, move |conn| {
+
             // Re-resolve inside the same writer turn as publication. The
             // outer lookup preserves staging-generation semantics; this
             // second lookup catches a repointed alias and refuses a protected
@@ -15960,7 +17038,9 @@ impl VectorStore for LadybugStore {
             } else {
                 None
             };
+
             let safe_ns = escape_ladybug_string(&namespace);
+
 
             let exists = |candidate: &str| -> Result<bool> {
                 Ok(conn
@@ -16099,7 +17179,10 @@ impl VectorStore for LadybugStore {
         let index_from = from.to_string();
         let index_to = to.to_string();
         let (id, from, to) = (effective_id, from.to_string(), to.to_string());
-        let outcome = self.write_with_deadline("moving a memory", move |conn| {
+        let incoming = estimate_maintenance_wal_bytes(&[&id, &from, &to], 1);
+        let outcome =
+            self.write_with_deadline_within_cap("moving a memory", Some(incoming), move |conn| {
+
             // One statement, so there is no moment at which the memory exists in
             // neither namespace, and the row keeps its id, vector and edges.
             // VERIFY the row actually sat in `from` before claiming the move:
@@ -16161,11 +17244,15 @@ impl VectorStore for LadybugStore {
         let started = std::time::Instant::now();
         let latch = self.checkpoints.clone();
         let checkpoint_run: CheckpointRun = {
-            let (returned, outcome) =
-                Self::write_owning_turn(self.db.clone(), latch.clone(), None, turn, move |conn| {
-                    Ok(guarded_checkpoint(conn, &latch))
-                })
-                .await?;
+            let (returned, outcome) = Self::write_owning_turn(
+                self.db.clone(),
+                latch.clone(),
+                None,
+                turn,
+                None,
+                move |conn| Ok(guarded_checkpoint(conn, &latch)),
+            )
+            .await?;
             turn = returned;
             outcome?
         };
@@ -16174,7 +17261,7 @@ impl VectorStore for LadybugStore {
             CheckpointRun::Skipped => {
                 anyhow::bail!(
                     "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
-                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_MB and restart"
+                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart"
                 );
             }
             CheckpointRun::Attempted(result) => {
@@ -16213,7 +17300,7 @@ impl VectorStore for LadybugStore {
                 }
                 anyhow::bail!(
                     "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
-                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_MB and restart"
+                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart"
                 );
             }
             Ok(CheckpointRun::Attempted(result)) => {
@@ -16264,9 +17351,17 @@ impl VectorStore for LadybugStore {
         let id = id.to_string();
         let rel_type = rel_type.to_string();
         let keep = keep.to_vec();
-        self.write_with_deadline("reconciling declared edges", move |conn| {
-            reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep)
-        })
+        // A reconcile rewrites provenance metadata and can re-add retained
+        // bindings; pay for every edge before the write (#453 follow-up).
+        // The rewrite serializes the row's whole metadata column, so the
+        // existing metadata length pays too, not only the edge targets.
+        let incoming = estimate_edge_targets_bytes(&rel_type, &id, keep.iter().map(String::as_str))
+            .saturating_add(self.metadata_len_for_estimate(&namespace, &id).await?);
+        self.write_with_deadline_within_cap(
+            "reconciling declared edges",
+            Some(incoming),
+            move |conn| reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep),
+        )
         .await
     }
 
@@ -16284,89 +17379,105 @@ impl VectorStore for LadybugStore {
         let namespace = namespace.to_string();
         let id = id.to_string();
         let rel_type = rel_type.to_string();
-        let namespace_key = namespace.clone();
-        let id_key = id.clone();
-        let rel_type_key = rel_type.clone();
-        let keep_for_reconcile = keep.to_vec();
         let keep_owned = keep.to_vec();
         let declared_owned = declared.to_vec();
+        // Rebinding and stale-edge reconciliation are ONE admitted write: a
+        // refused second phase must not leave the first phase's edges behind.
+        // Both phases rewrite the row's metadata column in full (the
+        // rebind adds provenance; the reconcile can rewrite it again), so
+        // the existing metadata length is charged twice, once per rewrite.
+        let metadata_len = self.metadata_len_for_estimate(&namespace, &id).await?;
+        let incoming = estimate_edge_targets_bytes(&rel_type, &id, keep.iter().map(String::as_str))
+            .saturating_add(estimate_edge_targets_bytes(
+                &rel_type,
+                &id,
+                keep.iter().map(String::as_str),
+            ))
+            .saturating_add(estimate_maintenance_wal_bytes(
+                &[&namespace, &id, &rel_type],
+                1,
+            ))
+            .saturating_add(metadata_len.saturating_mul(2));
         let created = self
-            .write_with_deadline("rebinding declared edges", move |conn| {
-                if keep_owned.is_empty() {
-                    return Ok(0);
-                }
-                let safe_ns = escape_ladybug_string(&namespace);
-                let safe_id = escape_ladybug_string(&id);
-                let targets = keep_owned
-                    .iter()
-                    .map(|target| format!("'{}'", escape_ladybug_string(target)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                // Existing targets are not churn: only a genuinely new binding
-                // is reported as materialised.
-                let existing_query = format!(
-                    "MATCH (a:Memory {{id: '{safe_id}'}})-[r:{rel_type}]->(b:Memory) \
+            .write_with_deadline_within_cap(
+                "rebinding declared edges",
+                Some(incoming),
+                move |conn| {
+                    if keep_owned.is_empty() {
+                        reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep_owned)?;
+                        return Ok(0);
+                    }
+                    let safe_ns = escape_ladybug_string(&namespace);
+                    let safe_id = escape_ladybug_string(&id);
+                    let targets = keep_owned
+                        .iter()
+                        .map(|target| format!("'{}'", escape_ladybug_string(target)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    // Existing targets are not churn: only a genuinely new binding
+                    // is reported as materialised.
+                    let existing_query = format!(
+                        "MATCH (a:Memory {{id: '{safe_id}'}})-[r:{rel_type}]->(b:Memory) \
                      WHERE a.namespace = '{safe_ns}' AND b.id IN [{targets}] RETURN b.id"
-                );
-                let mut existing = std::collections::HashSet::new();
-                for row in conn.query(&existing_query)? {
-                    existing.insert(format!("{}", row[0]));
-                }
-                // The unchanged head is the provenance source: its stored
-                // coordinates are what `upsert` would have stamped had the
-                // declaration reached it on this pass.
-                let source = {
-                    let query = format!(
+                    );
+                    let mut existing = std::collections::HashSet::new();
+                    for row in conn.query(&existing_query)? {
+                        existing.insert(format!("{}", row[0]));
+                    }
+                    // The unchanged head is the provenance source: its stored
+                    // coordinates are what `upsert` would have stamped had the
+                    // declaration reached it on this pass.
+                    let source = {
+                        let query = format!(
                         "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
                          RETURN m.metadata, m.location, m.location_lines, m.content"
                     );
-                    let mut rows = conn.query(&query)?;
-                    rows.next().map(|row| {
-                        let metadata = match &row[0] {
-                            lbug::Value::String(raw) => {
-                                serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}))
-                            }
-                            _ => serde_json::json!({}),
-                        };
-                        EdgeProvenanceSource::from_row(
-                            &metadata,
-                            &format!("{}", row[1]),
-                            &format!("{}", row[2]),
-                            &format!("{}", row[3]),
-                        )
-                    })
-                };
-                let now = chrono::Utc::now().timestamp();
-                let mut created = 0usize;
-                let mut fresh_entries: Vec<Value> = Vec::new();
-                for (index, target) in keep_owned.iter().enumerate() {
-                    if existing.contains(target) {
-                        continue;
-                    }
-                    let declared_target = declared_owned
-                        .get(index)
-                        .map(String::as_str)
-                        .unwrap_or(target.as_str());
-                    let (evidence_id, entry) = match &source {
-                        Some(source) => {
-                            let (evidence_id, entry) = edge_provenance_entry(
-                                &id,
-                                &rel_type,
-                                index,
-                                declared_target,
-                                target,
-                                "self_to_target",
-                                source,
-                            );
-                            (evidence_id, Some(entry))
-                        }
-                        None => (id.clone(), None),
+                        let mut rows = conn.query(&query)?;
+                        rows.next().map(|row| {
+                            let metadata = match &row[0] {
+                                lbug::Value::String(raw) => serde_json::from_str(raw)
+                                    .unwrap_or_else(|_| serde_json::json!({})),
+                                _ => serde_json::json!({}),
+                            };
+                            EdgeProvenanceSource::from_row(
+                                &metadata,
+                                &format!("{}", row[1]),
+                                &format!("{}", row[2]),
+                                &format!("{}", row[3]),
+                            )
+                        })
                     };
-                    let safe_target = escape_ladybug_string(target);
-                    let safe_evidence = escape_ladybug_string(&evidence_id);
-                    // Both endpoints must belong to the namespace; a global
-                    // MATCH on a repeated id would otherwise bridge namespaces.
-                    let query = format!(
+                    let now = chrono::Utc::now().timestamp();
+                    let mut created = 0usize;
+                    let mut fresh_entries: Vec<Value> = Vec::new();
+                    for (index, target) in keep_owned.iter().enumerate() {
+                        if existing.contains(target) {
+                            continue;
+                        }
+                        let declared_target = declared_owned
+                            .get(index)
+                            .map(String::as_str)
+                            .unwrap_or(target.as_str());
+                        let (evidence_id, entry) = match &source {
+                            Some(source) => {
+                                let (evidence_id, entry) = edge_provenance_entry(
+                                    &id,
+                                    &rel_type,
+                                    index,
+                                    declared_target,
+                                    target,
+                                    "self_to_target",
+                                    source,
+                                );
+                                (evidence_id, Some(entry))
+                            }
+                            None => (id.clone(), None),
+                        };
+                        let safe_target = escape_ladybug_string(target);
+                        let safe_evidence = escape_ladybug_string(&evidence_id);
+                        // Both endpoints must belong to the namespace; a global
+                        // MATCH on a repeated id would otherwise bridge namespaces.
+                        let query = format!(
                         "MATCH (a:Memory {{id: '{safe_id}'}}), (b:Memory {{id: '{safe_target}'}}) \
                          WHERE a.namespace = '{safe_ns}' AND b.namespace = '{safe_ns}' \
                          MERGE (a)-[r:{rel_type}]->(b) ON CREATE SET r.source = '{safe_ns}', \
@@ -16374,63 +17485,63 @@ impl VectorStore for LadybugStore {
                          r.extractor = 'upsert', r.confidence = 1.0, \
                          r.evidence_id = '{safe_evidence}', r.origin = 'local' RETURN r"
                     );
-                    // A target that vanished between planning and this write
-                    // binds nothing, exactly like upsert, and reports no edge.
-                    for _row in conn.query(&query)? {
-                        created += 1;
-                        if let Some(entry) = entry.clone() {
-                            fresh_entries.push(entry);
+                        // A target that vanished between planning and this write
+                        // binds nothing, exactly like upsert, and reports no edge.
+                        for _row in conn.query(&query)? {
+                            created += 1;
+                            if let Some(entry) = entry.clone() {
+                                fresh_entries.push(entry);
+                            }
                         }
                     }
-                }
-                if !fresh_entries.is_empty() {
-                    let read_q = format!(
+                    if !fresh_entries.is_empty() {
+                        let read_q = format!(
                         "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
                          RETURN m.metadata"
                     );
-                    let mut rows = conn.query(&read_q)?;
-                    if let Some(row) = rows.next() {
-                        if let lbug::Value::String(meta_str) = &row[0] {
-                            if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
-                                if let Some(obj) = meta.as_object_mut() {
-                                    let sources = obj
-                                        .entry("edge_sources".to_string())
-                                        .or_insert_with(|| serde_json::json!([]));
-                                    if !sources.is_array() {
-                                        *sources = serde_json::json!([]);
-                                    }
-                                    let sources = sources.as_array_mut().expect("array");
-                                    for entry in fresh_entries {
-                                        // One citation per live binding: only
-                                        // the entry for this binding is
-                                        // replaced, so retained declarations
-                                        // and earlier rebinds keep theirs.
-                                        sources.retain(|existing| {
-                                            !(existing.get("rel_type") == entry.get("rel_type")
-                                                && existing.get("extractor")
-                                                    == entry.get("extractor")
-                                                && existing.get("resolved_target")
-                                                    == entry.get("resolved_target"))
-                                        });
-                                        sources.push(entry);
-                                    }
-                                    if let Ok(new_meta) = serde_json::to_string(&meta) {
-                                        let update_q = format!(
-                                            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' \
+                        let mut rows = conn.query(&read_q)?;
+                        if let Some(row) = rows.next() {
+                            if let lbug::Value::String(meta_str) = &row[0] {
+                                if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
+                                    if let Some(obj) = meta.as_object_mut() {
+                                        let sources = obj
+                                            .entry("edge_sources".to_string())
+                                            .or_insert_with(|| serde_json::json!([]));
+                                        if !sources.is_array() {
+                                            *sources = serde_json::json!([]);
+                                        }
+                                        let sources = sources.as_array_mut().expect("array");
+                                        for entry in fresh_entries {
+                                            // One citation per live binding: only
+                                            // the entry for this binding is
+                                            // replaced, so retained declarations
+                                            // and earlier rebinds keep theirs.
+                                            sources.retain(|existing| {
+                                                !(existing.get("rel_type") == entry.get("rel_type")
+                                                    && existing.get("extractor")
+                                                        == entry.get("extractor")
+                                                    && existing.get("resolved_target")
+                                                        == entry.get("resolved_target"))
+                                            });
+                                            sources.push(entry);
+                                        }
+                                        if let Ok(new_meta) = serde_json::to_string(&meta) {
+                                            let update_q = format!(
+                                                "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' \
                                              AND m.id = '{safe_id}' SET m.metadata = '{}'",
-                                            escape_ladybug_string(&new_meta)
-                                        );
-                                        conn.query(&update_q)?;
+                                                escape_ladybug_string(&new_meta)
+                                            );
+                                            conn.query(&update_q)?;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                Ok(created)
-            })
-            .await?;
-        self.reconcile_declared_edges(&namespace_key, &id_key, &rel_type_key, &keep_for_reconcile)
+                    reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep_owned)?;
+                    Ok(created)
+                },
+            )
             .await?;
         Ok(created)
     }
@@ -16672,6 +17783,31 @@ impl VectorStore for LadybugStore {
         }
 
         let namespace_owned = namespace.to_string();
+        // Replay writes every retained binding and every mention edge, plus
+        // the metadata rows carrying their provenance. Account for all of it
+        // before the write, not just for the declarer (#453 follow-up).
+        let incoming = wanted
+            .iter()
+            .chain(vault_wanted.iter())
+            .fold(0u64, |total, (rel, pairs)| {
+                total.saturating_add(estimate_edge_pairs_bytes(
+                    rel,
+                    pairs
+                        .iter()
+                        .map(|(source, target)| (source.as_str(), target.as_str())),
+                ))
+            })
+            .saturating_add(estimate_edge_pairs_bytes(
+                "RELATES_TO",
+                mention_pairs
+                    .iter()
+                    .map(|(source, target)| (source.as_str(), target.as_str())),
+            ))
+            .saturating_add(mention_updates.iter().fold(0u64, |total, (_, meta)| {
+                total
+                    .saturating_add(meta.len() as u64)
+                    .saturating_add(ROW_OVERHEAD_BYTES)
+            }));
         let source_key_owned = source_key.to_string();
         let pointer_id = escape_ladybug_string(&crate::parser::ingest::generation_key(
             namespace, source_key,
@@ -16679,7 +17815,7 @@ impl VectorStore for LadybugStore {
         let lease = escape_ladybug_string(&crate::parser::generation::stage_lease_id(
             namespace, source_key, active_gen,
         ));
-        self.write_with_deadline("relinking the graph", move |conn| {
+        self.write_with_deadline_within_cap("relinking the graph", Some(incoming), move |conn| {
             // One transaction: a later statement failing must not leave an
             // earlier mentions rewrite, stub retirement or edge replay
             // committed against a pointer the caller is about to roll back.
@@ -16850,7 +17986,16 @@ impl VectorStore for LadybugStore {
     async fn clear_ingested(&self, namespace: &str) -> Result<()> {
         let namespace = namespace.to_string();
         let index_namespace = namespace.clone();
-        let outcome = self.write_with_deadline("clearing the ingested rows", move |conn| {
+        let safe_ns = escape_ladybug_string(&namespace);
+        let predicate = format!("m.namespace = '{safe_ns}' AND m.user_id = 'auto-ingestor'");
+        let (rows, edges) = self.count_delete_targets(&predicate).await?;
+        // Strict admission: bulk ingest deletion is not a remedy for a full
+        // store. Only raising the cap or a specific-id delete is supported.
+        let incoming = estimate_bulk_delete_bytes(&[&namespace], rows, edges);
+        let outcome = self.write_with_deadline_within_cap(
+            "clearing the ingested rows",
+            Some(incoming),
+            move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
 
             // Every row the ingester owns: the AST symbols and the directory/file
@@ -16858,7 +18003,8 @@ impl VectorStore for LadybugStore {
             let query = format!("MATCH (m:Memory) WHERE m.namespace = '{}' AND m.user_id = 'auto-ingestor' DETACH DELETE m", safe_ns);
             conn.query(&query)?;
             Ok(())
-        })
+            },
+        )
         .await;
         if outcome.is_ok() {
             self.lexical_remove_where(&index_namespace, |doc| doc.user_id == "auto-ingestor");
@@ -16869,7 +18015,13 @@ impl VectorStore for LadybugStore {
     async fn begin_generation(&self, namespace: &str, source_key: &str) -> Result<u64> {
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
-        self.write_with_deadline("beginning a staging generation", move |conn| {
+        // #453: a begin creates the generation and pointer rows, so it is a
+        // growing write subject to the byte cap.
+        let incoming = estimate_field_row_bytes(&[&namespace, &source_key]).saturating_mul(3);
+        self.write_with_deadline_within_cap(
+            "beginning a staging generation",
+            Some(incoming),
+            move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_sk = escape_ladybug_string(&source_key);
 
@@ -16944,7 +18096,8 @@ impl VectorStore for LadybugStore {
             conn.query(&staging)?;
 
             Ok(next)
-        })
+        },
+        )
         .await
     }
 
@@ -16964,7 +18117,14 @@ impl VectorStore for LadybugStore {
         // one row and only an unambiguous lease id can attribute the marker.
         let lease = crate::parser::generation::stage_lease_id(&namespace, &source_key, generation);
         let safe_lease = escape_ladybug_string(&lease);
-        self.write_with_deadline("publishing a staging generation", move |conn| {
+        // The flip MERGEs one pointer row; the namespace/source strings are
+        // the only fields it can grow (#453 follow-up).
+        let pointer_id_est = crate::parser::ingest::generation_key(&namespace, &source_key);
+        let incoming = estimate_field_row_bytes(&[&pointer_id_est, &namespace, &source_key]);
+        self.write_with_deadline_within_cap(
+            "publishing a staging generation",
+            Some(incoming),
+            move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_sk = escape_ladybug_string(&source_key);
             let pointer_id = escape_ladybug_string(&crate::parser::ingest::generation_key(
@@ -17120,7 +18280,8 @@ impl VectorStore for LadybugStore {
                 return Err(original);
             }
             Ok(())
-        })
+            },
+        )
         .await?;
         self.invalidate_legacy_aliases();
         self.refresh_lexical_after_pointer_change(&refresh_ns).await;
@@ -17396,8 +18557,16 @@ impl VectorStore for LadybugStore {
         let namespace = namespace.to_string();
         let refresh_ns = namespace.clone();
         let source_key = source_key.to_string();
-        self.write_with_deadline("aborting a staging generation", move |conn| {
+        let safe_ns_for_estimate = escape_ladybug_string(&namespace);
+        let prefix = crate::parser::ingest::generation_scoped_id(&namespace, generation, "");
+        let safe_prefix = escape_ladybug_string(&prefix);
+        let predicate =
+            format!("m.namespace = '{safe_ns_for_estimate}' AND m.id STARTS WITH '{safe_prefix}'");
+        let (rows, edges) = self.count_delete_targets(&predicate).await?;
+        let incoming = estimate_bulk_delete_bytes(&[&namespace, &prefix], rows, edges);
+        self.write_with_deadline_recovery("aborting a staging generation", incoming, move |conn| {
             // A publication marker means the durable state of this generation
+
             // is owned by recovery: its rows may be half-reconciled and a
             // failed rollback may already have left a `reconciling` phase for
             // startup to finish forward. Deleting rows or clearing the marker
@@ -17431,6 +18600,7 @@ impl VectorStore for LadybugStore {
                 "MATCH (g:IngestGeneration) WHERE g.id = '{pointer_id}' AND g.active_generation = {generation} SET g.active_generation = COALESCE(g.previous_generation, 0)"
             );
             conn.query(&clear)?;
+
 
             // A staged node's id is `ns::<generation>::<path>`, so every row of
             // this generation shares the prefix. The namespace predicate keeps
@@ -17984,7 +19154,11 @@ impl VectorStore for LadybugStore {
     async fn increment_access_count(&self, namespace: &str, id: &str) -> Result<()> {
         let namespace = namespace.to_string();
         let id = id.to_string();
-        self.write_with_deadline("counting a read", move |conn| {
+        // #453: retrieval rewrites a metadata column, so this is a metered
+        // write too -- it cannot bypass the store cap as maintenance.
+        let metadata_len = self.metadata_len_for_estimate(&namespace, &id).await?;
+        let incoming = estimate_field_row_bytes(&[&namespace, &id]).saturating_add(metadata_len);
+        self.write_with_deadline_within_cap("counting a read", Some(incoming), move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_id = escape_ladybug_string(&id);
 
@@ -18117,14 +19291,48 @@ fn is_symbol_of(logical_path: &str, path: &str, symbol: &str) -> bool {
     name == symbol
 }
 
+/// The extractor the mention detector stamps on the `RELATES_TO` edges it
+/// writes from a memory's text.
+const MENTION_EXTRACTOR: &str = "mention-detector";
+
+/// Whether a memory that governs a file inside the folder `folder_id` is
+/// about that file rather than the whole folder. Then naming the folder in
+/// its text (an automatic mention link) must not serve it on every file the
+/// folder holds. Declared links are not judged here: the caller asks only
+/// for mention edges.
+fn governs_a_file_inside(folder_id: &str, metadata: &Value) -> bool {
+    let path = |id: &str| -> String {
+        let logical = crate::parser::generation::logical_path_of(id);
+        // `./a`, `a\b` and a trailing `/` are the same path to the store.
+        crate::parser::ingest::normalize_node_path(logical.split('#').next().unwrap_or(""))
+    };
+    let folder = path(folder_id);
+    if folder.is_empty() {
+        return false;
+    }
+    let inside = format!("{folder}/");
+    metadata
+        .get("governs")
+        .and_then(Value::as_array)
+        .is_some_and(|governs| {
+            governs
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|g| path(g).starts_with(&inside))
+        })
+}
+
 /// Runs one edge query and turns its rows into hits. `kind_of` maps a returned
-/// target id to the match kind it represents; `edge_name` names the relation in
-/// the explanation (`governs` vs `relates to`).
+/// target id, the hit's metadata and the edge's extractor (the optional 11th
+/// column, empty when the query returns none) to the match kind it
+/// represents, or to `None` when that edge does not make the memory a match;
+/// `edge_name` names the relation in the explanation (`governs` vs
+/// `relates to`).
 fn edge_hits_from_rows(
     conn: &Connection,
     query: &str,
     memory_types: &[String],
-    kind_of: impl Fn(&str) -> GraphMatchKind,
+    kind_of: impl Fn(&str, &Value, &str) -> Option<GraphMatchKind>,
     edge_name: &str,
     census: &mut LinkedFilesCensus,
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
@@ -18184,6 +19392,13 @@ fn edge_hits_from_rows(
         {
             continue;
         }
+        let extractor = match row.get(10) {
+            Some(lbug::Value::String(s)) => s.as_str(),
+            _ => "",
+        };
+        let Some(match_kind) = kind_of(&target_id, &metadata, extractor) else {
+            continue;
+        };
         let access_count = metadata
             .get("access_count")
             .and_then(|v| v.as_i64())
@@ -18192,7 +19407,7 @@ fn edge_hits_from_rows(
             id,
             memory_type,
             content,
-            match_kind: kind_of(&target_id),
+            match_kind,
             access_count,
             explanation: format!("{} {}", edge_name, target_id),
             metadata,
@@ -18244,11 +19459,13 @@ fn graph_hits_from_edges(
             conn,
             &governs_query,
             memory_types,
-            |target| {
-                kind_by_id
-                    .get(target)
-                    .copied()
-                    .unwrap_or(GraphMatchKind::MetadataFallback)
+            |target, _, _| {
+                Some(
+                    kind_by_id
+                        .get(target)
+                        .copied()
+                        .unwrap_or(GraphMatchKind::MetadataFallback),
+                )
             },
             "governs",
             census,
@@ -18258,14 +19475,28 @@ fn graph_hits_from_edges(
         // RELATES_TO is undirected, so both orientations are queried explicitly
         // (the stored edge is still a directed row).
         let relates_out_query = format!(
-            "MATCH (m:Memory)-[:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+            "MATCH (m:Memory)-[r:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata, r.extractor",
             id_list, safe_ns
         );
+        // Only this orientation carries automatic mention links (the mention
+        // detector writes `memory -RELATES_TO-> target`). A mention link to a
+        // folder does not count when the memory governs a file inside it; a
+        // declared link to the same folder is its own row and still counts.
         hits.extend(edge_hits_from_rows(
             conn,
             &relates_out_query,
             memory_types,
-            |_| GraphMatchKind::Related,
+            |target, metadata, extractor| {
+                let folder = kind_by_id.get(target) == Some(&GraphMatchKind::AncestorDirectory);
+                if folder
+                    && extractor == MENTION_EXTRACTOR
+                    && governs_a_file_inside(target, metadata)
+                {
+                    None
+                } else {
+                    Some(GraphMatchKind::Related)
+                }
+            },
             "relates to",
             census,
             active_by_ns,
@@ -18278,7 +19509,7 @@ fn graph_hits_from_edges(
             conn,
             &relates_in_query,
             memory_types,
-            |_| GraphMatchKind::Related,
+            |_, _, _| Some(GraphMatchKind::Related),
             "relates to",
             census,
             active_by_ns,
@@ -18299,7 +19530,7 @@ fn graph_hits_from_edges(
             conn,
             &query,
             memory_types,
-            |_| GraphMatchKind::SymbolTwoHop,
+            |_, _, _| Some(GraphMatchKind::SymbolTwoHop),
             "governs",
             census,
             active_by_ns,
@@ -18441,15 +19672,35 @@ struct MetadataFallbackRow {
     memory_type: String,
     metadata: Value,
     declared_paths: Vec<String>,
+    /// What the row cites without governing: `refs[].file`,
+    /// `locations[].path` and its own `location`, as written.
+    cited_paths: Vec<String>,
     access_count: i64,
 }
 
-/// Read the metadata declarations once. Their retirement is evaluated in each
-/// form's fallback stage, after that form's edge reads.
+/// The files a row cites: `refs[].file`, `locations[].path` and its
+/// `location` column.
+fn cited_paths_of(metadata: &Value, location: &str) -> Vec<String> {
+    let mut cited: Vec<String> = ["refs", "locations"]
+        .iter()
+        .zip(["file", "path"])
+        .filter_map(|(list, key)| Some((metadata.get(*list)?.as_array()?, key)))
+        .flat_map(|(entries, key)| entries.iter().filter_map(move |e| e.get(key)?.as_str()))
+        .map(str::to_string)
+        .collect();
+    if !location.is_empty() {
+        cited.push(location.to_string());
+    }
+    cited
+}
+
+/// Read the rows the fallback stages match against once. Their retirement is
+/// evaluated in each form's fallback stage, after that form's edge reads.
 ///
 /// The query is scoped to the memory types asked for (rules/facts/procedures
-/// by default), so the ingested AST bulk -- file/symbol/directory rows, which
-/// never carry a `governs` declaration -- is never scanned.
+/// by default), so the ingested AST bulk -- file/symbol/directory rows -- is
+/// never scanned. A row is kept when it declares `governs` or, as a rule,
+/// fact or procedure, cites a file (`GraphMatchKind::CitesFile`).
 fn read_metadata_fallback_rows(
     conn: &Connection,
     safe_ns: &str,
@@ -18466,7 +19717,7 @@ fn read_metadata_fallback_rows(
         None => format!("m.namespace = '{}'", safe_ns),
     };
     let query = format!(
-        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.memory_type, m.metadata",
+        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.memory_type, m.metadata, m.location",
         where_clause
     );
     #[cfg(test)]
@@ -18503,14 +19754,35 @@ fn read_metadata_fallback_rows(
         if is_archived(&metadata) || is_mesh_conflicting(&metadata) {
             continue;
         }
-        let Some(Value::Array(governs)) = metadata.get("governs") else {
-            continue;
+        let declared_paths: Vec<String> = match metadata.get("governs") {
+            Some(Value::Array(governs)) => governs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(crate::parser::ingest::normalize_node_path)
+                .collect(),
+            _ => Vec::new(),
         };
-        let declared_paths = governs
-            .iter()
-            .filter_map(Value::as_str)
-            .map(crate::parser::ingest::normalize_node_path)
-            .collect();
+        let memory_type = format!("{}", row[2]);
+        // Only written memories cite a file: with no type filter the query
+        // also returns the ingested bulk, and a file node "cites" its own
+        // path. The namespace's registry row cites nothing.
+        let cited_paths = if crate::graph_read::memories_for_file::DEFAULT_MEMORY_TYPES
+            .contains(&memory_type.as_str())
+            && !is_registry_row(&metadata)
+        {
+            let location = match &row[4] {
+                lbug::Value::String(location) => location.as_str(),
+                _ => "",
+            };
+            cited_paths_of(&metadata, location)
+        } else {
+            Vec::new()
+        };
+        // Keep only what a fallback stage can match, so the rest is not held
+        // in memory.
+        if declared_paths.is_empty() && cited_paths.is_empty() {
+            continue;
+        }
         let access_count = metadata
             .get("access_count")
             .and_then(Value::as_i64)
@@ -18518,9 +19790,10 @@ fn read_metadata_fallback_rows(
         declarations.push(MetadataFallbackRow {
             id,
             content: format!("{}", row[1]),
-            memory_type: format!("{}", row[2]),
+            memory_type,
             metadata,
             declared_paths,
+            cited_paths,
             access_count,
         });
     }
@@ -18538,19 +19811,33 @@ fn add_metadata_fallback_hits(
         if is_retired_at(&row.metadata, now) {
             continue;
         }
-        let Some(declared) = row.declared_paths.iter().find(|declared| {
+        let declared = row.declared_paths.iter().find(|declared| {
             *declared == path || (include_ancestors && is_ancestor_of(declared, path))
-        }) else {
+        });
+        // A governs declaration wins over a citation of the file. Each has
+        // its own match kind so a caller can tell a link from a citation.
+        let (match_kind, explanation) = if let Some(declared) = declared {
+            form.fallback_ids.insert(row.id.clone());
+            (
+                GraphMatchKind::MetadataFallback,
+                format!("declares governs {declared}"),
+            )
+        } else if let Some(cited) = row
+            .cited_paths
+            .iter()
+            .find(|cited| crate::graph_read::memories_for_file::cites_path(cited, path))
+        {
+            (GraphMatchKind::CitesFile, format!("cites {cited}"))
+        } else {
             continue;
         };
-        form.fallback_ids.insert(row.id.clone());
         form.hits.push(MemoryHit {
             id: row.id.clone(),
             memory_type: row.memory_type.clone(),
             content: row.content.clone(),
-            match_kind: GraphMatchKind::MetadataFallback,
+            match_kind,
             access_count: row.access_count,
-            explanation: format!("declares governs {declared}"),
+            explanation,
             metadata: row.metadata.clone(),
             conceptual_bridges: Vec::new(),
             linked_files: 0,
@@ -18980,6 +20267,10 @@ struct FileFormHits {
 
 type RawFileFormHits = (Vec<MemoryHit>, bool);
 
+/// Bridge enrichment's per-pass read cache: node id to its 1-hop neighbors
+/// as (id, memory_type).
+type BridgeNeighborCache = HashMap<String, Vec<(String, String)>>;
+
 fn rank_and_cap_file_form(mut form: FileFormHits, exclude_ids: &[String]) -> RawFileFormHits {
     // Drop exclusions before they can crowd out a live hit at either cap.
     if !exclude_ids.is_empty() {
@@ -19018,145 +20309,149 @@ impl LadybugStore {
         // Populate conceptual_bridges: for each seed hit, find up to 2
         // 2-hop cross-domain bridges via 1-hop via nodes whose domain
         // is disjoint from the seed's domain. Target must be normative.
+        //
+        // Hits that govern the same file share their via node and its
+        // targets, so one pass reads each neighborhood and each target row
+        // once, not once per hit.
+        let relations_vec: Vec<String> = [
+            "GOVERNS",
+            "CONTAINS",
+            "RELATES_TO",
+            "EXTRACTED_FROM",
+            "DEPENDS_ON",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let is_normative =
+            |memory_type: &str| matches!(memory_type, "rule" | "fact" | "decision" | "procedure");
+        let mut neighbors: BridgeNeighborCache = HashMap::new();
+        let mut payloads: HashMap<String, Option<MemoryPayload>> = HashMap::new();
         for hit in hits.iter_mut() {
             let mut bridges: Vec<crate::graph_read::memories_for_file::ConceptualBridge> =
                 Vec::with_capacity(2);
             let mut seen_targets: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
-            let relations_vec: Vec<String> = [
-                "GOVERNS",
-                "CONTAINS",
-                "RELATES_TO",
-                "EXTRACTED_FROM",
-                "DEPENDS_ON",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-            if let Ok(related) = self
-                .related(
-                    namespace,
-                    &hit.id,
-                    &relations_vec,
-                    crate::graph_read::related::Direction::Both,
-                    1,
-                    &[],
-                    50,
-                    None,
-                    &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-                )
+            let Some(via_nodes) = self
+                .bridge_neighbors(namespace, &hit.id, &relations_vec, &mut neighbors)
                 .await
-            {
-                let via_ids: Vec<&str> = related
-                    .nodes
-                    .iter()
-                    .filter(|n| n.id != hit.id)
-                    .map(|n| n.id.as_str())
-                    .collect();
-                for via_id in &via_ids {
+            else {
+                hit.conceptual_bridges = bridges;
+                continue;
+            };
+            let mut seed_tokens: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
+            for (via_id, _) in via_nodes.iter().filter(|(id, _)| *id != hit.id) {
+                if bridges.len() >= 2 {
+                    break;
+                }
+                let Some(targets) = self
+                    .bridge_neighbors(namespace, via_id, &relations_vec, &mut neighbors)
+                    .await
+                else {
+                    continue;
+                };
+                for (target_id, target_type) in targets.iter() {
                     if bridges.len() >= 2 {
                         break;
                     }
-                    let relations_vec: Vec<String> = [
-                        "GOVERNS",
-                        "CONTAINS",
-                        "RELATES_TO",
-                        "EXTRACTED_FROM",
-                        "DEPENDS_ON",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-                    if let Ok(related2) = self
-                        .related(
-                            namespace,
-                            via_id,
-                            &relations_vec,
-                            crate::graph_read::related::Direction::Both,
-                            1,
-                            &[],
-                            50,
-                            None,
-                            &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-                        )
-                        .await
-                    {
-                        for target_node in &related2.nodes {
-                            if bridges.len() >= 2 {
-                                break;
-                            }
-                            if target_node.id == hit.id || target_node.id == *via_id {
-                                continue;
-                            }
-                            if seen_targets.contains(&target_node.id) {
-                                continue;
-                            }
-                            if let Ok(Some((_, target_payload))) =
-                                self.get(namespace, &target_node.id).await
-                            {
-                                let is_normative = matches!(
-                                    target_payload.memory_type.as_str(),
-                                    "rule" | "fact" | "decision" | "procedure"
-                                );
-                                if !is_normative {
-                                    continue;
-                                }
-                                // Cross-domain token sets for the jaccard < 0.35 filter.
-                                let target_domain =
-                                    crate::domain::domain_keys(&target_payload.metadata);
-                                let mut target_tokens: std::collections::HashSet<String> =
-                                    std::collections::HashSet::new();
-                                for d in &target_domain {
-                                    target_tokens.insert(d.clone());
-                                }
-                                target_tokens.extend(crate::task::feature_tokens(
-                                    &target_payload.metadata,
-                                    &target_payload.location,
-                                ));
-                                let mut seed_tokens: std::collections::HashSet<String> =
-                                    std::collections::HashSet::new();
-                                seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
-                                if !target_tokens.is_empty() {
-                                    let sim = crate::task::jaccard_similarity(
-                                        &seed_tokens,
-                                        &target_tokens,
-                                    );
-                                    if sim >= 0.35 {
-                                        continue;
-                                    }
-                                }
-                                seen_targets.insert(target_node.id.clone());
-                                let target_type = target_payload.memory_type.clone();
-                                let target_summary = if target_payload.content.chars().count() > 160
-                                {
-                                    target_payload.content.chars().take(160).collect::<String>()
-                                } else {
-                                    target_payload.content.clone()
-                                };
-                                bridges.push(
-                                    crate::graph_read::memories_for_file::ConceptualBridge {
-                                        source_id: hit.id.clone(),
-                                        via_id: via_id.to_string(),
-                                        target_id: target_node.id.clone(),
-                                        target_domain: target_domain
-                                            .first()
-                                            .cloned()
-                                            .unwrap_or_default(),
-                                        target_type,
-                                        target_summary,
-                                        path: format!(
-                                            "{} -> {} -> {}",
-                                            hit.id, via_id, target_node.id
-                                        ),
-                                    },
-                                );
-                            }
+                    if *target_id == hit.id || target_id == via_id {
+                        continue;
+                    }
+                    if seen_targets.contains(target_id) {
+                        continue;
+                    }
+                    // The traversal node carries the row's memory_type, so a
+                    // code or file node is ruled out without reading its row.
+                    if !is_normative(target_type) {
+                        continue;
+                    }
+                    if !payloads.contains_key(target_id) {
+                        // A failed read is retried by the next hit, as before.
+                        let Ok(row) = self.get(namespace, target_id).await else {
+                            continue;
+                        };
+                        payloads.insert(target_id.clone(), row.map(|(_, payload)| payload));
+                    }
+                    let Some(target_payload) = payloads.get(target_id).and_then(Option::as_ref)
+                    else {
+                        continue;
+                    };
+                    if !is_normative(&target_payload.memory_type) {
+                        continue;
+                    }
+                    // Cross-domain token sets for the jaccard < 0.35 filter.
+                    let target_domain = crate::domain::domain_keys(&target_payload.metadata);
+                    let mut target_tokens: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for d in &target_domain {
+                        target_tokens.insert(d.clone());
+                    }
+                    target_tokens.extend(crate::task::feature_tokens(
+                        &target_payload.metadata,
+                        &target_payload.location,
+                    ));
+                    if !target_tokens.is_empty() {
+                        let sim = crate::task::jaccard_similarity(&seed_tokens, &target_tokens);
+                        if sim >= 0.35 {
+                            continue;
                         }
                     }
+                    seen_targets.insert(target_id.clone());
+                    let target_summary = if target_payload.content.chars().count() > 160 {
+                        target_payload.content.chars().take(160).collect::<String>()
+                    } else {
+                        target_payload.content.clone()
+                    };
+                    bridges.push(crate::graph_read::memories_for_file::ConceptualBridge {
+                        source_id: hit.id.clone(),
+                        via_id: via_id.clone(),
+                        target_id: target_id.clone(),
+                        target_domain: target_domain.first().cloned().unwrap_or_default(),
+                        target_type: target_payload.memory_type.clone(),
+                        target_summary,
+                        path: format!("{} -> {} -> {}", hit.id, via_id, target_id),
+                    });
                 }
             }
             hit.conceptual_bridges = bridges;
         }
+    }
+
+    /// The 1-hop neighbors (id, memory_type) of `id` that bridge enrichment
+    /// walks, read once per enrichment pass. `None` when the read failed; a
+    /// failed read is not cached, so the next hit retries it.
+    async fn bridge_neighbors(
+        &self,
+        namespace: &str,
+        id: &str,
+        relations: &[String],
+        cache: &mut BridgeNeighborCache,
+    ) -> Option<Vec<(String, String)>> {
+        if let Some(cached) = cache.get(id) {
+            return Some(cached.clone());
+        }
+        let nodes = self
+            .related(
+                namespace,
+                id,
+                relations,
+                crate::graph_read::related::Direction::Both,
+                1,
+                &[],
+                50,
+                None,
+                &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+            )
+            .await
+            .ok()?
+            .nodes
+            .into_iter()
+            .map(|n| (n.id, n.memory_type))
+            .collect::<Vec<_>>();
+        cache.insert(id.to_string(), nodes.clone());
+        Some(nodes)
     }
 
     /// Collect raw candidate hits for one normalized spelling, without applying
@@ -19316,11 +20611,86 @@ impl LadybugStore {
             .collect())
     }
 
+    /// The distance from `vector` to the stored embedding of each listed
+    /// memory, measured by the engine's `array_distance` as `search` measures
+    /// it (before search's boosts): lower is closer. Only the listed ids are
+    /// read, so the cost is bounded by the list, not the namespace. A memory
+    /// without a usable embedding is absent from the answer.
+    pub async fn embedding_distances(
+        &self,
+        namespace: &str,
+        ids: &[String],
+        vector: &[f32],
+    ) -> Result<HashMap<String, f32>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // A distance to a vector embedded under another model means nothing,
+        // so this read refuses the same way vector search does.
+        self.check_data_bearing_identity()?;
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id IN [{}] RETURN m.id, array_distance(m.embedding, {})",
+            escape_ladybug_string(namespace),
+            ids.iter()
+                .map(|id| format!("'{}'", escape_ladybug_string(id)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            cypher_float_array(vector)
+        );
+        self.with_conn(move |conn| {
+            let mut distances: HashMap<String, f32> = HashMap::new();
+            for row in conn.query(&query)? {
+                let distance = match &row[1] {
+                    lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
+                    lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => *d as f32,
+                    _ => continue,
+                };
+                let id = format!("{}", row[0]);
+                let best = distances.entry(id).or_insert(distance);
+                *best = best.min(distance);
+            }
+            Ok(distances)
+        })
+        .await
+    }
+
     /// Retrieve memories for every distinct logical form of one file as a
     /// single logical query: collect raw candidates per form, merge/rank/dedup
     /// globally, cap to the caller's limit, then enrich bridges exactly once.
     #[allow(clippy::too_many_arguments)]
     pub async fn memories_for_file_forms(
+        &self,
+        namespace: &str,
+        source: Option<&str>,
+        forms: &[String],
+        symbol: Option<&str>,
+        include_ancestors: bool,
+        memory_types: &[String],
+        exclude_ids: &[String],
+        limit: usize,
+    ) -> Result<MultiFormMemoryRetrieval> {
+        let mut retrieval = self
+            .memories_for_file_forms_without_bridges(
+                namespace,
+                source,
+                forms,
+                symbol,
+                include_ancestors,
+                memory_types,
+                exclude_ids,
+                limit,
+            )
+            .await?;
+        // One enrichment pass over the final per-logical-file hit set.
+        self.enrich_conceptual_bridges(namespace, &mut retrieval.hits)
+            .await;
+        Ok(retrieval)
+    }
+
+    /// `memories_for_file_forms` without conceptual bridges, for callers that
+    /// never read them. Bridge enrichment is most of a lookup's time.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn memories_for_file_forms_without_bridges(
         &self,
         namespace: &str,
         source: Option<&str>,
@@ -19422,9 +20792,6 @@ impl LadybugStore {
         hits.retain(|h| seen.insert(h.id.clone()));
         let effective_limit = limit.min(crate::graph_read::memories_for_file::MAX_LIMIT);
         hits.truncate(effective_limit);
-
-        // One enrichment pass over the final per-logical-file hit set.
-        self.enrich_conceptual_bridges(namespace, &mut hits).await;
 
         Ok(MultiFormMemoryRetrieval {
             hits,
@@ -20755,7 +22122,58 @@ impl crate::traits::IntakeStore for LadybugStore {
 
         // Transactional write: receipt + candidates atomically
         let candidates_clone = candidates.clone();
-        self.write_with_deadline("creating intake receipt and candidates", move |conn| {
+        // #453: the receipt and every candidate are real inserted rows; pay
+        // for all of them at admission instead of bypassing the cap.
+        // Every persisted receipt column pays: the source kind, revision,
+        // and digest strings are stored verbatim and can be arbitrarily
+        // large, so they belong in the estimate alongside the text.
+        let source_kind_stored = format!("{:?}", source_kind).to_lowercase();
+        let mut incoming = estimate_field_row_bytes(&[
+            &receipt_id,
+            &namespace,
+            &source_kind_stored,
+            &source_revision,
+            &source_digest,
+            &intents_json,
+            &text,
+            &now,
+        ]);
+        for cand in &candidates {
+            incoming = incoming.saturating_add(estimate_field_row_bytes(&[
+                &cand.id,
+                &cand.receipt_id,
+                &cand.title,
+                cand.description.as_deref().unwrap_or(""),
+                &cand.created_at,
+                &cand.updated_at,
+                &cand.candidate_kind,
+                &cand.kind,
+                &format!("{:?}", cand.review_state),
+                &format!("{:?}", cand.disposition),
+                cand.task_id.as_deref().unwrap_or(""),
+                cand.category.as_deref().unwrap_or(""),
+                cand.extractor_fingerprint.as_deref().unwrap_or(""),
+            ]));
+            // These three columns are serialized JSON written verbatim; a
+            // large payload or provenance span must be paid for at admission.
+            for value in [
+                serde_json::to_string(&cand.payload).unwrap_or_default(),
+                cand.source_span
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .unwrap_or_default(),
+                cand.provenance
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .unwrap_or_default(),
+            ] {
+                incoming = incoming.saturating_add(value.len() as u64);
+            }
+        }
+        self.write_with_deadline_within_cap(
+            "creating intake receipt and candidates",
+            Some(incoming),
+            move |conn| {
             // Insert receipt
             let receipt_query = format!(
                 "MERGE (r:IntakeReceipt {{id: '{}'}})
@@ -20816,7 +22234,8 @@ impl crate::traits::IntakeStore for LadybugStore {
             }
 
             Ok(())
-        })
+        },
+        )
         .await
         .map_err(|e| format!("Failed to create intake receipt: {}", e))?;
 
@@ -20963,7 +22382,7 @@ impl crate::traits::IntakeStore for LadybugStore {
 
             // Get paginated results
             let query = format!(
-                "MATCH (c:IntakeCandidate) WHERE {} RETURN c.id, c.namespace, c.receipt_id, c.title, c.description, c.review_state, c.disposition, c.task_id, c.cas_version, c.created_at, c.updated_at, c.candidate_kind, c.kind, c.category, c.provenance, c.payload, c.confidence, c.source_span, c.extractor_fingerprint ORDER BY c.created_at DESC LIMIT {}",
+                "MATCH (c:IntakeCandidate) WHERE {} RETURN c.id, c.namespace, c.receipt_id, c.title, c.description, c.review_state, c.disposition, c.task_id, c.cas_version, c.created_at, c.updated_at, c.candidate_kind, c.kind, c.category, c.provenance, c.payload, c.confidence, c.source_span, c.extractor_fingerprint ORDER BY c.created_at DESC, c.id ASC LIMIT {}",
                 where_clause,
                 offset.saturating_add(limit)
             );
@@ -21056,7 +22475,17 @@ impl crate::traits::IntakeStore for LadybugStore {
         let task_id_for_closure = task_id.clone();
         let cas_version = request.cas_version;
 
-        self.write_with_deadline("resolving intake candidate", move |conn| {
+        // #453: a disposition rewrite is a growing metadata write, not a
+        // maintenance deletion; it goes through the byte-cap admission.
+        let incoming = estimate_field_row_bytes(&[
+            &namespace,
+            &candidate_id,
+            task_id.as_deref().unwrap_or(""),
+        ]);
+        self.write_with_deadline_within_cap(
+            "resolving intake candidate",
+            Some(incoming),
+            move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_cand_id = escape_ladybug_string(&candidate_id);
             let safe_disposition = escape_ladybug_string(&format!("{:?}", disposition).to_lowercase());
@@ -21190,7 +22619,8 @@ impl crate::traits::IntakeStore for LadybugStore {
                 task_created: disposition == crate::task::intake::Disposition::Created,
                 task_id: task_id_for_closure.clone(),
             })
-        })
+        },
+        )
         .await
         .map_err(|e| format!("Failed to resolve candidate: {}", e))
     }
@@ -22073,6 +23503,44 @@ eurostrata\src\daemon.rs",
         store
     }
 
+    /// Candidates created in the same second tie on created_at, so the id
+    /// orders them: the listing is in id order, and adjacent pages neither
+    /// skip nor repeat a candidate.
+    #[tokio::test]
+    async fn intake_candidates_with_one_created_at_are_listed_by_id_across_pages() {
+        use crate::traits::IntakeStore;
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                for id in ["cand-3", "cand-1", "cand-5", "cand-4", "cand-2"] {
+                    conn.query(&format!(
+                        "CREATE (:IntakeCandidate {{id: '{id}', namespace: 'probe', receipt_id: 'r', title: '{id}', review_state: 'pending', disposition: 'pending', cas_version: 1, created_at: '2026-12-02T00:00:00Z', updated_at: '2026-12-02T00:00:00Z'}})"
+                    ))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let page = |offset: usize, limit: usize| {
+            store.list_candidates(crate::task::intake::ListCandidatesRequest {
+                namespace: "probe".to_string(),
+                review_state: None,
+                disposition: None,
+                limit: Some(limit),
+                offset: Some(offset),
+            })
+        };
+        let ids = |r: crate::task::intake::IntakeListResponse<crate::task::intake::IntakeCandidate>| {
+            r.items.into_iter().map(|c| c.id).collect::<Vec<_>>()
+        };
+        let all = ids(page(0, 10).await.unwrap());
+        assert_eq!(all, ["cand-1", "cand-2", "cand-3", "cand-4", "cand-5"]);
+        let mut paged = ids(page(0, 2).await.unwrap());
+        paged.extend(ids(page(2, 2).await.unwrap()));
+        paged.extend(ids(page(4, 2).await.unwrap()));
+        assert_eq!(paged, all, "pages skip or repeat no candidate");
+    }
+
     const SCAN_FORM_A: &str = "src/l'ib.rs";
     const SCAN_FORM_B: &str = "/tmp/ns-scan/src/l'ib.rs";
 
@@ -22767,6 +24235,267 @@ eurostrata\src\daemon.rs",
         crate::store::ladybug::set_bridge_enrichment_test_active(false);
     }
 
+    /// The bridge loop before it cached reads per pass, kept as the oracle
+    /// for `enrich_conceptual_bridges`.
+    async fn bridges_without_cache(
+        store: &LadybugStore,
+        namespace: &str,
+        hits: &mut [crate::graph_read::memories_for_file::MemoryHit],
+    ) {
+        for hit in hits.iter_mut() {
+            let mut bridges: Vec<crate::graph_read::memories_for_file::ConceptualBridge> =
+                Vec::with_capacity(2);
+            let mut seen_targets: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let relations_vec: Vec<String> = [
+                "GOVERNS",
+                "CONTAINS",
+                "RELATES_TO",
+                "EXTRACTED_FROM",
+                "DEPENDS_ON",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            if let Ok(related) = store
+                .related(
+                    namespace,
+                    &hit.id,
+                    &relations_vec,
+                    crate::graph_read::related::Direction::Both,
+                    1,
+                    &[],
+                    50,
+                    None,
+                    &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                )
+                .await
+            {
+                let via_ids: Vec<&str> = related
+                    .nodes
+                    .iter()
+                    .filter(|n| n.id != hit.id)
+                    .map(|n| n.id.as_str())
+                    .collect();
+                for via_id in &via_ids {
+                    if bridges.len() >= 2 {
+                        break;
+                    }
+                    let relations_vec: Vec<String> = [
+                        "GOVERNS",
+                        "CONTAINS",
+                        "RELATES_TO",
+                        "EXTRACTED_FROM",
+                        "DEPENDS_ON",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                    if let Ok(related2) = store
+                        .related(
+                            namespace,
+                            via_id,
+                            &relations_vec,
+                            crate::graph_read::related::Direction::Both,
+                            1,
+                            &[],
+                            50,
+                            None,
+                            &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                        )
+                        .await
+                    {
+                        for target_node in &related2.nodes {
+                            if bridges.len() >= 2 {
+                                break;
+                            }
+                            if target_node.id == hit.id || target_node.id == *via_id {
+                                continue;
+                            }
+                            if seen_targets.contains(&target_node.id) {
+                                continue;
+                            }
+                            if let Ok(Some((_, target_payload))) =
+                                store.get(namespace, &target_node.id).await
+                            {
+                                let is_normative = matches!(
+                                    target_payload.memory_type.as_str(),
+                                    "rule" | "fact" | "decision" | "procedure"
+                                );
+                                if !is_normative {
+                                    continue;
+                                }
+                                // Cross-domain token sets for the jaccard < 0.35 filter.
+                                let target_domain =
+                                    crate::domain::domain_keys(&target_payload.metadata);
+                                let mut target_tokens: std::collections::HashSet<String> =
+                                    std::collections::HashSet::new();
+                                for d in &target_domain {
+                                    target_tokens.insert(d.clone());
+                                }
+                                target_tokens.extend(crate::task::feature_tokens(
+                                    &target_payload.metadata,
+                                    &target_payload.location,
+                                ));
+                                let mut seed_tokens: std::collections::HashSet<String> =
+                                    std::collections::HashSet::new();
+                                seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
+                                if !target_tokens.is_empty() {
+                                    let sim = crate::task::jaccard_similarity(
+                                        &seed_tokens,
+                                        &target_tokens,
+                                    );
+                                    if sim >= 0.35 {
+                                        continue;
+                                    }
+                                }
+                                seen_targets.insert(target_node.id.clone());
+                                let target_type = target_payload.memory_type.clone();
+                                let target_summary = if target_payload.content.chars().count() > 160
+                                {
+                                    target_payload.content.chars().take(160).collect::<String>()
+                                } else {
+                                    target_payload.content.clone()
+                                };
+                                bridges.push(
+                                    crate::graph_read::memories_for_file::ConceptualBridge {
+                                        source_id: hit.id.clone(),
+                                        via_id: via_id.to_string(),
+                                        target_id: target_node.id.clone(),
+                                        target_domain: target_domain
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                        target_type,
+                                        target_summary,
+                                        path: format!(
+                                            "{} -> {} -> {}",
+                                            hit.id, via_id, target_node.id
+                                        ),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            hit.conceptual_bridges = bridges;
+        }
+    }
+
+    /// Hits that share a file node share its neighborhood. Reading each
+    /// neighborhood and target row once per pass must find the same bridges
+    /// as reading them per hit: non-normative and same-domain targets are
+    /// skipped, cross-domain rules and procedures are kept, two per hit.
+    #[tokio::test]
+    async fn cached_bridge_enrichment_matches_per_hit_reads() {
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                let file = "probe::src/shared.rs";
+                create_form_scan_row(conn, file, "file", "src/shared.rs", json!({}))?;
+                create_form_scan_row(
+                    conn,
+                    "probe::src/shared.rs#function:entry@1",
+                    "symbol",
+                    "src/shared.rs",
+                    json!({}),
+                )?;
+                create_form_scan_edge(
+                    conn,
+                    file,
+                    "probe::src/shared.rs#function:entry@1",
+                    "CONTAINS",
+                )?;
+                for i in 0..8 {
+                    let id = format!("rule-{i}");
+                    create_form_scan_row(
+                        conn,
+                        &id,
+                        "rule",
+                        "",
+                        json!({"domain": ["store"], "governs": ["src/shared.rs"]}),
+                    )?;
+                    create_form_scan_edge(conn, &id, file, "GOVERNS")?;
+                }
+                for (id, kind, metadata) in [
+                    ("ui-fact", "fact", json!({"domain": ["ui"]})),
+                    (
+                        "runtime-procedure",
+                        "procedure",
+                        json!({"domain": ["runtime"]}),
+                    ),
+                    ("plain-context", "context", json!({"domain": ["ui"]})),
+                    ("via-note", "fact", json!({"domain": ["docs"]})),
+                    ("deploy-rule", "rule", json!({"domain": ["deploy"]})),
+                ] {
+                    create_form_scan_row(conn, id, kind, "", metadata)?;
+                }
+                for (from, to, edge) in [
+                    ("ui-fact", file, "GOVERNS"),
+                    ("runtime-procedure", file, "RELATES_TO"),
+                    ("plain-context", file, "RELATES_TO"),
+                    ("rule-0", "via-note", "RELATES_TO"),
+                    ("rule-3", "via-note", "RELATES_TO"),
+                    ("via-note", "deploy-rule", "RELATES_TO"),
+                ] {
+                    create_form_scan_edge(conn, from, to, edge)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let types = [
+            "rule".to_string(),
+            "fact".to_string(),
+            "procedure".to_string(),
+        ];
+        let cached = store
+            .memories_for_file_forms(
+                "probe",
+                None,
+                &["src/shared.rs".to_string()],
+                None,
+                true,
+                &types,
+                &[],
+                20,
+            )
+            .await
+            .unwrap()
+            .hits;
+        let mut reference = cached.clone();
+        for hit in &mut reference {
+            hit.conceptual_bridges.clear();
+        }
+        bridges_without_cache(&store, "probe", &mut reference).await;
+
+        let bridges = |hits: &[MemoryHit]| {
+            serde_json::to_string(
+                &hits
+                    .iter()
+                    .map(|hit| (&hit.id, &hit.conceptual_bridges))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert!(
+            cached.len() >= 9,
+            "rules and the fact are hits: {}",
+            bridges(&cached)
+        );
+        assert!(
+            cached
+                .iter()
+                .filter(|hit| !hit.conceptual_bridges.is_empty())
+                .count()
+                >= 2,
+            "the fixture must produce bridges: {}",
+            bridges(&cached)
+        );
+        assert_eq!(bridges(&cached), bridges(&reference));
+    }
     /// Composite Recommendation #11: the first embedding descriptor recorded
     /// per namespace is authoritative; an incompatible descriptor (different
     /// dimensions or model) follows with an Err, a compatible one with Ok.
@@ -23000,34 +24729,1154 @@ eurostrata\src\daemon.rs",
         }
     }
 
-    /// Seed a row whose qualified id names a foreign prefix, straight into the
-    /// engine. The strict write gate refuses that spelling through `upsert`
-    /// now, but the generation-scoping fixtures pin that aborts and deletes
-    /// stay robust against one anyway: a database opened from an older binary
-    /// can still hold such a row, and a namespace-scoped operation must not
-    /// touch it just because its id starts with this namespace's prefix.
-    async fn seed_foreign_prefixed_row(
-        store: &LadybugStore,
-        namespace: &str,
-        id: &str,
-        payload: &MemoryPayload,
-    ) {
-        let query = format!(
-            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
-            escape_ladybug_string(id),
-            escape_ladybug_string(namespace),
-            escape_ladybug_string(&payload.content),
-            escape_ladybug_string(&payload.user_id),
-            escape_ladybug_string(&payload.memory_type),
-            escape_ladybug_string(&payload.metadata.to_string()),
-        );
+    // --- Issue #414: store size cap -------------------------------------
+
+    fn cap_test_limits(max_db_bytes: u64) -> StoreLimits {
+        StoreLimits {
+            buffer_pool_bytes: 64 * 1024 * 1024,
+            max_db_bytes,
+        }
+    }
+
+    async fn capped_test_store(path: &std::path::Path, max_db_bytes: u64) -> LadybugStore {
+        let limits = cap_test_limits(max_db_bytes);
+        let cfg = engine_config_for(limits, current_store_bytes_at(path));
+        let store =
+            LadybugStore::with_system_config_and_limits(path, 4, cfg, limits).expect("open store");
+        store.init("probe").await.expect("create the schema");
         store
-            .with_conn(move |conn| {
-                conn.query(&query)?;
-                Ok(())
+    }
+
+    /// The pre-write check is inclusive at the boundary: a write that lands
+    /// exactly on the cap is allowed, one byte past it is refused.
+    #[test]
+    fn a_write_exactly_at_the_cap_is_allowed_and_one_byte_over_is_not() {
+        assert!(!would_exceed_cap(100, 50, 150), "exactly at the cap");
+        assert!(would_exceed_cap(100, 51, 150), "one byte past the cap");
+        assert!(!would_exceed_cap(100, 50, 0), "0 is no cap");
+        assert!(would_exceed_cap(200, 1, 150), "already over the cap");
+    }
+
+    /// #414 Fix 2D: the estimate is a refusal guarantee, so every field the
+    /// row persists (including the id/namespace columns and the edge strings)
+    /// has to count. Under-counting lets a write through the cap check and
+    /// only then past the cap.
+    #[test]
+    fn estimates_count_every_persisted_field_and_edge() {
+        use crate::rdf::action::{EdgeDelta, EdgeMutationOp, StagedMemoryWrite};
+
+        let payload = retired_test_payload("fact", "agent", json!({}));
+        let base = estimate_memory_write_bytes(4, "id", "ns", &payload);
+        let mut wide = payload.clone();
+        wide.user_id = "u".repeat(1000);
+        wide.agent_name = Some("a".repeat(1000));
+        wide.memory_type = "m".repeat(1000);
+        let wide_estimate =
+            estimate_memory_write_bytes(4, &"i".repeat(1000), &"n".repeat(1000), &wide);
+        assert!(
+            wide_estimate >= base + 4900,
+            "id, namespace, user_id, agent_name, and memory_type must count: {base} -> {wide_estimate}"
+        );
+
+        let write = StagedMemoryWrite {
+            id: "edge-owner".to_string(),
+            vector: vec![0.0; 4],
+            payload,
+        };
+        let without_edges = estimate_action_write_bytes(std::slice::from_ref(&write), &[], "ns");
+        let edge = EdgeDelta {
+            source: "s".repeat(1000),
+            relation: "r".repeat(1000),
+            target: "t".repeat(1000),
+            existed_before: false,
+            op: EdgeMutationOp::EnsurePresent,
+        };
+        let with_edge = estimate_action_write_bytes(std::slice::from_ref(&write), &[edge], "ns");
+        assert!(
+            with_edge >= without_edges + 3000,
+            "edge source, relation, and target must count: {without_edges} -> {with_edge}"
+        );
+    }
+
+    /// Two layers: the engine gets `cap.max(current)` so an over-cap store
+    /// still opens, while a cap of 0 leaves the engine's own default alone.
+    #[test]
+    fn the_engine_config_carries_the_size_cap_backstop() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            size_cap_backstop(0, 4096),
+            None,
+            "0 leaves the engine alone"
+        );
+        assert_eq!(
+            size_cap_backstop(16 * MIB, 4096),
+            Some(16 * MIB),
+            "a cap above the store is the backstop"
+        );
+        assert_eq!(
+            size_cap_backstop(32 * MIB, 64 * MIB),
+            Some(64 * MIB),
+            "an over-cap store still opens"
+        );
+        assert_eq!(
+            size_cap_backstop(1024, 4096),
+            Some(ENGINE_MIN_DB_BYTES),
+            "the engine refuses max_db_size below 8 MiB"
+        );
+        assert_eq!(
+            size_cap_backstop(16 * MIB, 20 * MIB + 1),
+            Some(32 * MIB),
+            "the engine requires a power of two, so a real over-cap byte count rounds up"
+        );
+        // `next_power_of_two` panics above `1 << 63`; the round-up must instead
+        // saturate at the largest power-of-two `u64`.
+        assert_eq!(
+            size_cap_backstop(u64::MAX, 0),
+            Some(MAX_POWER_OF_TWO_U64),
+            "a wild cap must saturate instead of panicking"
+        );
+        assert_eq!(
+            size_cap_backstop((1u64 << 63) + 1, 0),
+            Some(MAX_POWER_OF_TWO_U64),
+            "one byte over the largest power of two must saturate, not panic"
+        );
+        assert_eq!(
+            size_cap_backstop(0, u64::MAX),
+            None,
+            "0 still leaves the engine alone even with a wild store size"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_write_that_would_pass_the_cap_is_refused_and_lands_nothing() {
+        use crate::traits::VectorStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("capped.db");
+        let seed = capped_test_store(&path, 0).await;
+        seed.upsert(
+            "probe",
+            "seed-row",
+            vec![0.0; 4],
+            retired_test_payload("fact", "agent", json!({})),
+        )
+        .await
+        .expect("uncapped seed write");
+        drop(seed);
+
+        let cap = current_store_bytes_at(&path);
+        let store = capped_test_store(&path, cap).await;
+        let before = store.current_store_bytes();
+        let err = store
+            .upsert(
+                "probe",
+                "refused-row",
+                vec![0.1; 4],
+                retired_test_payload("fact", "agent", json!({"note": "would pass the cap"})),
+            )
+            .await
+            .expect_err("a write past the cap must be refused");
+        let text = err.to_string();
+        assert!(text.contains("STORE_FULL"), "{text}");
+        assert!(text.contains(&cap.to_string()), "cap not named: {text}");
+        assert!(
+            text.contains(&before.to_string()),
+            "current size not named: {text}"
+        );
+        assert!(
+            store.get("probe", "refused-row").await.unwrap().is_none(),
+            "the refused write landed a row"
+        );
+        assert_eq!(
+            store.current_store_bytes(),
+            before,
+            "the refused write changed the store's bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_single_payload_is_refused_before_the_engine_write() {
+        use crate::traits::VectorStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("oversized.db");
+        let seed = capped_test_store(&path, 0).await;
+        seed.upsert(
+            "probe",
+            "seed-row",
+            vec![0.0; 4],
+            retired_test_payload("fact", "agent", json!({})),
+        )
+        .await
+        .expect("uncapped seed write");
+        drop(seed);
+
+        let cap = current_store_bytes_at(&path) + 4096;
+        let store = capped_test_store(&path, cap).await;
+        let before = store.current_store_bytes();
+        let oversized = "x".repeat(4 * 1024 * 1024);
+        let err = store
+            .upsert(
+                "probe",
+                "oversized-row",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({"body": oversized})),
+            )
+            .await
+            .expect_err("a payload larger than the remaining room must be refused");
+        let text = err.to_string();
+        assert!(text.contains("STORE_FULL"), "{text}");
+        assert!(store.get("probe", "oversized-row").await.unwrap().is_none());
+        assert_eq!(store.current_store_bytes(), before);
+    }
+
+    #[tokio::test]
+    async fn an_action_batch_that_would_pass_the_cap_lands_nothing() {
+        use crate::traits::VectorStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("batch.db");
+        let seed = capped_test_store(&path, 0).await;
+        seed.upsert(
+            "probe",
+            "seed-row",
+            vec![0.0; 4],
+            retired_test_payload("fact", "agent", json!({})),
+        )
+        .await
+        .expect("uncapped seed write");
+        drop(seed);
+
+        let cap = current_store_bytes_at(&path) + 4096;
+        let store = capped_test_store(&path, cap).await;
+        let before = store.current_store_bytes();
+        let batch = crate::rdf::action::ActionWriteSet {
+            expected_heads: Vec::new(),
+            writes: vec![crate::rdf::action::StagedMemoryWrite {
+                id: "batch-refused".to_string(),
+                vector: vec![0.0; 4],
+                payload: retired_test_payload("fact", "agent", json!({"body": "y".repeat(8192)})),
+            }],
+            edge_deltas: Vec::new(),
+        };
+        let err = store
+            .commit_action_batch("probe", batch)
+            .await
+            .expect_err("a batch past the cap must be refused");
+        let text = err.to_string();
+        assert!(text.contains("STORE_FULL"), "{text}");
+        assert!(store.get("probe", "batch-refused").await.unwrap().is_none());
+        assert_eq!(store.current_store_bytes(), before);
+    }
+
+    #[tokio::test]
+    async fn an_over_cap_store_still_opens_and_reads() {
+        use crate::traits::VectorStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("over-cap.db");
+        let seed = capped_test_store(&path, 0).await;
+        seed.upsert(
+            "probe",
+            "seed-row",
+            vec![0.0; 4],
+            retired_test_payload("fact", "agent", json!({"kept": true})),
+        )
+        .await
+        .expect("uncapped seed write");
+        drop(seed);
+
+        let current = current_store_bytes_at(&path);
+        let cap = current / 2;
+        let limits = cap_test_limits(cap);
+        let cfg = engine_config_for(limits, current);
+        let store = LadybugStore::with_system_config_and_limits(&path, 4, cfg, limits)
+            .expect("a store above a lowered cap must still open");
+        store.init("probe").await.expect("init over-cap store");
+        assert_eq!(store.max_db_bytes, cap);
+        assert!(
+            store.get("probe", "seed-row").await.unwrap().is_some(),
+            "an over-cap store must still serve reads"
+        );
+    }
+
+    /// #414 Fix 2A: WAL recovery must finish on an over-cap store. The
+    /// verified-reopen arm builds its size-cap backstop from the store's real
+    /// current bytes; a backstop sized from 0 stays at the engine's 8 MiB
+    /// floor, which is below this fixture's database, and the reopen is
+    /// refused.
+    #[tokio::test]
+    async fn an_over_cap_store_recovers_its_wal_and_verified_reopens() {
+        use crate::traits::VectorStore;
+
+        let _env_guard = WAL_ENV_LOCK.lock().await;
+        // This test also sets NEUROSTRATA_MAX_DB_BYTES below; hold the cap
+        // lock for the whole run so the temporary cap cannot leak into a
+        // concurrent store open.
+        let _cap_env_guard = CAP_ENV_LOCK.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("over-cap-recovery.lbug");
+
+        let creator_limits = StoreLimits {
+            buffer_pool_bytes: 512 * 1024 * 1024,
+            max_db_bytes: 0,
+        };
+        let creator_cfg = engine_config_for(creator_limits, current_store_bytes_at(&db));
+        let creator =
+            LadybugStore::with_system_config_and_limits(&db, 8, creator_cfg, creator_limits)
+                .expect("open the seed store");
+        creator.init("probe").await.expect("init");
+        // Several incompressible rows rather than one huge one: enough
+        // on-disk bytes to clear the engine's 8 MiB floor without asking a
+        // single statement for an outsized buffer-pool allocation.
+        for index in 0..24u64 {
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ index;
+            let body: String = (0..1024 * 1024)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    const ALPHABET: &[u8] =
+                        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
+                    ALPHABET[(seed as usize) % ALPHABET.len()] as char
+                })
+                .collect();
+            creator
+                .upsert(
+                    "probe",
+                    &format!("big-row-{index}"),
+                    vec![0.0; 8],
+                    retired_test_payload("fact", "agent", json!({ "body": body })),
+                )
+                .await
+                .expect("write the rows that put the store above the engine minimum");
+        }
+        drop(creator);
+        assert!(
+            current_store_bytes_at(&db) > ENGINE_MIN_DB_BYTES,
+            "the fixture must exceed the engine's 8 MiB floor, got {}",
+            current_store_bytes_at(&db)
+        );
+
+        plant_recoverable_wal_with_corrupted_tail(&db, 2);
+
+        let previous_wal = allow_unverified_wal_recovery();
+        let previous_cap = std::env::var("NEUROSTRATA_MAX_DB_BYTES").ok();
+        std::env::set_var(
+            "NEUROSTRATA_MAX_DB_BYTES",
+            (ENGINE_MIN_DB_BYTES / 2).to_string(),
+        );
+
+        let reopen_limits = StoreLimits {
+            buffer_pool_bytes: 512 * 1024 * 1024,
+            max_db_bytes: 0,
+        };
+        let reopen_cfg = engine_config_for(reopen_limits, current_store_bytes_at(&db));
+        let store = LadybugStore::with_system_config_and_limits(&db, 8, reopen_cfg, reopen_limits)
+            .expect("an over-cap store must recover its WAL and reopen verified");
+        assert_eq!(
+            store.open_provenance(),
+            OpenProvenance::UnverifiedWalReplay,
+            "the corrupted tail recovers through the unverified replay arm"
+        );
+        let recovered: i64 = store
+            .with_conn(|conn| {
+                let mut rows = conn.query(
+                    "MATCH (m:Memory) WHERE m.id STARTS WITH 'wal-only-' RETURN count(m);",
+                )?;
+                match rows.next() {
+                    Some(row) => match row.first() {
+                        Some(lbug::Value::Int64(n)) => Ok(*n),
+                        other => anyhow::bail!("unexpected count cell: {other:?}"),
+                    },
+                    None => Ok(0),
+                }
             })
             .await
-            .expect("seed the foreign-prefixed row");
+            .expect("count recovered rows");
+        assert_eq!(recovered, 2, "the committed WAL rows must be recovered");
+        drop(store);
+
+        match previous_cap {
+            Some(value) => std::env::set_var("NEUROSTRATA_MAX_DB_BYTES", value),
+            None => std::env::remove_var("NEUROSTRATA_MAX_DB_BYTES"),
+        }
+        restore_wal_env(previous_wal);
+    }
+
+    /// #414 Fix 2B: the cap admission shares the writer turn with the write.
+    /// Two writers started together each fit alone; without the serialized
+    /// check both observe the same headroom and both land, overshooting the
+    /// cap. With it, the second writer sees the first one's bytes and is
+    /// refused.
+    #[tokio::test]
+    async fn concurrent_writers_cannot_both_pass_the_cap() {
+        use crate::traits::VectorStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("concurrent.db");
+        let seed = capped_test_store(&path, 0).await;
+        seed.upsert(
+            "probe",
+            "seed-row",
+            vec![0.0; 4],
+            retired_test_payload("fact", "agent", json!({})),
+        )
+        .await
+        .expect("uncapped seed write");
+        drop(seed);
+
+        // Room for one of the two rows below, not both.
+        let cap = current_store_bytes_at(&path) + 80 * 1024;
+        let store = capped_test_store(&path, cap).await;
+
+        let first = store.upsert(
+            "probe",
+            "concurrent-a",
+            vec![0.0; 4],
+            retired_test_payload("fact", "agent", json!({"body": "a".repeat(64 * 1024)})),
+        );
+        let second = store.upsert(
+            "probe",
+            "concurrent-b",
+            vec![0.0; 4],
+            retired_test_payload("fact", "agent", json!({"body": "b".repeat(64 * 1024)})),
+        );
+        let (first, second) = tokio::join!(first, second);
+
+        let results = [first, second];
+        let admitted = results.iter().filter(|result| result.is_ok()).count();
+        let refused = results
+            .iter()
+            .filter(|result| {
+                result
+                    .as_ref()
+                    .err()
+                    .map(|e| e.to_string().contains("STORE_FULL"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(
+            admitted, 1,
+            "exactly one concurrent writer may pass the cap"
+        );
+        assert_eq!(
+            refused, 1,
+            "the second writer must see the first writer's bytes and refuse"
+        );
+
+        let rows = [
+            store.get("probe", "concurrent-a").await.unwrap().is_some(),
+            store.get("probe", "concurrent-b").await.unwrap().is_some(),
+        ];
+        assert_eq!(
+            rows.iter().filter(|present| **present).count(),
+            1,
+            "only the admitted row may persist: {rows:?}"
+        );
+    }
+
+    /// #414 Fix 2E: a real write admitted under a configured cap must land.
+    /// The refusal tests alone would also pass a store that refused
+    /// everything, so pin the success side end to end.
+    #[tokio::test]
+    async fn a_write_within_the_cap_succeeds_and_persists() {
+        use crate::traits::VectorStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("admitted.db");
+        let seed = capped_test_store(&path, 0).await;
+        seed.upsert(
+            "probe",
+            "seed-row",
+            vec![0.0; 4],
+            retired_test_payload("fact", "agent", json!({})),
+        )
+        .await
+        .expect("uncapped seed write");
+        drop(seed);
+
+        let cap = current_store_bytes_at(&path) + 256 * 1024;
+        let store = capped_test_store(&path, cap).await;
+
+        store
+            .upsert(
+                "probe",
+                "admitted-row",
+                vec![0.5; 4],
+                retired_test_payload("fact", "agent", json!({"note": "fits under the cap"})),
+            )
+            .await
+            .expect("a write inside the configured cap must be admitted");
+
+        let row = store
+            .get("probe", "admitted-row")
+            .await
+            .unwrap()
+            .expect("the admitted row must persist");
+        assert_eq!(row.1.memory_type, "fact");
+        assert!(
+            store.current_store_bytes() <= cap,
+            "the admitted write left the store above its cap"
+        );
+    }
+
+    /// PR #453 review: an upsert that materialises stub `governs` targets and
+    /// edges must pay for them at admission, not only for the submitted row.
+    #[test]
+    fn estimates_include_generated_stubs_edges_and_provenance() {
+        let plain = retired_test_payload("rule", "agent", json!({}));
+        let mut two = plain.clone();
+        two.metadata = json!({"governs": ["src/one.rs", "src/two.rs"]});
+        let mut three = plain.clone();
+        three.metadata = json!({"governs": ["src/one.rs", "src/two.rs", "src/three.rs"]});
+        let two_bytes = estimate_upsert_write_bytes(4, "rule-id", "probe", &two, 4, &[]);
+        let three_bytes = estimate_upsert_write_bytes(4, "rule-id", "probe", &three, 4, &[]);
+        assert!(
+            three_bytes - two_bytes >= estimate_stub_row_bytes(4, "probe", "src/three.rs"),
+            "one extra declared target must pay for its own stub row: {two_bytes} -> {three_bytes}"
+        );
+
+        let none = estimate_upsert_write_bytes(4, "rule-id", "probe", &plain, 4, &[]);
+        let one = estimate_upsert_write_bytes(
+            4,
+            "rule-id",
+            "probe",
+            &plain,
+            4,
+            &["probe::one".to_string()],
+        );
+        assert!(
+            one - none
+                >= "RELATES_TO".len() as u64
+                    + "rule-id".len() as u64
+                    + "probe::one".len() as u64
+                    + EDGE_ROW_OVERHEAD_BYTES
+                    + ROW_OVERHEAD_BYTES
+                    + "probe".len() as u64,
+            "one generated mention must pay for its edge and namespace: {none} -> {one}"
+        );
+    }
+
+    /// PR #453 review: an unreadable database or WAL stat must not be read as
+    /// zero bytes on the admission path.
+    #[test]
+    fn a_failed_size_measurement_is_an_error_not_zero() {
+        let root = tempfile::tempdir().unwrap();
+        let blocker = root.path().join("not-a-directory");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("ladybug.db");
+        assert!(
+            measure_store_bytes_at(&path).is_err(),
+            "an ENOTDIR stat must surface as an error"
+        );
+        assert_eq!(
+            current_store_bytes_at(&path),
+            0,
+            "the lenient open/test wrapper stays lenient"
+        );
+    }
+
+    /// PR #453 re-review: the stat failure must be exercised through the
+    /// admission path, not only through the measurement helper. A stat that
+    /// fails has to refuse the write with STORE_FULL, never read as zero.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_stat_refuses_a_capped_write_through_admission() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("stat-failure.lbug");
+        let store = capped_test_store(&path, 100 * 1024 * 1024).await;
+        std::fs::remove_file(&path).unwrap();
+        symlink("stat-failure.lbug", &path).unwrap();
+
+        let err = store
+            .write_with_deadline_within_cap("write with broken stats", Some(1), |_| Ok(()))
+            .await
+            .expect_err("a failed measurement must refuse the capped write");
+        assert!(err.to_string().contains("STORE_FULL"), "{err}");
+    }
+
+    /// PR #453 re-review: the sidecar lock must be derived from the canonical
+    /// database path. Two aliases of one file that produce different lock
+    /// paths let both processes pass the size check before either writes.
+    #[test]
+    fn cap_lock_is_shared_across_path_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sub");
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = root.path().join("aliased.lbug");
+        std::fs::write(&real, b"").unwrap();
+        let dotted = dir.join("..").join("aliased.lbug");
+        assert_eq!(
+            cap_lock_path_for(&real),
+            cap_lock_path_for(&dotted),
+            "a .. alias must not get a second cap lock"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = root.path().join("link.lbug");
+            symlink(&real, &link).unwrap();
+            assert_eq!(
+                cap_lock_path_for(&real),
+                cap_lock_path_for(&link),
+                "a symlink alias must not get a second cap lock"
+            );
+        }
+    }
+
+    /// PR #453 re-review: namespace bytes are persisted on every emitted
+    /// edge, so a long namespace has to raise the estimate once per edge.
+    #[test]
+    fn long_namespaces_raise_the_estimate_for_every_declared_edge() {
+        use crate::rdf::action::StagedMemoryWrite;
+
+        let short_ns = "n";
+        let long_ns = "n".repeat(1024);
+        let metadata = json!({"related_to": ["probe::a", "probe::b", "probe::c"]});
+        let upsert_short = estimate_upsert_write_bytes(
+            4,
+            "id",
+            short_ns,
+            &retired_test_payload("fact", "agent", metadata.clone()),
+            4,
+            &[],
+        );
+        let upsert_long = estimate_upsert_write_bytes(
+            4,
+            "id",
+            &long_ns,
+            &retired_test_payload("fact", "agent", metadata),
+            4,
+            &[],
+        );
+        assert!(
+            upsert_long >= upsert_short + 3 * (long_ns.len() - short_ns.len()) as u64,
+            "each declared edge must pay for the stored namespace: {upsert_short} -> {upsert_long}"
+        );
+
+        let write = StagedMemoryWrite {
+            id: "action-row".to_string(),
+            vector: vec![0.0; 4],
+            payload: retired_test_payload(
+                "fact",
+                "agent",
+                json!({"related_to": ["probe::a", "probe::b", "probe::c"]}),
+            ),
+        };
+        let action_short = estimate_action_write_bytes(std::slice::from_ref(&write), &[], short_ns);
+        let action_long = estimate_action_write_bytes(std::slice::from_ref(&write), &[], &long_ns);
+        assert!(
+            action_long >= action_short + 3 * (long_ns.len() - short_ns.len()) as u64,
+            "each action edge must pay for the stored namespace: {action_short} -> {action_long}"
+        );
+    }
+
+    /// PR #453 review: ordinary growing writes (counters among them) share the
+    /// cap admission instead of bypassing it through a `None` estimate.
+    #[tokio::test]
+    async fn an_ordinary_counter_write_is_refused_when_the_store_is_full() {
+        use crate::traits::VectorStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("counter.db");
+        let seed = capped_test_store(&path, 0).await;
+        seed.upsert(
+            "probe",
+            "seed-row",
+            vec![0.0; 4],
+            retired_test_payload("fact", "agent", json!({})),
+        )
+        .await
+        .expect("uncapped seed write");
+        drop(seed);
+
+        // Half the current footprint guarantees the next metered write is
+        // over the cap regardless of what the reopen checkpointed.
+        let cap = current_store_bytes_at(&path) / 2;
+        let store = capped_test_store(&path, cap).await;
+        let err = store
+            .increment_access_count("probe", "seed-row")
+            .await
+            .expect_err("a counter write with no headroom must be refused");
+        assert!(err.to_string().contains("STORE_FULL"), "{err}");
+    }
+
+    /// PR #453 review: the refusal must not recommend broad deletion.
+    #[test]
+    fn the_cap_error_permits_only_individual_hallucination_deletes() {
+        let text = store_full_error(100, 20, 110).to_string();
+        assert!(text.contains("STORE_FULL"), "{text}");
+        assert!(text.contains("neurostrata-mcp delete"), "{text}");
+        assert!(text.contains("hallucination"), "{text}");
+        assert!(
+            !text.to_lowercase().contains("prune"),
+            "generic pruning advice is not a supported remedy: {text}"
+        );
+        // Pin the explicit disallowance itself, not only the absence of one
+        // keyword: a rewrite that recommends bulk deletion in other words
+        // while dropping this sentence fails here.
+        assert!(
+            text.contains("bulk deletion and removing the store are not supported"),
+            "the error must explicitly disallow bulk deletion and store removal: {text}"
+        );
+    }
+
+    /// PR #453 follow-up: generation publishing is a persistent write. It
+    /// must not bypass `max_db_bytes` through the unmetered wrapper.
+    #[tokio::test]
+    async fn publishing_a_generation_is_refused_when_the_store_is_full() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("publish-cap.db");
+        let seed = capped_test_store(&path, 0).await;
+        drop(seed);
+
+        // Half the seeded footprint leaves no headroom for the pointer row.
+        let cap = current_store_bytes_at(&path) / 2;
+        let store = capped_test_store(&path, cap).await;
+        let err = store
+            .publish_generation("probe", PROBE_SOURCE, 1)
+            .await
+            .expect_err("a publish with no headroom must be refused");
+        assert!(err.to_string().contains("STORE_FULL"), "{err}");
+    }
+
+    /// PR #453 follow-up: relink/rebind admission pays for every replayed
+    /// edge, not just the declarer row.
+    #[test]
+    fn an_edge_batch_estimate_counts_every_target_and_the_metadata_rewrite() {
+        let targets = vec!["probe::a.rs".to_string(), "probe::b.rs".to_string()];
+        let two = estimate_edge_targets_bytes(
+            "GOVERNS",
+            "probe::rule",
+            targets.iter().map(String::as_str),
+        );
+        let one = estimate_edge_targets_bytes(
+            "GOVERNS",
+            "probe::rule",
+            targets[..1].iter().map(String::as_str),
+        );
+        assert!(
+            two > one,
+            "two targets must cost more than one: {one} -> {two}"
+        );
+        assert!(
+            two >= 2 * (ROW_OVERHEAD_BYTES + EDGE_ROW_OVERHEAD_BYTES),
+            "each edge carries a full row allowance: {two}"
+        );
+    }
+
+    /// PR #453 re-review: the cross-process cap guard must outlive a timed-out
+    /// caller. Dropping it with the future lets a second writer measure stale
+    /// bytes while the detached engine write is still running.
+    #[tokio::test]
+    async fn the_cap_guard_outlives_a_timed_out_write() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("guard-life.db");
+        // A nonzero cap: an uncapped store takes no cap guard at all, and
+        // the guard's lifetime is a property of capped admission. The cap
+        // is far above the fixture's bytes so admission itself passes.
+        let store = capped_test_store(&path, 1 << 40).await;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+
+        // The shared guard serializes against every other test that sets
+        // this process-wide variable and restores the previous value on
+        // drop; setting it bare here raced the guarded tests.
+        let _timeout_guard = WriteTimeoutEnvGuard::set("1");
+        let write = tokio::spawn(async move {
+            store
+                .write_with_deadline_within_cap("holding the cap guard", Some(1), move |_| {
+                    let _ = started_tx.send(());
+                    let _ = release.lock().unwrap().recv();
+                    Ok(())
+                })
+                .await
+        });
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .unwrap()
+            .expect("the blocking write started");
+        let err = write.await.unwrap().expect_err("the caller times out");
+        assert!(
+            err.to_string().contains("database is busy"),
+            "the caller must see the deadline: {err}"
+        );
+
+        let lock_path = cap_lock_path_for(&path);
+        let second = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(
+            fs2::FileExt::try_lock_exclusive(&second).is_err(),
+            "the detached write must still hold the cap guard"
+        );
+
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if fs2::FileExt::try_lock_exclusive(&second).is_ok() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cap guard was never released"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// PR #453 re-review: a sidecar-lock test that locks the file directly
+    /// proves nothing about admission. Drive two real capped writes and
+    /// assert the second waits for the first. LadybugDB permits only one open
+    /// Database per path per process, so cross-process exclusion is exercised
+    /// by the preceding test's competing sidecar handle; this one proves the
+    /// admission call itself serializes.
+    #[tokio::test]
+    async fn capped_writes_serialize_admission_while_a_write_is_detached() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("two-admissions.db");
+        let seed = capped_test_store(&path, 0).await;
+        drop(seed);
+        // Cap BELOW the current size. Checking before the writer turn would
+        // refuse immediately with STORE_FULL while the first writer is still
+        // detached; a check inside the turn must wait for it instead.
+        let current = current_store_bytes_at(&path);
+        let store = capped_test_store(&path, current.saturating_sub(1)).await;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+
+        let held = store.write_with_deadline_recovery("first admission", 1, move |_| {
+            let _ = started_tx.send(());
+            let _ = release.lock().unwrap().recv();
+            Ok(())
+        });
+        let queued = async {
+            tokio::task::spawn_blocking(move || started_rx.recv())
+                .await
+                .unwrap()
+                .expect("the first admission's write started");
+            let result = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                store.write_with_deadline_within_cap("second admission", Some(1), |_| Ok(())),
+            )
+            .await;
+            release_tx.send(()).unwrap();
+            result
+        };
+        let (held_result, queued_result) = tokio::join!(held, queued);
+        held_result.expect("the held write completes");
+        assert!(
+            matches!(queued_result, Err(ref e) if e.to_string().contains("elapsed")),
+            "the second admission must wait in the writer turn, not refuse \
+             from a stale pre-flight measurement: {queued_result:?}"
+        );
+
+        let err = store
+            .write_with_deadline_within_cap("later admission", Some(1), |_| Ok(()))
+            .await
+            .expect_err("a strict write refuses once the writer turn is free");
+        assert!(err.to_string().contains("STORE_FULL"), "{err}");
+    }
+
+    /// PR #453 re-review: a bulk delete detaches every edge attached to the
+    /// removed rows, so the estimate must scale with both counts.
+    #[test]
+    fn bulk_delete_estimate_counts_rows_and_attached_edges() {
+        let one = estimate_bulk_delete_bytes(&["probe"], 1, 0);
+        let many = estimate_bulk_delete_bytes(&["probe"], 40, 0);
+        let with_edges = estimate_bulk_delete_bytes(&["probe"], 40, 60);
+        assert!(
+            many > one,
+            "each removed row must be paid for: {one} -> {many}"
+        );
+        assert!(
+            with_edges > many,
+            "attached edges must be paid for: {many} -> {with_edges}"
+        );
+    }
+
+    /// PR #453 re-review: relocating a memory is a growing write, not
+    /// maintenance; it must be refused when it would cross the cap.
+    #[tokio::test]
+    async fn a_relocation_is_admitted_against_the_cap() {
+        use crate::traits::VectorStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("relocate-cap.db");
+        let seed = capped_test_store(&path, 0).await;
+        seed.upsert(
+            "from",
+            "movable",
+            vec![0.0; 4],
+            retired_test_payload("fact", "agent", json!({})),
+        )
+        .await
+        .expect("uncapped seed write");
+        drop(seed);
+
+        let cap = current_store_bytes_at(&path);
+        let store = capped_test_store(&path, cap).await;
+        let err = store
+            .relocate("movable", "from", "to")
+            .await
+            .expect_err("relocation past the cap must be refused");
+        assert!(err.to_string().contains("STORE_FULL"), "{err}");
+        assert!(
+            store.get("from", "movable").await.unwrap().is_some(),
+            "the refused relocation moved the row"
+        );
+        assert!(
+            store.get("to", "movable").await.unwrap().is_none(),
+            "the refused relocation created a destination row"
+        );
+    }
+
+    /// PR #453 re-review: counters rewrite the full metadata column, so the
+    /// admission estimate measures it instead of assuming an empty value.
+    #[tokio::test]
+    async fn a_rewrite_estimate_includes_the_existing_metadata_column() {
+        use crate::traits::VectorStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("metadata-rewrite.db");
+        let store = capped_test_store(&path, 0).await;
+        let note = "x".repeat(4096);
+        store
+            .upsert(
+                "probe",
+                "meta-row",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({ "note": note })),
+            )
+            .await
+            .expect("seed write");
+        let measured = store
+            .metadata_len_for_estimate("probe", "meta-row")
+            .await
+            .expect("metadata is readable");
+        assert!(
+            measured >= note.len() as u64,
+            "the full metadata column must be counted: {measured}"
+        );
+        assert_eq!(
+            store
+                .metadata_len_for_estimate("probe", "missing")
+                .await
+                .expect("a missing row is not a read failure"),
+            0
+        );
+    }
+
+    /// PR #453 re-review: fixed row allowances alone must not make the edge
+    /// estimate pass; the variable strings themselves have to be counted.
+    #[test]
+    fn an_edge_estimate_tracks_variable_string_lengths() {
+        let short = estimate_edge_targets_bytes("GOVERNS", "a", ["b"].into_iter());
+        let source = "a".repeat(200);
+        let target = "b".repeat(200);
+        let long = estimate_edge_targets_bytes("GOVERNS", &source, [target.as_str()].into_iter());
+        assert!(
+            long >= short + 390,
+            "variable source and target bytes must be counted: {short} -> {long}"
+        );
+    }
+
+    /// PR #453 re-review: the upsert estimate must pay for the mention edges
+    /// it creates and for the `edge_sources` strings it repeats on the row.
+    #[test]
+    fn upsert_estimate_counts_mentions_and_long_edge_provenance() {
+        let plain = retired_test_payload("rule", "agent", json!({}));
+        let base = estimate_upsert_write_bytes(4, "rule-id", "probe", &plain, 4, &[]);
+        let mentions = vec![
+            "probe::one".to_string(),
+            format!("probe::{}", "m".repeat(200)),
+        ];
+        let with_mentions =
+            estimate_upsert_write_bytes(4, "rule-id", "probe", &plain, 4, &mentions);
+        assert!(
+            with_mentions >= base + 1000,
+            "two mention edges must be counted: {base} -> {with_mentions}"
+        );
+        // Each mention must pay for itself: a single edge's page allowance
+        // alone clears the +1000 threshold above, so pin the incremental
+        // cost of the second mention as well as the first.
+        let one_mention =
+            estimate_upsert_write_bytes(4, "rule-id", "probe", &plain, 4, &mentions[..1]);
+        let per_edge_floor = ROW_OVERHEAD_BYTES + EDGE_ROW_OVERHEAD_BYTES;
+        assert!(
+            one_mention >= base + per_edge_floor,
+            "the first mention edge must be counted in full: {base} -> {one_mention}"
+        );
+        assert!(
+            with_mentions >= one_mention + per_edge_floor,
+            "the second mention edge must be counted in full: {one_mention} -> {with_mentions}"
+        );
+
+        let short = retired_test_payload("rule", "agent", json!({"related_to": ["probe::x"]}));
+        let long = retired_test_payload(
+            "rule",
+            "agent",
+            json!({"related_to": [format!("probe::{}", "t".repeat(200))]}),
+        );
+        let short_bytes = estimate_upsert_write_bytes(4, "rule-id", "probe", &short, 4, &[]);
+        let long_bytes = estimate_upsert_write_bytes(4, "rule-id", "probe", &long, 4, &[]);
+        let short_target = "probe::x";
+        let long_target = format!("probe::{}", "t".repeat(200));
+        let short_prov = EdgeProvenanceSource::from_row(
+            &short.metadata,
+            &short.location,
+            &short.location_lines,
+            &short.content,
+        );
+        let (_, short_entry) = edge_provenance_entry(
+            "rule-id",
+            "RELATES_TO",
+            0,
+            short_target,
+            short_target,
+            "self_to_target",
+            &short_prov,
+        );
+        let (_, long_entry) = edge_provenance_entry(
+            "rule-id",
+            "RELATES_TO",
+            0,
+            &long_target,
+            &long_target,
+            "self_to_target",
+            &short_prov,
+        );
+        let prov_delta = serde_json::to_vec(&long_entry).unwrap().len() as u64
+            - serde_json::to_vec(&short_entry).unwrap().len() as u64;
+        let meta_delta = estimate_memory_write_bytes(4, "rule-id", "probe", &long)
+            - estimate_memory_write_bytes(4, "rule-id", "probe", &short);
+        assert!(
+            long_bytes - short_bytes
+                >= meta_delta + prov_delta + (long_target.len() - short_target.len()) as u64,
+            "a long declared target must pay for provenance, not only metadata and target bytes: {short_bytes} -> {long_bytes}"
+        );
+    }
+
+    /// PR #453 re-review: an action batch materializes payload-declared edges,
+    /// so their bytes belong in the estimate before admission.
+    #[test]
+    fn action_estimate_counts_payload_declared_edges_and_variable_strings() {
+        use crate::rdf::action::StagedMemoryWrite;
+        let plain = StagedMemoryWrite {
+            id: "action-row".to_string(),
+            vector: vec![0.0; 4],
+            payload: retired_test_payload("fact", "agent", json!({})),
+        };
+        let short = StagedMemoryWrite {
+            id: "action-row".to_string(),
+            vector: vec![0.0; 4],
+            payload: retired_test_payload("fact", "agent", json!({"related_to": ["probe::a"]})),
+        };
+        let long = StagedMemoryWrite {
+            id: "action-row".to_string(),
+            vector: vec![0.0; 4],
+            payload: retired_test_payload(
+                "fact",
+                "agent",
+                json!({"related_to": [format!("probe::{}", "t".repeat(200))]}),
+            ),
+        };
+        let bare = estimate_action_write_bytes(std::slice::from_ref(&plain), &[], "probe");
+        let declared = estimate_action_write_bytes(std::slice::from_ref(&short), &[], "probe");
+        let long_bytes = estimate_action_write_bytes(std::slice::from_ref(&long), &[], "probe");
+        assert!(
+            declared > bare,
+            "declared edges must count: {bare} -> {declared}"
+        );
+        assert!(
+            long_bytes >= declared + 390,
+            "declared edge strings must count: {declared} -> {long_bytes}"
+        );
+        // Isolate the materialized edge's own string costs: metadata and
+        // provenance growth alone clear +390, so pin the target-string
+        // delta on top of both, exactly as the upsert estimate test does.
+        let short_target = "probe::a";
+        let long_target = format!("probe::{}", "t".repeat(200));
+        let short_prov = EdgeProvenanceSource::from_row(
+            &short.payload.metadata,
+            &short.payload.location,
+            &short.payload.location_lines,
+            &short.payload.content,
+        );
+        let (_, short_entry) = edge_provenance_entry(
+            "action-row",
+            "RELATES_TO",
+            0,
+            short_target,
+            short_target,
+            "self_to_target",
+            &short_prov,
+        );
+        let (_, long_entry) = edge_provenance_entry(
+            "action-row",
+            "RELATES_TO",
+            0,
+            &long_target,
+            &long_target,
+            "self_to_target",
+            &short_prov,
+        );
+        let prov_delta = serde_json::to_vec(&long_entry).unwrap().len() as u64
+            - serde_json::to_vec(&short_entry).unwrap().len() as u64;
+        let meta_delta = estimate_memory_write_bytes(4, "action-row", "probe", &long.payload)
+            - estimate_memory_write_bytes(4, "action-row", "probe", &short.payload);
+        assert!(
+            long_bytes - declared
+                >= meta_delta + prov_delta + (long_target.len() - short_target.len()) as u64,
+            "a long declared target must pay its edge string costs, not only metadata and provenance: {declared} -> {long_bytes}"
+        );
+    }
+
+    /// PR #453 re-review: relinked edges carry both endpoints, not just the
+    /// target; a long source id must raise the estimate.
+    #[test]
+    fn relink_estimate_counts_each_edge_source_id() {
+        let short = estimate_edge_pairs_bytes("GOVERNS", [("s", "t")].into_iter());
+        let source = "s".repeat(200);
+        let long = estimate_edge_pairs_bytes("GOVERNS", [(source.as_str(), "t")].into_iter());
+        assert!(
+            long >= short + 190,
+            "source id bytes must count: {short} -> {long}"
+        );
+    }
+
+    /// PR #453 re-review: a full store must not offer bulk ingest deletion as
+    /// a remedy; only raising the cap or a specific-id delete is supported.
+    #[tokio::test]
+    async fn clearing_ingested_rows_is_refused_when_the_store_is_full() {
+        use crate::traits::VectorStore;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("clear-full.db");
+        let seed = capped_test_store(&path, 0).await;
+        seed.upsert(
+            "probe",
+            "seed-row",
+            vec![0.0; 4],
+            retired_test_payload("fact", "auto-ingestor", json!({})),
+        )
+        .await
+        .expect("uncapped seed");
+        drop(seed);
+        let cap = current_store_bytes_at(&path) / 2;
+        let store = capped_test_store(&path, cap).await;
+        let err = store
+            .clear_ingested("probe")
+            .await
+            .expect_err("bulk ingest deletion must not be a full-store remedy");
+        assert!(err.to_string().contains("STORE_FULL"), "{err}");
     }
 
     /// Task 2: TaskStore and OntologyStore round-trip against a temporary
@@ -23958,6 +26807,38 @@ eurostrata\src\daemon.rs",
             .is_empty());
     }
 
+    /// Write one row straight into the engine under the exact `id` spelling
+    /// given, in `namespace`, bypassing the current write gate: the row's id
+    /// may carry a foreign, differently-cased, or otherwise non-canonical
+    /// prefix (or a legacy shape the strict gate refuses today), exactly as
+    /// an earlier binary or a foreign import left it behind. The payload's
+    /// content, user_id, memory_type, and metadata land verbatim, so a later
+    /// read through the public API returns the seeded row under its raw
+    /// spelling.
+    async fn seed_foreign_prefixed_row(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(&payload.content),
+            escape_ladybug_string(&payload.user_id),
+            escape_ladybug_string(&payload.memory_type),
+            escape_ladybug_string(&payload.metadata.to_string()),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the foreign-prefixed row");
+    }
+
     /// Write one row straight into the engine under an exact id and payload,
     /// the way a release that predates DR-2 left it behind.
     async fn seed_legacy_row_with_payload(
@@ -24703,6 +27584,298 @@ eurostrata\src\daemon.rs",
         // The original row stays intact in ns-a.
         let original = store.get("ns-a", "shared-id").await.expect("read ns-a row");
         assert!(original.is_some(), "original row must remain untouched");
+    }
+
+    fn audit_test_payload(trace: &str) -> MemoryPayload {
+        MemoryPayload {
+            content: format!(
+                "guard_validate [allow] Bash: trace {trace}, payload_hash 7, rules none"
+            ),
+            user_id: "system".to_string(),
+            memory_type: "guard_event".to_string(),
+            agent_name: Some("thalamic_bus".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"trace_id": trace, "verdict": "allow", "rule_ids_triggered": []}),
+        }
+    }
+
+    /// The lean path must store the same row `upsert` would for an audit
+    /// record: same fields, same metadata after the write-time stamping.
+    #[tokio::test]
+    async fn append_record_stores_the_row_upsert_would() {
+        let store = retired_test_store().await;
+        store
+            .upsert(
+                "ns-a",
+                "ns-a::guard_event::via-upsert",
+                vec![0.0; 4],
+                audit_test_payload("t-1"),
+            )
+            .await
+            .expect("upsert the reference row");
+        store
+            .append_record(
+                "ns-a",
+                "ns-a::guard_event::via-append",
+                vec![0.0; 4],
+                audit_test_payload("t-1"),
+            )
+            .await
+            .expect("append the same record");
+        let (_, upserted) = store
+            .get("ns-a", "ns-a::guard_event::via-upsert")
+            .await
+            .unwrap()
+            .expect("the upserted row exists");
+        let (vector, appended) = store
+            .get("ns-a", "ns-a::guard_event::via-append")
+            .await
+            .unwrap()
+            .expect("the appended row exists");
+        assert_eq!(vector, vec![0.0; 4]);
+        assert_eq!(appended.content, upserted.content);
+        assert_eq!(appended.user_id, upserted.user_id);
+        assert_eq!(appended.memory_type, upserted.memory_type);
+        assert_eq!(appended.agent_name, upserted.agent_name);
+        assert_eq!(appended.metadata, upserted.metadata);
+    }
+
+    /// `CREATE` is the id check: an existing id, in this namespace or under
+    /// another namespace's prefix, is refused and the stored row is untouched.
+    #[tokio::test]
+    async fn append_record_never_overwrites_or_moves_a_row() {
+        let store = retired_test_store().await;
+        let mut original = audit_test_payload("t-original");
+        original.content = "the original row".to_string();
+        store
+            .upsert("ns-a", "ns-a::guard_event::taken", vec![0.0; 4], original)
+            .await
+            .expect("seed the row");
+        let err = store
+            .append_record(
+                "ns-a",
+                "ns-a::guard_event::taken",
+                vec![0.0; 4],
+                audit_test_payload("t-2"),
+            )
+            .await
+            .expect_err("an existing id is refused");
+        assert!(
+            err.to_string().to_lowercase().contains("primary key"),
+            "the engine's CREATE refuses the duplicate: {err}"
+        );
+        let err = store
+            .append_record(
+                "ns-b",
+                "ns-a::guard_event::taken",
+                vec![0.0; 4],
+                audit_test_payload("t-3"),
+            )
+            .await
+            .expect_err("another namespace's id is refused");
+        // Refused by the id's namespace prefix, before any statement runs.
+        assert!(
+            !err.to_string().to_lowercase().contains("primary key"),
+            "the prefix check refuses it, not CREATE: {err}"
+        );
+        let (_, kept) = store
+            .get("ns-a", "ns-a::guard_event::taken")
+            .await
+            .unwrap()
+            .expect("the row is still in ns-a");
+        assert_eq!(kept.content, "the original row");
+        assert!(store
+            .get("ns-b", "ns-a::guard_event::taken")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// Edges, topology and domain are what `upsert` resolves before writing;
+    /// the lean path refuses them instead of storing them unresolved.
+    #[tokio::test]
+    async fn append_record_refuses_metadata_it_does_not_resolve() {
+        let store = retired_test_store().await;
+        for key in [
+            "related_to",
+            "contained_by",
+            "governs",
+            "extracted_from",
+            "depends_on",
+            "topology",
+            "domain",
+            "mentions",
+        ] {
+            let mut payload = audit_test_payload("t-4");
+            payload.metadata[key] = json!(["src/main.rs"]);
+            let id = format!("ns-a::guard_event::{key}");
+            let err = store
+                .append_record("ns-a", &id, vec![0.0; 4], payload)
+                .await
+                .expect_err("metadata to resolve is refused");
+            assert!(err.to_string().contains(key), "unexpected error: {err}");
+            assert!(
+                store.get("ns-a", &id).await.unwrap().is_none(),
+                "nothing is written"
+            );
+        }
+        let mut action = audit_test_payload("t-9");
+        action.memory_type = "action_type".to_string();
+        let err = store
+            .append_record("ns-a", "ns-a::action", vec![0.0; 4], action)
+            .await
+            .expect_err("an action type refreshes the ontology; it goes through upsert");
+        assert!(
+            err.to_string().contains("ontology"),
+            "unexpected error: {err}"
+        );
+        let registry = crate::registry::registry_row_id("ns-a");
+        let err = store
+            .put_record("ns-a", &registry, vec![0.0; 4], audit_test_payload("t-10"))
+            .await
+            .expect_err("the registry row refreshes the ontology; it goes through upsert");
+        assert!(
+            err.to_string().contains("ontology"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// `put_record` keeps one row per id: the first write creates it, the
+    /// next updates it in place, and the row reads back as `upsert` writes it.
+    #[tokio::test]
+    async fn put_record_creates_then_updates_one_row_like_upsert() {
+        let store = retired_test_store().await;
+        let mut first = audit_test_payload("t-5");
+        first.content = "first flip".to_string();
+        store
+            .put_record("ns-a", "ns-a::flag", vec![0.0; 4], first)
+            .await
+            .expect("the first put creates the row");
+        let mut second = audit_test_payload("t-6");
+        second.content = "second flip".to_string();
+        store
+            .put_record("ns-a", "ns-a::flag", vec![0.0; 4], second.clone())
+            .await
+            .expect("the second put updates it");
+        store
+            .upsert("ns-a", "ns-a::flag-via-upsert", vec![0.0; 4], second)
+            .await
+            .expect("upsert the reference row");
+
+        let (_, put) = store
+            .get("ns-a", "ns-a::flag")
+            .await
+            .unwrap()
+            .expect("the row exists");
+        let (_, upserted) = store
+            .get("ns-a", "ns-a::flag-via-upsert")
+            .await
+            .unwrap()
+            .expect("the reference row exists");
+        assert_eq!(put.content, "second flip", "updated in place");
+        assert_eq!(put.user_id, upserted.user_id);
+        assert_eq!(put.memory_type, upserted.memory_type);
+        assert_eq!(put.agent_name, upserted.agent_name);
+        assert_eq!(put.metadata, upserted.metadata);
+        let rows = store
+            .list("ns-a", None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.id == "ns-a::flag")
+            .count();
+        assert_eq!(rows, 1, "two puts leave one row");
+    }
+
+    /// An update in place removes the row's mention-detector links (it gets
+    /// no new ones) and keeps every other link.
+    #[tokio::test]
+    async fn put_record_drops_old_mention_links_and_keeps_the_rest() {
+        let store = retired_test_store().await;
+        store
+            .put_record(
+                "ns-a",
+                "ns-a::flag",
+                vec![0.0; 4],
+                audit_test_payload("t-11"),
+            )
+            .await
+            .expect("create the row");
+        store
+            .upsert(
+                "ns-a",
+                "ns-a::target",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .expect("seed a link target");
+        store
+            .with_conn(|conn| {
+                for extractor in ["mention-detector", "upsert"] {
+                    conn.query(&format!(
+                        "MATCH (a:Memory {{id: 'ns-a::flag'}}), (b:Memory {{id: 'ns-a::target'}}) CREATE (a)-[:RELATES_TO {{source: 'ns-a', extractor: '{extractor}'}}]->(b)"
+                    ))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed one mention link and one declared link");
+
+        store
+            .put_record(
+                "ns-a",
+                "ns-a::flag",
+                vec![0.0; 4],
+                audit_test_payload("t-12"),
+            )
+            .await
+            .expect("update in place");
+
+        let extractors: Vec<String> = store
+            .with_conn(|conn| {
+                let mut rows = conn.query(
+                    "MATCH (a:Memory {id: 'ns-a::flag'})-[r:RELATES_TO]->(b:Memory) RETURN r.extractor",
+                )?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next() {
+                    out.push(format!("{}", row[0]));
+                }
+                Ok(out)
+            })
+            .await
+            .expect("read the links");
+        assert_eq!(extractors, vec!["upsert".to_string()]);
+    }
+
+    /// A row with this id that another namespace owns is refused inside the
+    /// write turn, and left untouched.
+    #[tokio::test]
+    async fn put_record_never_moves_another_namespaces_row() {
+        let store = retired_test_store().await;
+        let mut seeded = audit_test_payload("t-7");
+        seeded.content = "owned by ns-a".to_string();
+        seed_foreign_prefixed_row(&store, "ns-a", "ns-b::flag", &seeded).await;
+        let err = store
+            .put_record(
+                "ns-b",
+                "ns-b::flag",
+                vec![0.0; 4],
+                audit_test_payload("t-8"),
+            )
+            .await
+            .expect_err("another namespace's row is refused");
+        assert!(
+            err.to_string().contains("cross-namespace"),
+            "unexpected error: {err}"
+        );
+        let (_, kept) = store
+            .get("ns-a", "ns-b::flag")
+            .await
+            .unwrap()
+            .expect("the row is still in ns-a");
+        assert_eq!(kept.content, "owned by ns-a");
     }
 
     #[tokio::test]
@@ -26933,6 +30106,102 @@ eurostrata\src\daemon.rs",
         assert_eq!(hits[0].linked_files, 0, "no edge means no linked file");
     }
 
+    /// A memory that cites a file (refs, locations or its own location) but
+    /// has no governs link to it is still found for that file, below a
+    /// governs declaration and with its own match kind. Naming the file only
+    /// in the text is not a citation.
+    #[tokio::test]
+    async fn memories_that_cite_the_file_without_a_link_are_found_below_governs() {
+        let store = retired_test_store().await;
+        let rule = |metadata| retired_test_payload("rule", "agent", metadata);
+        let mut rows = vec![
+            (
+                "governs-it",
+                retired_test_payload("fact", "agent", json!({ "governs": ["src/a.rs"] })),
+            ),
+            (
+                "refs-it",
+                rule(json!({ "refs": [{ "file": "src/a.rs", "lines": "3-9" }] })),
+            ),
+            (
+                "locations-it",
+                rule(json!({ "locations": [{ "path": "./src/a.rs" }] })),
+            ),
+            ("located-at-it", rule(json!({}))),
+            (
+                "refs-another-a",
+                rule(json!({ "refs": [{ "file": "lib/src/a.rs" }] })),
+            ),
+            ("only-names-it", rule(json!({}))),
+            (
+                "governs-and-cites-it",
+                rule(json!({ "governs": ["src/a.rs"], "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "governs-other-cites-it",
+                rule(json!({ "governs": ["src/b.rs"], "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "retired-refs-it",
+                rule(json!({ "valid_to": 1, "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "archived-refs-it",
+                rule(json!({ "archived": true, "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "registry-refs-it",
+                retired_test_payload(
+                    "fact",
+                    "agent",
+                    json!({ "domain_registry": { "domains": [] }, "refs": [{ "file": "src/a.rs" }] }),
+                ),
+            ),
+        ];
+        rows[3].1.location = "src/a.rs".to_string();
+        rows[5].1.content = "Never block in src/a.rs while holding the lock.".to_string();
+        for (id, payload) in rows {
+            store
+                .upsert("probe", id, vec![0.0; 4], payload)
+                .await
+                .unwrap();
+        }
+
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "src/a.rs",
+                None,
+                true,
+                &["rule".to_string(), "fact".to_string()],
+                &[],
+                20,
+            )
+            .await
+            .expect("graph read succeeds");
+        let found: Vec<(&str, GraphMatchKind)> =
+            hits.iter().map(|h| (h.id.as_str(), h.match_kind)).collect();
+        assert_eq!(
+            found,
+            vec![
+                // Its governs declaration formed an edge: linked, so reported once as linked.
+                ("governs-and-cites-it", GraphMatchKind::ExactFile),
+                ("governs-it", GraphMatchKind::MetadataFallback),
+                ("governs-other-cites-it", GraphMatchKind::CitesFile),
+                ("located-at-it", GraphMatchKind::CitesFile),
+                ("locations-it", GraphMatchKind::CitesFile),
+                ("refs-it", GraphMatchKind::CitesFile),
+            ],
+            "every hit: {hits:#?}"
+        );
+        assert_eq!(hits[2].explanation, "cites src/a.rs");
+        assert_eq!(hits[4].explanation, "cites ./src/a.rs");
+        assert!(
+            hits.iter().all(|h| !h.content.is_empty()),
+            "cited memories arrive whole"
+        );
+    }
     /// The fallback's counts are the oracle's counts.
     ///
     /// The fallback's fan-out is read in one query now, but the count it
@@ -27298,6 +30567,141 @@ eurostrata\src\daemon.rs",
             "the registry row is not a file memory: {:?}",
             hits.iter().map(|h| &h.id).collect::<Vec<_>>()
         );
+    }
+
+    /// A memory that governs one file in a folder is about that file. When its
+    /// text also names the folder, the automatic mention link to the folder
+    /// must not serve it on every other file there. A memory that names the
+    /// folder and governs nothing inside it still reaches the folder's files.
+    #[tokio::test]
+    async fn a_folder_mention_does_not_spread_a_memory_past_the_file_it_governs() {
+        let store = retired_test_store().await;
+        let nodes = [
+            ("tests/cd", "directory"),
+            ("tests/cd/a.py", "file"),
+            ("tests/cd/b.py", "file"),
+        ];
+        for (path, kind) in nodes {
+            let mut payload = retired_test_payload(kind, "auto-ingestor", json!({}));
+            payload.location = path.to_string();
+            store
+                .upsert(
+                    "probe",
+                    &crate::parser::ingest::generation_scoped_id("probe", 1, path),
+                    vec![0.0; 4],
+                    payload,
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .publish_generation("probe", PROBE_SOURCE, 1)
+            .await
+            .unwrap();
+
+        let dir_id = crate::parser::ingest::generation_scoped_id("probe", 1, "tests/cd");
+        let mut governing = retired_test_payload(
+            "rule",
+            "agent",
+            json!({ "governs": ["probe::tests/cd/a.py"] }),
+        );
+        governing.content = "The fixture in a.py is shared by every test in tests/cd".into();
+        store
+            .upsert("probe", "governs-one-file", vec![0.0; 4], governing)
+            .await
+            .unwrap();
+        let mut folder_only = retired_test_payload("rule", "agent", json!({}));
+        folder_only.content = "Every test in tests/cd runs without network".into();
+        store
+            .upsert("probe", "names-the-folder", vec![0.0; 4], folder_only)
+            .await
+            .unwrap();
+        let mut declared = retired_test_payload(
+            "rule",
+            "agent",
+            json!({ "governs": ["probe::tests/cd/a.py"], "related_to": [dir_id.clone()] }),
+        );
+        declared.content = "Tests in tests/cd load the fixture from a.py".into();
+        store
+            .upsert("probe", "declares-the-folder", vec![0.0; 4], declared)
+            .await
+            .unwrap();
+        for id in ["governs-one-file", "names-the-folder"] {
+            let (_, payload) = store.get("probe", id).await.unwrap().unwrap();
+            assert!(
+                payload.metadata["mentions"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|v| v.as_str() == Some(dir_id.as_str()))),
+                "precondition: {id} mentions the folder: {:?}",
+                payload.metadata.get("mentions")
+            );
+        }
+
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "tests/cd/b.py",
+                None,
+                true,
+                &["rule".to_string()],
+                &[],
+                5,
+            )
+            .await
+            .expect("graph read succeeds");
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"governs-one-file"),
+            "a memory governing a.py is not served on b.py through its folder mention: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"names-the-folder"),
+            "a memory that only names the folder still reaches its files: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"declares-the-folder"),
+            "a declared link to the folder still counts: {ids:?}"
+        );
+
+        let on_governed_file = store
+            .memories_for_file(
+                "probe",
+                None,
+                "tests/cd/a.py",
+                None,
+                true,
+                &["rule".to_string()],
+                &[],
+                5,
+            )
+            .await
+            .expect("graph read succeeds");
+        assert!(
+            on_governed_file.iter().any(|h| h.id == "governs-one-file"),
+            "the memory is still served on the file it governs: {:?}",
+            on_governed_file.iter().map(|h| &h.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn governs_a_file_inside_checks_the_folder_path_only() {
+        let folder = "probe::3::tests/cd";
+        let inside = |metadata: Value| governs_a_file_inside(folder, &metadata);
+        // A file inside the folder, in any spelling the store keeps.
+        assert!(inside(json!({ "governs": ["probe::3::tests/cd/a.py"] })));
+        assert!(inside(json!({ "governs": ["probe::tests/cd/a.py"] })));
+        assert!(inside(
+            json!({ "governs": ["tests/cd/sub/a.py#functions:f"] })
+        ));
+        assert!(inside(json!({ "governs": ["./tests/cd/a.py"] })));
+        assert!(inside(json!({ "governs": [r"tests\cd\a.py"] })));
+        // Files elsewhere, a sibling folder sharing the prefix, the folder
+        // itself, or nothing governed.
+        assert!(!inside(json!({ "governs": ["probe::src/a.py"] })));
+        assert!(!inside(json!({ "governs": ["probe::tests/cdx/a.py"] })));
+        assert!(!inside(json!({ "governs": ["probe::tests/cd"] })));
+        assert!(!inside(json!({})));
     }
 
     /// The `related` traversal reaches a depth-2 neighbour through a real
@@ -35811,6 +39215,13 @@ eurostrata\src\daemon.rs",
     /// engine calls inside the guarded section.
     pub(super) static WAL_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Serializes tests that set `NEUROSTRATA_MAX_DB_BYTES`: the variable
+    /// is process-wide and every store open resolves limits from it, so an
+    /// unguarded temporary cap leaks into concurrent store tests. Same
+    /// pattern as [`WAL_ENV_LOCK`]; tokio's mutex so the guard may be held
+    /// across engine calls.
+    pub(super) static CAP_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     pub(super) fn allow_unverified_wal_recovery() -> (Option<String>, Option<String>) {
         let previous = (
             std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
@@ -40984,6 +44395,88 @@ eurostrata\src\daemon.rs",
             .is_some());
     }
 
+    /// PR #453 re-review: recording recovered rollback targets is itself a
+    /// growing write. With no headroom it must be refused with the cap-specific
+    /// error and leave the pointers untouched; essential recovery still works
+    /// on the full store, and the same backfill runs once headroom exists.
+    #[tokio::test]
+    async fn rollback_backfill_is_admitted_against_the_cap_without_blocking_recovery() {
+        use crate::traits::VectorStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("backfill-cap.lbug");
+        let seed = capped_test_store(&path, 0).await;
+        seed.init("gen").await.unwrap();
+        publish_fixture_generation(&seed, "gen", "source-a", &[("src/a.rs", "a one")]).await;
+        let a2 =
+            publish_fixture_generation(&seed, "gen", "source-a", &[("src/a.rs", "a two")]).await;
+        // An upgraded store has the column but no recorded target.
+        seed.with_conn(|conn| {
+            conn.query(
+                "MATCH (g:IngestGeneration) WHERE g.namespace = 'gen' SET g.previous_generation = 0",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(seed);
+
+        async fn previous_values(store: &LadybugStore) -> Vec<u64> {
+            store
+                .with_conn(|conn| {
+                    let mut rows = conn.query(
+                        "MATCH (g:IngestGeneration) WHERE g.namespace = 'gen' RETURN g.previous_generation",
+                    )?;
+                    let mut values = Vec::new();
+                    while let Some(row) = rows.next() {
+                        values.push(format!("{}", row[0]).parse::<u64>().unwrap_or(0));
+                    }
+                    Ok(values)
+                })
+                .await
+                .unwrap()
+        }
+
+        let full = current_store_bytes_at(&path);
+        let capped = capped_test_store(&path, full).await;
+        let err = capped
+            .prune_generations("gen", 2)
+            .await
+            .expect_err("rollback backfill with no headroom must be refused");
+        assert!(err.to_string().contains("STORE_FULL"), "{err}");
+        let after = previous_values(&capped).await;
+        assert!(
+            after.iter().all(|value| *value == 0),
+            "a refused backfill must land nothing: {after:?}"
+        );
+
+        // Required recovery stays possible on a store at its cap.
+        capped
+            .init("gen")
+            .await
+            .expect("idempotent schema recovery still works at the cap");
+        capped
+            .delete(
+                "gen",
+                &crate::parser::ingest::generation_scoped_id("gen", a2, "src/a.rs"),
+            )
+            .await
+            .expect("single-id recovery delete still works at the cap");
+        drop(capped);
+
+        // With headroom the backfill is admitted and records the target.
+        let with_room = capped_test_store(&path, full + 256 * 1024).await;
+        with_room
+            .prune_generations("gen", 2)
+            .await
+            .expect("rollback backfill admitted when headroom exists");
+        let recorded = previous_values(&with_room).await;
+        assert!(
+            recorded.iter().any(|value| *value != 0),
+            "the recovered rollback target must be persisted: {recorded:?}"
+        );
+    }
+
     /// Prune's delete rechecks the rollback target inside its own write turn;
     /// the explicit delete API still permits an operator purge.
     #[tokio::test]
@@ -45765,6 +49258,7 @@ impl LadybugStore {
             }
         }
         let ns = namespace.to_string();
+
         self.guard_first_write()
             .map_err(|e| ActionError::Storage(e.to_string()))?;
         self.check_data_bearing_identity()
@@ -45805,9 +49299,13 @@ impl LadybugStore {
         let expected_heads = batch.expected_heads;
         let writes = batch.writes;
         let edge_deltas = batch.edge_deltas;
+        let incoming_bytes = estimate_action_write_bytes(&writes, &edge_deltas, &ns);
 
         let tx_outcome = self
-            .write_with_deadline("committing a kinetic action batch", move |conn| {
+            .write_with_deadline_within_cap(
+                "committing a kinetic action batch",
+                Some(incoming_bytes),
+                move |conn| {
                 conn.query("BEGIN TRANSACTION")?;
 
                 let inner: std::result::Result<Vec<String>, ActionError> = (|| {
@@ -46501,21 +49999,7 @@ fn conn_upsert_action_row(
     let safe_location_lines = escape_ladybug_string(&payload.location_lines);
     let safe_metadata = escape_ladybug_string(&serde_json::to_string(&payload.metadata)?);
 
-    let vec_str = format!(
-        "[{}]",
-        vector
-            .iter()
-            .map(|f| {
-                let s = format!("{}", f);
-                if s.contains('.') || s.contains('e') || s.contains('E') {
-                    s
-                } else {
-                    format!("{}.0", s)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    let vec_str = cypher_float_array(vector);
 
     if row_exists {
         // Update only the row this namespace owns. A foreign row with the same

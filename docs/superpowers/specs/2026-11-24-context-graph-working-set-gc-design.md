@@ -971,8 +971,10 @@ output stays unchanged and no duplicate-history digest is committed.
 
 ### 10.3 Recall Blocks
 
-A pending recall or file-context block is dehydrated when it exceeds `3072`
-UTF-8 bytes or all of its memory IDs are already resident in the same epoch.
+A pending recall or file-context block is never cut for size: the daemon sends
+each memory whole or as a pointer (`memories_for_file` `max_chars`). The block is
+replaced by its memory pointers, with no head or tail text, only when all of its
+memory IDs are already resident in the same epoch.
 Structured recall metadata supplies IDs; text-only fallback uses a normalized
 content SHA-256 for identity and duplicate detection only. A text-only fallback
 has no authoritative expansion target and remains a stub until structured recall

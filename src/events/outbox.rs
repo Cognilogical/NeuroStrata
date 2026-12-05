@@ -811,7 +811,6 @@ impl EventOutbox {
     fn mark_poisoned_on_disk(&self) {
         let path = self.poison_marker_path();
         let _ = std::fs::write(&path, b"poisoned\n");
-        let _ = sync_parent_dir(&path);
     }
 
     /// Serialise one cross-handle / cross-process critical section. The lock
@@ -907,11 +906,7 @@ impl EventOutbox {
         if !class.interested_in(pulse) {
             return Err(EventOutboxError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!(
-                    "outbox class {} does not match pulse kind {}",
-                    class.as_str(),
-                    pulse.kind()
-                ),
+                format!("outbox class {} does not match pulse", class.as_str()),
             )));
         }
         self.with_instance_lock(|| {

@@ -499,6 +499,41 @@ pub trait VectorStore: Send + Sync + AsAny {
         payload: MemoryPayload,
     ) -> Result<UpsertReport>;
 
+    /// Write one new machine-made record, such as a `guard_event` audit row.
+    ///
+    /// The caller mints a fresh id, and the metadata declares no edges,
+    /// topology or domain. Such a row has nothing for `upsert`'s pre-write
+    /// reads to resolve, so a store may write it in one statement, without
+    /// mention detection on its text. The default is a plain `upsert`.
+    async fn append_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        self.upsert(namespace, id, vector, payload)
+            .await
+            .map(|_| ())
+    }
+
+    /// Write a machine-made record under a fixed id, such as the export
+    /// freshness flag: update it in place when this namespace owns it, create
+    /// it when no row has the id, and never touch a row another namespace
+    /// owns. Same limits as `append_record`, and one write turn with no store
+    /// reads before it. The default is a plain `upsert`.
+    async fn put_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        self.upsert(namespace, id, vector, payload)
+            .await
+            .map(|_| ())
+    }
+
     /// Atomically increment an integer metadata counter on one row.
     ///
     /// The default is a read-modify-write, which is only safe when callers
@@ -1023,7 +1058,9 @@ pub trait VectorStore: Send + Sync + AsAny {
 #[async_trait]
 pub trait GraphRead: Send + Sync {
     /// Deterministic, zero-embedding lookup of the active `rule`/`fact`/
-    /// `procedure` memories governing a file, symbol, or its ancestors.
+    /// `procedure` memories governing a file, symbol, or its ancestors; below
+    /// them, the memories that cite the file (`refs`, `locations` or their
+    /// `location`) without a link to it (`GraphMatchKind::CitesFile`).
     ///
     /// `source` (a source key) selects the active generation to resolve node
     /// ids against; `None` uses the most recently published generation.
