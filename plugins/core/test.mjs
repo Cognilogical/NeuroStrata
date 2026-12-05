@@ -1902,9 +1902,14 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
       const call = { tool: 'write', input: { path: 'lib.rs', content: 'x' } }
       await assert.rejects(h['execute.before']({ ...call }))
       reject = false
-      await h['execute.before']({ ...call })
+      const retry = await h['execute.before']({ ...call })
       const abs = resolve(root, 'sub', 'lib.rs')
       assert.deepEqual(counters.memoriesForFilePaths, [abs, abs])
+      assert.match(
+        String(retry?.additionalContext ?? ''),
+        /Always claim a task before editing files\./,
+        'the retry after a rejection must deliver the recalled rule'
+      )
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })
