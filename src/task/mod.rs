@@ -14629,6 +14629,9 @@ exit 0
     /// and the rename note that quotes a title stored before redaction.
     #[tokio::test]
     async fn every_task_write_path_stores_text_redacted() {
+        // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
+        // it is set; sibling tests set it under this lock.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let key = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456";
         let store = temp_store().await;
         // Bootstrap's description is free text: the secret is redacted in the
@@ -17695,7 +17698,9 @@ exit 0
         let watched = break_path.clone();
         set_session_lock_test_hook(Some(Box::new(move |path, phase| {
             if path == watched.as_path() && phase == "break:before_recheck" {
-                std::fs::write(&watched, b"").unwrap();
+                // Set the new mtime explicitly: on NTFS, rewriting an empty
+                // file with no bytes leaves its modified time unchanged.
+                write_raw_stale_entry(&watched, b"", std::time::Duration::ZERO);
             }
         })));
         let _guard = SessionLockTestHookGuard;
@@ -19677,6 +19682,9 @@ exit 0
 
     #[tokio::test]
     async fn secret_in_bootstrap_description_is_redacted() {
+        // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
+        // it is set; sibling tests set it under this lock.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let root =
             std::env::temp_dir().join(format!("ns-bootstrap-secret-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
@@ -21514,6 +21522,9 @@ exit 0
 
     #[tokio::test]
     async fn bootstrap_creates_the_first_task_and_returns_the_instructions() {
+        // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
+        // it is set; sibling tests set it under this lock.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = temp_store().await;
         let reply = handle_bootstrap(
             json!({ "namespace": "MyProj", "project_root": "/tmp" }),
@@ -21810,6 +21821,9 @@ exit 0
 
     #[tokio::test]
     async fn setup_detects_a_legacy_hook_and_beads_and_creates_the_migration_tasks() {
+        // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
+        // set; sibling tests set it under this lock.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let root = std::env::temp_dir().join(format!("ns-setup-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(root.join(".beads")).unwrap();
@@ -21921,6 +21935,9 @@ exit 0
 
     #[tokio::test]
     async fn setup_on_a_clean_project_suggests_the_plain_hook_and_flags_the_seeded_overlap() {
+        // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
+        // set; sibling tests set it under this lock.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let root = std::env::temp_dir().join(format!("ns-setup-clean-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::write(root.join("package.json"), "{}").unwrap();
