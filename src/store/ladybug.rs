@@ -19191,27 +19191,6 @@ impl crate::traits::AsAny for LadybugStore {
     }
 }
 
-/// A vector spelled as a Cypher float array. lbug has no native bind for it,
-/// and ARRAY_DISTANCE refuses a pure-integer array, so every element carries
-/// a decimal point (0 -> 0.0).
-fn cypher_float_array(vector: &[f32]) -> String {
-    format!(
-        "[{}]",
-        vector
-            .iter()
-            .map(|f| {
-                let s = format!("{}", f);
-                if s.contains('.') || s.contains('e') || s.contains('E') {
-                    s
-                } else {
-                    format!("{}.0", s)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",")
-    )
-}
-
 /// A zero vector of `dimensions` floats, decimal-formatted for the engine's
 /// `ARRAY_DISTANCE` binder (R16) -- the shape structural nodes store.
 fn zero_vector_str(dimensions: usize) -> String {
