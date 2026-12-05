@@ -6348,12 +6348,22 @@ pub async fn handle_task_complete(
         return Err(rejection.to_string());
     }
 
+    // Resolve the effective row id before taking the claim lock, exactly
+    // as claim and update do: two spellings of one task must contend on the
+    // same lock, or a case-variant completion can run its whole
+    // load -> extract -> save sequence concurrently with a claim or update
+    // holding the canonical spelling's lock.
+    let effective_id = match resolve_task_effective_id(&store, &namespace, &id).await {
+        Ok(effective) => effective,
+        Err(e) => return Err(e),
+    };
+
     // Serialize the whole load -> extract -> follow-ups -> save sequence
     // per task, on the same per-task lock claim and update hold: two
     // concurrent completions can no longer both pass the done check and
     // duplicate the follow-ups, and a completion cannot save a stale
     // payload over a concurrent mutation.
-    let complete_lock = claim_lock(&id);
+    let complete_lock = claim_lock(&effective_id);
     let _complete_guard = complete_lock.lock().await;
 
     precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
