@@ -29,6 +29,22 @@ pub fn memory_vocabulary() -> &'static serde_json::Value {
     })
 }
 
+/// Namespaces beginning with this prefix belong to the internal staging
+/// machinery, not to an operator's project. They are reserved so an ingest can
+/// never treat scratch space as a destination.
+pub const INTERNAL_INGEST_STAGE_PREFIX: &str = "__neurostrata_ingest_stage__";
+
+/// Whether `namespace` is reserved for internal ingest staging.
+///
+/// Prefix matching covers both the bare staging namespace and every
+/// generation-suffixed variant the store creates from it.
+pub fn is_reserved_ingest_destination(namespace: &str) -> bool {
+    namespace
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with(INTERNAL_INGEST_STAGE_PREFIX)
+}
+
 /// Represents a stored memory payload
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MemoryPayload {
@@ -655,7 +671,10 @@ pub trait VectorStore: Send + Sync + AsAny {
 
     /// Atomically make `generation` the active generation for `namespace` and
     /// `source_key`. The previous active generation's nodes remain as history,
-    /// unreachable through edge resolution.
+    /// unreachable through edge resolution. Ingest publication goes through
+    /// `publish_generation_cas` now; this unconditional form remains part of
+    /// the store API for fixtures and direct callers.
+    #[allow(dead_code)]
     async fn publish_generation(
         &self,
         _namespace: &str,
@@ -666,6 +685,90 @@ pub trait VectorStore: Send + Sync + AsAny {
             "VectorStore::publish_generation default no-op called for '{_namespace}:{_source_key}' gen {_generation}"
         );
         Ok(())
+    }
+
+    /// Whether this store implements [`VectorStore::publish_generation_cas`]
+    /// as one database-atomic conditional write. Stores that answer `false`
+    /// ingest through the unconditional generation methods instead; that
+    /// fallback is safe for a single writer but offers no protection against a
+    /// concurrent publisher. A custom backend serving concurrent writers must
+    /// override both this predicate and the CAS method.
+    async fn supports_atomic_publication(&self) -> bool {
+        false
+    }
+
+    /// Atomically flip the active pointer to `target` only while it still
+    /// names `expected`. Return the generation actually displaced on success
+    /// (`None` when a newer publication landed first, so the caller must not
+    /// touch the newer pointer). The check and the flip must occupy one write
+    /// turn: a check-then-publish default can overwrite a concurrent publish
+    /// and is deliberately absent. `pending` selects the relink marker on the
+    /// resulting pointer — set for `target` on a fresh publication or a
+    /// rollback that must be retried, cleared on a normal rollback. Backends
+    /// that cannot provide this operation leave [`Self::supports_atomic_publication`]
+    /// at its default and are routed around this method by ingest.
+    async fn publish_generation_cas(
+        &self,
+        namespace: &str,
+        source_key: &str,
+        _expected: u64,
+        _target: u64,
+        _pending: bool,
+    ) -> Result<Option<u64>> {
+        anyhow::bail!(
+            "VectorStore must implement atomic conditional publication for '{namespace}:{source_key}'"
+        )
+    }
+
+    /// Monotonic publication stamp of the pointer, `0` for a store without
+    /// versioning. Ingest reads the stamp returned by its own publication and
+    /// requires it again in rollback: a generation number can be restored by a
+    /// later publisher, so the number alone cannot distinguish that ABA replay
+    /// from the publication the rollback belongs to.
+    async fn publication_version(&self, _namespace: &str, _source_key: &str) -> Result<u64> {
+        Ok(0)
+    }
+
+    /// Compare-and-swap on both the active generation and its publication
+    /// version. `expected_version` of `0` means "no version constraint" for
+    /// callers that only know the generation. Returns the displaced generation
+    /// and the stamp of this publication, so a rollback can bind to this exact
+    /// transition. The default routes stores without a versioned CAS through
+    /// the generation-only method; their single-writer fallback stays intact.
+    async fn publish_generation_cas_versioned(
+        &self,
+        namespace: &str,
+        source_key: &str,
+        expected: u64,
+        expected_version: u64,
+        target: u64,
+        pending: bool,
+    ) -> Result<Option<(u64, u64)>> {
+        let displaced = self
+            .publish_generation_cas(namespace, source_key, expected, target, pending)
+            .await?;
+        Ok(displaced.map(|generation| (generation, 0)))
+    }
+
+    /// Whether a relink for `generation` committed: the pointer's pending
+    /// marker is clear and its recorded lease belongs to that generation.
+    /// A relink that timed out may still commit in its blocking worker, so
+    /// callers use this after a timeout rather than assuming the rollback
+    /// left the restored generation relinked. Stores without a lease marker
+    /// answer `false`.
+    async fn relink_committed_for(
+        &self,
+        _namespace: &str,
+        _source_key: &str,
+        _generation: u64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Finish a relink left pending by a process crash between publication and
+    /// relinking. Stores without a pending marker return `0`.
+    async fn recover_pending_relink(&self, _namespace: &str, _source_key: &str) -> Result<usize> {
+        Ok(0)
     }
 
     /// Discard a staged generation's nodes, leaving the previous active
@@ -740,6 +843,18 @@ pub trait VectorStore: Send + Sync + AsAny {
         self.list(namespace, None, None).await
     }
 
+    /// Rows whose stored metadata text contains `needle`: a superset of the
+    /// rows that name `needle` in some metadata field, for callers that check
+    /// the field themselves. Stores that can narrow in the engine override
+    /// this; the default lists the whole namespace.
+    async fn list_metadata_containing(
+        &self,
+        namespace: &str,
+        _needle: &str,
+    ) -> Result<Vec<SearchResult>> {
+        self.list(namespace, None, None).await
+    }
+
     /// Whether any row in one of `namespaces`, with one of `memory_types`, has
     /// stored metadata text that contains `needle`.
     ///
@@ -757,6 +872,46 @@ pub trait VectorStore: Send + Sync + AsAny {
         _needle: &str,
     ) -> Result<Option<bool>> {
         Ok(None)
+    }
+
+    /// `list` without the rows of the `exclude` memory types, except a row of
+    /// those types whose metadata text mentions one of `unless_metadata_mentions`
+    /// (a superset of the rows carrying that key). For callers that want the
+    /// knowledge rows, not the ingested code graph and event log, which
+    /// outnumber them many times over on an ingested project, plus the few
+    /// ingested rows that carry a key the caller reads. Rows keep the relative
+    /// order `list` gives them. Stores that can narrow in the engine override
+    /// this; the default lists the whole namespace and filters here.
+    async fn list_excluding_types(
+        &self,
+        namespace: &str,
+        exclude: &[&str],
+        unless_metadata_mentions: &[&str],
+    ) -> Result<Vec<SearchResult>> {
+        let rows = self.list(namespace, None, None).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| {
+                if !exclude.contains(&r.payload.memory_type.as_str()) {
+                    return true;
+                }
+                let text = r.payload.metadata.to_string();
+                unless_metadata_mentions.iter().any(|n| text.contains(n))
+            })
+            .collect())
+    }
+
+    /// Ingested rows (`user_id` `auto-ingestor`) whose id does not name this
+    /// namespace: ids written before ids were namespace-qualified (see
+    /// `parser::ingest::is_qualified`). A migrated namespace has none, so a
+    /// store that can narrow in the engine answers without reading the
+    /// ingested graph. The default lists the ingested rows and filters here.
+    async fn list_unqualified_ingested(&self, namespace: &str) -> Result<Vec<SearchResult>> {
+        let rows = self.list(namespace, Some("auto-ingestor"), None).await?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| !crate::parser::ingest::is_qualified(namespace, &r.id))
+            .collect())
     }
 
     /// Get a specific memory by its ID, returning its vector and payload
@@ -1248,5 +1403,27 @@ mod tests {
         ] {
             assert!(has_source(&real), "real source is provenance: {}", real);
         }
+    }
+
+    /// The reserved prefix is matched after trimming surrounding whitespace and
+    /// folding ASCII case, so padding or an upper-cased spelling cannot smuggle
+    /// an operator ingest into the staging machinery (issue #417).
+    #[test]
+    fn reserved_ingest_destination_normalizes_whitespace_and_case() {
+        assert!(is_reserved_ingest_destination(INTERNAL_INGEST_STAGE_PREFIX));
+        assert!(is_reserved_ingest_destination(
+            "__neurostrata_ingest_stage__probe"
+        ));
+        assert!(is_reserved_ingest_destination(
+            " __neurostrata_ingest_stage__x"
+        ));
+        assert!(is_reserved_ingest_destination(
+            "__NEUROSTRATA_INGEST_STAGE__x"
+        ));
+        assert!(is_reserved_ingest_destination(
+            "\t__NeuroStrata_Ingest_Stage__x\n"
+        ));
+        assert!(!is_reserved_ingest_destination("__neurostrata_ingest_stag"));
+        assert!(!is_reserved_ingest_destination("project__neurostrata"));
     }
 }
