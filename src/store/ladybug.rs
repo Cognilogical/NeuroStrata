@@ -25071,6 +25071,38 @@ eurostrata\src\daemon.rs",
             .is_empty());
     }
 
+    /// Write one row straight into the engine under the exact `id` spelling
+    /// given, in `namespace`, bypassing the current write gate: the row's id
+    /// may carry a foreign, differently-cased, or otherwise non-canonical
+    /// prefix (or a legacy shape the strict gate refuses today), exactly as
+    /// an earlier binary or a foreign import left it behind. The payload's
+    /// content, user_id, memory_type, and metadata land verbatim, so a later
+    /// read through the public API returns the seeded row under its raw
+    /// spelling.
+    async fn seed_foreign_prefixed_row(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(&payload.content),
+            escape_ladybug_string(&payload.user_id),
+            escape_ladybug_string(&payload.memory_type),
+            escape_ladybug_string(&payload.metadata.to_string()),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the foreign-prefixed row");
+    }
+
     /// Write one row straight into the engine under an exact id and payload,
     /// the way a release that predates DR-2 left it behind.
     async fn seed_legacy_row_with_payload(
