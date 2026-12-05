@@ -2,10 +2,10 @@
 //!
 //! On an `ingest_done` pulse it runs one AC4 normalization pass over the
 //! pulse's namespace: every declared relation target in `related_to`,
-//! `contained_by`, `governs`, and `extracted_from` that can be resolved to an
-//! id the store holds is rewritten to that exact id in place, so graph edge
-//! canonicalization converges without an agent remembering to do it. The
-//! pass itself is [`normalize_namespace_targets`].
+//! `contained_by`, `governs`, `extracted_from`, and `depends_on` that can be
+//! resolved to an id the store holds is rewritten to that exact id in place,
+//! so graph edge canonicalization converges without an agent remembering to
+//! do it. The pass itself is [`normalize_namespace_targets`].
 //!
 //! The same pulse then clears the ingested namespace's export-freshness
 //! `dirty` flag via
@@ -34,15 +34,28 @@ impl PostIngestNormalize {
     }
 }
 
-/// The relation keys whose string targets are normalized in place.
-const NORMALIZABLE_RELATION_KEYS: [&str; 4] =
-    ["related_to", "contained_by", "governs", "extracted_from"];
+/// The relation keys whose string targets are normalized in place: the same
+/// keys `upsert` rewrites at write time.
+const NORMALIZABLE_RELATION_KEYS: [&str; 5] = [
+    "related_to",
+    "contained_by",
+    "governs",
+    "extracted_from",
+    "depends_on",
+];
 
-/// Rewrite every string element of the four relation arrays in one memory's
+/// Rewrite every string element of the relation arrays in one memory's
 /// metadata. Returns true when anything changed; the metadata object is
 /// mutated in place so the caller only needs to persist it.
-fn normalize_payload_metadata(
+///
+/// A resolved target is stored without its ingest generation (`ns::path`, not
+/// `ns::G::path`), and a target pinned to a generation of `namespace` by an
+/// earlier write is migrated to that form, so a rule stays attached to its file
+/// after a re-ingest and from every worktree. Rows that declare exact targets
+/// (vault notes naming other notes by id) are never migrated.
+pub(crate) fn normalize_payload_metadata(
     known: &crate::store::ladybug::KnownIds<'_>,
+    namespace: &str,
     metadata: &mut serde_json::Value,
 ) -> bool {
     use serde_json::Value;
@@ -51,18 +64,41 @@ fn normalize_payload_metadata(
     if !metadata.is_object() {
         return false;
     }
+    // Exact-target rows name other rows by id on purpose; rewriting any of
+    // their targets could relink a declaration to a different node.
+    if metadata
+        .get("exact_edge_targets")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    // A row imported from another instance through the mesh is sovereign.
+    if crate::store::ladybug::has_foreign_mesh_origin(metadata) {
+        return false;
+    }
     for key in NORMALIZABLE_RELATION_KEYS {
         let Some(Value::Array(arr)) = metadata.get_mut(key) else {
             continue;
         };
         for item in arr.iter_mut() {
             let Value::String(s) = item else { continue };
+            if let Some((own, _, _)) = crate::parser::ingest::split_scoped_id(s) {
+                if own == namespace {
+                    if let Some(unpinned) = crate::parser::ingest::unpinned_target(s) {
+                        *item = Value::String(unpinned);
+                        changed = true;
+                    }
+                    continue;
+                }
+            }
             if known.contains(s.as_str()) {
                 continue;
             }
             if let Some(resolved) = known.resolve(s.as_str()) {
-                if resolved != *s {
-                    *item = Value::String(resolved);
+                let stored = crate::parser::ingest::unpinned_target(&resolved).unwrap_or(resolved);
+                if stored != *s {
+                    *item = Value::String(stored);
                     changed = true;
                 }
             }
@@ -95,7 +131,7 @@ pub async fn normalize_namespace_targets(
             continue;
         }
         let mut payload = mem.payload.clone();
-        let changed = normalize_payload_metadata(&known, &mut payload.metadata);
+        let changed = normalize_payload_metadata(&known, namespace, &mut payload.metadata);
         if !changed {
             continue;
         }
@@ -245,6 +281,109 @@ mod tests {
     }
 
     #[test]
+    fn normalize_payload_metadata_stores_and_migrates_unpinned_targets() {
+        let known = crate::store::ladybug::KnownIds::new(["ns::2::src/hello.rs"]);
+        let mut meta = serde_json::json!({
+            "governs": ["src/hello.rs", "ns::1::src/hello.rs", "ns::src/hello.rs", "other::1::src/x.rs"],
+        });
+        assert!(normalize_payload_metadata(&known, "ns", &mut meta));
+        assert_eq!(
+            meta["governs"],
+            serde_json::json!(["ns::src/hello.rs", "ns::src/hello.rs", "ns::src/hello.rs", "other::1::src/x.rs"]),
+            "a resolved target and a pinned one in this namespace both lose the generation;              another namespace's id is left alone"
+        );
+        assert!(
+            !normalize_payload_metadata(&known, "ns", &mut meta),
+            "idempotent"
+        );
+
+        // `depends_on` is rewritten at write time too, so a pinned target
+        // there is migrated the same way.
+        let mut deps = serde_json::json!({ "depends_on": ["ns::1::src/hello.rs"] });
+        assert!(normalize_payload_metadata(&known, "ns", &mut deps));
+        assert_eq!(deps["depends_on"][0], "ns::src/hello.rs", "{deps}");
+
+        let mut exact = serde_json::json!({
+            "exact_edge_targets": true,
+            "related_to": ["ns::7::notes/a.md"],
+        });
+        assert!(!normalize_payload_metadata(&known, "ns", &mut exact));
+        assert_eq!(exact["related_to"][0], "ns::7::notes/a.md");
+    }
+
+    #[test]
+    fn normalize_payload_metadata_leaves_exact_target_rows_alone() {
+        // Both targets would be rewritten on an ordinary row: `notes/a.md`
+        // resolves to the ingested node, `ns::7::notes/a.md` is pinned.
+        let known = crate::store::ladybug::KnownIds::new(["ns::2::notes/a.md"]);
+        let original = serde_json::json!({
+            "exact_edge_targets": true,
+            "related_to": ["notes/a.md", "ns::7::notes/a.md"],
+            "governs": ["notes/a.md"],
+        });
+        let mut meta = original.clone();
+        assert!(!normalize_payload_metadata(&known, "ns", &mut meta));
+        assert_eq!(meta, original);
+    }
+
+    #[test]
+    fn normalize_payload_metadata_leaves_mesh_imported_rows_alone() {
+        // Both targets would be rewritten on a local row.
+        let known = crate::store::ladybug::KnownIds::new(["ns::2::src/a.rs"]);
+        for origin in ["foreign", "mesh-import"] {
+            let original = serde_json::json!({
+                "mesh": { "origin": origin },
+                "governs": ["src/a.rs", "ns::7::src/a.rs"],
+            });
+            let mut meta = original.clone();
+            assert!(!normalize_payload_metadata(&known, "ns", &mut meta));
+            assert_eq!(meta, original, "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn normalize_namespace_targets_migrates_a_generation_pinned_rule() {
+        let mock: Arc<crate::guard::testkit::MockStore> =
+            Arc::new(crate::guard::testkit::MockStore::new());
+        let store_ref: &dyn crate::traits::VectorStore = mock.as_ref();
+        store_ref
+            .upsert(
+                "ns",
+                "ns::2::src/hello.rs",
+                vec![0.0; 4],
+                payload("auto-ingestor", serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+        store_ref
+            .upsert(
+                "ns",
+                "rule-1",
+                vec![0.0; 4],
+                payload(
+                    "agent",
+                    serde_json::json!({
+                        "governs": ["ns::1::src/hello.rs"],
+                        "depends_on": ["ns::1::src/hello.rs"],
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        let (_, updated) = normalize_namespace_targets(store_ref, "ns").await.unwrap();
+        assert_eq!(updated, 1);
+        let meta = mock.metadata_of("ns", "rule-1").expect("row kept");
+        assert_eq!(meta["governs"][0], "ns::src/hello.rs", "{meta}");
+        assert_eq!(meta["depends_on"][0], "ns::src/hello.rs", "{meta}");
+        let ingested = mock.metadata_of("ns", "ns::2::src/hello.rs").unwrap();
+        assert_eq!(
+            ingested,
+            serde_json::json!({}),
+            "ingested rows are never touched"
+        );
+    }
+
+    #[test]
     fn normalize_payload_metadata_rewrites_and_flags_change() {
         let known = crate::store::ladybug::KnownIds::new(["NeuroStrata::src/lib.rs"]);
         let mut meta = serde_json::json!({
@@ -252,12 +391,16 @@ mod tests {
             "governs": [],
             "topology": {"component": "x"}
         });
-        assert!(normalize_payload_metadata(&known, &mut meta));
+        assert!(normalize_payload_metadata(&known, "NeuroStrata", &mut meta));
         assert_eq!(meta["related_to"][0], "NeuroStrata::src/lib.rs");
         assert_eq!(meta["related_to"][1], "NeuroStrata::src/lib.rs");
         assert_eq!(meta["related_to"][2], "docs/absent.md");
         // Second pass: already normalized, so nothing changes.
-        assert!(!normalize_payload_metadata(&known, &mut meta));
+        assert!(!normalize_payload_metadata(
+            &known,
+            "NeuroStrata",
+            &mut meta
+        ));
         assert_eq!(
             meta,
             serde_json::json!({

@@ -7024,6 +7024,44 @@ fn exact_target_exists(conn: &Connection, id: &str) -> Result<bool> {
     Ok(rows.next().is_some())
 }
 
+/// Whether a declared target is this namespace's `ns::path` spelling: own
+/// namespace, no generation segment.
+fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
+    crate::parser::ingest::split_scoped_id(declared).is_none()
+        && crate::parser::ingest::own_namespace_path(namespace, declared).is_some()
+}
+
+/// The node an own-namespace `ns::path` target (never a pinned `ns::G::path`)
+/// binds on write: the node the write-time rewrite resolved it to, else the
+/// active generation's node for that path. Only a generation node of that same
+/// path is accepted; `None` leaves the caller's exact-id lookup, which a store
+/// from before generations answers with its legacy row.
+fn bind_unpinned_own_target(
+    conn: &Connection,
+    namespace: &str,
+    declared: &str,
+    rewritten: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    if !is_unpinned_own_target(namespace, declared) {
+        return None;
+    }
+    // A suffix match or a bare id elsewhere is not this target: it must be
+    // the same logical path in some generation.
+    let same_path = |candidate: &str| {
+        crate::parser::ingest::unpinned_target(candidate).as_deref() == Some(declared)
+    };
+    let path = crate::parser::ingest::own_namespace_path(namespace, declared)?;
+    if let Some(resolved) = rewritten.get(declared) {
+        if same_path(resolved) && matches!(exact_target_exists(conn, resolved), Ok(true)) {
+            return Some(resolved.clone());
+        }
+    }
+    match resolve_target_on_write(conn, namespace, path) {
+        crate::traits::TargetResolution::Resolved(found) if same_path(&found) => Some(found),
+        _ => None,
+    }
+}
+
 /// A caller-guaranteed exact target is looked up verbatim in this namespace.
 /// Path/suffix inference could bind a different node that shares the logical
 /// path, which is exactly what `exact_edge_targets` asks to avoid.
@@ -7656,6 +7694,11 @@ pub struct KnownIds<'a> {
     /// held by more than one namespace is recorded as ambiguous and resolves to
     /// neither: a GOVERNS edge into another project's file is worse than none.
     by_path: std::collections::HashMap<&'a str, Option<&'a str>>,
+    /// Qualified ids indexed by (namespace, logical path), so `ns::path` (a
+    /// rule target stored without a generation) resolves only to a node of
+    /// that namespace. A path held by two nodes of one namespace (two
+    /// generations) is ambiguous and resolves to neither.
+    by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
     /// The mention candidate map, derived once on first use. Rebuilding it
     /// per memory was O(memories x ids) on the edge-replay pass.
     candidates_cache: std::sync::OnceLock<std::collections::HashMap<String, String>>,
@@ -7689,6 +7732,8 @@ impl<'a> KnownIds<'a> {
         let mut id_set: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         let mut by_path: std::collections::HashMap<&'a str, Option<&'a str>> =
             std::collections::HashMap::new();
+        let mut by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>> =
+            std::collections::HashMap::new();
 
         for id in ids.into_iter().filter(|id| !id.is_empty()) {
             if let Some(active) = active_gen {
@@ -7708,6 +7753,16 @@ impl<'a> KnownIds<'a> {
             // logical path; a bare id stays reachable exactly as-is.
             if id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
                 let path = crate::parser::ingest::logical_path_of(id);
+                if let Some((namespace, _)) =
+                    id.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
+                {
+                    if !path.is_empty() {
+                        by_ns_path
+                            .entry((namespace, path))
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(id));
+                    }
+                }
                 if !path.is_empty() {
                     by_path
                         .entry(path)
@@ -7720,6 +7775,7 @@ impl<'a> KnownIds<'a> {
         Self {
             ids: id_set,
             by_path,
+            by_ns_path,
             candidates_cache: std::sync::OnceLock::new(),
         }
     }
@@ -7760,6 +7816,19 @@ impl<'a> KnownIds<'a> {
         // namespaces was indexed as ambiguous and resolves to neither.
         if let Some(found) = self.by_path.get(declared.as_str()) {
             return found.map(str::to_string);
+        }
+
+        // A rule target stored without a generation (`ns::path`) names the
+        // same logical path in whichever generation is indexed. A remainder
+        // that is itself `G::path` is a pinned id, which only matches exactly.
+        if let Some((namespace, rest)) =
+            declared.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        {
+            if crate::parser::ingest::split_scoped_id(&declared).is_none() {
+                if let Some(found) = self.by_ns_path.get(&(namespace, rest)) {
+                    return found.map(str::to_string);
+                }
+            }
         }
 
         // The other direction: a declaration longer than the id it means, which
@@ -10592,19 +10661,24 @@ fn row_is_protected(metadata: Option<&str>) -> bool {
         // cannot prove the row is safe to overwrite.
         return !metadata.trim().is_empty();
     };
-    let external_mesh = metadata
+    has_foreign_mesh_origin(&metadata)
+        || metadata
+            .get("eligibility")
+            .and_then(Value::as_str)
+            .map_or(false, |value| value.eq_ignore_ascii_case("private"))
+}
+
+/// Whether a row came from another instance through the mesh. Such a row is
+/// sovereign: no local pass may rewrite it.
+pub(crate) fn has_foreign_mesh_origin(metadata: &Value) -> bool {
+    metadata
         .get("mesh")
         .and_then(Value::as_object)
         .and_then(|mesh| mesh.get("origin"))
         .and_then(Value::as_str)
         .map_or(false, |origin| {
             origin.eq_ignore_ascii_case("foreign") || origin.eq_ignore_ascii_case("mesh-import")
-        });
-    external_mesh
-        || metadata
-            .get("eligibility")
-            .and_then(Value::as_str)
-            .map_or(false, |value| value.eq_ignore_ascii_case("private"))
+        })
 }
 
 /// Whether a row declares that a surface other than ingestion owns it. The
@@ -14479,7 +14553,8 @@ impl VectorStore for LadybugStore {
         };
         // Parse shape warnings from the ORIGINAL payload before the write.
         let mut payload = payload;
-        // AC3: canonicalize resolvable (unqualified) edge targets at write time.
+        // AC3: canonicalize resolvable (unqualified) edge targets at write time,
+        // and look up the node an own-namespace `ns::path` target means now.
         let mut cached_symbol_ids: Option<std::sync::Arc<Vec<String>>> = None;
         let has_unqualified_edge_target = [
             "related_to",
@@ -14498,6 +14573,7 @@ impl VectorStore for LadybugStore {
                     arr.iter().any(|item| {
                         item.as_str().map_or(false, |s| {
                             !s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+                                || is_unpinned_own_target(&namespace, s)
                         })
                     })
                 })
@@ -14511,6 +14587,12 @@ impl VectorStore for LadybugStore {
             .get("exact_edge_targets")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // Which node each stored `ns::path` target resolved to in this write.
+        // Materialisation binds that node: the stored spelling alone would
+        // reach a pre-generation row with the same id first, and only the
+        // newest generation when another worktree's tree held the file.
+        let mut rewritten_targets: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         if has_unqualified_edge_target && !exact_edge_targets {
             let ids = self.mention_symbol_ids(&namespace).await?;
             let known = crate::store::ladybug::KnownIds::new(ids.iter().map(|s| s.as_str()));
@@ -14532,8 +14614,27 @@ impl VectorStore for LadybugStore {
                         if let Some(s) = item.as_str() {
                             if !s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
                                 if let Some(resolved) = known.resolve(s) {
-                                    new_arr.push(serde_json::Value::String(resolved));
+                                    // Never pin a rule to one ingest generation:
+                                    // `ns::G::path` is stored as `ns::path`, which
+                                    // every later generation and worktree resolves.
+                                    let stored =
+                                        match crate::parser::ingest::unpinned_target(&resolved) {
+                                            Some(stored) => {
+                                                rewritten_targets.insert(stored.clone(), resolved);
+                                                stored
+                                            }
+                                            None => resolved,
+                                        };
+                                    new_arr.push(serde_json::Value::String(stored));
                                     continue;
+                                }
+                            } else if is_unpinned_own_target(&namespace, s) {
+                                // Already stored as `ns::path` (a re-save): the
+                                // same lookup finds the node it means now.
+                                if let Some(resolved) = known.resolve(s) {
+                                    if resolved != s {
+                                        rewritten_targets.insert(s.to_string(), resolved);
+                                    }
                                 }
                             }
                         }
@@ -15064,6 +15165,10 @@ impl VectorStore for LadybugStore {
                             continue;
                         }
                     }
+                } else if let Some(found) =
+                    bind_unpinned_own_target(conn, &namespace, &edge.target_id, &rewritten_targets)
+                {
+                    found
                 } else if edge.target_id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
                     // (E) Qualified: exact ID lookup in any namespace.
                     match exact_target_exists(conn, &edge.target_id) {
@@ -18338,9 +18443,23 @@ fn read_metadata_fallback_rows(
         let Some(Value::Array(governs)) = metadata.get("governs") else {
             continue;
         };
+        // `ns::path` (and a legacy generation-pinned `ns::G::path`) in this
+        // namespace names the same file as the bare path, from any worktree.
+        // An exact-target row names other rows by id, so its targets are
+        // never read as `ns::path` aliases.
+        let exact = metadata
+            .get("exact_edge_targets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let declared_paths = governs
             .iter()
             .filter_map(Value::as_str)
+            .map(|declared| match exact {
+                true => declared,
+                false => {
+                    crate::parser::ingest::own_namespace_path(safe_ns, declared).unwrap_or(declared)
+                }
+            })
             .map(crate::parser::ingest::normalize_node_path)
             .collect();
         let access_count = metadata
@@ -26596,6 +26715,120 @@ eurostrata\src\daemon.rs",
         assert_eq!(hits[0].id, "lonely-fallback");
         assert_eq!(hits[0].match_kind, GraphMatchKind::MetadataFallback);
         assert_eq!(hits[0].linked_files, 0, "no edge means no linked file");
+    }
+
+    /// A rule naming its file as `ns::path` (or a legacy generation-pinned
+    /// `ns::G::path`) is found from the bare path, whatever generation or
+    /// worktree is published now.
+    #[tokio::test]
+    async fn a_fallback_hit_matches_a_namespace_qualified_declaration() {
+        let store = retired_test_store().await;
+        for (id, target) in [
+            ("plain-ns", "probe::src/a.rs"),
+            ("pinned", "probe::3::src/a.rs"),
+        ] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.0; 4],
+                    retired_test_payload(
+                        "fact",
+                        "agent",
+                        json!({ "governs": [target], "valid_from": 1_700_000_000 }),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "src/a.rs",
+                None,
+                false,
+                &["fact".to_string()],
+                &[],
+                20,
+            )
+            .await
+            .expect("graph read succeeds");
+        let mut ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["pinned", "plain-ns"], "{hits:?}");
+    }
+
+    /// An exact-target row names other rows by id: its `probe::3::src/a.rs`
+    /// is a note id, never read as the file `src/a.rs`.
+    #[tokio::test]
+    async fn a_fallback_never_reads_an_exact_target_as_a_file_path() {
+        let store = retired_test_store().await;
+        for (id, exact) in [("ordinary", false), ("exact", true)] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.0; 4],
+                    retired_test_payload(
+                        "fact",
+                        "agent",
+                        json!({
+                            "governs": ["probe::3::src/a.rs"],
+                            "exact_edge_targets": exact,
+                            "valid_from": 1_700_000_000,
+                        }),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "src/a.rs",
+                None,
+                false,
+                &["fact".to_string()],
+                &[],
+                20,
+            )
+            .await
+            .expect("graph read succeeds");
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, ["ordinary"], "{hits:?}");
+    }
+
+    #[test]
+    fn known_ids_resolve_a_namespace_path_in_any_generation() {
+        let known = KnownIds::new(["ns::4::src/hello.rs", "ns::4::src/other.rs"]);
+        assert_eq!(
+            known.resolve("ns::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+        // A pinned id matches only exactly; an unknown namespace never strips.
+        assert_eq!(known.resolve("ns::3::src/hello.rs"), None);
+        assert_eq!(known.resolve("elsewhere::src/hello.rs"), None);
+        assert_eq!(
+            known.resolve("ns::4::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
+
+        // Two generations hold the path (two worktrees): ambiguous, no target.
+        let both = KnownIds::new(["ns::4::src/hello.rs", "ns::5::src/hello.rs"]);
+        assert_eq!(both.resolve("ns::src/hello.rs"), None);
+        assert_eq!(both.resolve("src/hello.rs"), None);
+
+        // `ns::path` never leaves its namespace.
+        let two_ns = KnownIds::new(["a::1::x.rs", "b::1::y.rs", "b::1::x.rs"]);
+        assert_eq!(two_ns.resolve("a::y.rs"), None);
+        assert_eq!(two_ns.resolve("a::x.rs").as_deref(), Some("a::1::x.rs"));
+        assert_eq!(two_ns.resolve("b::x.rs").as_deref(), Some("b::1::x.rs"));
+        let two_gens = KnownIds::new(["a::1::x.rs", "a::2::x.rs", "b::1::x.rs"]);
+        assert_eq!(two_gens.resolve("a::x.rs"), None);
     }
 
     /// The fallback's counts are the oracle's counts.
