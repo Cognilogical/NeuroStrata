@@ -1143,12 +1143,16 @@ async fn rollback_extraction_edges(
     failed
 }
 
-/// Registry state captured before a completion registered new domains. The
-/// row is a namespace-wide cache, so a rolled-back completion must restore
-/// the exact prior list (or remove the row when it did not exist).
+/// Registry state captured around a completion's registry write. The row
+/// is a namespace-wide cache shared with concurrent writers, so the undo
+/// carries all three images rollback needs to stay concurrency-safe: the
+/// prior row, the row as this write left it, and the domains this write
+/// added. See `registry::rollback_registry_delta`.
 #[derive(Clone)]
 struct RegistryUndo {
     before: Option<(Vec<f32>, MemoryPayload)>,
+    after: Option<(Vec<f32>, MemoryPayload)>,
+    added: Vec<String>,
 }
 
 /// Undoes every write a failed completion made: follow-up rows, all three
@@ -1178,8 +1182,14 @@ async fn rollback_completion(
         .await,
     );
     if let Some(undo) = registry_undo {
-        if let Some(err) =
-            crate::registry::rollback_registry(store, namespace, undo.before.clone()).await
+        if let Some(err) = crate::registry::rollback_registry_delta(
+            store,
+            namespace,
+            undo.before.clone(),
+            undo.after.clone(),
+            &undo.added,
+        )
+        .await
         {
             tracing::warn!("failed to roll back the domain registry: {}", err);
             failed.push(format!("domain registry in '{}'", namespace));
@@ -6880,9 +6890,13 @@ pub async fn handle_task_complete(
                 // Hold the registry row lock across the before-image read and
                 // the write so a concurrent registration cannot land between
                 // them: the before-image then matches the state the write
-                // started from, and a later rollback that restores it (under
-                // the same lock) cannot erase a domain another writer
-                // registered in the gap (finding 2).
+                // started from. The guard is dropped once the write lands,
+                // though, so a later rollback cannot blindly restore that
+                // image: it also captures the post-write image and the
+                // domains this write added, and rollback_registry_delta
+                // restores exactly only while the row is still untouched,
+                // otherwise it removes just this write's domains and keeps
+                // whatever a concurrent writer registered in the gap.
                 let registry_guard = crate::registry::REGISTRY_ROW_LOCK.lock().await;
                 // Capture the row as it stands before the write so a later
                 // failure can restore it: the registry is namespace-wide, and
@@ -6923,7 +6937,32 @@ pub async fn handle_task_complete(
                 let warning =
                     crate::registry::write_registry_locked(&store, &emb, &namespace, &domains)
                         .await;
-                registry_undo = Some(RegistryUndo { before });
+                // Still under the guard, capture the row as this write left
+                // it and the domains it added (the write merges, so added is
+                // the write's domains minus the before-image's): the pair is
+                // what lets a later rollback tell its own write apart from a
+                // concurrent registration. A failed re-read leaves `after`
+                // empty, which rollback treats as "unknown" and answers with
+                // the delta path rather than a blind restore.
+                let after = store
+                    .get(&namespace, &crate::registry::registry_row_id(&namespace))
+                    .await
+                    .ok()
+                    .flatten();
+                let before_slugs = before
+                    .as_ref()
+                    .map(|(_, payload)| crate::registry::registry_domains(&payload.metadata))
+                    .unwrap_or_default();
+                let added: Vec<String> = domains
+                    .iter()
+                    .filter(|domain| !before_slugs.iter().any(|b| b == *domain))
+                    .cloned()
+                    .collect();
+                registry_undo = Some(RegistryUndo {
+                    before,
+                    after,
+                    added,
+                });
                 if let Some(warning) = warning {
                     registry_warnings.push(warning);
                 }
