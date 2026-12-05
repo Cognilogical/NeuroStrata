@@ -9273,9 +9273,19 @@ mod tests {
         let before = super::TASK_LOCK_REACHED.load(std::sync::atomic::Ordering::SeqCst);
         let future = apply_action(&store, &inv, &DummyActionEmbedder);
         tokio::pin!(future);
+        // The pinned future advances only when polled, so the wait has to
+        // drive it: select on the future while watching for the signal.
+        // (Yielding in a loop without polling it can never observe the
+        // signal -- it could only arrive from an unrelated test's
+        // apply_action call, which is how this test timed out in CI.)
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while super::TASK_LOCK_REACHED.load(std::sync::atomic::Ordering::SeqCst) <= before {
-                tokio::task::yield_now().await;
+                tokio::select! {
+                    _ = &mut future => {
+                        panic!("apply_action finished before reaching the task lock")
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+                }
             }
         })
         .await
