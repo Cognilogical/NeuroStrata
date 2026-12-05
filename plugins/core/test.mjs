@@ -1686,7 +1686,16 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         if (params.name === 'neurostrata_memories_for_file') {
           calls.push(params.arguments)
-          const body = bodies[params.arguments.path] ?? { memories: [] }
+          // Like the daemon, an absolute path resolves to the project-relative
+          // file it names, which comes back as resolved_path.
+          const sent = String(params.arguments.path).replace(/\\/g, '/')
+          const key =
+            sent in bodies
+              ? sent
+              : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
+          const body = key
+            ? { resolved_path: key, ...bodies[key] }
+            : { memories: [] }
           res.end(
             JSON.stringify({
               jsonrpc: '2.0',
