@@ -22403,7 +22403,7 @@ impl crate::traits::IntakeStore for LadybugStore {
 
             // Get paginated results
             let query = format!(
-                "MATCH (c:IntakeCandidate) WHERE {} RETURN c.id, c.namespace, c.receipt_id, c.title, c.description, c.review_state, c.disposition, c.task_id, c.cas_version, c.created_at, c.updated_at, c.candidate_kind, c.kind, c.category, c.provenance, c.payload, c.confidence, c.source_span, c.extractor_fingerprint ORDER BY c.created_at DESC LIMIT {}",
+                "MATCH (c:IntakeCandidate) WHERE {} RETURN c.id, c.namespace, c.receipt_id, c.title, c.description, c.review_state, c.disposition, c.task_id, c.cas_version, c.created_at, c.updated_at, c.candidate_kind, c.kind, c.category, c.provenance, c.payload, c.confidence, c.source_span, c.extractor_fingerprint ORDER BY c.created_at DESC, c.id ASC LIMIT {}",
                 where_clause,
                 offset.saturating_add(limit)
             );
@@ -23522,6 +23522,44 @@ eurostrata\src\daemon.rs",
         store.test_cleanup_dir = Some(TestCleanupDir(dir));
         store.init("probe").await.expect("create the schema");
         store
+    }
+
+    /// Candidates created in the same second tie on created_at, so the id
+    /// orders them: the listing is in id order, and adjacent pages neither
+    /// skip nor repeat a candidate.
+    #[tokio::test]
+    async fn intake_candidates_with_one_created_at_are_listed_by_id_across_pages() {
+        use crate::traits::IntakeStore;
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                for id in ["cand-3", "cand-1", "cand-5", "cand-4", "cand-2"] {
+                    conn.query(&format!(
+                        "CREATE (:IntakeCandidate {{id: '{id}', namespace: 'probe', receipt_id: 'r', title: '{id}', review_state: 'pending', disposition: 'pending', cas_version: 1, created_at: '2026-12-02T00:00:00Z', updated_at: '2026-12-02T00:00:00Z'}})"
+                    ))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let page = |offset: usize, limit: usize| {
+            store.list_candidates(crate::task::intake::ListCandidatesRequest {
+                namespace: "probe".to_string(),
+                review_state: None,
+                disposition: None,
+                limit: Some(limit),
+                offset: Some(offset),
+            })
+        };
+        let ids = |r: crate::task::intake::IntakeListResponse<crate::task::intake::IntakeCandidate>| {
+            r.items.into_iter().map(|c| c.id).collect::<Vec<_>>()
+        };
+        let all = ids(page(0, 10).await.unwrap());
+        assert_eq!(all, ["cand-1", "cand-2", "cand-3", "cand-4", "cand-5"]);
+        let mut paged = ids(page(0, 2).await.unwrap());
+        paged.extend(ids(page(2, 2).await.unwrap()));
+        paged.extend(ids(page(4, 2).await.unwrap()));
+        assert_eq!(paged, all, "pages skip or repeat no candidate");
     }
 
     const SCAN_FORM_A: &str = "src/l'ib.rs";

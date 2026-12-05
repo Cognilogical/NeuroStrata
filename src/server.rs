@@ -6627,10 +6627,14 @@ fn snapshot_valid_from(r: &SearchResult) -> i64 {
         .unwrap_or(0)
 }
 
-/// The snapshot's top-five order: access_count descending, ties kept in read
-/// order (a stable sort).
+/// The snapshot's top-five order: access_count descending, ties by id so the
+/// order does not depend on the store's read order.
 fn sort_snapshot_by_access_count(rows: &mut [SearchResult]) {
-    rows.sort_by_key(|r| std::cmp::Reverse(snapshot_access_count(r)));
+    rows.sort_by(|a, b| {
+        snapshot_access_count(b)
+            .cmp(&snapshot_access_count(a))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// The domain strap's picks from `rows` (already in top-five order): at most
@@ -6702,8 +6706,8 @@ fn select_domain_strap<'a>(
 ///
 /// A left-out row has no access_count and no valid_from, so it counts as 0
 /// for both. The top five cannot reach one when at least five rows outside
-/// community summaries have access_count above 0 (every such row was read,
-/// in read order). The strap cannot reach one when it fills all three places
+/// community summaries have access_count above 0 (every such row was read).
+/// The strap cannot reach one when it fills all three places
 /// from rows with valid_from above 0, which sort before any left-out row.
 fn snapshot_rows_suffice(
     rows: &[SearchResult],
@@ -6883,6 +6887,11 @@ async fn get_snapshot_reading(
             .await
     }
     .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    // The store's read order changes from call to call. Every section below
+    // that walks this list in order (conflicts, stale rows, claimed tasks,
+    // the root guess, ties in the top five) must give the same reply each
+    // call, so fix the order once here.
+    all_memories.sort_by(|a, b| a.id.cmp(&b.id));
 
     // Hook hygiene: auto-heal missing/stale pre-push hook (best-effort).
     // When no project_root is available, infer one from directory memories
@@ -6898,7 +6907,7 @@ async fn get_snapshot_reading(
                     .and_then(|v| v.as_str())
             })
             .filter(|p| std::path::Path::new(p).join(".git").exists())
-            .min_by_key(|p| p.len())
+            .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
             .map(|s| s.to_string())
     });
     let hooks_line = inferred_root
@@ -6948,6 +6957,7 @@ async fn get_snapshot_reading(
     if !full_read && !snapshot_rows_suffice(&all_memories, now, mode, &requested_slugs) {
         (all_memories, registered_domains) =
             snapshot_full_rows(&store, namespace, include_archived).await?;
+        all_memories.sort_by(|a, b| a.id.cmp(&b.id));
         full_read = true;
     }
 
@@ -7228,13 +7238,15 @@ async fn get_snapshot_reading(
                     Some(_) => resolvable += 1,
                     None => {
                         missing += 1;
-                        if missing_samples.len() < 3 {
-                            missing_samples.push(edge.target_id.clone());
-                        }
+                        missing_samples.push(edge.target_id.clone());
                     }
                 }
             }
         }
+        // The three smallest, so the sample does not depend on which read
+        // the doctor used or the order the store returned its rows.
+        missing_samples.sort();
+        missing_samples.truncate(3);
         let mut findings: Vec<String> = Vec::new();
         // If version changed, auto-upgrade namespace hygiene.
         if !last_run_version.is_empty() && last_run_version != current_version {
@@ -7425,7 +7437,8 @@ async fn get_snapshot_reading(
                 .unwrap_or(0);
             access_map.insert(r.id.clone(), cnt);
         }
-        // Sort communities by size DESC (spec §5.6: size DESC, community_id ASC for snapshot top-10).
+        // Sort communities by size DESC (spec §5.6: size DESC, community_id ASC for snapshot top-10),
+        // then row id, so summaries tied on both (a missing community_id reads as 0) keep one order.
         let mut sorted: Vec<&crate::traits::SearchResult> = communities_rows.iter().collect();
         sorted.sort_by(|a, b| {
             let size_a = a
@@ -7452,7 +7465,10 @@ async fn get_snapshot_reading(
                 .get("community_id")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            size_b.cmp(&size_a).then_with(|| id_a.cmp(&id_b))
+            size_b
+                .cmp(&size_a)
+                .then_with(|| id_a.cmp(&id_b))
+                .then_with(|| a.id.cmp(&b.id))
         });
         let top10: Vec<&crate::traits::SearchResult> = sorted.into_iter().take(10).collect();
 
@@ -7493,7 +7509,8 @@ async fn get_snapshot_reading(
                 }
             }
             let mut domain_vec: Vec<(String, usize)> = domains.into_iter().collect();
-            domain_vec.sort_by(|a, b| b.1.cmp(&a.1));
+            // `domains` is a HashMap, whose order differs per process.
+            domain_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let mut top_domains: String = domain_vec
                 .iter()
                 .take(3)
@@ -23872,6 +23889,190 @@ mod tests {
         assert!(result.is_err(), "missing namespace should be err");
     }
 
+    /// The same rows read back in a different order give the same snapshot:
+    /// tied access counts in the top five, two claimed tasks of one priority,
+    /// two stale rows, a community whose member domains tie, and two
+    /// communities tied on size and community_id.
+    #[tokio::test]
+    async fn snapshot_is_the_same_whatever_order_the_store_reads_rows() {
+        fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
+            let mut p = payload(&format!("row {id}"));
+            p.memory_type = memory_type.to_string();
+            p.metadata = metadata;
+            (id.to_string(), p)
+        }
+        let mut rows = vec![
+            row(
+                "r-alpha",
+                "rule",
+                serde_json::json!({ "access_count": 10, "domain": "alpha" }),
+            ),
+            row(
+                "r-beta",
+                "rule",
+                serde_json::json!({ "access_count": 10, "domain": "beta" }),
+            ),
+            row(
+                "community-1",
+                "community_summary",
+                serde_json::json!({
+                    "community_id": 1,
+                    "member_count": 2,
+                    "members": ["r-alpha", "r-beta"],
+                    "hub_id": "r-alpha"
+                }),
+            ),
+        ];
+        // No community_id: both read as 0 and tie on size too.
+        for (id, hub) in [("community-tie-a", "r-t1"), ("community-tie-b", "r-t2")] {
+            rows.push(row(
+                id,
+                "community_summary",
+                serde_json::json!({ "member_count": 1, "members": [], "hub_id": hub }),
+            ));
+        }
+        for id in ["r-t1", "r-t2", "r-t3", "r-t4", "r-t5", "r-t6"] {
+            rows.push(row(id, "rule", serde_json::json!({ "access_count": 3 })));
+        }
+        for id in ["r-stale-1", "r-stale-2"] {
+            rows.push(row(id, "fact", serde_json::json!({ "stale_after": 1 })));
+        }
+        for id in ["task-1", "task-2"] {
+            rows.push(row(
+                id,
+                "task",
+                serde_json::json!({
+                    "task": { "status": "in_progress", "priority": 1, "assignee": "a" }
+                }),
+            ));
+        }
+
+        let mut texts = Vec::new();
+        for reversed in [false, true] {
+            let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+            let ordered: Vec<&(String, MemoryPayload)> = if reversed {
+                rows.iter().rev().collect()
+            } else {
+                rows.iter().collect()
+            };
+            for (id, p) in ordered {
+                store
+                    .upsert("probe", id, vec![0.1, 0.2, 0.3, 0.4], p.clone())
+                    .await
+                    .expect("seed a row");
+            }
+            texts.push(
+                handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
+                    .await
+                    .expect("snapshot"),
+            );
+        }
+        assert!(texts[0].contains("task-1"), "{}", texts[0]);
+        assert!(texts[0].contains("r-stale-2"), "{}", texts[0]);
+        assert!(
+            texts[0].contains("domains: alphax1, betax1"),
+            "{}",
+            texts[0]
+        );
+        // The top five: the two rows read 10 times, then the first three of
+        // the six tied at 3 by id. r-t4..r-t6 tie with them and stay out.
+        // Checked in both read orders, before comparing the two texts.
+        let top_five = ["r-alpha", "r-beta", "r-t1", "r-t2", "r-t3"];
+        for text in &texts {
+            let positions: Vec<usize> = top_five
+                .iter()
+                .map(|id| {
+                    text.find(&format!("\"id\": \"{id}\""))
+                        .unwrap_or_else(|| panic!("{id} in the top five: {text}"))
+                })
+                .collect();
+            assert!(
+                positions.windows(2).all(|w| w[0] < w[1]),
+                "top five out of order: {text}"
+            );
+            let tie_a = text.find("hubs: r-t1").expect("community-tie-a listed");
+            let tie_b = text.find("hubs: r-t2").expect("community-tie-b listed");
+            assert!(tie_a < tie_b, "tied communities out of id order: {text}");
+            for left_out in ["r-t4", "r-t5", "r-t6"] {
+                assert!(
+                    !text.contains(&format!("\"id\": \"{left_out}\"")),
+                    "{left_out} is not in the top five: {text}"
+                );
+            }
+        }
+        assert_eq!(texts[0], texts[1]);
+    }
+
+    /// The doctor names the same three missing targets whichever read it used
+    /// and whatever order the store returned the rows in.
+    #[tokio::test]
+    async fn doctor_samples_are_the_same_whatever_read_or_order() {
+        fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
+            let mut p = payload(&format!("row {id}"));
+            p.memory_type = memory_type.to_string();
+            p.metadata = metadata;
+            (id.to_string(), p)
+        }
+        // Enough counted and dated rows for the narrow read to settle the
+        // top five and the strap, so the doctor reads the namespace itself.
+        let mut rows: Vec<(String, MemoryPayload)> = (0..5)
+            .map(|i| {
+                row(
+                    &format!("k{i}"),
+                    "rule",
+                    serde_json::json!({ "access_count": 50 + i }),
+                )
+            })
+            .collect();
+        for (i, domain) in ["da", "db", "dc"].iter().enumerate() {
+            rows.push(row(
+                &format!("s{i}"),
+                "fact",
+                serde_json::json!({ "domain": domain, "valid_from": 1_000 + i }),
+            ));
+        }
+        // Read order and access order both put miss-d first.
+        for (id, count, target) in [
+            ("g1", 4, "miss-d"),
+            ("g2", 3, "miss-c"),
+            ("g3", 2, "miss-a"),
+            ("g4", 1, "miss-b"),
+        ] {
+            rows.push(row(
+                id,
+                "fact",
+                serde_json::json!({ "access_count": count, "governs": [target] }),
+            ));
+        }
+        for read in [SnapshotRead::Narrow, SnapshotRead::Full] {
+            for reversed in [false, true] {
+                let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+                let ordered: Vec<&(String, MemoryPayload)> = if reversed {
+                    rows.iter().rev().collect()
+                } else {
+                    rows.iter().collect()
+                };
+                for (id, p) in ordered {
+                    store
+                        .upsert("probe", id, vec![0.1, 0.2, 0.3, 0.4], p.clone())
+                        .await
+                        .expect("seed a row");
+                }
+                let text = get_snapshot_reading(
+                    serde_json::json!({ "namespace": "probe" }),
+                    store,
+                    read,
+                )
+                .await
+                .expect("snapshot");
+                assert!(
+                    text.contains("declared targets matching nothing: 4 (e.g. miss-a, miss-b, miss-c)"),
+                    "{read:?} reversed={reversed}: {text}"
+                );
+            }
+        }
+    }
+
     // ── Search evidence rendering tests ───────────────────────────────
 
     use crate::traits::{EvidenceEdge, EvidenceKind, SearchEvidence};
@@ -31588,7 +31789,7 @@ mod snapshot_narrow_read_tests {
             .await;
         }
         // Tie at access_count 3 between a knowledge row and a code row: the
-        // order between them comes from the read order.
+        // order between them is by id, whichever read found them.
         put(
             store,
             "rule-tied",
@@ -32362,8 +32563,7 @@ mod snapshot_narrow_read_tests {
                 failures.push(ns.to_string());
             }
         }
-        // Not asserted: with ties at the top-five cut the whole-namespace
-        // read itself picks by engine order, which varies between calls.
+        // Not asserted: this probe only reports the differences it finds.
         println!("DIFFER_BEYOND_LINE_ORDER {failures:?}");
     }
 }
