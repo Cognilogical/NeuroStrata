@@ -6599,9 +6599,15 @@ pub async fn handle_task_complete(
             }
             // The same per-row lock rollback uses: a get -> add-edge -> upsert
             // must not interleave with another completion's edge on this row.
-            let link_lock = claim_lock(link_id);
+            // Lock and re-read the canonical row the lookup resolved to: the
+            // caller's spelling may differ only in case, and reading it back
+            // verbatim would miss the row (or fork a differently-cased twin).
+            let link_lock = claim_lock(&effective_link_id);
             let _link_guard = link_lock.lock().await;
-            let (existing_vector, mut payload) = match store.get(&namespace, link_id).await {
+            let (existing_vector, mut payload) = match store
+                .get(&namespace, &effective_link_id)
+                .await
+            {
                 Ok(Some(found)) => found,
                 Ok(None) => {
                     return Err(format!(
@@ -6626,7 +6632,7 @@ pub async fn handle_task_complete(
                 .and_then(Value::as_array)
                 .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(id.as_str())));
             linked_before = Some((
-                link_id.clone(),
+                effective_link_id.clone(),
                 existing_vector.clone(),
                 payload.clone(),
                 edge_added,
@@ -7691,6 +7697,12 @@ pub async fn handle_bootstrap(
         {
             return rejection.to_string();
         }
+    }
+    // Judge the caller's spelling before resolve_namespace consults the
+    // catalog: an illegal name is refused at every task surface without a
+    // single catalog read (issue #412).
+    if let Err(e) = check_namespace(namespace) {
+        return e;
     }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
     if let Err(e) = check_namespace(&namespace) {
@@ -9219,6 +9231,12 @@ pub async fn handle_task_setup(
             return rejection.to_string();
         }
     }
+    // Judge the caller's spelling before resolve_namespace consults the
+    // catalog: an illegal name is refused at every task surface without a
+    // single catalog read (issue #412).
+    if let Err(e) = check_namespace(namespace) {
+        return e;
+    }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
     if let Err(e) = check_namespace(&namespace) {
         return e;
@@ -9722,18 +9740,23 @@ pub async fn import_beads(
         assembled.push(Some(task_meta));
     }
 
-    // Preflight: judge every assembled row before any write.
+    // Preflight: judge every assembled row before any write. The import
+    // judges strictly, unlike the interactive handlers: a beads file is a
+    // bulk machine surface with no redaction channel in ImportSummary, so
+    // a secret anywhere in a row -- title and free-text fields included --
+    // refuses the whole batch instead of being silently rewritten.
     for (p, task_meta) in pending.iter().zip(assembled.iter()) {
         let Some(task_meta) = task_meta else { continue };
-        if let Some(rejection) = scan_task_row_payload(
-            &p.title,
-            p.created_by.as_deref().unwrap_or("unknown"),
-            Some("beads-import"),
-            task_meta,
-            &Map::new(),
-            "task_import",
-        ) {
-            return Err(rejection);
+        let mut full_meta = task_meta.clone();
+        full_meta.insert(
+            "user_id".to_string(),
+            json!(p.created_by.as_deref().unwrap_or("unknown")),
+        );
+        full_meta.insert("agent_name".to_string(), json!("beads-import"));
+        if let Some(rejection) =
+            crate::secrets::scan_entry_point(&p.title, &Value::Object(full_meta), "task_import")
+        {
+            return Err(rejection.to_string());
         }
     }
 
