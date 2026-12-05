@@ -24052,27 +24052,21 @@ eurostrata\src\daemon.rs",
         }
     }
 
-    /// Seed a row whose qualified id names a foreign prefix, straight into the
-    /// engine. The strict write gate refuses that spelling through `upsert`
-    /// now, but the generation-scoping fixtures pin that aborts and deletes
-    /// stay robust against one anyway: a database opened from an older binary
-    /// can still hold such a row, and a namespace-scoped operation must not
-    /// touch it just because its id starts with this namespace's prefix.
-    async fn seed_foreign_prefixed_row(
-        store: &LadybugStore,
-        namespace: &str,
-        id: &str,
-        payload: &MemoryPayload,
-    ) {
-        let query = format!(
-            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
-            escape_ladybug_string(id),
-            escape_ladybug_string(namespace),
-            escape_ladybug_string(&payload.content),
-            escape_ladybug_string(&payload.user_id),
-            escape_ladybug_string(&payload.memory_type),
-            escape_ladybug_string(&payload.metadata.to_string()),
-        );
+    // --- Issue #414: store size cap -------------------------------------
+
+    fn cap_test_limits(max_db_bytes: u64) -> StoreLimits {
+        StoreLimits {
+            buffer_pool_bytes: 64 * 1024 * 1024,
+            max_db_bytes,
+        }
+    }
+
+    async fn capped_test_store(path: &std::path::Path, max_db_bytes: u64) -> LadybugStore {
+        let limits = cap_test_limits(max_db_bytes);
+        let cfg = engine_config_for(limits, current_store_bytes_at(path));
+        let store =
+            LadybugStore::with_system_config_and_limits(path, 4, cfg, limits).expect("open store");
+        store.init("probe").await.expect("create the schema");
         store
     }
 
