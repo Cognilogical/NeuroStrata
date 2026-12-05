@@ -6665,6 +6665,13 @@ pub async fn handle_task_complete(
                         effective_link_id, id, e
                     )
                 })?;
+            // The guard serialized the get -> add-edge -> upsert above and
+            // nothing more: it must not be held across the list_now re-read
+            // below, whose error path rolls the edge back through
+            // rollback_extraction_edges -- which takes this same per-row
+            // lock, and the tokio mutex is not reentrant, so holding the
+            // guard there would deadlock the completion against itself.
+            drop(_link_guard);
             // Verified after the write: the rule is an edge *after the call*.
             memories = match list_now().await {
                 Ok(m) => m,
