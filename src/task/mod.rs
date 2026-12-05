@@ -22848,7 +22848,21 @@ exit 0
     #[tokio::test]
     async fn completion_with_case_variant_id_contends_on_the_canonical_lock() {
         let store = store_with_namespace("MyProj").await;
-        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let generated = create_task(&store, "MyProj", "the work", 2).await;
+        let (task_vector, task_payload) = store
+            .get("MyProj", &generated)
+            .await
+            .unwrap()
+            .expect("created task");
+        // Created ids are bare; callers address the row by its qualified
+        // spelling, whose prefix case is theirs to choose. Store the task
+        // under the canonical qualified id, as the claim case-variant test
+        // does, and complete it by the differently-cased spelling.
+        let id = "MyProj::task-1".to_string();
+        store
+            .upsert("MyProj", &id, task_vector, task_payload)
+            .await
+            .unwrap();
         claim(&store, &id).await;
 
         let mem_id = "MyProj::lesson-1";
@@ -22871,9 +22885,7 @@ exit 0
             .await
             .unwrap();
 
-        let (prefix, path) = id.split_once("::").expect("task ids are qualified");
-        assert_eq!(prefix, "MyProj");
-        let variant = format!("myproj::{path}");
+        let variant = "myproj::task-1".to_string();
 
         let canonical_lock = claim_lock(&id);
         let held = canonical_lock.lock().await;
