@@ -381,7 +381,9 @@ async fn _with_watch(
                                 "include_code_ast": { "type": "boolean", "default": true, "description": "Include structural code AST memories even when memory_type is not explicitly set to structural." },
                                 "include_archived": { "type": "boolean", "description": "When true, include archived memories in search results." },
                                 "include_references": { "type": "boolean", "description": "When true, append edge_sources provenance citations for each returned memory. Defaults to false." },
-                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." }
+                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." },
+                                 "offset": { "type": "integer", "minimum": 0, "description": "Continuation index into a frozen lexical page. Submit with 'snapshot' from the lexical_page line; do not compute it yourself. Best-effort: process-local; valid only while unread rows below next_offset remain, within the snapshot's 120-second TTL and the cap of at most 8 snapshots." },
+                                 "snapshot": { "type": "string", "description": "Opaque continuation token from the lexical_page line. Binds the offset to a frozen result set so concurrent writes cannot shift page boundaries. Best-effort scope: process-local only; at most 8 snapshots retained, each with a 120-second TTL; eviction (oldest first) or process restart invalidates tokens. Stale or expired tokens are rejected with a restart-without-snapshot error for client recovery. No persistence of snapshot state across processes." }
                             },
                             "required": ["query", "namespace"]
                         }
@@ -485,7 +487,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_supersede_memory",
-                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced.",
+                        "description": "Correct a memory that is wrong or out of date. Stores your new text as a new memory and retires the old one, which keeps its original wording as history and stops being returned by search. Re-embeds, so search matches the new wording and not the words you replaced. The reply ends with a similar_memories line: a JSON list of up to 5 other live memories in the namespace whose text reads like the same claim (id, memory_type, first_sentence, similarity), [] when there are none; read each one whole and supersede or archive each one that states the same claim.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -552,7 +554,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no update for 60 minutes) is released and taken over.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no update for 60 minutes) is released and taken over. The reply lists the memories tied to the task in task_decisions, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -571,7 +573,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked), a note appended to history (the Breath prompt lands here), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked), a note appended to history (the Breath prompt lands here), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -592,7 +594,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -615,7 +617,8 @@ async fn _with_watch(
                                 "ready": { "type": "boolean", "description": "Only actionable work: open (not retired), with every blocker done. A retired blocker counts as done -- it is history, unless the row at the end of its supersession chain still carries the work." },
                                 "include_done": { "type": "boolean", "description": "Include finished tasks in the unfiltered listing." },
                                 "include_retired": { "type": "boolean", "description": "Include retired rows (superseded or expired) in the listing. They come back labelled retired: true -- history, not work." },
-                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." }
+                                "include_history": { "type": "boolean", "description": "Return each task's full note history instead of history_count. Defaults to false." },
+                                "include_prompt_injection": { "type": "boolean", "description": "Defaults to true: each in_progress row carries subagent_prompt_injection, rebuilt from current memories with one search per task. Pass false when only the rows are needed (which task is active); the listing then runs no search." }
                             },
                             "required": ["namespace"]
                         }
@@ -2168,9 +2171,7 @@ async fn _with_watch(
                                 // No arguments object at all: the documented
                                 // default still gets its receipt.
                                 None => Some("global"),
-                                Some(a) => {
-                                    crate::domain::optional_namespace_arg(a, "global").ok()
-                                }
+                                Some(a) => crate::domain::optional_namespace_arg(a, "global").ok(),
                             };
                             let query_raw = args_ref
                                 .and_then(|a| {
@@ -4987,6 +4988,23 @@ fn payload_fallback_hash(
     crate::learning::observation::PayloadHash(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+/// Which rows a memory is checked against for duplicates: procedures against
+/// procedures with the same trigger, everything else against domain memories.
+fn dedup_scope(payload: &MemoryPayload) -> crate::traits::DedupCandidateScope {
+    use crate::traits::DedupCandidateScope;
+    if payload.memory_type == "procedure" {
+        let trigger = payload
+            .metadata
+            .get("trigger")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        DedupCandidateScope::Procedure { trigger }
+    } else {
+        DedupCandidateScope::Domain
+    }
+}
+
 /// The write half of add_memory: init, embed, dedup check, upsert.
 /// task_complete's inline extraction runs this same pipeline (section 3.2,
 /// path 3) and the error strings stay identical across both callers.
@@ -4999,7 +5017,7 @@ pub(crate) async fn embed_dedup_and_upsert(
 ) -> Result<crate::judgment::policy::MemoryWriteReport, String> {
     use crate::judgment::canonical::canonical_duplicate_key;
     use crate::judgment::policy::{DedupDecision, DedupHint, MemoryWriteReport};
-    use crate::traits::{DedupCandidateScope, RawDistanceQuery};
+    use crate::traits::RawDistanceQuery;
 
     store.init(namespace).await.map_err(|e| {
         // The store's data-bearing identity refusal is
@@ -5020,18 +5038,7 @@ pub(crate) async fn embed_dedup_and_upsert(
     let incoming_key = canonical_duplicate_key(namespace, payload)
         .map_err(|e| format!("Failed to compute canonical key: {}", e))?;
 
-    // Determine scope.
-    let scope = if payload.memory_type == "procedure" {
-        let trigger = payload
-            .metadata
-            .get("trigger")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        DedupCandidateScope::Procedure { trigger }
-    } else {
-        DedupCandidateScope::Domain
-    };
+    let scope = dedup_scope(payload);
 
     let incoming_is_attempt = crate::attempt::is_failed_attempt(&payload.metadata);
 
@@ -6481,10 +6488,7 @@ async fn handle_get_snapshot(
     } else {
         crate::tools::procedure::procedures_due_strap(&all_memories, now)
     };
-    all_memories.retain(|r| match r.payload.metadata.get("valid_to") {
-        None => true,
-        Some(v) => v.is_null() || (v.as_i64().unwrap_or(0) > now),
-    });
+    all_memories.retain(|r| !crate::store::ladybug::is_retired_at(&r.payload.metadata, now));
     // Capability C: advisory freshness SLA scan over ALL active visible rows,
     // computed before the top-5 truncation. Never blocks anything.
     let stale_memory_rows = crate::task::gate::stale_memory_violations(&all_memories, now);
@@ -10988,16 +10992,12 @@ async fn handle_supersede_memory(
         );
     }
 
-    // Only refuse if the row is actually retired (valid_to set AND <= now).
-    // A still-live future expiry means the row is active and supersede should
-    // proceed; the scheduled expiry transfers to the replacement.
+    // Refuse a row that is already retired: an expiry at or before now, or a
+    // replacement already named in `superseded_by`. A still-live future
+    // expiry means the row is active and supersede should proceed; the
+    // scheduled expiry transfers to the replacement.
     let now = chrono::Utc::now().timestamp();
-    let is_already_retired = old_payload
-        .metadata
-        .get("valid_to")
-        .and_then(|v| v.as_i64())
-        .map(|vt| vt <= now)
-        .unwrap_or(false);
+    let is_already_retired = crate::store::ladybug::is_retired_at(&old_payload.metadata, now);
     if is_already_retired {
         return format!(
             "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
@@ -11161,6 +11161,10 @@ async fn handle_supersede_memory(
     // Write the replacement BEFORE retiring the original. If the second write
     // fails the namespace holds both versions, which is visible and repairable;
     // the other order would leave the rule retired with no successor.
+    let similar_query_vectors = [vector.clone(), old_vector.clone()];
+    let similar_scope = dedup_scope(&new_payload);
+    let old_content = old_payload.content.clone();
+    let old_is_task = old_payload.memory_type == "task";
     let replacement_report = match store.upsert(namespace, &new_id, vector, new_payload).await {
         Ok(report) => report,
         Err(e) => {
@@ -11177,12 +11181,7 @@ async fn handle_supersede_memory(
     // This is a lightweight CAS-style guard without new dependencies.
     match store.get(namespace, id).await {
         Ok(Some((_, re_read))) => {
-            let was_retired = re_read
-                .metadata
-                .get("valid_to")
-                .and_then(|v| v.as_i64())
-                .map(|vt| vt <= now)
-                .unwrap_or(false);
+            let was_retired = crate::store::ladybug::is_retired_at(&re_read.metadata, now);
             if was_retired {
                 // Another supersede raced us. We do NOT roll back: by the time
                 // this check runs the winner's successor is already active, and
@@ -11261,6 +11260,23 @@ async fn handle_supersede_memory(
         &RecursionToken::root(),
     );
 
+    // Looked up after both writes, so the store's own live-row filter already
+    // drops the retired original; both ids are still excluded by name. A task
+    // is work, not a claim, so there is nothing for it to duplicate.
+    let similar = if old_is_task {
+        (Vec::new(), None)
+    } else {
+        similar_live_memories(
+            &store,
+            namespace,
+            similar_query_vectors,
+            similar_scope,
+            [content, old_content.as_str()],
+            [id, new_id.as_str()],
+        )
+        .await
+    };
+
     let mut report = format!(
         "Superseded {} with {} in namespace {}. The old memory keeps its text and is no longer returned by search; it is still readable by id.",
         id, new_id, namespace
@@ -11328,7 +11344,128 @@ async fn handle_supersede_memory(
             content_lists.len()
         ));
     }
+    // Always present, and the last line, so a reader finds it in one place.
+    let (listed, lookup_error) = similar;
+    if let Some(e) = lookup_error {
+        report.push_str(&format!(
+            "\nThe lookup for other memories that state the same claim failed, so the list below may be incomplete: {}.",
+            e
+        ));
+    }
+    if !listed.is_empty() {
+        // Word overlap cannot tell "always X" from "never X": the agent reads
+        // each one whole before retiring anything.
+        report.push_str(
+            "\nThe live memories below share most of their words with this claim. Read each one whole (neurostrata_get_memory); supersede or archive each one that states the same claim, so no stale copy stays live.",
+        );
+    }
+    report.push_str(&format!(
+        "\nsimilar_memories: {}",
+        serde_json::Value::Array(listed)
+    ));
     report
+}
+
+/// Text similarity at or above which two memories count as the same claim:
+/// the token Jaccard bound add_memory's heuristic judge,
+/// find_duplicate_candidates and the conflict detector already use.
+const DUPLICATE_TEXT_SIMILARITY: f64 = 0.85;
+/// How many similar memories a supersede reply lists.
+const SIMILAR_MEMORIES_LISTED: usize = 5;
+/// Nearest rows scored for text similarity, from one vector query.
+const SIMILAR_MEMORIES_POOL: usize = 20;
+
+/// Live memories that read like the same claim as either text, best first.
+/// One vector query per text through the dedup candidate seam add_memory
+/// uses, so only live rows come back (not retired, archived, tasks or
+/// structural), then the duplicate bound on text similarity. Both texts are
+/// queried: stale copies sit near the old wording, and a rewrite can move the
+/// new wording far enough that they fall outside its pool.
+async fn similar_live_memories(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    vectors: [Vec<f32>; 2],
+    scope: crate::traits::DedupCandidateScope,
+    texts: [&str; 2],
+    exclude: [&str; 2],
+) -> (Vec<Value>, Option<String>) {
+    let mut candidates: Vec<crate::traits::RawDistanceCandidate> = Vec::new();
+    // One failed query keeps what the other found; the error is reported.
+    let mut lookup_error = None;
+    for vector in vectors {
+        let found = store
+            .nearest_by_raw_distance(
+                namespace,
+                vector,
+                crate::traits::RawDistanceQuery {
+                    limit: SIMILAR_MEMORIES_POOL,
+                    scope: scope.clone(),
+                },
+            )
+            .await;
+        match found {
+            Ok(rows) => {
+                for c in rows {
+                    if !candidates.iter().any(|seen| seen.id == c.id) {
+                        candidates.push(c);
+                    }
+                }
+            }
+            Err(e) => lookup_error = Some(e.to_string()),
+        }
+    }
+    let mut scored: Vec<(f64, crate::traits::RawDistanceCandidate)> = candidates
+        .into_iter()
+        .filter(|c| !exclude.contains(&c.id.as_str()))
+        // Not offered for retiring: a row another instance wrote through the
+        // mesh is sovereign, and a failed-attempt record is evidence of one
+        // episode, not a copy of a claim (add_memory keeps the two apart too).
+        .filter(|c| c.payload.metadata.get("mesh").is_none())
+        .filter(|c| !crate::attempt::is_failed_attempt(&c.payload.metadata))
+        .filter_map(|c| {
+            let sim = texts
+                .iter()
+                .map(|t| f64::from(compute_token_jaccard(t, &c.payload.content)))
+                .fold(0.0, f64::max);
+            (sim >= DUPLICATE_TEXT_SIMILARITY).then_some((sim, c))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a.1.id.cmp(&b.1.id))
+    });
+    let listed = scored
+        .into_iter()
+        .take(SIMILAR_MEMORIES_LISTED)
+        .map(|(sim, c)| {
+            json!({
+                "id": c.id,
+                "memory_type": c.payload.memory_type,
+                "first_sentence": first_sentence(&c.payload.content),
+                "similarity": (sim * 100.0).round() / 100.0,
+            })
+        })
+        .collect();
+    (listed, lookup_error)
+}
+
+/// The first sentence of a memory: its first line, cut after the first
+/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
+/// a cut).
+fn first_sentence(content: &str) -> String {
+    let line = content.trim().lines().next().unwrap_or("").trim_end();
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|sep| line.find(sep).map(|i| i + 1))
+        .min()
+        .unwrap_or(line.len());
+    let sentence = &line[..end];
+    if sentence.chars().count() > 200 {
+        format!("{}...", sentence.chars().take(200).collect::<String>())
+    } else {
+        sentence.to_string()
+    }
 }
 
 async fn handle_rebuild_lexical_index(arguments: Value, store: Arc<dyn VectorStore>) -> String {
@@ -11665,7 +11802,7 @@ async fn handle_find_duplicate_candidates(arguments: Value, store: Arc<dyn Vecto
     let threshold = arguments
         .get("threshold")
         .and_then(|v| v.as_f64())
-        .unwrap_or(0.85)
+        .unwrap_or(DUPLICATE_TEXT_SIMILARITY)
         .clamp(0.0, 1.0);
 
     let limit = arguments
@@ -11848,6 +11985,225 @@ fn finalize_search_report(report: String, arguments: &Value, results: &[SearchRe
     crate::search::append_search_contract_line(report, arguments, ids)
 }
 
+/// Stable lexical pages. The first page freezes the ranked rows in a bounded,
+/// short-lived snapshot; continuation reads from that snapshot so concurrent
+/// inserts, deletes and score changes cannot shift page boundaries.
+/// Process-local best-effort cache: TTL=120s, at most 8 snapshots retained,
+/// eviction/restart can invalidate tokens — caller must restart without
+/// 'snapshot' if snapshot is stale.
+/// Maximum ranked rows frozen per snapshot. Distinct from
+/// `LEXICAL_SNAPSHOT_MAX`, which caps how many snapshots are retained.
+const LEXICAL_SNAPSHOT_ROWS: usize = 1024;
+/// 120 second time-to-live for lexical page snapshots. Expired tokens are
+/// rejected with an error asking the caller to restart the search without
+/// 'snapshot'.
+const LEXICAL_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Maximum number of snapshots retained in the process-local cache. After 8
+/// snapshots, the oldest entry is evicted; this is a process-local bound with no
+/// distributed consistency guarantee. Not to be confused with
+/// `LEXICAL_SNAPSHOT_ROWS`, which caps rows within a single snapshot.
+const LEXICAL_SNAPSHOT_MAX: usize = 8;
+
+struct LexicalSnapshot {
+    token: String,
+    signature: u64,
+    rows: Vec<SearchResult>,
+    domain_filter_applied: bool,
+    index_exhausted: bool,
+    created: std::time::Instant,
+}
+
+static LEXICAL_SNAPSHOTS: std::sync::OnceLock<std::sync::Mutex<Vec<LexicalSnapshot>>> =
+    std::sync::OnceLock::new();
+static LEXICAL_SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn lexical_snapshots() -> &'static std::sync::Mutex<Vec<LexicalSnapshot>> {
+    LEXICAL_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Bind a snapshot to every argument except the continuation controls, so a
+/// caller cannot apply a page token to a different query or filter set.
+fn lexical_signature(arguments: &Value) -> u64 {
+    let mut clean = arguments.clone();
+    if let Some(obj) = clean.as_object_mut() {
+        obj.remove("offset");
+        obj.remove("snapshot");
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    clean.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn lexical_store_snapshot(
+    mut rows: Vec<SearchResult>,
+    signature: u64,
+    domain_filter_applied: bool,
+    index_exhausted: bool,
+) -> String {
+    rows.truncate(LEXICAL_SNAPSHOT_ROWS);
+    let seq = LEXICAL_SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = format!("lx-{seq:x}-{signature:x}");
+    let mut guard = lexical_snapshots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|s| s.created.elapsed() < LEXICAL_SNAPSHOT_TTL);
+    if guard.len() >= LEXICAL_SNAPSHOT_MAX {
+        guard.remove(0);
+    }
+    guard.push(LexicalSnapshot {
+        token: token.clone(),
+        signature,
+        rows,
+        domain_filter_applied,
+        index_exhausted,
+        created: std::time::Instant::now(),
+    });
+    token
+}
+
+fn lexical_load_snapshot(token: &str, signature: u64) -> Option<(Vec<SearchResult>, bool, bool)> {
+    let guard = lexical_snapshots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|s| {
+            s.token == token
+                && s.signature == signature
+                && s.created.elapsed() < LEXICAL_SNAPSHOT_TTL
+        })
+        .map(|s| (s.rows.clone(), s.domain_filter_applied, s.index_exhausted))
+}
+
+/// Handler-side filters are applied to the frozen ranking before the page is
+/// chosen, so the continuation never skips a row the caller never saw.
+fn lexical_row_passes(
+    result: &SearchResult,
+    facets_filter: &[String],
+    node_sets_filter: &[String],
+    node_set_mode: &str,
+    search_filters: &crate::search::SearchFilters,
+) -> bool {
+    if !facets_filter.is_empty() {
+        let facets =
+            crate::domain::compute_facets(&result.payload.memory_type, &result.payload.metadata);
+        if !facets_filter.iter().all(|f| facets.contains(f)) {
+            return false;
+        }
+    }
+    if !node_sets_filter.is_empty() {
+        let sets: Vec<String> = result
+            .payload
+            .metadata
+            .get("node_set")
+            .map(|v| {
+                if let Some(s) = v.as_str() {
+                    vec![s.to_string()]
+                } else if let Some(arr) = v.as_array() {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                } else {
+                    vec![]
+                }
+            })
+            .unwrap_or_default();
+        let ok = if node_set_mode == "all" {
+            node_sets_filter.iter().all(|f| sets.contains(f))
+        } else {
+            node_sets_filter.iter().any(|f| sets.contains(f))
+        };
+        if !ok {
+            return false;
+        }
+    }
+    crate::search::passes_filters(
+        &result.payload.memory_type,
+        &result.payload.metadata,
+        &result.payload.location,
+        search_filters,
+    )
+}
+
+/// Decide whether a lexical page over a frozen ranking owes a continuation.
+/// True only while unread frozen rows remain below the page cursor
+/// (`next_offset < ranked_len`). At a snapshot boundary — a short page
+/// (handler-side filters consumed the ranking) or a terminal consumed offset
+/// — this returns false; the caller receives an honest bounded-scan-exhausted
+/// reply instead of re-entering a frozen page that cannot make progress.
+fn lexical_has_unread_rows(ranked_len: usize, next_offset: usize) -> bool {
+    next_offset < ranked_len
+}
+
+/// Surface a truncated page with the cursor and the token that pins its
+/// boundaries. A token is omitted only when the bounded scan itself ended.
+fn append_lexical_page_line(
+    report: String,
+    incomplete: bool,
+    next_offset: usize,
+    token: Option<&str>,
+) -> String {
+    if !incomplete {
+        return report;
+    }
+    match token {
+        Some(token) => format!(
+            "{report}\n\nlexical_page: incomplete — more matches remain; retry with offset={next_offset} snapshot={token}"
+        ),
+        None => format!(
+            "{report}\n\nlexical_page: incomplete — bounded scan exhausted at offset={next_offset}; narrow the query to see further matches"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn revalidate_generic_lexical_snapshot_page(
+    store: &dyn VectorStore,
+    namespace: &str,
+    results: Vec<SearchResult>,
+    principal: &str,
+    include_tasks: bool,
+    include_archived: bool,
+    include_code_ast: bool,
+    domains: &[String],
+    check_domain: bool,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let ids = results.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    let mut fresh = std::collections::HashMap::new();
+    for (id, payload) in store.get_many(&[namespace], &ids).await? {
+        fresh.entry(id).or_insert(payload);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut kept = Vec::with_capacity(results.len());
+    for mut result in results {
+        let Some(payload) = fresh.get(&result.id).cloned() else {
+            continue;
+        };
+        if (!include_tasks && payload.memory_type == "task")
+            || (!include_code_ast
+                && (payload.memory_type == "code_ast" || payload.memory_type == "doc_section"))
+            || (!include_archived && crate::lexical::archived_flag(&payload.metadata))
+            || crate::registry::is_registry_row(&payload.metadata)
+            || crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata)
+            || crate::store::ladybug::is_retired_at(&payload.metadata, now)
+            || !crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+        {
+            continue;
+        }
+        if check_domain {
+            let row_domains = crate::domain::domain_keys(&payload.metadata);
+            if !domains.iter().any(|d| row_domains.contains(d)) {
+                continue;
+            }
+        }
+        result.payload = payload;
+        kept.push(result);
+    }
+    Ok(kept)
+}
+
 async fn handle_search_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
@@ -11926,6 +12282,13 @@ async fn handle_search_memory(
     let fuzzy_max_distance = crate::config::Config::from_default_path()
         .map(|config| config.lexical_fuzzy_max_distance.min(2))
         .unwrap_or(2);
+    // Continuation cursor for a previously truncated lexical page. Callers
+    // pass back `next_offset` from the search_contract line.
+    let offset = arguments
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(usize::MAX as u64) as usize;
     let facets_filter: Vec<String> = arguments
         .get("facets")
         .map(|v| {
@@ -12078,41 +12441,65 @@ async fn handle_search_memory(
         .collect();
 
     if search_mode == "lexical" || search_mode == "lexical-inhouse" {
-        let outcome_res = if search_mode == "lexical" {
-            if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
-                .downcast_ref::<crate::store::LadybugStore>()
-            {
-                ls.search_tantivy_lexical_with_options(
-                    namespace,
-                    &query,
-                    FETCH_LIMIT,
-                    include_tasks,
-                    include_archived,
-                    &slugs,
-                    principal,
-                    search_filters.include_code_ast,
-                )
-                .await
-            } else {
-                store
-                    .search_lexical(
+        let signature = lexical_signature(&arguments);
+        let token_arg = arguments
+            .get("snapshot")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let (ranked, domain_filter_applied, index_exhausted, mut token) = if let Some(token) =
+            token_arg.as_deref()
+        {
+            // Continuation: read the frozen ranking instead of re-querying
+            // the live index, so page boundaries cannot shift underneath
+            // the caller. This also serves generic (non-Ladybug) stores.
+            let Some((rows, applied, exhausted)) = lexical_load_snapshot(token, signature) else {
+                return finalize_search_report(
+                        "ERROR [SNAPSHOT]: continuation token expired or belongs to a different search; restart without 'snapshot'.".to_string(),
+                        &arguments,
+                        &[],
+                    );
+            };
+            (rows, applied, exhausted, Some(token.to_string()))
+        } else {
+            let outcome_res = if search_mode == "lexical" {
+                if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::LadybugStore>()
+                {
+                    ls.search_tantivy_lexical_paged(
                         namespace,
                         &query,
-                        FETCH_LIMIT,
+                        0,
+                        LEXICAL_SNAPSHOT_ROWS,
                         include_tasks,
                         include_archived,
                         &slugs,
                         principal,
-                        fuzzy_max_distance,
+                        search_filters.include_code_ast,
                     )
                     .await
-            }
-        } else {
-            store
-                .search_lexical(
+                } else {
+                    store
+                        .search_lexical(
+                            namespace,
+                            &query,
+                            LEXICAL_SNAPSHOT_ROWS,
+                            include_tasks,
+                            include_archived,
+                            &slugs,
+                            principal,
+                            fuzzy_max_distance,
+                        )
+                        .await
+                }
+            } else if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+            {
+                crate::store::ladybug::search_lexical_paged(
+                    ls,
                     namespace,
                     &query,
-                    FETCH_LIMIT,
+                    0,
+                    LEXICAL_SNAPSHOT_ROWS,
                     include_tasks,
                     include_archived,
                     &slugs,
@@ -12120,78 +12507,154 @@ async fn handle_search_memory(
                     fuzzy_max_distance,
                 )
                 .await
-        };
-        let outcome = match outcome_res {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return crate::search::append_search_contract_line(
-                    format!("Failed to search the lexical index: {error}"),
-                    &arguments,
-                    vec![],
-                );
+            } else {
+                store
+                    .search_lexical(
+                        namespace,
+                        &query,
+                        LEXICAL_SNAPSHOT_ROWS,
+                        include_tasks,
+                        include_archived,
+                        &slugs,
+                        principal,
+                        fuzzy_max_distance,
+                    )
+                    .await
+            };
+            let outcome = match outcome_res {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return crate::search::append_search_contract_line(
+                        format!("Failed to search the lexical index: {error}"),
+                        &arguments,
+                        vec![],
+                    );
+                }
+            };
+            let mut rows = outcome.results;
+            rows.truncate(LEXICAL_SNAPSHOT_ROWS);
+            if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
+                for r in &mut rows {
+                    let boost = crate::graph_read::temporal::temporal_proximity_boost(
+                        q_ts,
+                        &r.payload.metadata,
+                    );
+                    if boost > 0.0 {
+                        r.score = (r.score - boost).max(0.0);
+                    }
+                }
+                rows.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
             }
+            let exhausted = !outcome.incomplete;
+            let token = if rows.len() > DEFAULT_LIMIT || !exhausted {
+                Some(lexical_store_snapshot(
+                    rows.clone(),
+                    signature,
+                    outcome.domain_filter_applied,
+                    exhausted,
+                ))
+            } else {
+                None
+            };
+            (rows, outcome.domain_filter_applied, exhausted, token)
         };
 
-        let mut results = outcome.results;
-        if !facets_filter.is_empty() {
-            results.retain(|r| {
-                let facets =
-                    crate::domain::compute_facets(&r.payload.memory_type, &r.payload.metadata);
-                facets_filter.iter().all(|f| facets.contains(f))
-            });
+        // Filter the frozen ranking before choosing the page. The cursor stops
+        // at the last candidate actually shown, so rejected or truncated rows
+        // are never silently skipped.
+        let mut cursor = offset.min(ranked.len());
+        let mut page = Vec::with_capacity(DEFAULT_LIMIT);
+        while cursor < ranked.len() && page.len() < DEFAULT_LIMIT {
+            let candidate = ranked[cursor].clone();
+            cursor += 1;
+            if lexical_row_passes(
+                &candidate,
+                &facets_filter,
+                &node_sets_filter,
+                &node_set_mode,
+                &search_filters,
+            ) {
+                page.push(candidate);
+            }
         }
-        if !node_sets_filter.is_empty() {
-            results.retain(|r| {
-                let sets: Vec<String> = r
-                    .payload
-                    .metadata
-                    .get("node_set")
-                    .map(|v| {
-                        if let Some(s) = v.as_str() {
-                            vec![s.to_string()]
-                        } else if let Some(arr) = v.as_array() {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        } else {
-                            vec![]
-                        }
-                    })
-                    .unwrap_or_default();
-                if node_set_mode == "all" {
-                    node_sets_filter.iter().all(|f| sets.contains(f))
-                } else {
-                    node_sets_filter.iter().any(|f| sets.contains(f))
+        let mut results = page;
+        let lexical_next_offset = if results.len() < DEFAULT_LIMIT {
+            ranked.len()
+        } else {
+            cursor
+        };
+        if token_arg.is_some() {
+            let revalidated = if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+            {
+                crate::store::ladybug::revalidate_lexical_snapshot_page(
+                    ls,
+                    namespace,
+                    results,
+                    principal,
+                    include_tasks,
+                    include_archived,
+                    search_filters.include_code_ast,
+                    &slugs,
+                    domain_filter_applied,
+                )
+                .await
+            } else {
+                revalidate_generic_lexical_snapshot_page(
+                    store.as_ref(),
+                    namespace,
+                    results,
+                    principal,
+                    include_tasks,
+                    include_archived,
+                    search_filters.include_code_ast,
+                    &slugs,
+                    domain_filter_applied,
+                )
+                .await
+            };
+            results = match revalidated {
+                Ok(rows) => rows,
+                Err(error) => {
+                    return finalize_search_report(
+                        format!("Failed to revalidate the lexical snapshot page: {error}"),
+                        &arguments,
+                        &[],
+                    );
                 }
-            });
-        }
-        if has_upgraded_filters {
-            results.retain(|r| {
-                crate::search::passes_filters(
-                    &r.payload.memory_type,
-                    &r.payload.metadata,
-                    &r.payload.location,
+            };
+            results.retain(|row| {
+                lexical_row_passes(
+                    row,
+                    &facets_filter,
+                    &node_sets_filter,
+                    &node_set_mode,
                     &search_filters,
                 )
             });
         }
-        if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
-            for r in &mut results {
-                let boost = crate::graph_read::temporal::temporal_proximity_boost(
-                    q_ts,
-                    &r.payload.metadata,
-                );
-                if boost > 0.0 {
-                    r.score = (r.score - boost).max(0.0);
-                }
-            }
-            results.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
+        let more_rows = lexical_has_unread_rows(ranked.len(), lexical_next_offset);
+        let lexical_incomplete = more_rows || !index_exhausted;
+        if lexical_incomplete && more_rows && token.is_none() {
+            token = Some(lexical_store_snapshot(
+                ranked.clone(),
+                signature,
+                domain_filter_applied,
+                index_exhausted,
+            ));
         }
-        results.truncate(DEFAULT_LIMIT);
+        if !more_rows {
+            token = None;
+        }
 
         if results.is_empty() {
             return finalize_search_report(
-                "No relevant memories found.".to_string(),
+                append_lexical_page_line(
+                    "No relevant memories found.".to_string(),
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
                 &arguments,
                 &results,
             );
@@ -12247,11 +12710,20 @@ async fn handle_search_memory(
             ));
         }
         if !domain_requested {
-            return finalize_search_report(report, &arguments, &results);
+            return finalize_search_report(
+                append_lexical_page_line(
+                    report,
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
+                &arguments,
+                &results,
+            );
         }
         let mode_line = if slugs.is_empty() {
             "domain filter: skipped — the domain did not normalize; the results are unfiltered (lexical)"
-        } else if outcome.domain_filter_applied {
+        } else if domain_filter_applied {
             "domain filter: applied (lexical)"
         } else {
             "domain filter: skipped — no row matched the domain; the results are unfiltered (lexical)"
@@ -12259,7 +12731,16 @@ async fn handle_search_memory(
         return format!(
             "{}\n\n{}",
             mode_line,
-            finalize_search_report(report, &arguments, &results)
+            finalize_search_report(
+                append_lexical_page_line(
+                    report,
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
+                &arguments,
+                &results
+            )
         );
     }
 
@@ -12761,11 +13242,11 @@ pub(crate) async fn set_metadata(
         return Err(anyhow::anyhow!("{}", rejection));
     }
 
-    let (effective_id, vector, mut payload) = match lookup_effective_row(store, namespace, id).await?
-    {
-        Some(found) => found,
-        None => return Ok(MetadataOutcome::NotFound),
-    };
+    let (effective_id, vector, mut payload) =
+        match lookup_effective_row(store, namespace, id).await? {
+            Some(found) => found,
+            None => return Ok(MetadataOutcome::NotFound),
+        };
     // The row that was read decides, not the caller's spelling: an ingested
     // row reached through a differently-cased prefix is still ingested.
     if payload.user_id == "auto-ingestor"
@@ -13715,6 +14196,239 @@ mod tests {
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::guard::testkit::MockStore;
+
+    #[test]
+    fn lexical_page_line_surfaces_truncation_and_cursor() {
+        let complete = append_lexical_page_line("body".to_string(), false, 7, Some("lx-1"));
+        assert_eq!(complete, "body", "complete pages must stay byte-identical");
+        let truncated = append_lexical_page_line("body".to_string(), true, 7, Some("lx-1"));
+        assert!(
+            truncated.contains("incomplete")
+                && truncated.contains("offset=7")
+                && truncated.contains("snapshot=lx-1"),
+            "a truncated page must surface the verdict, offset and token: {truncated}"
+        );
+        let exhausted = append_lexical_page_line("body".to_string(), true, 7, None);
+        assert!(
+            exhausted.contains("bounded scan exhausted") && !exhausted.contains("snapshot="),
+            "an exhausted bounded scan must not offer an unusable cursor: {exhausted}"
+        );
+        let outcome = crate::traits::LexicalSearchOutcome::new(vec![], false);
+        assert!(!outcome.incomplete && outcome.next_offset == 0);
+    }
+
+    #[test]
+    fn lexical_snapshot_binds_token_to_search_arguments() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let token = lexical_store_snapshot(Vec::new(), signature, false, true);
+        assert!(lexical_load_snapshot(&token, signature).is_some());
+        assert!(
+            lexical_load_snapshot(&token, signature ^ 1).is_none(),
+            "a token from a different search must be refused"
+        );
+        let mut other = args.clone();
+        other["query"] = serde_json::json!("different");
+        assert!(lexical_load_snapshot(&token, lexical_signature(&other)).is_none());
+        let mut continuation = args.clone();
+        continuation["offset"] = serde_json::json!(5);
+        continuation["snapshot"] = serde_json::json!(token);
+        assert_eq!(
+            lexical_signature(&continuation),
+            signature,
+            "continuation controls must not change the signature"
+        );
+    }
+
+    #[test]
+    fn lexical_snapshot_pages_stably_under_concurrent_writes() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let rows = (0..7)
+            .map(|i| crate::traits::SearchResult {
+                id: format!("r{i}"),
+                score: i as f32,
+                payload: crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect::<Vec<_>>();
+        let token = lexical_store_snapshot(rows, signature, false, true);
+        // A second page is read from the frozen rows, independent of any write
+        // that changes the live ranking in the meantime.
+        let frozen = lexical_load_snapshot(&token, signature)
+            .expect("live token")
+            .0;
+        let page = frozen
+            .iter()
+            .skip(5)
+            .take(2)
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(page, vec!["r5".to_string(), "r6".to_string()]);
+    }
+
+    #[test]
+    fn lexical_snapshot_storage_enforces_row_bound() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let rows = (0..=LEXICAL_SNAPSHOT_ROWS)
+            .map(|i| SearchResult {
+                id: format!("row-{i}"),
+                score: i as f32,
+                payload: crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect::<Vec<_>>();
+        let first_id = rows[0].id.clone();
+        let final_retained_id = rows[1023].id.clone();
+        let token = lexical_store_snapshot(rows, signature, false, true);
+        let (stored, _, _) = lexical_load_snapshot(&token, signature).expect("live token");
+        assert_eq!(stored.len(), LEXICAL_SNAPSHOT_ROWS);
+        assert_eq!(stored.first().map(|row| &row.id), Some(&first_id));
+        assert_eq!(stored.last().map(|row| &row.id), Some(&final_retained_id));
+    }
+
+    #[tokio::test]
+    async fn lexical_snapshot_revalidates_visibility_without_rewinding_the_cursor() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("init namespace");
+        for index in 0..12 {
+            let content = format!("stable continuation row {index}");
+            let vector = StubEmbedder.embed(&content).await.expect("embed row");
+            store
+                .upsert(
+                    "probe",
+                    &format!("stable-{index}"),
+                    vector,
+                    payload(&content),
+                )
+                .await
+                .expect("seed lexical row");
+        }
+
+        let first_args = serde_json::json!({
+            "namespace": "probe",
+            "query": "stable",
+            "mode": "lexical"
+        });
+        let first =
+            handle_search_memory(first_args.clone(), Arc::new(StubEmbedder), store.clone()).await;
+        let token = first
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("snapshot="))
+            .unwrap_or_else(|| panic!("first page has a continuation token: {first}"))
+            .to_string();
+        let second_id = lexical_load_snapshot(&token, lexical_signature(&first_args))
+            .expect("live snapshot")
+            .0[5]
+            .id
+            .clone();
+        let (_, mut archived) = store
+            .get("probe", &second_id)
+            .await
+            .expect("read second row")
+            .expect("second row exists");
+        archived.metadata["archived"] = serde_json::json!(true);
+        let vector = StubEmbedder
+            .embed(&archived.content)
+            .await
+            .expect("embed archived row");
+        store
+            .upsert("probe", &second_id, vector, archived)
+            .await
+            .expect("archive row between pages");
+
+        let mut continuation_args = first_args;
+        continuation_args["offset"] = serde_json::json!(5);
+        continuation_args["snapshot"] = serde_json::json!(token);
+        let continuation =
+            handle_search_memory(continuation_args, Arc::new(StubEmbedder), store).await;
+        assert!(
+            !continuation.contains(&second_id),
+            "an archival between pages must hide the frozen row: {continuation}"
+        );
+        assert!(
+            continuation.contains("offset=10"),
+            "a revoked row is consumed from the frozen ranking, not retried: {continuation}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_lexical_snapshot_revalidates_archived_rows() {
+        let concrete = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = concrete.clone();
+        store.init("probe").await.expect("init namespace");
+        let args = serde_json::json!({
+            "namespace": "probe",
+            "query": "stable",
+            "mode": "lexical"
+        });
+        let mut rows = Vec::new();
+        for index in 0..12 {
+            let id = format!("stable-{index}");
+            let row_payload = payload(&format!("stable continuation row {index}"));
+            store
+                .upsert("probe", &id, vec![0.1; 4], row_payload.clone())
+                .await
+                .expect("seed generic row");
+            rows.push(SearchResult {
+                id,
+                score: 1.0,
+                payload: row_payload,
+                evidence: None,
+            });
+        }
+        let token = lexical_store_snapshot(rows, lexical_signature(&args), false, true);
+        let (_, mut archived) = store
+            .get("probe", "stable-5")
+            .await
+            .expect("read generic row")
+            .expect("generic row exists");
+        archived.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert("probe", "stable-5", vec![0.1; 4], archived)
+            .await
+            .expect("archive generic row between pages");
+
+        let mut continuation_args = args;
+        continuation_args["offset"] = serde_json::json!(5);
+        continuation_args["snapshot"] = serde_json::json!(token);
+        let continuation =
+            handle_search_memory(continuation_args, Arc::new(StubEmbedder), store).await;
+        assert!(
+            !continuation.contains("Memory ID: stable-5 ---"),
+            "generic continuation must hide a newly archived row: {continuation}"
+        );
+        assert!(
+            continuation.contains("Memory ID: stable-6 ---"),
+            "visible frozen neighbors remain on the page: {continuation}"
+        );
+        assert!(
+            continuation.contains("offset=10"),
+            "the generic cursor consumes the revoked frozen row: {continuation}"
+        );
+    }
+
     /// Focused MCP-surface tests for the watch shims (Task 5). Handlers stay
     /// thin; these prove delegation, J6 refusal, read-only status, and the
     /// ingest-success auto-registration hook through the real dispatch path.
@@ -17631,11 +18345,7 @@ mod tests {
             "the reply must name the row that was read, not the caller's spelling"
         );
         assert!(
-            store
-                .get("probe", "Probe::row-1")
-                .await
-                .unwrap()
-                .is_none(),
+            store.get("probe", "Probe::row-1").await.unwrap().is_none(),
             "validating must not create a differently-cased twin"
         );
     }
@@ -17762,8 +18472,7 @@ mod tests {
             store,
         )
         .await;
-        let reply: Value =
-            serde_json::from_str(&text).expect("canonical validation error is JSON");
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation error is JSON");
         assert_eq!(reply["ok"], json!(false), "{text}");
         assert_eq!(reply["valid"], json!(false), "{text}");
         let violations = reply["violations"]
@@ -17793,8 +18502,7 @@ mod tests {
             store,
         )
         .await;
-        let reply: Value =
-            serde_json::from_str(&text).expect("canonical validation error is JSON");
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation error is JSON");
         assert_eq!(reply["ok"], json!(false), "{text}");
         assert_eq!(reply["valid"], json!(false), "{text}");
         let violations = reply["violations"]
@@ -17822,22 +18530,31 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let mut p = payload("canonical validation probe");
         p.metadata = serde_json::json!({ "created_at": "2026-01-01T00:00:00+00:00" });
-        let vector = StubEmbedder.embed("canonical validation probe").await.unwrap();
+        let vector = StubEmbedder
+            .embed("canonical validation probe")
+            .await
+            .unwrap();
         store
             .upsert("probe", &id, vector, p)
             .await
             .expect("seed row");
-        let text = handle_validate_canonical_rdf(
-            &json!({ "namespace": "probe", "memory_id": id }),
-            store,
-        )
-        .await;
+        let text =
+            handle_validate_canonical_rdf(&json!({ "namespace": "probe", "memory_id": id }), store)
+                .await;
         let reply: Value = serde_json::from_str(&text).expect("canonical validation reply is JSON");
         assert_eq!(reply["ok"], json!(true), "{text}");
         assert_eq!(reply["valid"], json!(true), "{text}");
         assert_eq!(reply["memory_id"], json!(id), "{text}");
-        assert_eq!(mock.list_namespaces_calls(), 1, "the valid path resolves once");
-        assert_eq!(mock.get_calls(), 1, "the valid path reads the row exactly once");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            1,
+            "the valid path resolves once"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            1,
+            "the valid path reads the row exactly once"
+        );
     }
 
     #[tokio::test]
@@ -20297,6 +21014,360 @@ mod tests {
         assert!(again.contains("already superseded"), "got {}", again);
     }
 
+    /// A row that already names its replacement, with no `valid_to`, is
+    /// history too: superseding it again would give it a second successor.
+    #[tokio::test]
+    async fn a_row_that_names_its_replacement_cannot_be_superseded() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let (vector, mut row) = store.get("probe", &old_id).await.unwrap().unwrap();
+        row.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
+        store.upsert("probe", &old_id, vector, row).await.unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "second" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("already superseded"), "got {reply}");
+        let (_, kept) = store.get("probe", &old_id).await.unwrap().unwrap();
+        assert_eq!(kept.metadata["superseded_by"], "rule-newer");
+    }
+
+    /// The snapshot drops a replaced row the same way search does, even
+    /// when the row has no `valid_to`.
+    #[tokio::test]
+    async fn snapshot_leaves_out_a_row_that_names_its_replacement() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload("always use the replaced build flag");
+        p.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
+        store
+            .upsert(
+                "probe",
+                &id,
+                StubEmbedder.embed("replaced flag").await.unwrap(),
+                p,
+            )
+            .await
+            .unwrap();
+
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
+            .await
+            .expect("snapshot succeeds");
+        assert!(
+            text.contains("always use podman"),
+            "live rule shown: {text}"
+        );
+        assert!(
+            !text.contains("replaced build flag"),
+            "replaced rule hidden: {text}"
+        );
+    }
+
+    async fn seed_rule(
+        store: &Arc<dyn VectorStore>,
+        namespace: &str,
+        content: &str,
+        metadata: serde_json::Value,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload(content);
+        p.metadata = metadata;
+        store
+            .upsert(
+                namespace,
+                &id,
+                StubEmbedder.embed(content).await.unwrap(),
+                p,
+            )
+            .await
+            .expect("seed a rule");
+        id
+    }
+
+    fn similar_entries_from(reply: &str) -> Vec<serde_json::Value> {
+        let line = reply
+            .lines()
+            .last()
+            .and_then(|l| l.strip_prefix("similar_memories: "))
+            .unwrap_or_else(|| panic!("the reply always ends with similar_memories: {}", reply));
+        serde_json::from_str(line).expect("similar_memories is a JSON array")
+    }
+
+    fn similar_ids_from(reply: &str) -> Vec<String> {
+        similar_entries_from(reply)
+            .iter()
+            .map(|m| {
+                m["id"]
+                    .as_str()
+                    .expect("each entry names its id")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// The incident: one rule lived in several copies, and correcting one left
+    /// the rest live and stale. The reply names the live copies so the agent
+    /// can fix them in the same turn.
+    #[tokio::test]
+    async fn supersede_lists_live_memories_that_state_the_same_claim() {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let old_text =
+            "build every container image with podman and never call another container engine in this repository";
+        let new_text = "build and test every container image with podman and never call another container engine in this repository";
+        let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
+        // A copy of the claim being corrected, and a copy of the corrected wording.
+        let copy_of_old = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} today"),
+            serde_json::json!({}),
+        )
+        .await;
+        let copy_of_new = seed_rule(
+            &store,
+            "probe",
+            &format!("{new_text} now"),
+            serde_json::json!({}),
+        )
+        .await;
+        let unrelated = seed_rule(
+            &store,
+            "probe",
+            "the daemon listens on loopback port 34343 for local clients only",
+            serde_json::json!({}),
+        )
+        .await;
+        let retired = seed_rule(
+            &store,
+            "probe",
+            new_text,
+            serde_json::json!({ "valid_to": 1, "superseded_by": "someone-else" }),
+        )
+        .await;
+        let archived = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} ever"),
+            serde_json::json!({ "archived": true }),
+        )
+        .await;
+        let from_the_mesh = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} here"),
+            serde_json::json!({ "mesh": { "lifecycle_state": "active" } }),
+        )
+        .await;
+        let failed_attempt = seed_rule(
+            &store,
+            "probe",
+            &format!("{old_text} again"),
+            serde_json::json!({ "attempt": {
+                "approach": "build with podman", "outcome": "failed",
+                "failure_mode": "timeout", "context": "under load" } }),
+        )
+        .await;
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": new_text, "reason": "tests too" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+
+        let listed = similar_ids_from(&reply);
+        assert!(
+            listed.contains(&copy_of_old),
+            "copy of the old claim: {}",
+            reply
+        );
+        assert!(
+            listed.contains(&copy_of_new),
+            "copy of the new claim: {}",
+            reply
+        );
+        for absent in [
+            &unrelated,
+            &retired,
+            &archived,
+            &from_the_mesh,
+            &failed_attempt,
+        ] {
+            assert!(
+                !listed.contains(absent),
+                "{} must not be listed: {}",
+                absent,
+                reply
+            );
+        }
+        assert!(
+            reply.contains("supersede or archive"),
+            "the reply tells the agent what to do with them: {}",
+            reply
+        );
+        for entry in similar_entries_from(&reply) {
+            assert_eq!(entry["memory_type"], "rule");
+            let expected = if entry["id"] == copy_of_old.as_str() {
+                format!("{old_text} today")
+            } else {
+                format!("{new_text} now")
+            };
+            assert_eq!(entry["first_sentence"], expected.as_str());
+            let sim = entry["similarity"]
+                .as_f64()
+                .expect("similarity is a number");
+            assert!((0.85..=1.0).contains(&sim), "similarity {} in bound", sim);
+        }
+    }
+
+    /// The stub embedder sums bytes by position modulo 4, so shuffling the
+    /// characters within each residue class keeps the vector. Each class turns
+    /// by a different amount, so the words do not survive as a shifted whole.
+    fn same_vector_scramble(text: &str, k: usize) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = chars.clone();
+        for r in 0..4 {
+            let idx: Vec<usize> = (r..chars.len()).step_by(4).collect();
+            for (j, &i) in idx.iter().enumerate() {
+                out[i] = chars[idx[(j + k + 7 * r) % idx.len()]];
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// A rewrite can move the new wording away from the stale copies: rows
+    /// that sit on the new text's vector fill its whole candidate pool, and
+    /// the copy of the old claim is found only through the old text's vector.
+    #[tokio::test]
+    async fn supersede_lists_copies_of_the_old_claim_after_a_rewrite() {
+        let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfOld).await;
+        assert_eq!(listed, vec![copy], "got {}", reply);
+    }
+
+    /// The mirror case: rows on the old text's vector fill its pool, and a
+    /// copy of the new wording is found only through the new text's vector.
+    #[tokio::test]
+    async fn supersede_lists_copies_of_the_new_claim_after_a_rewrite() {
+        let (listed, copy, reply) = similar_after_rewrite(RewriteCopy::OfNew).await;
+        assert_eq!(listed, vec![copy], "got {}", reply);
+    }
+
+    enum RewriteCopy {
+        OfOld,
+        OfNew,
+    }
+
+    /// Supersedes a rule with a rewrite after seeding one copy of `which`
+    /// claim and enough fillers on the other claim's vector to fill its
+    /// candidate pool. Returns the listed ids, the copy's id and the reply.
+    async fn similar_after_rewrite(which: RewriteCopy) -> (Vec<String>, String, String) {
+        let dir = std::env::temp_dir().join(format!("ns-supersede-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.unwrap();
+        let old_text =
+            "build every container image with podman and never call another container engine in this repository";
+        let new_text = "container images in this repository are built and tested only with podman and no other container engine is ever invoked by any script";
+        let (copied, crowded) = match which {
+            RewriteCopy::OfOld => (old_text, new_text),
+            RewriteCopy::OfNew => (new_text, old_text),
+        };
+        let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
+        let copy = seed_rule(&store, "probe", copied, serde_json::json!({})).await;
+        for k in 1..=SIMILAR_MEMORIES_POOL + 1 {
+            let filler = same_vector_scramble(crowded, k);
+            assert_eq!(
+                StubEmbedder.embed(&filler).await.unwrap(),
+                StubEmbedder.embed(crowded).await.unwrap()
+            );
+            for text in [old_text, new_text] {
+                assert!(
+                    f64::from(compute_token_jaccard(text, &filler)) < DUPLICATE_TEXT_SIMILARITY,
+                    "a filler must not read like either claim: {filler}"
+                );
+            }
+            seed_rule(&store, "probe", &filler, serde_json::json!({})).await;
+        }
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": new_text }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "got {}", reply);
+        (similar_ids_from(&reply), copy, reply)
+    }
+
+    #[test]
+    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
+        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
+        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
+        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
+        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
+        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
+        let long = "a".repeat(250);
+        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
+    }
+
+    /// Explicit zero: the field is there even when nothing matches.
+    #[tokio::test]
+    async fn supersede_with_no_similar_memories_lists_none() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        seed_rule(
+            &store,
+            "probe",
+            "the daemon listens on loopback port 34343 for local clients only",
+            serde_json::json!({}),
+        )
+        .await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use docker" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("\nsimilar_memories: []"), "got {}", reply);
+        assert!(similar_ids_from(&reply).is_empty());
+        assert!(!reply.contains("supersede or archive"), "got {}", reply);
+    }
+
+    /// The row being corrected and its replacement state the claim by
+    /// construction; listing them would only be noise. The retired original is
+    /// also dropped by the store's live-row filter, so the new row, live and
+    /// word for word the same, is the exclusion this pins.
+    #[tokio::test]
+    async fn supersede_never_lists_the_old_or_the_new_row() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use podman" }),
+            Arc::new(StubEmbedder),
+            store,
+            quiet_bus(),
+        )
+        .await;
+        let listed = similar_ids_from(&reply);
+        assert!(!listed.contains(&old_id), "old row listed: {}", reply);
+        assert!(
+            !listed.contains(&new_id_from(&reply)),
+            "new row listed: {}",
+            reply
+        );
+        assert!(listed.is_empty(), "got {}", reply);
+    }
+
     /// Retiring a row hides it from every project on the machine, so the global
     /// stratum takes the same guard the destructive tools carry.
     #[tokio::test]
@@ -20375,6 +21446,82 @@ mod tests {
         assert!(reply.contains("Deferred GOVERNS edge[0]"), "{}", reply);
         assert!(reply.contains("src/not-ingested.rs"), "{}", reply);
         assert!(reply.contains("missing"), "{}", reply);
+    }
+
+    /// End to end through the handlers an agent calls: a ruling note gets the
+    /// nudge, the memory the nudge asks for is saved with add_memory, and
+    /// completing the task it waits on lists that memory.
+    #[tokio::test]
+    async fn a_ruling_saved_as_the_nudge_asks_is_listed_when_its_task_completes() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the work" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create replies with json");
+        let id = created["id"].as_str().expect("id").to_string();
+        crate::task::handle_task_claim(
+            serde_json::json!({ "namespace": "probe", "id": id, "assignee": "agent-a" }),
+            store.clone(),
+        )
+        .await;
+
+        let updated = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": id, "note": "Owner: reply only, filed #465" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let updated: Value = serde_json::from_str(&updated).expect("update replies with json");
+        let nudge = updated["ruling_nudge"]
+            .as_str()
+            .expect("a ruling note gets the nudge");
+        assert!(nudge.contains("memory_type rule or fact"), "{nudge}");
+
+        let added = handle_add_memory(
+            serde_json::json!({
+                "content": "Reply only on #465; the split is filed upstream.",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "waits_on": id }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        let ruling_id = added
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .unwrap_or_else(|| panic!("add_memory saved the ruling: {added}"))
+            .trim()
+            .to_string();
+
+        let completed = crate::task::handle_task_complete(
+            serde_json::json!({
+                "namespace": "probe",
+                "id": id,
+                "memory": { "content": "the lesson of this work" }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the task completes");
+        let completed: Value =
+            serde_json::from_str(&completed).expect("complete replies with json");
+        let listed: Vec<&str> = completed["waiting_memories"]
+            .as_array()
+            .expect("waiting_memories is a list")
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(listed, vec![ruling_id.as_str()], "{completed}");
     }
 
     #[tokio::test]
@@ -22746,6 +23893,216 @@ mod tests {
         );
         let reason = abstained["suppressed_reason"].as_str().unwrap_or("");
         assert!(reason.contains("diff_text"), "reason was {reason:?}");
+    }
+
+    #[tokio::test]
+    async fn search_memory_schema_declares_lexical_continuation() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        let properties = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_search_memory")
+            .expect("search_memory tool is listed")["inputSchema"]["properties"]
+            .clone();
+        assert!(
+            properties.get("offset").is_some() && properties.get("snapshot").is_some(),
+            "schema-driven clients need both continuation controls: {properties}"
+        );
+        let snapshot_desc = properties
+            .get("snapshot")
+            .and_then(|v| v["description"].as_str())
+            .unwrap_or("");
+        assert!(
+            snapshot_desc.contains("120")
+                && snapshot_desc.contains("8")
+                && snapshot_desc.contains("process-local"),
+            "snapshot description must explicitly contain 120, 8, and process-local semantics"
+        );
+    }
+
+    /// Discriminating regression: terminal consumed snapshot with
+    /// `index_exhausted=false` must emit bounded-scan exhaustion and NO usable
+    /// snapshot token; the following terminal offset cannot re-emit the same
+    /// cursor. This exercises the pure helper `lexical_has_unread_rows` and
+    /// the page-line form via `append_lexical_page_line`.
+    #[test]
+    fn lexical_unread_rows_terminal_boundary_returns_none() {
+        // Terminal consumed: next_offset == ranked_len → no unread rows.
+        assert!(
+            !crate::server::lexical_has_unread_rows(3, 3),
+            "terminal consumed snapshot must yield no unread rows"
+        );
+        // Emitted page line with token=None must contain the exhaustion verdict
+        // and NOT carry a snapshot token.
+        let report = "body".to_string();
+        let page_line = crate::server::append_lexical_page_line(report, true, 3, None);
+        assert!(
+            page_line.contains("bounded scan exhausted"),
+            "exhaustion line must be emitted: {page_line}"
+        );
+        assert!(
+            !page_line.contains("snapshot="),
+            "exhaustion line must not carry a snapshot token: {page_line}"
+        );
+    }
+
+    /// Control case: unread frozen rows still emit a continuation token.
+    #[test]
+    fn lexical_unread_rows_control_unread_returns_some() {
+        // Unread frozen rows remain: next_offset < ranked_len → unread rows.
+        assert!(
+            crate::server::lexical_has_unread_rows(5, 2),
+            "unread frozen rows must report unread"
+        );
+        // Emitted page line with token=Some must carry the snapshot and the
+        // "more matches remain" verdict.
+        let report = "body".to_string();
+        let page_line = crate::server::append_lexical_page_line(report, true, 2, Some("lx-xxx"));
+        assert!(
+            page_line.contains("more matches remain"),
+            "progress line must be emitted: {page_line}"
+        );
+        assert!(
+            page_line.contains("snapshot=lx-xxx"),
+            "snapshot token must appear in progress line: {page_line}"
+        );
+    }
+
+    /// Handler-level regression: terminal consumed frozen snapshot with
+    /// index_exhausted=false emits bounded exhaustion and NO snapshot token.
+    #[tokio::test]
+    async fn handler_terminal_consumed_snapshot_emit_exhaustion_no_token() {
+        let (store, _) = store_with_one_rule("handler-test-ns-1").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+
+        // Build a snapshot with 3 rows and index_exhausted=false, then drive
+        // the handler with a terminal offset (offset == ranked.len()).
+        let args = serde_json::json!({
+            "query": "terminal test",
+            "namespace": "handler-test-ns-1",
+            "mode": "lexical"
+        });
+        let signature = crate::server::lexical_signature(&args);
+        let rows: Vec<SearchResult> = (0..3)
+            .map(|i| SearchResult {
+                id: format!("r{}", i),
+                score: 1.0 - i as f32 * 0.1,
+                payload: crate::traits::MemoryPayload {
+                    content: format!("row {}", i),
+                    user_id: "tester".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect();
+        let token = crate::server::lexical_store_snapshot(rows, signature, false, false);
+
+        let mut cont_args = args.clone();
+        cont_args["snapshot"] = serde_json::json!(token);
+        cont_args["offset"] = serde_json::json!(3); // terminal consumed
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_search_memory",
+                "arguments": cont_args
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+
+        let response_text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !response_text.contains("snapshot="),
+            "terminal consumed snapshot must not carry a snapshot token; response was: {response_text}"
+        );
+        assert!(
+            response_text.contains("bounded scan exhausted"),
+            "exhaustion verdict must be emitted; response was: {response_text}"
+        );
+    }
+
+    /// Handler-level regression: unread-row control emits snapshot token.
+    #[tokio::test]
+    async fn handler_unread_row_control_emit_snapshot() {
+        let (store, _) = store_with_one_rule("handler-test-ns-2").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+
+        // Build a snapshot with 8 rows and index_exhausted=false, then drive
+        // the handler with offset=0 so unread rows remain below the page.
+        let args = serde_json::json!({
+            "query": "unread test",
+            "namespace": "handler-test-ns-2",
+            "mode": "lexical"
+        });
+        let signature = crate::server::lexical_signature(&args);
+        let rows: Vec<SearchResult> = (0..8)
+            .map(|i| SearchResult {
+                id: format!("r{}", i),
+                score: 1.0 - i as f32 * 0.05,
+                payload: crate::traits::MemoryPayload {
+                    content: format!("row {}", i),
+                    user_id: "tester".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect();
+        let token = crate::server::lexical_store_snapshot(rows, signature, false, false);
+
+        let mut cont_args = args.clone();
+        cont_args["snapshot"] = serde_json::json!(token);
+        cont_args["offset"] = serde_json::json!(0);
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_search_memory",
+                "arguments": cont_args
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+
+        let response_text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            response_text.contains("snapshot="),
+            "unread-row control must emit a snapshot token; response was: {response_text}"
+        );
+        assert!(
+            response_text.contains("more matches remain"),
+            "progress line must indicate more matches remain; response was: {response_text}"
+        );
     }
 
     /// Every tool the surface exposes, in the order tools/list returns them.

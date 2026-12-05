@@ -6820,7 +6820,12 @@ export const cachedSubagentPromptByTask = cachedTaskInjection
  */
 export async function resolveActiveTaskFromDaemon(
   namespace: string,
-  preferredTaskId?: string | null
+  preferredTaskId?: string | null,
+  // false: the caller needs the active task id only. The daemon builds each
+  // row's prompt block with a search per in-progress task, which outlasts the
+  // request limit when many tasks are in progress; the pre-edit guard does not
+  // read the block. Nothing is cached then, so a later subagent call asks again.
+  withPromptInjection = true
 ): Promise<{
   taskId: string | null
   sessionId: string | null
@@ -6833,10 +6838,14 @@ export async function resolveActiveTaskFromDaemon(
       promptInjection: null
     }
   }
+  const cacheInjection = (id: string, block: string | null) => {
+    if (withPromptInjection) cachedTaskInjection.set(id, block)
+  }
   try {
     const text = await mcpClient.callTool('neurostrata_task_list', {
       namespace,
-      status: 'in_progress'
+      status: 'in_progress',
+      ...(withPromptInjection ? {} : { include_prompt_injection: false })
     })
     let body: Record<string, unknown> = {}
     try {
@@ -6858,10 +6867,7 @@ export async function resolveActiveTaskFromDaemon(
       const rec = item as Record<string, unknown>
       const recId = asString(rec.id)
       if (recId) {
-        cachedTaskInjection.set(
-          recId,
-          asString(rec.subagent_prompt_injection) ?? null
-        )
+        cacheInjection(recId, asString(rec.subagent_prompt_injection) ?? null)
       }
       if (asString(rec.status) !== 'in_progress') continue
       if (!firstInProgress) firstInProgress = rec
@@ -6915,10 +6921,10 @@ export async function resolveActiveTaskFromDaemon(
             activeSessionId = sessionId
           }
         }
-        cachedTaskInjection.set(taskId, promptInjection)
+        cacheInjection(taskId, promptInjection)
       }
       if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
-        cachedTaskInjection.set(preferredTaskId, promptInjection)
+        cacheInjection(preferredTaskId, promptInjection)
       }
       return {
         taskId: preferredTaskId ?? taskId ?? null,
@@ -6929,7 +6935,7 @@ export async function resolveActiveTaskFromDaemon(
       }
     }
     if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
-      cachedTaskInjection.set(preferredTaskId, null)
+      cacheInjection(preferredTaskId, null)
     }
   } catch {
     // fail-soft: daemon unreachable or "Unknown tool"
@@ -8001,7 +8007,11 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Enhancement 1: resolve active task from daemon before subagent injection & mutating guard.
   if (!activeTaskId && (isSubagentTool(toolName) || isMutatingTool(toolName))) {
     try {
-      await resolveActiveTaskFromDaemon(config.namespace)
+      await resolveActiveTaskFromDaemon(
+        config.namespace,
+        null,
+        isSubagentTool(toolName)
+      )
     } catch {
       // fail-soft
     }
@@ -8421,7 +8431,7 @@ export async function handleHookEvent(
     if (isMutatingTool(toolNameRaw)) {
       if (!activeTaskId) {
         try {
-          await resolveActiveTaskFromDaemon(config.namespace)
+          await resolveActiveTaskFromDaemon(config.namespace, null, false)
         } catch {
           // fail-soft
         }
