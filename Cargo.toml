@@ -84,6 +84,7 @@ fastembed = { version = "7", default-features = false, features = [
     "hf-hub-rustls-tls",
 ] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 futures = "0.3.34"
 dirs = "7.0.0"
@@ -228,4 +229,10 @@ debug = false
 [[test]]
 name = "dependency_integrity"
 path = "tests/dependency_integrity.rs"
+
+# Tracked-upgrade eval contract: offline drift gate for the four deferred or
+# already-landed upgrade decisions recorded under #339.
+[[test]]
+name = "dependency_tracked_upgrades"
+path = "tests/dependency_tracked_upgrades.rs"
 

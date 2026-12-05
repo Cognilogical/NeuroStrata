@@ -11,7 +11,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::connectors::{
@@ -256,13 +256,74 @@ impl LadybugMemoryPort {
             .downcast_ref::<crate::store::ladybug::LadybugStore>()
             .expect("memory port requires the LadybugDB store backend")
     }
+
+    /// Return the pool's durable row and the spelling it is stored under.
+    ///
+    /// A row an earlier release wrote under the raw composite keeps that
+    /// identity: the strict write path refuses the spelling and the engine
+    /// refuses to re-key a primary key, so only an in-place update can carry
+    /// its records, idempotency receipts, embedding, edges and lexical state
+    /// forward without a visible duplicate. New rows always use the hashed id.
+    /// Every pool path resolves through here so registration, write-back,
+    /// idempotency and effect receipts all address one row; a schema-only
+    /// registration therefore cannot orphan the receipts an older row held.
+    ///
+    /// Precedence is fixed: an exact row under the hashed
+    /// `data_pool_row_id` wins over one under the
+    /// `legacy_data_pool_row_id` composite. For a pool id DR-2 accepts the
+    /// two spellings are the same string and only one row can exist, so the
+    /// rule only decides a half-migrated store. `list_data_pools` applies the
+    /// same precedence, so a pool never lists twice and a retired or
+    /// ReBAC-denied hashed row is not shadowed by a readable legacy row.
+    async fn resolve_data_pool_row(
+        &self,
+        namespace: &str,
+        schema: &DataPoolSchema,
+    ) -> Result<Option<(String, MemoryPayload)>> {
+        let row_id = data_pool_row_id(namespace, &schema.connector_id, &schema.pool_id);
+        if let Some(payload) = self.trusted_get_memory(namespace, &row_id).await? {
+            return Ok(Some((row_id, payload)));
+        }
+        let legacy_id = legacy_data_pool_row_id(namespace, &schema.connector_id, &schema.pool_id);
+        if legacy_id == row_id {
+            return Ok(None);
+        }
+        Ok(self
+            .trusted_get_memory(namespace, &legacy_id)
+            .await?
+            .map(|payload| (legacy_id, payload)))
+    }
+
+    /// Write a pool registry payload onto the identity that actually owns the
+    /// row. A hashed id goes through the normal DR-2 write; a legacy composite
+    /// may only be updated where it already sits, and a vanished legacy row is
+    /// a loud failure rather than a silent no-op the caller could mistake for
+    /// a committed write-back.
+    async fn write_data_pool_row(
+        &self,
+        namespace: &str,
+        row_id: &str,
+        payload: &MemoryPayload,
+    ) -> Result<()> {
+        let lb = self.ladybug_store();
+        if crate::domain::validate_id(row_id).is_ok() {
+            return lb.put_scoped_memory(namespace, row_id, payload).await;
+        }
+        if lb
+            .put_legacy_row_in_place(namespace, row_id, payload)
+            .await?
+        {
+            return Ok(());
+        }
+        anyhow::bail!("legacy pool row '{row_id}' disappeared before it could be updated")
+    }
 }
 
 /// Returns `true` when a `data_pointer` / pool row is retired or inactive:
-/// - `valid_to` is expired (`store::ladybug::is_retired_at(metadata, now)`),
-/// - `archived == true`,
-/// - `retired == true`, or
-/// - `superseded_by` is a non-blank string.
+/// - the store's retirement check says so (`valid_to` expired or
+///   `superseded_by` set, `store::ladybug::is_retired_at(metadata, now)`),
+/// - `archived == true`, or
+/// - `retired == true`.
 fn is_retired_data_metadata(metadata: &Value, now: i64) -> bool {
     if crate::store::ladybug::is_retired_at(metadata, now) {
         return true;
@@ -281,14 +342,24 @@ fn is_retired_data_metadata(metadata: &Value, now: i64) -> bool {
     {
         return true;
     }
-    if metadata
-        .get("superseded_by")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        return true;
-    }
     false
+}
+
+/// One durable storage identity for a connector pool. The readable composite
+/// keeps existing rows byte-identical; a pool id containing `/`, spaces or too
+/// many characters falls back to the shared content-addressed helper, which
+/// hashes the full `(namespace, connector_id, pool_id)` tuple.
+fn data_pool_row_id(namespace: &str, connector_id: &str, pool_id: &str) -> String {
+    let raw = format!("__data_pool__:{namespace}:{connector_id}:{pool_id}");
+    crate::domain::generated_id(&raw, &["data_pool", namespace, connector_id, pool_id])
+}
+
+/// The composite spelling releases before the hashed fallback persisted. It is
+/// only an address of a row that already exists: DR-2 refuses this spelling for
+/// a pool id carrying `/`, a space or an overlong value, so current code must
+/// recognize it to migrate it and must never mint it for a new row.
+fn legacy_data_pool_row_id(namespace: &str, connector_id: &str, pool_id: &str) -> String {
+    format!("__data_pool__:{namespace}:{connector_id}:{pool_id}")
 }
 
 #[async_trait]
@@ -438,14 +509,14 @@ impl MemoryPort for LadybugMemoryPort {
         if !crate::rebac::can_write_namespace(lb, namespace, principal) {
             anyhow::bail!("write denied for namespace '{}'", namespace);
         }
-        let row_id = format!(
-            "__data_pool__:{}:{}:{}",
-            namespace, schema.connector_id, schema.pool_id
-        );
+        let resolved = self.resolve_data_pool_row(namespace, schema).await?;
+        let row_id = match &resolved {
+            Some((stored_id, _)) => stored_id.clone(),
+            None => data_pool_row_id(namespace, &schema.connector_id, &schema.pool_id),
+        };
         let now = chrono::Utc::now().timestamp();
-        let existing = self
-            .trusted_get_memory(namespace, &row_id)
-            .await?
+        let existing = resolved
+            .map(|(_, payload)| payload)
             .filter(|p| !is_retired_data_metadata(&p.metadata, now));
         let existing_records = if records.is_none() {
             existing
@@ -492,7 +563,8 @@ impl MemoryPort for LadybugMemoryPort {
             location_lines: String::new(),
             metadata,
         };
-        lb.put_scoped_memory(namespace, &row_id, &payload).await?;
+        self.write_data_pool_row(namespace, &row_id, &payload)
+            .await?;
         Ok(schema.clone())
     }
 
@@ -508,12 +580,13 @@ impl MemoryPort for LadybugMemoryPort {
         if !crate::rebac::can_write_namespace(lb, namespace, principal) {
             anyhow::bail!("write denied for namespace '{}'", namespace);
         }
-        let row_id = format!(
-            "__data_pool__:{}:{}:{}",
-            namespace, schema.connector_id, schema.pool_id
-        );
+        let resolved = self.resolve_data_pool_row(namespace, schema).await?;
+        let row_id = match &resolved {
+            Some((stored_id, _)) => stored_id.clone(),
+            None => data_pool_row_id(namespace, &schema.connector_id, &schema.pool_id),
+        };
         let now = chrono::Utc::now().timestamp();
-        let stored = self.trusted_get_memory(namespace, &row_id).await?;
+        let stored = resolved.map(|(_, payload)| payload);
         // Review 0fce913e#r4650457715: an archive that landed after the
         // effect hydrated the pool must reject the commit, not revive the row.
         if let Some(row) = &stored {
@@ -609,7 +682,8 @@ impl MemoryPort for LadybugMemoryPort {
             location_lines: String::new(),
             metadata,
         };
-        lb.put_scoped_memory(namespace, &row_id, &payload).await?;
+        self.write_data_pool_row(namespace, &row_id, &payload)
+            .await?;
         Ok(())
     }
 
@@ -618,12 +692,8 @@ impl MemoryPort for LadybugMemoryPort {
         namespace: &str,
         schema: &DataPoolSchema,
     ) -> Result<HashMap<String, ExternalEffectReceipt>> {
-        let row_id = format!(
-            "__data_pool__:{}:{}:{}",
-            namespace, schema.connector_id, schema.pool_id
-        );
         let now = chrono::Utc::now().timestamp();
-        let Some(row) = self.trusted_get_memory(namespace, &row_id).await? else {
+        let Some((_, row)) = self.resolve_data_pool_row(namespace, schema).await? else {
             return Ok(HashMap::new());
         };
         if is_retired_data_metadata(&row.metadata, now) {
@@ -661,12 +731,13 @@ impl MemoryPort for LadybugMemoryPort {
         if !crate::rebac::can_write_namespace(lb, namespace, principal) {
             anyhow::bail!("write denied for namespace '{}'", namespace);
         }
-        let row_id = format!(
-            "__data_pool__:{}:{}:{}",
-            namespace, schema.connector_id, schema.pool_id
-        );
+        let resolved = self.resolve_data_pool_row(namespace, schema).await?;
+        let row_id = match &resolved {
+            Some((stored_id, _)) => stored_id.clone(),
+            None => data_pool_row_id(namespace, &schema.connector_id, &schema.pool_id),
+        };
         let now = chrono::Utc::now().timestamp();
-        let stored = self.trusted_get_memory(namespace, &row_id).await?;
+        let stored = resolved.map(|(_, payload)| payload);
         if let Some(row) = &stored {
             if is_retired_data_metadata(&row.metadata, now) {
                 anyhow::bail!(
@@ -729,29 +800,93 @@ impl MemoryPort for LadybugMemoryPort {
             location_lines: String::new(),
             metadata,
         };
-        lb.put_scoped_memory(namespace, &row_id, &payload).await?;
+        self.write_data_pool_row(namespace, &row_id, &payload)
+            .await?;
         Ok(())
     }
 
+    /// List the pool registry rows a caller may see, one per logical pool.
+    ///
+    /// Precedence is fixed and matches `resolve_data_pool_row`: a row stored
+    /// under the exact hashed `data_pool_row_id` wins over one under the
+    /// `legacy_data_pool_row_id` composite, because the hashed identity is the
+    /// row every current write addresses. The authoritative row is chosen
+    /// before retirement and ReBAC filtering, so a retired or denied hashed
+    /// row hides its legacy shadow instead of letting that shadow resurrect
+    /// the pool or speak for records the caller may not read.
+    ///
+    /// A payload that is neither spelling is kept as its own candidate, so the
+    /// strict schema decode below still reports it rather than dropping it.
     async fn list_data_pools(
         &self,
         namespace: &str,
         connector_id: Option<&str>,
         principal: Option<&str>,
     ) -> Result<Vec<(DataPoolSchema, Option<HashMap<String, Vec<Value>>>)>> {
+        #[derive(Default)]
+        struct Candidates {
+            hashed: Option<MemoryPayload>,
+            legacy: Option<MemoryPayload>,
+            other: Option<MemoryPayload>,
+        }
+
+        impl Candidates {
+            /// The one row that speaks for this logical pool.
+            fn authoritative(self) -> Option<MemoryPayload> {
+                self.hashed.or(self.legacy).or(self.other)
+            }
+        }
+
         let mut out = Vec::new();
         let lb = self.ladybug_store();
         let now = chrono::Utc::now().timestamp();
         let rows = lb
             .list_memories_by_types(namespace, &["data_pointer"])
             .await?;
-        for (_id, payload) in rows {
-            if is_retired_data_metadata(&payload.metadata, now) {
-                continue;
-            }
+        let mut by_pool: BTreeMap<(String, String), Candidates> = BTreeMap::new();
+        for (id, payload) in rows {
             let Some(schema_val) = payload.metadata.get("pool_schema") else {
                 continue;
             };
+            // Only the logical key is read here; the full schema is decoded for
+            // the winning row below, so a row that loses never turns a
+            // malformed payload into a list-wide error.
+            let logical = match (
+                schema_val.get("connector_id").and_then(Value::as_str),
+                schema_val.get("pool_id").and_then(Value::as_str),
+            ) {
+                (Some(cid), Some(pid)) => {
+                    if connector_id.is_some_and(|want| want != cid) {
+                        continue;
+                    }
+                    Some((cid.to_string(), pid.to_string()))
+                }
+                _ => None,
+            };
+            let key = match &logical {
+                Some((cid, pid)) => (cid.clone(), pid.clone()),
+                // A payload without the logical key cannot be grouped; keep it
+                // under its own identity so it is still decoded and reported.
+                None => (String::new(), id.clone()),
+            };
+            let candidates = by_pool.entry(key).or_default();
+            match &logical {
+                Some((cid, pid)) if id == data_pool_row_id(namespace, cid, pid) => {
+                    candidates.hashed = Some(payload);
+                }
+                Some((cid, pid)) if id == legacy_data_pool_row_id(namespace, cid, pid) => {
+                    candidates.legacy = Some(payload);
+                }
+                _ => candidates.other = Some(payload),
+            }
+        }
+        for candidates in by_pool.into_values() {
+            let Some(payload) = candidates.authoritative() else {
+                continue;
+            };
+            if is_retired_data_metadata(&payload.metadata, now) {
+                continue;
+            }
             let include = match principal {
                 None => true,
                 Some(p) => can_read_memory(p, payload.user_id.as_str(), &payload.metadata),
@@ -759,6 +894,9 @@ impl MemoryPort for LadybugMemoryPort {
             if !include {
                 continue;
             }
+            let Some(schema_val) = payload.metadata.get("pool_schema") else {
+                continue;
+            };
             let schema: DataPoolSchema = serde_json::from_value(schema_val.clone())?;
             if let Some(cid) = connector_id {
                 if schema.connector_id != cid {
@@ -1049,5 +1187,62 @@ impl OntologyPort for LadybugOntologyPort {
         )
         .await
         .map_err(anyhow::Error::msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A legacy pool identity that DR-2 refuses: only an in-place update can
+    /// carry it forward, and a vanished row must be a loud failure rather than
+    /// a write the caller could mistake for committed.
+    #[tokio::test]
+    async fn write_data_pool_row_fails_loudly_when_the_legacy_row_vanished() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_impl = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("store init"),
+        );
+        let store: Arc<dyn VectorStore> = store_impl.clone();
+        let ns = "ns_pool_vanished";
+        store.init(ns).await.expect("init ns");
+        let port = LadybugMemoryPort::new(store.clone());
+
+        let legacy_id = format!("__data_pool__:{ns}:memory_pool:sales/eu");
+        assert!(
+            crate::domain::validate_id(&legacy_id).is_err(),
+            "the fixture must use a spelling DR-2 refuses"
+        );
+        let payload = MemoryPayload {
+            content: "data pool memory_pool:sales/eu (EU sales)".to_string(),
+            user_id: ns.to_string(),
+            memory_type: "data_pointer".to_string(),
+            agent_name: None,
+            location: "memory_pool:sales/eu".to_string(),
+            location_lines: String::new(),
+            metadata: json!({
+                "eligibility": "private",
+                "pool_records": {"mem://sales": [{"v": 0}]},
+            }),
+        };
+
+        let error = port
+            .write_data_pool_row(ns, &legacy_id, &payload)
+            .await
+            .expect_err("a vanished legacy row must not look like a committed write");
+        assert!(
+            format!("{error}").contains("disappeared"),
+            "the failure must name the vanished row: {error}"
+        );
+        assert!(
+            store
+                .get(ns, &legacy_id)
+                .await
+                .expect("read the legacy id")
+                .is_none(),
+            "the failed write must not mint a row under the refused id"
+        );
     }
 }

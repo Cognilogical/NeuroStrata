@@ -39,6 +39,17 @@ fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str())
 }
 
+/// The caller's explicit root hint: `worktree`, then `project_root`, then
+/// `cwd`, ignoring a blank or whitespace-only value so it cannot shadow the
+/// next key (or the registry fallback) with an unusable path.
+fn explicit_root_arg(args: &Value) -> Option<&str> {
+    ["worktree", "project_root", "cwd"].iter().find_map(|key| {
+        arg_str(args, key)
+            .map(str::trim)
+            .filter(|root| !root.is_empty())
+    })
+}
+
 fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     match arg_str(args, key) {
         Some(v) if !v.trim().is_empty() => Ok(v),
@@ -69,13 +80,9 @@ pub const DONE_FUNNEL_MESSAGE: &str =
     "ERROR: done is reachable only via neurostrata_task_complete, which requires memory extraction (Lock 2).";
 
 fn check_namespace(namespace: &str) -> Result<(), String> {
-    if namespace.contains('/') || namespace.contains('\\') {
-        return Err(
-            "ERROR [NAMESPACE]: The namespace cannot be a file path. It must be the exact project name (e.g., 'NeuroStrata'). Do not use slashes."
-                .to_string(),
-        );
-    }
-    Ok(())
+    // One canonical rule at every task entry point: a namespace refused here
+    // is refused identically by the server, store and mesh-import surfaces.
+    crate::domain::validate_namespace(namespace).map_err(|e| e.to_string())
 }
 
 fn encode(body: &Value) -> String {
@@ -122,6 +129,124 @@ fn check_title(title: &str) -> Result<String, String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Caller text a task stores and returns to later sessions (title,
+/// description, note, close reason) with each secret replaced by
+/// `[REDACTED:<category>]`; the categories are added to `found`. Task text is
+/// kept rather than refused, since a note written at session end has no one
+/// to fix a rejected call.
+fn redact_into(text: &str, found: &mut Vec<&'static str>) -> String {
+    let (scrubbed, categories) = crate::secrets::redact(text);
+    found.extend(categories);
+    scrubbed
+}
+
+/// A caller's title, redacted and checked. It is refused only when it is over
+/// the limit both as written and redacted: a pasted secret can make it too
+/// long, and a marker longer than a short secret must not make it too long.
+fn check_title_redacted(title: &str, found: &mut Vec<&'static str>) -> Result<String, String> {
+    let redacted = redact_into(title, found);
+    match check_title(&redacted) {
+        Ok(t) => Ok(t),
+        Err(e) if check_title(title).is_err() => Err(e),
+        Err(_) => Ok(redacted.trim().to_string()),
+    }
+}
+
+/// Every place a task row is written runs this, so task text from any path
+/// (bootstrap, imports, staged actions, notes that quote an older title) is
+/// stored redacted. The tools redact first to name the categories in their
+/// replies; running it again here changes nothing.
+fn redact_task_payload(payload: &mut MemoryPayload) {
+    payload.content = crate::secrets::redact(&payload.content).0;
+    let Some(task) = payload
+        .metadata
+        .get_mut("task")
+        .and_then(|t| t.as_object_mut())
+    else {
+        return;
+    };
+    for key in ["description", "close_reason"] {
+        if let Some(Value::String(text)) = task.get_mut(key) {
+            *text = crate::secrets::redact(text).0;
+        }
+    }
+    if let Some(history) = task.get_mut("history").and_then(|h| h.as_array_mut()) {
+        for entry in history {
+            if let Some(Value::String(note)) = entry.get_mut("note") {
+                *note = crate::secrets::redact(note).0;
+            }
+        }
+    }
+}
+
+/// The `redactions` reply field: one `{"category": ...}` per secret replaced,
+/// empty when none. Never the secret itself.
+fn redactions_json(found: &[&'static str]) -> Value {
+    json!(found
+        .iter()
+        .map(|category| json!({ "category": category }))
+        .collect::<Vec<_>>())
+}
+
+/// The `ruling_nudge` reply field of `task_update`: a note that reads like a
+/// decision is only in the task's history, which search never reads, so the
+/// reply asks for it as a memory. Null for any other note.
+fn ruling_nudge(task_id: &str, note: Option<&str>) -> Value {
+    match note {
+        Some(n) if !crate::task::intent::detect_ruling_signals(n).is_empty() => json!(format!(
+            "If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, \
+             in this namespace) so recall can find it; task notes are not searched. If it waits on work, set metadata.waits_on to that \
+             task's id (this task: {task_id}); completing that task then lists it."
+        )),
+        _ => Value::Null,
+    }
+}
+
+/// The `waiting_memories` reply field of `task_complete`: live rule and fact
+/// rows whose `metadata.waits_on` names the completed task (one id or a
+/// list), each as `{id, first_sentence}`. Filters the namespace listing the
+/// completion already holds; reads nothing more.
+fn waiting_memories(memories: &[SearchResult], task_id: &str, now: i64) -> Vec<Value> {
+    memories
+        .iter()
+        .filter(|m| matches!(m.payload.memory_type.as_str(), "rule" | "fact"))
+        .filter(|m| match m.payload.metadata.get("waits_on") {
+            Some(Value::String(s)) => s == task_id,
+            Some(Value::Array(ids)) => ids.iter().any(|v| v.as_str() == Some(task_id)),
+            _ => false,
+        })
+        .filter(|m| {
+            m.payload
+                .metadata
+                .get("superseded_by")
+                .is_none_or(Value::is_null)
+                && !crate::store::ladybug::is_retired_at(&m.payload.metadata, now)
+                && !crate::lexical::archived_flag(&m.payload.metadata)
+                // An unresolved mesh variant is disputed, not a decision.
+                && !crate::synaptic_mesh::conflict::is_conflicting(&m.payload)
+        })
+        .map(|m| json!({ "id": m.id, "first_sentence": first_sentence(&m.payload.content) }))
+        .collect()
+}
+
+/// The first sentence of a memory: its first line, cut after the first
+/// `.`, `?` or `!` that a space follows, at most 200 characters ("..." marks
+/// a cut).
+fn first_sentence(content: &str) -> String {
+    let line = content.trim().lines().next().unwrap_or("").trim_end();
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|sep| line.find(sep).map(|i| i + 1))
+        .min()
+        .unwrap_or(line.len());
+    let sentence = &line[..end];
+    if sentence.chars().count() > 200 {
+        format!("{}...", sentence.chars().take(200).collect::<String>())
+    } else {
+        sentence.to_string()
+    }
 }
 
 const BASE36: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
@@ -290,20 +415,44 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
     summary
 }
 
+/// The id the store actually holds for a caller's task address.
+///
+/// The task claim lock is keyed by task id, so two spellings that differ only
+/// in the namespace prefix's case must resolve to the same key before either
+/// takes the lock. The lookup is canonical-first with the raw spelling as the
+/// fallback older releases need.
+async fn resolve_task_effective_id(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+) -> Result<String, String> {
+    match crate::server::lookup_effective_row(store.as_ref(), namespace, id).await {
+        Ok(Some((effective, _, _))) => Ok(effective),
+        Ok(None) => Ok(id.to_string()),
+        Err(e) => Err(format!("Failed to read task '{}': {}", id, e)),
+    }
+}
+
 async fn load_task(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     id: &str,
 ) -> Result<(Task, Vec<f32>), String> {
-    match store.get(namespace, id).await {
-        Ok(Some((vector, payload))) => {
+    match crate::server::lookup_effective_row(store.as_ref(), namespace, id).await {
+        Ok(Some((effective_id, vector, payload))) => {
             if payload.memory_type != "task" {
                 return Err(format!(
                     "ERROR: '{}' is a {} memory, not a task. Task tools only act on memory_type 'task' rows.",
-                    id, payload.memory_type
+                    effective_id, payload.memory_type
                 ));
             }
-            Ok((Task { id: id.to_string(), payload }, vector))
+            Ok((
+                Task {
+                    id: effective_id,
+                    payload,
+                },
+                vector,
+            ))
         }
         Ok(None) => Err(format!(
             "ERROR: no task with id '{}' in namespace '{}'. List the work with neurostrata_task_list; ids look like '{}-xxxx'.",
@@ -320,8 +469,9 @@ async fn save_task(
     namespace: &str,
     id: &str,
     vector: Vec<f32>,
-    payload: MemoryPayload,
+    mut payload: MemoryPayload,
 ) -> Result<(), String> {
+    redact_task_payload(&mut payload);
     store
         .init(namespace)
         .await
@@ -374,7 +524,7 @@ pub fn stage_task_transition_at(
         }
     }
     let ctx = machine::Ctx {
-        reason: note.to_string(),
+        reason: crate::secrets::redact(note).0,
         extraction_edge_exists: false,
         actor: actor.to_string(),
         session: session.to_string(),
@@ -427,6 +577,7 @@ async fn write_task_row(
         .init(namespace)
         .await
         .map_err(|_| "Failed to initialize table.".to_string())?;
+    let content = &crate::secrets::redact(content).0;
     let vector = emb
         .embed(content)
         .await
@@ -444,7 +595,7 @@ async fn write_task_row(
         metadata.insert(key, value);
     }
 
-    let payload = MemoryPayload {
+    let mut payload = MemoryPayload {
         content: content.to_string(),
         user_id: user_id.to_string(),
         memory_type: "task".to_string(),
@@ -453,6 +604,7 @@ async fn write_task_row(
         location_lines: String::new(),
         metadata: Value::Object(metadata),
     };
+    redact_task_payload(&mut payload);
     store
         .upsert(namespace, id, vector, payload.clone())
         .await
@@ -686,6 +838,83 @@ const TASK_BLOCK_ENTRIES_HEADER: &str = "- Auto-Retrieved Governing Rules & Grap
 /// The line that opens the conceptual bridges in a rendered task block.
 const TASK_BLOCK_BRIDGES_HEADER: &str = "### Cross-Domain Bridges";
 
+/// The retirement checks search applies to a memory row: not superseded,
+/// not past its `valid_to`, not archived.
+fn is_live_memory(row: &MemoryPayload, now: i64) -> bool {
+    row.metadata.get("superseded_by").is_none_or(Value::is_null)
+        && !crate::store::ladybug::is_retired_at(&row.metadata, now)
+        && !crate::lexical::archived_flag(&row.metadata)
+}
+
+/// `task_decisions` for `task_claim` and `task_get`: the live rule and fact
+/// memories of the namespace whose `metadata.waits_on` or
+/// `metadata.extracted_from` names `task_id` (one id or an array of ids),
+/// with their whole content, sorted by id. A ruling reaches search only when
+/// the question reuses its words; listing it by the task's key makes it reach
+/// whoever picks the task up.
+async fn task_decisions(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+) -> Result<Vec<Value>, String> {
+    // The id as it appears inside the stored metadata JSON text.
+    let encoded = serde_json::to_string(task_id).map_err(|e| e.to_string())?;
+    let rows = store
+        .list_metadata_containing(namespace, encoded.trim_matches('"'))
+        .await
+        .map_err(|e| e.to_string())?;
+    let names_task = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => s == task_id,
+        Some(Value::Array(ids)) => ids.iter().any(|t| t.as_str() == Some(task_id)),
+        _ => false,
+    };
+    let now = chrono::Utc::now().timestamp();
+    let mut tied: Vec<&SearchResult> = rows
+        .iter()
+        .filter(|r| matches!(r.payload.memory_type.as_str(), "rule" | "fact"))
+        .filter(|r| {
+            names_task(r.payload.metadata.get("waits_on"))
+                || names_task(r.payload.metadata.get("extracted_from"))
+        })
+        .filter(|r| is_live_memory(&r.payload, now))
+        // An unresolved mesh variant is disputed, not a decision; search
+        // leaves it out too.
+        .filter(|r| !crate::synaptic_mesh::conflict::is_conflicting(&r.payload))
+        .collect();
+    tied.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(tied
+        .into_iter()
+        .map(|r| json!({ "id": r.id, "memory_type": r.payload.memory_type, "content": r.payload.content }))
+        .collect())
+}
+
+/// Puts `task_decisions` on a claim or get reply: always present, `[]` when
+/// nothing is tied to the task; a failed read adds `task_decisions_error`.
+async fn add_task_decisions(
+    reply: &mut Value,
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+) {
+    let decisions = task_decisions(store, namespace, task_id).await;
+    if let Some(obj) = reply.as_object_mut() {
+        match decisions {
+            Ok(list) => {
+                obj.insert("task_decisions".to_string(), json!(list));
+            }
+            Err(e) => {
+                obj.insert("task_decisions".to_string(), json!([]));
+                obj.insert(
+                    "task_decisions_error".to_string(),
+                    json!(format!(
+                        "could not read the memories tied to this task: {e}"
+                    )),
+                );
+            }
+        }
+    }
+}
+
 /// The active task's payload with the entries of its cached
 /// `subagent_prompt_injection` left out that quote a memory retired since the
 /// claim (superseded, expired or archived): memory entries naming it and
@@ -730,11 +959,7 @@ pub(crate) async fn task_payload_without_retired_entries(
         return payload.clone();
     };
     let now = chrono::Utc::now().timestamp();
-    let is_live = |row: &MemoryPayload| {
-        row.metadata.get("superseded_by").is_none_or(Value::is_null)
-            && !crate::store::ladybug::is_retired_at(&row.metadata, now)
-            && !crate::handlers::archive_memory::is_archived(row)
-    };
+    let is_live = |row: &MemoryPayload| is_live_memory(row, now);
     // An id is dropped only when no row found for it passes; the same id can
     // exist once in the task's namespace and once in `global`. Golden entries
     // are held to the test that picked them (`collect_golden_rules`), the
@@ -918,16 +1143,39 @@ fn persist_active_session_file_with_home(
     active_task: Option<(&str, &MemoryPayload)>,
     homes: &[std::path::PathBuf],
 ) {
-    if is_home_without_git_with(project_root, homes) {
+    if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
+        tracing::warn!(
+            operation = "persist_active_session",
+            path = %project_root.display(),
+            reason = %reason,
+            "refusing to write the session file into a root that does not belong to this namespace"
+        );
         return;
     }
     let ns_dir = project_root.join(".NeuroStrata");
     let session_path = ns_dir.join("active_session.json");
-    let mut active: Map<String, Value> = std::fs::read_to_string(&session_path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    if let Err(err) = std::fs::create_dir_all(&ns_dir) {
+        tracing::warn!(
+            operation = "persist_active_session",
+            path = %ns_dir.display(),
+            error = %err,
+            "could not create the project's NeuroStrata folder; skipping this write"
+        );
+        return;
+    }
+    let _file_lock = match SessionFileLock::acquire_blocking(&session_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                operation = "persist_active_session",
+                path = %session_path.display(),
+                error = %err,
+                "could not lock the session file; skipping this write"
+            );
+            return;
+        }
+    };
+    let mut active: Map<String, Value> = read_session_object(&session_path).unwrap_or_default();
 
     active.insert("namespace".to_string(), json!(namespace));
     let golden_strings: Vec<String> = golden_rules
@@ -952,24 +1200,57 @@ fn persist_active_session_file_with_home(
             .and_then(|v| v.as_str())
             .unwrap_or("in_progress");
         active.insert("status".to_string(), json!(status));
-        if let Some(sid) = task_obj
+        // A new task must not inherit a previous task's claim fields: the
+        // legacy key goes, and the session fields are overwritten or removed
+        // when this task payload does not carry them.
+        active.remove("active_task_id");
+        match task_obj
             .and_then(|t| t.get("session_id"))
             .and_then(|v| v.as_str())
         {
-            active.insert("session_id".to_string(), json!(sid));
+            Some(sid) => {
+                active.insert("session_id".to_string(), json!(sid));
+            }
+            None => {
+                active.remove("session_id");
+            }
         }
-        if let Some(inj) = task_obj
+        match task_obj
             .and_then(|t| t.get("subagent_prompt_injection"))
             .and_then(|v| v.as_str())
         {
-            active.insert("subagent_prompt_injection".to_string(), json!(inj));
+            Some(inj) => {
+                active.insert("subagent_prompt_injection".to_string(), json!(inj));
+            }
+            None => {
+                active.remove("subagent_prompt_injection");
+            }
+        }
+        active.insert("updated_at".to_string(), json!(machine::timestamp()));
+    } else {
+        // No task is in progress: drop the fields a finished (completed or
+        // released) task left behind, or the session-start hook keeps
+        // announcing it as the active task.
+        for key in [
+            "task_id",
+            "active_task_id",
+            "status",
+            "session_id",
+            "subagent_prompt_injection",
+        ] {
+            active.remove(key);
         }
         active.insert("updated_at".to_string(), json!(machine::timestamp()));
     }
 
-    if std::fs::create_dir_all(&ns_dir).is_ok() {
-        if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
-            let _ = std::fs::write(&session_path, serialized);
+    if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
+        if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
+            tracing::warn!(
+                operation = "persist_active_session",
+                path = %session_path.display(),
+                error = %err,
+                "could not write the session file"
+            );
         }
     }
 }
@@ -1092,6 +1373,1567 @@ fn seed_expand_next_hops(namespace: &str, seeds: &[String], edges: &[Value]) -> 
         }
     }
     actions
+}
+
+/// Serializes every read-modify-write of `.NeuroStrata/active_session.json`
+/// (claim, snapshot, and the cleanup after a task ends), so a cleanup cannot
+/// clear the fields a concurrent claim has just written. One daemon process
+/// runs all of them (see [`claim_lock`]), so a process lock covers it.
+///
+/// Lock order, outer to inner: `claim_lock(task_id)` -> [`SESSION_FILE_LOCK`]
+/// -> [`SessionFileLock`] (the `<session file>.lock` protocol) ->
+/// `CONFIG_WRITE_LOCK` (the atomic writer). A holder never
+/// takes a second task's `claim_lock`, and [`refresh_active_session_file`] /
+/// [`clear_finished_task_from_session_file`] never take one at all: they run
+/// under a claim-holder's guard (or a snapshot) and only reach for the session
+/// file. Following that order is what keeps claim/complete/update from
+/// deadlocking against a session hook.
+static SESSION_FILE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// The lock-file protocol shared with the JS plugins: an exclusive
+/// create (`create_new` / `'wx'`) of `<session file>.lock` holding a small
+/// JSON payload, plus a short-lived `<session file>.lock.break` marker that
+/// serializes stale-lock breakers. A crashed writer **can** leave a lock
+/// file behind: `create_new` has no kernel cleanup. Kernel advisory locks
+/// (`flock`) are released on process death, but Node's built-ins expose no
+/// portable advisory locking without an external runtime or native addon, so
+/// both sides use a file and recover it by age or a provably dead PID.
+const SESSION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+/// A lock older than this is stale even when its holder cannot be checked.
+const SESSION_LOCK_STALE_AGE: std::time::Duration = std::time::Duration::from_millis(10_000);
+/// A fresh lock may be broken only once a provably dead PID is this old, so
+/// a PID that is still starting up is never mistaken for a dead one.
+const SESSION_LOCK_DEAD_PID_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+/// A `.break` marker is never honored past the acquisition timeout: 10s is
+/// longer than [`SESSION_LOCK_TIMEOUT`], so a live breaker cannot be raced.
+const SESSION_LOCK_BREAK_TTL: std::time::Duration = SESSION_LOCK_STALE_AGE;
+const SESSION_LOCK_BACKOFF_MS: [u64; 4] = [5, 10, 20, 25];
+
+fn session_lock_path(session_path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = session_path.as_os_str().to_os_string();
+    name.push(".lock");
+    std::path::PathBuf::from(name)
+}
+
+fn session_break_path(session_path: &std::path::Path) -> std::path::PathBuf {
+    let mut name = session_lock_path(session_path).as_os_str().to_os_string();
+    name.push(".break");
+    std::path::PathBuf::from(name)
+}
+
+/// A process-local counter makes every temporary and rename target unique,
+/// even when two attempts land in the same millisecond.
+fn next_lock_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn unique_lock_suffix_path(path: &std::path::Path, label: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(
+        ".{}.{}.{}.{}",
+        label,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default(),
+        next_lock_seq()
+    ));
+    std::path::PathBuf::from(name)
+}
+
+fn unique_stale_lock_path(lock_path: &std::path::Path) -> std::path::PathBuf {
+    unique_lock_suffix_path(lock_path, "stale")
+}
+
+fn unique_lock_temp_path(path: &std::path::Path) -> std::path::PathBuf {
+    unique_lock_suffix_path(path, "tmp")
+}
+
+/// Bounded jitter keeps a herd of waiters from retrying in lockstep without
+/// stretching the total window past the deadline.
+fn session_lock_backoff(attempt: usize) -> std::time::Duration {
+    let base = SESSION_LOCK_BACKOFF_MS[attempt.min(SESSION_LOCK_BACKOFF_MS.len() - 1)];
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let jitter = nanos % (base / 2 + 1);
+    std::time::Duration::from_millis(base + jitter)
+}
+
+fn session_lock_denied(what: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, what.into())
+}
+
+fn session_lock_timeout(lock_path: &std::path::Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!(
+            "timed out after {}ms waiting for {}",
+            SESSION_LOCK_TIMEOUT.as_millis(),
+            lock_path.display()
+        ),
+    )
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+/// Whether `pid` is provably dead on this host. A live process and any
+/// permission or platform limitation count as alive, so a lock is only
+/// broken early when the kernel says the process does not exist.
+#[cfg(unix)]
+fn pid_is_provably_dead(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: kill(pid, 0) performs the existence/permission check only.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// On Windows there is no portable `kill(pid, 0)`; an early break could cut
+/// a live writer's lock short, so only the age limit applies there.
+#[cfg(not(unix))]
+fn pid_is_provably_dead(_pid: u32) -> bool {
+    false
+}
+
+/// Everything this protocol needs to know about one lock/break entry. The
+/// token identifies a parsed payload; `dev_ino` (Unix) identifies the inode
+/// when two snapshots must be compared before a rename.
+#[derive(Clone, Debug)]
+struct LockSnapshot {
+    token: Option<String>,
+    pid: Option<u32>,
+    dev_ino: Option<(u64, u64)>,
+    mtime: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+/// Open an entry without following a final symlink. On Unix `O_NOFOLLOW`
+/// closes the check/open race, and `O_NONBLOCK` keeps a FIFO swapped in after
+/// the `lstat` from blocking inside `open` before `metadata` can refuse it.
+/// Elsewhere an `lstat` regular-file check runs immediately before the open.
+fn open_session_entry(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(session_lock_denied(format!(
+                "{} is not a regular file",
+                path.display()
+            )))
+        }
+        Ok(_) => {}
+        Err(err) => return Err(err),
+    }
+    match options.open(path) {
+        Ok(file) => Ok(file),
+        Err(err) => {
+            #[cfg(unix)]
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(session_lock_denied(format!(
+                    "{} is a symlink",
+                    path.display()
+                )));
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Deterministic seams for the lock-race tests: production builds only see
+/// the no-op. The label names the point (`read:before_open`,
+/// `break:before_recheck`, `break:before_rename`) so one hook can drive
+/// several races.
+#[cfg(test)]
+type SessionLockTestHook = Box<dyn Fn(&std::path::Path, &str) + Send + Sync>;
+
+#[cfg(test)]
+type SessionLockTestHookShared = std::sync::Arc<dyn Fn(&std::path::Path, &str) + Send + Sync>;
+
+// Thread-local so the hook tests stay isolated under libtest's default
+// parallel execution: a process-global slot would let one test install or
+// clear the hook while another is between its open/recheck/rename phases.
+#[cfg(test)]
+thread_local! {
+    static SESSION_LOCK_TEST_HOOK: std::cell::RefCell<Option<SessionLockTestHookShared>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_session_lock_test_hook(hook: Option<SessionLockTestHook>) {
+    SESSION_LOCK_TEST_HOOK.with(|slot| {
+        *slot.borrow_mut() = hook.map(std::sync::Arc::from);
+    });
+}
+
+#[cfg(test)]
+fn run_session_lock_test_hook(path: &std::path::Path, phase: &str) {
+    // Clone the `Arc` out before invoking so a hook that re-enters the lock
+    // path cannot panic on a live `RefCell` borrow.
+    let hook = SESSION_LOCK_TEST_HOOK.with(|slot| slot.borrow().clone());
+    if let Some(hook) = hook {
+        hook(path, phase);
+    }
+}
+
+#[cfg(not(test))]
+fn run_session_lock_test_hook(_path: &std::path::Path, _phase: &str) {}
+
+/// Read a lock or break entry without following a symlink. `Ok(None)` means
+/// the path is absent; a symlink or non-regular entry is an error the caller
+/// rejects fast instead of waiting on or deleting it.
+fn read_lock_snapshot(path: &std::path::Path) -> std::io::Result<Option<LockSnapshot>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(session_lock_denied(format!(
+                "{} is a symlink",
+                path.display()
+            )))
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(session_lock_denied(format!(
+                "{} is not a regular file",
+                path.display()
+            )))
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    run_session_lock_test_hook(path, "read:before_open");
+    let file = match open_session_entry(path) {
+        Ok(file) => file,
+        // The holder unlinked the entry between `lstat` and `open`: that is
+        // the same absent state as a missing path, not a fatal read error, so
+        // acquisition retries instead of aborting.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(session_lock_denied(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    // Read bytes, not text: a split multi-byte sequence or arbitrary garbage
+    // left by a crashed writer must degrade to a tokenless payload exactly
+    // like the JS reader's lossy `Buffer.toString('utf8')`, never surface as
+    // an `InvalidData` fatal error.
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read;
+        let mut reader = std::io::BufReader::new(&file).take(4096);
+        reader.read_to_end(&mut bytes)?;
+    }
+    drop(file);
+    let text = String::from_utf8_lossy(&bytes);
+    let value: Option<Value> = serde_json::from_str(&text).ok();
+    let token = value
+        .as_ref()
+        .and_then(|v| v.get("token"))
+        .and_then(|v| v.as_str())
+        // An empty token cannot identify a holder: `.break`/`.lock` entries
+        // with one are treated like a corrupt payload and recovered by
+        // identity instead of being waited on forever.
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    let pid = value
+        .as_ref()
+        .and_then(|v| v.get("pid"))
+        .and_then(|p| p.as_u64())
+        .and_then(|p| u32::try_from(p).ok());
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let dev_ino: Option<(u64, u64)> = None;
+    Ok(Some(LockSnapshot {
+        token,
+        pid,
+        dev_ino,
+        mtime: meta.modified().ok(),
+        len: meta.len(),
+    }))
+}
+
+fn snapshot_age(snapshot: &LockSnapshot) -> std::time::Duration {
+    snapshot
+        .mtime
+        .and_then(|m| m.elapsed().ok())
+        .unwrap_or_default()
+}
+
+/// Age by itself is enough; a fresh entry is stale only when its PID is
+/// provably gone and it has had time to finish starting up.
+fn snapshot_is_stale(snapshot: &LockSnapshot, ttl: std::time::Duration) -> bool {
+    let age = snapshot_age(snapshot);
+    age > ttl || (age > SESSION_LOCK_DEAD_PID_AGE && snapshot.pid.is_some_and(pid_is_provably_dead))
+}
+
+/// Two snapshots are the same entry when their parsed tokens match. A token
+/// on only one side is a different entry (a tokenless or corrupt read never
+/// matches a tokened one), so a live holder is never renamed away on a
+/// tokenless observation. Two tokenless snapshots must agree on mtime/size and,
+/// where both expose an inode, on dev/ino as well.
+fn same_lock_identity(left: &LockSnapshot, right: &LockSnapshot) -> bool {
+    match (left.token.as_deref(), right.token.as_deref()) {
+        (Some(left), Some(right)) => left == right,
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => {
+            let same_meta = left.mtime == right.mtime && left.len == right.len;
+            match (left.dev_ino, right.dev_ino) {
+                (Some(left), Some(right)) => left == right && same_meta,
+                _ => same_meta,
+            }
+        }
+    }
+}
+
+fn same_lock_owner(own: &LockSnapshot, current: &LockSnapshot, token: &str) -> bool {
+    if current.token.as_deref() != Some(token) {
+        return false;
+    }
+    match (own.dev_ino, current.dev_ino) {
+        (Some(own), Some(current)) => own == current,
+        _ => true,
+    }
+}
+
+/// Create a new regular file with the shared 0600 mode.
+fn exclusive_create(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Publish a lock/break payload. The preferred path is a unique temporary
+/// file plus `hard_link`, so the visible name never holds a 0-byte payload;
+/// on filesystems without hard links it falls back to `create_new` at the
+/// final path. Ephemeral locks are not fsynced: durability across a power
+/// loss is not needed, and a crash is recovered by age or a dead PID.
+fn write_lock_payload(path: &std::path::Path, token: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(&json!({
+        "pid": std::process::id(),
+        "token": token,
+        "created_ms": now_millis(),
+    }))
+    .map_err(|e| std::io::Error::other(format!("could not encode the lock: {e}")))?;
+
+    let tmp = unique_lock_temp_path(path);
+    if let Ok(mut file) = exclusive_create(&tmp) {
+        let write = file.write_all(&bytes);
+        drop(file);
+        if write.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else {
+            match std::fs::hard_link(&tmp, path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                Err(_) => {
+                    // No hard links here: fall through to a direct create.
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+
+    let mut file = exclusive_create(path)?;
+    if let Err(err) = file.write_all(&bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    drop(file);
+    Ok(())
+}
+
+/// Remove an entry only while it still has this token and is still a regular
+/// file (not a symlink swapped in after the read). `true` also covers an
+/// already-absent entry.
+fn release_session_entry(path: &std::path::Path, token: &str) -> bool {
+    let snapshot = match read_lock_snapshot(path) {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => return true,
+        Err(_) => return false,
+    };
+    if snapshot.token.as_deref() != Some(token) {
+        return false;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return false,
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            tracing::warn!(
+                operation = "release_session_file_lock",
+                path = %path.display(),
+                error = %err,
+                "could not remove the session file lock"
+            );
+            false
+        }
+    }
+}
+
+/// Remove a stale `.break` marker, never across a link.
+///
+/// A marker with a token is released through the token-verified path. A
+/// marker without one (0-byte, truncated or corrupt: a crashed writer can
+/// leave all three) is re-verified as the same regular non-symlink entry and
+/// then renamed to a unique `.stale` name and unlinked, exactly like
+/// [`break_stale_session_lock`]. Leaving it behind would make every later
+/// acquisition wait out a marker no live breaker owns.
+fn recover_stale_break(break_path: &std::path::Path, observed: &LockSnapshot) -> bool {
+    let Ok(Some(current)) = read_lock_snapshot(break_path) else {
+        return false;
+    };
+    if !snapshot_is_stale(&current, SESSION_LOCK_BREAK_TTL) {
+        return false;
+    }
+    if !same_lock_identity(observed, &current) {
+        return false;
+    }
+    if let Some(token) = current.token.clone() {
+        return release_session_entry(break_path, &token);
+    }
+    // No token to verify against: recheck that the entry is still stale and
+    // still tokenless as the same identity just observed, so a concurrent
+    // breaker's fresh live marker is never the one deleted. The regular,
+    // non-symlink gate runs after that recheck and immediately before the
+    // rename, closing the window in which a symlink could be swapped in.
+    run_session_lock_test_hook(break_path, "break:before_recheck");
+    let Ok(Some(recheck)) = read_lock_snapshot(break_path) else {
+        return false;
+    };
+    if !snapshot_is_stale(&recheck, SESSION_LOCK_BREAK_TTL)
+        || recheck.token.is_some()
+        || !same_lock_identity(&current, &recheck)
+    {
+        return false;
+    }
+    run_session_lock_test_hook(break_path, "break:before_rename");
+    match std::fs::symlink_metadata(break_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return false,
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    }
+    let stale_path = unique_lock_suffix_path(break_path, "stale");
+    match std::fs::rename(break_path, &stale_path) {
+        Ok(()) => {
+            if let Err(err) = std::fs::remove_file(&stale_path) {
+                tracing::warn!(
+                    operation = "recover_session_lock_break",
+                    path = %stale_path.display(),
+                    error = %err,
+                    "could not delete the renamed stale break marker"
+                );
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            tracing::warn!(
+                operation = "recover_session_lock_break",
+                path = %break_path.display(),
+                error = %err,
+                "could not rename the stale break marker away"
+            );
+            false
+        }
+    }
+}
+
+fn sleep_lock_backoff(deadline: std::time::Instant, attempt: usize) {
+    let now = std::time::Instant::now();
+    if now >= deadline {
+        return;
+    }
+    std::thread::sleep(session_lock_backoff(attempt).min(deadline - now));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BarrierOutcome {
+    Ok,
+    Retry,
+    Timeout,
+}
+
+/// The Dekker barrier after creating `.lock`: wait out a `.break` that raced
+/// in, then verify the `.lock` path still names our token/inode. If a breaker
+/// renamed our lock, do not enter the critical section and never unlink the
+/// newer file.
+fn post_acquire_barrier(
+    lock_path: &std::path::Path,
+    break_path: &std::path::Path,
+    token: &str,
+    own: &LockSnapshot,
+    deadline: std::time::Instant,
+    attempt: &mut usize,
+) -> std::io::Result<BarrierOutcome> {
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Ok(BarrierOutcome::Timeout);
+        }
+        match read_lock_snapshot(break_path)? {
+            Some(current) if snapshot_is_stale(&current, SESSION_LOCK_BREAK_TTL) => {
+                if !recover_stale_break(break_path, &current) {
+                    sleep_lock_backoff(deadline, *attempt);
+                    *attempt = attempt.saturating_add(1);
+                }
+                continue;
+            }
+            Some(_) => {
+                sleep_lock_backoff(deadline, *attempt);
+                *attempt = attempt.saturating_add(1);
+                continue;
+            }
+            None => break,
+        }
+    }
+    match read_lock_snapshot(lock_path)? {
+        Some(current) if same_lock_owner(own, &current, token) => Ok(BarrierOutcome::Ok),
+        _ => Ok(BarrierOutcome::Retry),
+    }
+}
+
+/// Serialized stale-lock breaker. The caller passes the stale snapshot it
+/// observed; after taking `.break` this re-reads `.lock` and renames only the
+/// same entry. `Ok(true)` means retry acquisition, `Ok(false)` means the
+/// lock changed or another breaker is active. `.break` is always released
+/// before this returns, so acquisition never runs while holding it.
+fn break_stale_session_lock(
+    lock_path: &std::path::Path,
+    break_path: &std::path::Path,
+    observed: &LockSnapshot,
+    deadline: std::time::Instant,
+) -> std::io::Result<bool> {
+    if std::time::Instant::now() >= deadline {
+        return Ok(false);
+    }
+    let token = new_session_lock_token();
+    match write_lock_payload(break_path, &token) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let Some(current) = read_lock_snapshot(break_path)? else {
+                return Ok(false);
+            };
+            if !snapshot_is_stale(&current, SESSION_LOCK_BREAK_TTL)
+                || !recover_stale_break(break_path, &current)
+            {
+                return Ok(false);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            match write_lock_payload(break_path, &token) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => return Ok(false),
+        Err(err) => return Err(err),
+    }
+
+    let renamed = (|| -> std::io::Result<bool> {
+        let Some(current) = read_lock_snapshot(lock_path)? else {
+            return Ok(true);
+        };
+        if !snapshot_is_stale(&current, SESSION_LOCK_STALE_AGE) {
+            return Ok(false);
+        }
+        if !same_lock_identity(observed, &current) {
+            return Ok(false);
+        }
+        let stale_path = unique_stale_lock_path(lock_path);
+        match std::fs::rename(lock_path, &stale_path) {
+            Ok(()) => {
+                if let Err(err) = std::fs::remove_file(&stale_path) {
+                    tracing::warn!(
+                        operation = "break_session_lock",
+                        path = %stale_path.display(),
+                        error = %err,
+                        "could not delete the renamed stale session lock"
+                    );
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(err) => Err(err),
+        }
+    })();
+    release_session_entry(break_path, &token);
+    renamed
+}
+
+fn new_session_lock_token() -> String {
+    format!("{}-{}", std::process::id(), uuid::Uuid::new_v4())
+}
+
+/// One acquired session-file lock. Dropping it removes the file only while
+/// it still carries this holder's token and is still a regular file, so a
+/// lock broken and re-acquired (or swapped for a symlink) is never deleted
+/// by the previous holder.
+#[derive(Debug)]
+struct SessionFileLock {
+    path: std::path::PathBuf,
+    token: String,
+    released: bool,
+}
+
+impl SessionFileLock {
+    fn acquire_blocking(session_path: &std::path::Path) -> std::io::Result<Self> {
+        Self::acquire_blocking_within(session_path, SESSION_LOCK_TIMEOUT)
+    }
+
+    fn acquire_blocking_within(
+        session_path: &std::path::Path,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        let lock_path = session_lock_path(session_path);
+        let break_path = session_break_path(session_path);
+        let token = new_session_lock_token();
+        let deadline = std::time::Instant::now() + timeout;
+        let mut attempt = 0usize;
+        loop {
+            // Every `continue` lands here, so no retry path can outlive the
+            // deadline.
+            if std::time::Instant::now() >= deadline {
+                return Err(session_lock_timeout(&lock_path));
+            }
+
+            // A live breaker owns the stale-lock decision right now. Wait it
+            // out (or recover it when provably abandoned) before creating a
+            // lock that would race its re-read.
+            match read_lock_snapshot(&break_path)? {
+                Some(current) if snapshot_is_stale(&current, SESSION_LOCK_BREAK_TTL) => {
+                    if recover_stale_break(&break_path, &current) {
+                        continue;
+                    }
+                    sleep_lock_backoff(deadline, attempt);
+                    attempt += 1;
+                    continue;
+                }
+                Some(_) => {
+                    sleep_lock_backoff(deadline, attempt);
+                    attempt += 1;
+                    continue;
+                }
+                None => {}
+            }
+
+            match write_lock_payload(&lock_path, &token) {
+                Ok(()) => {
+                    let own = match read_lock_snapshot(&lock_path) {
+                        Ok(Some(current)) if current.token.as_deref() == Some(token.as_str()) => {
+                            current
+                        }
+                        _ => {
+                            // The file was already gone or replaced; it is
+                            // not ours, so release only on a token match.
+                            release_session_entry(&lock_path, &token);
+                            continue;
+                        }
+                    };
+                    match post_acquire_barrier(
+                        &lock_path,
+                        &break_path,
+                        &token,
+                        &own,
+                        deadline,
+                        &mut attempt,
+                    ) {
+                        Ok(BarrierOutcome::Ok) => {
+                            return Ok(Self {
+                                path: lock_path,
+                                token,
+                                released: false,
+                            })
+                        }
+                        Ok(BarrierOutcome::Retry) => continue,
+                        Ok(BarrierOutcome::Timeout) => {
+                            release_session_entry(&lock_path, &token);
+                            return Err(session_lock_timeout(&lock_path));
+                        }
+                        Err(err) => {
+                            release_session_entry(&lock_path, &token);
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let Some(current) = read_lock_snapshot(&lock_path)? else {
+                        continue;
+                    };
+                    if snapshot_is_stale(&current, SESSION_LOCK_STALE_AGE)
+                        && break_stale_session_lock(&lock_path, &break_path, &current, deadline)?
+                    {
+                        continue;
+                    }
+                    sleep_lock_backoff(deadline, attempt);
+                    attempt += 1;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        release_session_entry(&self.path, &self.token);
+    }
+}
+
+impl Drop for SessionFileLock {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Reject a `.NeuroStrata` folder or session file that is a link or not the
+/// entry this protocol writes. Missing entries are fine: the caller creates
+/// the folder only after this check.
+fn session_state_is_safe(
+    ns_dir: &std::path::Path,
+    session_path: &std::path::Path,
+) -> std::io::Result<()> {
+    let denied = |what: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, what);
+    match std::fs::symlink_metadata(ns_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(denied(format!("{} is a symlink", ns_dir.display())))
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(denied(format!("{} is not a directory", ns_dir.display())))
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    match std::fs::symlink_metadata(session_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(denied(format!(
+                "{} is not a regular session file",
+                session_path.display()
+            )))
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    // The lock and break markers are written through this protocol only; a
+    // linked or non-regular entry would turn a lock into an arbitrary-file
+    // read/rename/unlink, so refuse it before any acquisition starts.
+    for suffix in [".lock", ".lock.break"] {
+        let mut name = session_path.as_os_str().to_os_string();
+        name.push(suffix);
+        let entry = std::path::PathBuf::from(name);
+        match std::fs::symlink_metadata(&entry) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(denied(format!(
+                    "{} is not a regular lock file",
+                    entry.display()
+                )))
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// The session file at `session_path`, parsed as a JSON object, or `None` when
+/// it is missing or unreadable.
+fn read_session_object(session_path: &std::path::Path) -> Option<Map<String, Value>> {
+    std::fs::read_to_string(session_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+}
+
+/// The task id the session file at `project_root` currently names, if any,
+/// and the session id written with it.
+fn session_file_task_id(project_root: &std::path::Path) -> Option<(String, Option<String>)> {
+    let value = read_session_object(
+        &project_root
+            .join(".NeuroStrata")
+            .join("active_session.json"),
+    )?;
+    let task_id = value.get("task_id").and_then(|v| v.as_str())?.to_string();
+    Some((
+        task_id,
+        value
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    ))
+}
+
+/// Whether a session file's claim is still the task row's claim: the same
+/// session holds it. A task another session has taken over (from another
+/// worktree) no longer belongs in this file. The claim's recorded worktree is
+/// not compared: a claim in a folder that is not a git checkout records the
+/// daemon's checkout while its session file is in the project folder.
+///
+/// A task no session holds (no `session_id` on either side) is not a current
+/// claim: a hook must not announce an unclaimed task as active.
+fn file_names_current_claim(file_session: Option<&str>, task: &Task) -> bool {
+    fn present(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|s| !s.is_empty())
+    }
+    match (
+        present(file_session),
+        present(task.task_field("session_id").and_then(|v| v.as_str())),
+    ) {
+        (Some(file), Some(row)) => file == row,
+        _ => false,
+    }
+}
+
+/// The row of task `id` read fresh: `Ok(Some)` when it is in progress and a
+/// snapshot would show it (not archived, expired or mesh-conflicting),
+/// `Ok(None)` when it is not, `Err` when the store could not be read. A read
+/// error is never taken as "finished".
+async fn in_progress_task(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+) -> Result<Option<Task>, ()> {
+    let payload = match store.get(namespace, id).await {
+        Ok(Some((_, payload))) => payload,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let now = chrono::Utc::now().timestamp();
+    let expired = payload
+        .metadata
+        .get("valid_to")
+        .is_some_and(|v| !v.is_null() && v.as_i64().unwrap_or(0) <= now);
+    let task = Task {
+        id: id.to_string(),
+        payload,
+    };
+    let shown = task.payload.memory_type == "task"
+        && task.status() == Status::InProgress
+        && !expired
+        && !crate::handlers::archive_memory::is_archived(&task.payload)
+        && !crate::synaptic_mesh::conflict::is_conflicting(&task.payload);
+    Ok(shown.then_some(task))
+}
+
+/// Why `root` may not receive `namespace`'s session file, or `None` when the
+/// negative guards pass.
+///
+/// These are the roots that are provably not this project: home scratch, a
+/// refused marker target, an unsafe `.NeuroStrata`/session path, a marker for
+/// another namespace, a session file already owned by another namespace, or a
+/// different git checkout than the registry's. A caller that needs positive
+/// proof (task_update) pairs this with [`session_root_authorized`]; a claim
+/// only refuses a root that is provably foreign, so an explicit non-registry
+/// cwd keeps its established behavior.
+pub(crate) fn session_root_denied(
+    root: &std::path::Path,
+    namespace: &str,
+    registry_root: Option<&std::path::Path>,
+    homes: &[std::path::PathBuf],
+) -> Option<String> {
+    if is_home_without_git_with(root, homes) {
+        return Some("a home folder without a project marker".to_string());
+    }
+    if let Some(reason) = crate::root_marker::refuse_root_target(root) {
+        return Some(format!("a refused root target ({reason})"));
+    }
+    let ns_dir = root.join(".NeuroStrata");
+    let session_path = ns_dir.join("active_session.json");
+    if let Err(err) = session_state_is_safe(&ns_dir, &session_path) {
+        return Some(format!("an unsafe session path ({err})"));
+    }
+    let marker = match crate::root_marker::find_root_marker(root) {
+        Ok(found) => found,
+        Err((path, reason)) => {
+            return Some(format!(
+                "an unreadable root marker {} ({reason})",
+                path.display()
+            ))
+        }
+    };
+    let mut marker_matches = false;
+    if let Some(found) = &marker {
+        if !found.config.namespace.eq_ignore_ascii_case(namespace) {
+            return Some(format!(
+                "a root marker for namespace '{}'",
+                found.config.namespace
+            ));
+        }
+        marker_matches = true;
+    }
+    if let Some(active) = read_session_object(&session_path) {
+        if let Some(existing) = active.get("namespace").and_then(Value::as_str) {
+            let existing = existing.trim();
+            if !existing.is_empty() && !existing.eq_ignore_ascii_case(namespace) {
+                return Some(format!("an active_session.json for namespace '{existing}'"));
+            }
+        }
+    }
+    if !marker_matches {
+        if let Some(reg) = registry_root {
+            let root_main = crate::paths::main_checkout_root(&root.to_string_lossy());
+            let reg_main = crate::paths::main_checkout_root(&reg.to_string_lossy());
+            if let (Some(root_main), Some(reg_main)) = (root_main, reg_main) {
+                if !crate::paths::same_location(
+                    &root_main.to_string_lossy(),
+                    &reg_main.to_string_lossy(),
+                ) {
+                    return Some(format!(
+                        "a different git checkout ({}) than the registry root ({})",
+                        root_main.display(),
+                        reg_main.display()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Positive proof that `root` belongs to `namespace` before an update writes
+/// there: a root marker for this namespace, the registry naming the same
+/// checkout, or an explicit caller root while the namespace has no registry
+/// root. The negative guards in [`session_root_denied`] still apply.
+fn session_root_authorized(
+    root: &std::path::Path,
+    namespace: &str,
+    registry_root: Option<&std::path::Path>,
+    explicit: bool,
+) -> bool {
+    match crate::root_marker::find_root_marker(root) {
+        Ok(Some(found)) => found.config.namespace.eq_ignore_ascii_case(namespace),
+        Ok(None) => match registry_root {
+            Some(reg) => same_checkout(root, reg),
+            None => explicit,
+        },
+        Err(_) => false,
+    }
+}
+
+fn same_checkout(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if crate::paths::same_location(&a.to_string_lossy(), &b.to_string_lossy()) {
+        return true;
+    }
+    match (
+        crate::paths::main_checkout_root(&a.to_string_lossy()),
+        crate::paths::main_checkout_root(&b.to_string_lossy()),
+    ) {
+        (Some(a), Some(b)) => {
+            crate::paths::same_location(&a.to_string_lossy(), &b.to_string_lossy())
+        }
+        _ => false,
+    }
+}
+
+/// The cached `project_root` of `namespace`, or `None`.
+async fn registry_project_root(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> Option<std::path::PathBuf> {
+    let rid = crate::registry::registry_row_id(namespace);
+    match store.get(namespace, &rid).await {
+        Ok(Some((_, reg_p))) => reg_p
+            .metadata
+            .get("project_root")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from),
+        _ => None,
+    }
+}
+
+/// The root a write from `args` may use: the caller's explicit folder (through
+/// the same worktree resolution as a claim) when it names one, else the
+/// namespace's registry root. Never the daemon's own checkout.
+async fn session_root_for_write(
+    args: &Value,
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    explicit_root: Option<&std::path::Path>,
+    registry_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    match explicit_root {
+        Some(exp) => {
+            let (_, scope) = resolve_task_scope(args, store, namespace).await;
+            scope
+                .worktree
+                .map(std::path::PathBuf::from)
+                .or_else(|| Some(resolve_session_root_dir(exp)))
+        }
+        None => registry_root.map(std::path::Path::to_path_buf),
+    }
+}
+
+fn task_injection(payload: &MemoryPayload) -> Option<String> {
+    payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get("subagent_prompt_injection"))
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
+/// `latest` with the filtered block's injection, when the injection it was
+/// filtered from is still the one `latest` carries. `None` means the row
+/// changed under the filter and the caller must re-filter once.
+fn splice_filtered_injection(
+    latest: &MemoryPayload,
+    filtered: &MemoryPayload,
+    base_injection: Option<&str>,
+) -> Option<MemoryPayload> {
+    if task_injection(latest).as_deref() != base_injection {
+        return None;
+    }
+    let mut out = latest.clone();
+    match task_injection(filtered) {
+        Some(injection) => {
+            task_obj_mut(&mut out)
+                .insert("subagent_prompt_injection".to_string(), json!(injection));
+        }
+        None => {
+            if let Some(task) = out.metadata.get_mut("task").and_then(Value::as_object_mut) {
+                task.remove("subagent_prompt_injection");
+            }
+        }
+    }
+    Some(out)
+}
+
+/// What the post-filter revalidation of a refresh found.
+enum RefreshWrite {
+    /// Persist this payload: the filtered block, spliced onto the latest row.
+    Payload(MemoryPayload),
+    /// The row is no longer the live claim: write a snapshot with no task.
+    Clear,
+    /// The store could not be read: leave the file as it is.
+    Leave,
+}
+
+/// Re-read `id` after filtering its block and hand back what to persist.
+/// `active_is_current` is the ownership test that selected the row. A row
+/// whose injection changed under the filter is re-filtered once; a second
+/// change gives up rather than write a block from another state. The last
+/// `in_progress_task` read has no `.await` between it and the caller's
+/// persist, so a completion that lands after that read is either seen here or
+/// cleared by its own post-save cleanup.
+async fn revalidated_refresh_write(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+    active_is_current: impl Fn(&Task) -> bool,
+    inactive: RefreshWrite,
+) -> RefreshWrite {
+    let mut observed = match in_progress_task(store, namespace, id).await {
+        Ok(Some(task)) if active_is_current(&task) => task,
+        Ok(_) => return inactive,
+        Err(()) => return RefreshWrite::Leave,
+    };
+    for attempt in 0..2 {
+        let base_injection = task_injection(&observed.payload);
+        let filtered =
+            task_payload_without_retired_entries(store, namespace, &observed.payload).await;
+        match in_progress_task(store, namespace, id).await {
+            Ok(Some(latest)) if active_is_current(&latest) => {
+                if let Some(payload) =
+                    splice_filtered_injection(&latest.payload, &filtered, base_injection.as_deref())
+                {
+                    return RefreshWrite::Payload(payload);
+                }
+                if attempt == 0 {
+                    observed = latest;
+                    continue;
+                }
+                // The injection changed under both filters while the row is
+                // still the live, owned claim. Neither the filtered block nor
+                // a snapshot from this state is safe to persist: leaving the
+                // file as it is beats clearing an active task's announcement.
+                return RefreshWrite::Leave;
+            }
+            Ok(_) => return inactive,
+            Err(()) => return RefreshWrite::Leave,
+        }
+    }
+    inactive
+}
+
+/// Run [`persist_active_session_file_with_home`] on the blocking pool: the
+/// shared lock protocol may sleep through its bounded retry window, and an
+/// async caller must not block a runtime worker. The file lock itself is
+/// never an OS lock, so nothing is held across an `.await`.
+async fn persist_active_session_file_async(
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: &[SearchResult],
+    active_task: Option<(String, MemoryPayload)>,
+) {
+    let root = project_root.to_path_buf();
+    let namespace = namespace.to_string();
+    let rules = golden_rules.to_vec();
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        persist_active_session_file(
+            &root,
+            &namespace,
+            &rules,
+            active_task
+                .as_ref()
+                .map(|(id, payload)| (id.as_str(), payload)),
+        );
+    })
+    .await
+    {
+        tracing::warn!(
+            operation = "persist_active_session",
+            path = %project_root.display(),
+            error = %err,
+            "the blocking session-file write task failed"
+        );
+    }
+}
+
+/// [`persist_active_session_file`] under [`SESSION_FILE_LOCK`]. `claimed` is
+/// the row a claim has just saved, written as is. Otherwise a task is named
+/// only when its row is in progress at write time and its claim is in this
+/// worktree: the task the file already names (a claim that may have landed
+/// after the snapshot listed the tasks), else `candidate` (the task the
+/// snapshot found), else none. If a row cannot be read, the file is left as
+/// it is.
+pub(crate) async fn refresh_active_session_file(
+    store: &Arc<dyn VectorStore>,
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: &[SearchResult],
+    claimed: Option<(&str, &MemoryPayload)>,
+    candidate: Option<&str>,
+) {
+    // Read the registry root before taking the file lock: a slow store must
+    // not extend the lock's hold, and the root is needed for the cross-checkout
+    // guard below.
+    let registry_root = registry_project_root(store, namespace).await;
+    let _session_guard = SESSION_FILE_LOCK.lock().await;
+    // The file is only ever this namespace's: a root that carries another
+    // project's marker or session state -- including a different git checkout
+    // than the registry root -- must not receive it.
+    if let Some(reason) = session_root_denied(
+        project_root,
+        namespace,
+        registry_root.as_deref(),
+        &session_home_dirs(),
+    ) {
+        tracing::warn!(
+            operation = "refresh_active_session",
+            path = %project_root.display(),
+            reason = %reason,
+            "refusing to refresh the session file in a root that does not belong to this namespace"
+        );
+        return;
+    }
+    if let Some((claimed_id, claimed_payload)) = claimed {
+        // A completion may land between the claim's save and this lock. Re-read
+        // under the lock and persist only while the row is still the in-progress
+        // claim this session just wrote.
+        let claimed_session = claimed_payload
+            .metadata
+            .get("task")
+            .and_then(|t| t.get("session_id"))
+            .and_then(|v| v.as_str());
+        let write = revalidated_refresh_write(
+            store,
+            namespace,
+            claimed_id,
+            |task| file_names_current_claim(claimed_session, task),
+            RefreshWrite::Leave,
+        )
+        .await;
+        if let RefreshWrite::Payload(payload) = write {
+            persist_active_session_file_async(
+                project_root,
+                namespace,
+                golden_rules,
+                Some((claimed_id.to_string(), payload)),
+            )
+            .await;
+        }
+        return;
+    }
+    enum SnapshotOwnership {
+        /// The task the file already names, with the session id it names.
+        File(Option<String>),
+        /// The snapshot's candidate, owned by this worktree.
+        Worktree,
+    }
+    let mut active: Option<(Task, SnapshotOwnership)> = None;
+    // The task the file names counts only while the session that wrote it
+    // still holds the claim. The snapshot's candidate counts only while its
+    // claim is still in this worktree: another worktree may have taken it over
+    // between the snapshot's listing and this lock.
+    let root = project_root.to_string_lossy();
+    let claimed_here = |task: &Task| {
+        task.task_field("worktree")
+            .and_then(|v| v.as_str())
+            .is_some_and(|w| !w.is_empty() && crate::paths::same_location(w, &root))
+    };
+    let named = session_file_task_id(project_root);
+    // The file's own task comes first: a claim in this worktree that landed
+    // after the snapshot listed the tasks is newer than the snapshot's pick.
+    let candidates = named
+        .map(|(id, session)| (id, SnapshotOwnership::File(session)))
+        .into_iter()
+        .chain(candidate.map(|id| (id.to_string(), SnapshotOwnership::Worktree)));
+    for (id, ownership) in candidates {
+        let still_owned = |task: &Task| match &ownership {
+            SnapshotOwnership::File(session) => file_names_current_claim(session.as_deref(), task),
+            SnapshotOwnership::Worktree => claimed_here(task),
+        };
+        match in_progress_task(store, namespace, &id).await {
+            Ok(Some(task)) if still_owned(&task) => {
+                active = Some((task, ownership));
+                break;
+            }
+            Ok(_) => {}
+            Err(()) => return,
+        }
+    }
+    // Re-read after filtering: a completion that landed in between must clear
+    // the task fields rather than leave the finished task announced.
+    let (write, active_id) = match active {
+        Some((task, ownership)) => {
+            let id = task.id.clone();
+            let still_owned = |candidate: &Task| match &ownership {
+                SnapshotOwnership::File(session) => {
+                    file_names_current_claim(session.as_deref(), candidate)
+                }
+                SnapshotOwnership::Worktree => claimed_here(candidate),
+            };
+            (
+                revalidated_refresh_write(
+                    store,
+                    namespace,
+                    &task.id,
+                    still_owned,
+                    RefreshWrite::Clear,
+                )
+                .await,
+                Some(id),
+            )
+        }
+        None => (RefreshWrite::Clear, None),
+    };
+    let fresh = match (write, active_id) {
+        (RefreshWrite::Payload(payload), Some(id)) => Some((id, payload)),
+        (RefreshWrite::Payload(_), None) => None,
+        (RefreshWrite::Clear, _) => None,
+        (RefreshWrite::Leave, _) => return,
+    };
+    persist_active_session_file_async(project_root, namespace, golden_rules, fresh).await;
+}
+
+/// Deterministic seam for the two-phase cleanup test: it runs between the
+/// read phase and the write phase. Production builds never contain it.
+#[cfg(test)]
+type ClearPhaseHook = Box<dyn Fn(&std::path::Path) + Send + Sync>;
+
+#[cfg(test)]
+static CLEAR_PHASE_HOOK: std::sync::Mutex<Option<ClearPhaseHook>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn set_clear_phase_hook(hook: Option<ClearPhaseHook>) {
+    *CLEAR_PHASE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+}
+
+#[cfg(test)]
+fn run_clear_phase_hook(session_path: &std::path::Path) {
+    if let Some(hook) = CLEAR_PHASE_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        hook(session_path);
+    }
+}
+
+/// When task `task_id` stops being in progress (completed, released, blocked),
+/// remove its fields from each session file `task_claim` may have written:
+/// the worktree the claim recorded, the caller's own root (see
+/// [`caller_session_root`]), and the namespace's registered project root. So
+/// the next session start does not announce a finished task. Only a file that still names this task is
+/// touched: another task claimed since keeps its fields, and so does this
+/// task when the same session has claimed it again meanwhile. The row is read
+/// outside the lock (so a slow store does not block session hooks), then the
+/// file is re-read under the lock and cleared only if it still names the same
+/// task and session. Both locked sections run on the blocking pool: the lock
+/// protocol itself sleeps, and no OS/file lock is ever held across an
+/// `.await`. Best effort.
+pub(crate) async fn clear_finished_task_from_session_file(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    roots: &[std::path::PathBuf],
+) {
+    let rid = crate::registry::registry_row_id(namespace);
+    let registry_root = match store.get(namespace, &rid).await {
+        Ok(Some((_, registry))) => registry
+            .metadata
+            .get("project_root")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from),
+        _ => None,
+    };
+    let mut seen = HashSet::new();
+    let roots: Vec<&std::path::PathBuf> = roots
+        .iter()
+        .chain(registry_root.as_ref())
+        .filter(|root| seen.insert(root.join(".NeuroStrata")))
+        .collect();
+    let _session_guard = SESSION_FILE_LOCK.lock().await;
+    let mut row: Option<Result<Option<Task>, ()>> = None;
+    for root in roots {
+        let ns_dir = root.join(".NeuroStrata");
+        let session_path = ns_dir.join("active_session.json");
+        // Read the claim the file names on the blocking pool and release the
+        // lock before the row lookup: the store can be slow, and hooks waiting
+        // on this lock must not be held up by it. The pre-check, the lock and
+        // the read all stay off an async worker. The outer `None` means the
+        // file does not name this task; the inner option is the session id it
+        // names, which may legitimately be absent.
+        let read_ns_dir = ns_dir.clone();
+        let read_path = session_path.clone();
+        let read_task = task_id.to_string();
+        let named_session =
+            match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Option<String>>> {
+                // A root with no session file has nothing to clear: do not
+                // create the `.NeuroStrata` folder or its lock file just to
+                // look, and do not follow a symlink standing in for the file.
+                match std::fs::symlink_metadata(&read_path) {
+                    Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+                    _ => return Ok(None),
+                }
+                session_state_is_safe(&read_ns_dir, &read_path)?;
+                let _file_lock = SessionFileLock::acquire_blocking(&read_path)?;
+                let Some(active) = read_session_object(&read_path) else {
+                    return Ok(None);
+                };
+                if active.get("task_id").and_then(|v| v.as_str()) != Some(read_task.as_str()) {
+                    return Ok(None);
+                }
+                Ok(Some(
+                    active
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                ))
+            })
+            .await
+            {
+                Ok(Ok(named)) => named,
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    tracing::warn!(
+                        operation = "clear_finished_task",
+                        path = %session_path.display(),
+                        error = %err,
+                        "refusing to clear the session file through an unsafe path"
+                    );
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        operation = "clear_finished_task",
+                        path = %session_path.display(),
+                        error = %err,
+                        "could not lock the session file to read its claim; leaving it as it is"
+                    );
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        operation = "clear_finished_task",
+                        path = %session_path.display(),
+                        error = %err,
+                        "the blocking session-file read task failed"
+                    );
+                    continue;
+                }
+            };
+        let Some(named_session) = named_session else {
+            continue;
+        };
+        // Read the row once: the same session may have claimed this task
+        // again meanwhile, or the read may fail. A file whose claim another
+        // session has since taken over is cleared.
+        if row.is_none() {
+            row = Some(in_progress_task(store, namespace, task_id).await);
+        }
+        if matches!(row.as_ref(), Some(Err(()))) {
+            return;
+        }
+        let keep_claim = match row.as_ref() {
+            Some(Ok(Some(task))) => file_names_current_claim(named_session.as_deref(), task),
+            _ => false,
+        };
+        // Tests swap the state between the two phases here; production builds
+        // have no seam.
+        #[cfg(test)]
+        run_clear_phase_hook(&session_path);
+        // Reacquire the lock and re-read: another writer may have changed the
+        // file while the row was read. Only the claim that was still recorded
+        // then may be cleared.
+        let write_path = session_path.clone();
+        let write_ns_dir = ns_dir.clone();
+        let write_task = task_id.to_string();
+        let write_named = named_session.clone();
+        match tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            // The file may have been removed or replaced since the read
+            // phase: nothing to clear, and never recreate state to look. A
+            // symlink or non-regular entry is refused as an unsafe path so the
+            // caller logs it instead of silently skipping.
+            match std::fs::symlink_metadata(&write_path) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                    return Err(session_lock_denied(format!(
+                        "{} is not a regular session file",
+                        write_path.display()
+                    )))
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            // The same negative guard the read phase ran, repeated under the
+            // write: a swapped `.NeuroStrata`/session link must not be written
+            // through, even between the two phases.
+            session_state_is_safe(&write_ns_dir, &write_path)?;
+            let _file_lock = SessionFileLock::acquire_blocking(&write_path)?;
+            let Some(mut active) = read_session_object(&write_path) else {
+                return Ok(());
+            };
+            if active.get("task_id").and_then(|v| v.as_str()) != Some(write_task.as_str())
+                || active
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    != write_named
+            {
+                return Ok(());
+            }
+            if keep_claim {
+                return Ok(());
+            }
+            for key in [
+                "task_id",
+                "active_task_id",
+                "status",
+                "session_id",
+                "subagent_prompt_injection",
+            ] {
+                active.remove(key);
+            }
+            active.insert("updated_at".to_string(), json!(machine::timestamp()));
+            if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
+                if let Err(err) = harness_plugins::write_atomically(&write_path, &serialized) {
+                    tracing::warn!(
+                        operation = "clear_finished_task",
+                        path = %write_path.display(),
+                        error = %err,
+                        "could not write the cleaned session file"
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    operation = "clear_finished_task",
+                    path = %session_path.display(),
+                    error = %err,
+                    "could not lock or write the session file to clear its claim; leaving it as it is"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    operation = "clear_finished_task",
+                    path = %session_path.display(),
+                    error = %err,
+                    "the blocking session-file cleanup task failed"
+                );
+            }
+        }
+    }
+}
+
+/// The session-file roots a task finishing now may have been written to:
+/// the worktree its claim recorded, and the root the caller names.
+fn session_file_roots_for(args: &Value, task: &Task) -> Vec<std::path::PathBuf> {
+    let recorded = task
+        .task_field("worktree")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    recorded
+        .into_iter()
+        .chain(caller_session_root(args))
+        .collect()
+}
+
+/// The root `task_claim` writes the session file into for a caller that names
+/// `worktree`, `project_root` or `cwd`: the enclosing worktree, else the
+/// nearest folder with `.git` or `.NeuroStrata`.
+fn caller_session_root(args: &Value) -> Option<std::path::PathBuf> {
+    let explicit = explicit_root_arg(args)?;
+    Some(resolve_session_root_dir(std::path::Path::new(explicit)))
 }
 
 /// Auto-retrieve relevant governing rules, memories, code symbols, and 1-hop
@@ -1960,6 +3802,9 @@ pub(crate) async fn receipt_ledger_root(
             return Some(root);
         }
     }
+    if check_namespace(namespace).is_err() {
+        return None;
+    }
     let ns = crate::server::resolve_namespace(store, namespace).await;
     if let Ok(Some((_, registry))) = store.get(&ns, &crate::registry::registry_row_id(&ns)).await {
         if crate::registry::is_registry_row(&registry.metadata) {
@@ -2039,6 +3884,9 @@ async fn record_graph_query_inner(
     caller_root: Option<&str>,
     count_task: bool,
 ) {
+    if check_namespace(namespace).is_err() {
+        return;
+    }
     let ns = crate::server::resolve_namespace(store, namespace).await;
     #[cfg(test)]
     {
@@ -2234,6 +4082,9 @@ pub async fn record_tool_receipt(
     mut fields: tool_receipts::ReceiptFields,
     caller_root: Option<&str>,
 ) {
+    if check_namespace(&fields.namespace).is_err() {
+        return;
+    }
     let ns = crate::server::resolve_namespace(store, &fields.namespace).await;
 
     // Review fix round 2: ATTRIBUTION ONLY. Never touch `graph_queries_count`,
@@ -2318,8 +4169,24 @@ pub async fn handle_task_create(
         Ok(n) => n,
         Err(e) => return e,
     };
+    // Format validation must precede any store access: resolve_namespace lists
+    // the catalog, so a rejected namespace would otherwise reach the store.
+    // Note there is deliberately no post-resolve check: resolve_namespace may
+    // return an existing legacy namespace whose shape new writes refuse.
+    if let Err(e) = check_namespace(namespace) {
+        return e;
+    }
+    // The parent id is an address checked before resolve_namespace lists the
+    // catalog; a malformed value must never reach a store read.
+    let mut parent_id = arg_str(&args, "parent_id").map(|s| s.to_string());
+    if let Some(parent) = &parent_id {
+        if let Err(e) = crate::domain::validate_id(parent) {
+            return e.to_string();
+        }
+    }
+    let mut redactions = Vec::new();
     let title = match arg_str(&args, "title") {
-        Some(t) => match check_title(t) {
+        Some(t) => match check_title_redacted(t, &mut redactions) {
             Ok(v) => v,
             Err(e) => return e,
         },
@@ -2328,8 +4195,10 @@ pub async fn handle_task_create(
         }
     };
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    if let Err(e) = check_namespace(&namespace) {
-        return e;
+    if let Some(parent) = &parent_id {
+        if let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace) {
+            return e.to_string();
+        }
     }
 
     // A typo'd namespace would silently fork the stratum. New projects seed
@@ -2381,24 +4250,34 @@ pub async fn handle_task_create(
         Err(e) => return e,
     };
     let description = arg_str(&args, "description")
-        .map(|s| s.to_string())
+        .map(|s| redact_into(s, &mut redactions))
         .filter(|s| !s.is_empty());
-    let parent_id = arg_str(&args, "parent_id").map(|s| s.to_string());
     let user_id = arg_str(&args, "user_id").unwrap_or("unknown").to_string();
     let agent_name = arg_str(&args, "agent_name").map(|s| s.to_string());
 
     // A parent must exist and be a task, or the CONTAINS edge points at nothing.
-    if let Some(parent) = &parent_id {
-        match store.get(&namespace, parent).await {
-            Ok(Some((_, p))) if p.memory_type == "task" => {}
-            Ok(Some(_)) => return format!("ERROR: parent_id '{}' is not a task.", parent),
+    // An older release may hold the parent under a differently-cased prefix,
+    // so the edge binds the row that exists, not the caller's spelling.
+    if let Some(parent) = parent_id.as_mut() {
+        match crate::server::lookup_effective_row(store.as_ref(), &namespace, parent).await {
+            Ok(Some((effective, _, p))) if p.memory_type == "task" => {
+                *parent = effective;
+            }
+            Ok(Some(_)) => return format!("ERROR: parent_id '{}' is not a task.", parent.as_str()),
             Ok(None) => {
                 return format!(
                     "ERROR: no task with id '{}' in namespace '{}'.",
-                    parent, namespace
+                    parent.as_str(),
+                    namespace
                 )
             }
-            Err(e) => return format!("ERROR: could not read parent_id '{}': {}", parent, e),
+            Err(e) => {
+                return format!(
+                    "ERROR: could not read parent_id '{}': {}",
+                    parent.as_str(),
+                    e
+                )
+            }
         }
     }
 
@@ -2469,6 +4348,7 @@ pub async fn handle_task_create(
                 "task": task_summary(&id, &payload, false),
                 "auto_retrieved_context": hits_json,
                 "subagent_prompt_injection": subagent_prompt,
+                "redactions": redactions_json(&redactions),
             }))
         }
         Err(e) => e,
@@ -2508,10 +4388,7 @@ async fn resolve_task_scope(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
 ) -> (std::path::PathBuf, gate::GateScope) {
-    let explicit_root = arg_str(args, "worktree")
-        .or_else(|| arg_str(args, "project_root"))
-        .or_else(|| arg_str(args, "cwd"))
-        .map(std::path::PathBuf::from);
+    let explicit_root = explicit_root_arg(args).map(std::path::PathBuf::from);
     let rid = crate::registry::registry_row_id(namespace);
     let registry_root = if let Ok(Some((_, reg_p))) = store.get(namespace, &rid).await {
         reg_p
@@ -2577,6 +4454,14 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         Ok(v) => v,
         Err(e) => return e,
     };
+    // Addresses are checked before resolve_namespace lists the catalog, and
+    // the task id before any load_task read.
+    if let Err(e) = check_namespace(namespace) {
+        return e;
+    }
+    if let Err(e) = crate::domain::validate_id(&id) {
+        return e.to_string();
+    }
     // A claim without a session has no holder identity to exclude others
     // with: refuse before any state is read or written, and never persist
     // an empty session_id.
@@ -2585,21 +4470,31 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         Err(e) => return e,
     };
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    if let Err(e) = check_namespace(&namespace) {
-        return e;
+    // A qualified task id names its owner; a foreign prefix must not load or
+    // claim a row through this namespace.
+    if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
+        return e.to_string();
     }
 
     let assignee = arg_str(&args, "assignee").unwrap_or("unknown").to_string();
 
+    // Resolve the effective row id before taking the claim lock: two spellings
+    // of one task must contend on the same lock, or both can observe it
+    // unclaimed and both win.
+    let effective_id = match resolve_task_effective_id(&store, &namespace, &id).await {
+        Ok(effective) => effective,
+        Err(e) => return e,
+    };
     // Serialize the whole load -> decide -> upsert sequence per task: two
     // concurrent claims on one task can no longer both observe it unclaimed.
-    let lock = claim_lock(&id);
+    let lock = claim_lock(&effective_id);
     let _claim_guard = lock.lock().await;
 
-    let (mut task, vector) = match load_task(&store, &namespace, &id).await {
+    let (mut task, vector) = match load_task(&store, &namespace, &effective_id).await {
         Ok(found) => found,
         Err(e) => return e,
     };
+    let id = task.id.clone();
     let from = task.status();
     let holder = task
         .task_field("session_id")
@@ -2631,6 +4526,9 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
             );
         }
     }
+    // The worktree a stale holder claimed in; its session file still names
+    // the task under the old session until it is cleared after this claim.
+    let mut taken_over_worktree: Option<std::path::PathBuf> = None;
     match evaluate_claim_decision(k_status, same_session, age, gate::STALE_AFTER_SECS) {
         KernelClaimDecision::IdempotentSameSession => {
             // Legacy rows written before attribution existed keep the holder
@@ -2671,7 +4569,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                     return e;
                 }
             }
-            let body = json!({
+            let mut body = json!({
                 "id": id,
                 "namespace": namespace,
                 "status": from.as_str(),
@@ -2679,6 +4577,11 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                 "note": "already claimed by this session",
                 "task": task_summary(&id, &task.payload, false),
             });
+            // Unlike the notes, the holder may not have these yet: a ruling
+            // can be tied to the task after the first claim. A read: other
+            // claims need not wait for it.
+            drop(_claim_guard);
+            add_task_decisions(&mut body, &store, &namespace, &id).await;
             return encode(&body);
         }
         KernelClaimDecision::RefuseLiveHolder => {
@@ -2714,6 +4617,11 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                 Ok(released) => task = released,
                 Err(e) => return format!("ERROR: {}", e),
             }
+            taken_over_worktree = task
+                .task_field("worktree")
+                .and_then(|v| v.as_str())
+                .filter(|w| !w.trim().is_empty())
+                .map(std::path::PathBuf::from);
             {
                 let obj = task_obj_mut(&mut task.payload);
                 obj.remove("assignee");
@@ -2782,10 +4690,8 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     // registry root: explicit worktree/project_root/cwd wins; otherwise use the
     // registry project_root. Never fall back to daemon_root here -- a worktree
     // caller without a registry root must not write into the daemon checkout.
-    let explicit_root = arg_str(&args, "worktree")
-        .or_else(|| arg_str(&args, "project_root"))
-        .or_else(|| arg_str(&args, "cwd"))
-        .map(std::path::PathBuf::from);
+    let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+    let registry_root = registry_project_root(&store, &namespace).await;
     let session_root = if let Some(ref exp) = explicit_root {
         scope
             .worktree
@@ -2793,22 +4699,42 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
             .map(std::path::PathBuf::from)
             .or_else(|| Some(resolve_session_root_dir(exp)))
     } else {
-        let rid = crate::registry::registry_row_id(&namespace);
-        if let Ok(Some((_, reg_p))) = store.get(&namespace, &rid).await {
-            reg_p
-                .metadata
-                .get("project_root")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .map(std::path::PathBuf::from)
-        } else {
-            None
-        }
+        registry_root.clone()
     };
     let hint_root = explicit_root.clone().or_else(|| session_root.clone());
     if let Some(root) = session_root {
-        let golden = collect_golden_rules(&store, &namespace, None).await;
-        persist_active_session_file(&root, &namespace, &golden, Some((&id, &task.payload)));
+        // The negative guards only: an explicit non-registry cwd keeps its
+        // established behavior, but a root that provably belongs to another
+        // project never receives this namespace's session file.
+        if let Some(reason) = session_root_denied(
+            &root,
+            &namespace,
+            registry_root.as_deref(),
+            &session_home_dirs(),
+        ) {
+            tracing::warn!(
+                operation = "task_claim",
+                path = %root.display(),
+                reason = %reason,
+                "refusing to write the session file into a root that does not belong to this namespace"
+            );
+        } else {
+            let golden = collect_golden_rules(&store, &namespace, None).await;
+            refresh_active_session_file(
+                &store,
+                &root,
+                &namespace,
+                &golden,
+                Some((&id, &task.payload)),
+                None,
+            )
+            .await;
+        }
+    }
+    // After the new claim is written: a file there that names this task under
+    // the new session is kept.
+    if let Some(old) = taken_over_worktree {
+        clear_finished_task_from_session_file(&store, &namespace, &id, &[old]).await;
     }
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("claim-{}", id))
@@ -2843,6 +4769,8 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         "auto_retrieved_context": hits_json,
         "subagent_prompt_injection": subagent_prompt,
     });
+    drop(_claim_guard);
+    add_task_decisions(&mut reply, &store, &namespace, &id).await;
     if let Some(hint) = hint_root
         .as_deref()
         .and_then(|root| crate::root_marker::root_hint(&namespace, root))
@@ -2873,9 +4801,15 @@ pub async fn handle_task_update(
         Ok(v) => v,
         Err(e) => return e,
     };
-    let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    if let Err(e) = check_namespace(&namespace) {
+    if let Err(e) = check_namespace(namespace) {
         return e;
+    }
+    if let Err(e) = crate::domain::validate_id(&id) {
+        return e.to_string();
+    }
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
+        return e.to_string();
     }
 
     let target = match arg_str(&args, "status") {
@@ -2890,15 +4824,22 @@ pub async fn handle_task_update(
             }
         },
     };
-    let note = arg_str(&args, "note").map(|s| s.to_string());
+    // A note is never refused (a handoff must not be lost): it is stored
+    // with each secret replaced (`redact_into`), and so is a new title. The
+    // reply names the categories.
+    let mut redactions = Vec::new();
+    let note = arg_str(&args, "note").map(|raw| redact_into(raw, &mut redactions));
     // The title is the task's content (section 1.1), so renaming it means
     // rewriting content AND re-embedding: a title is what search_memory reads.
     let new_title = match args.get("title") {
         None => None,
-        Some(_) => match check_title(arg_str(&args, "title").unwrap_or_default()) {
-            Ok(t) => Some(t),
-            Err(e) => return e,
-        },
+        Some(_) => {
+            match check_title_redacted(arg_str(&args, "title").unwrap_or_default(), &mut redactions)
+            {
+                Ok(t) => Some(t),
+                Err(e) => return e,
+            }
+        }
     };
     let priority = match args.get("priority") {
         None => None,
@@ -2931,15 +4872,44 @@ pub async fn handle_task_update(
         return "ERROR: nothing to update: pass at least one of title, status, note, priority, assignee, add_labels, blocked_by.".to_string();
     }
 
-    let (mut task, mut vector) = match load_task(&store, &namespace, &id).await {
+    // The rename's vector is part of the caller's input, not the row: compute
+    // it before the per-task claim lock so a slow embedder never holds up a
+    // claim/complete on this task.
+    let precomputed_title_vector = match &new_title {
+        Some(title) => match emb.embed(title).await {
+            Ok(vector) => Some(vector),
+            Err(e) => return format!("ERROR: Failed to embed the task title: {}", e),
+        },
+        None => None,
+    };
+
+    // Resolve the effective row id before taking the claim lock, so every
+    // spelling of one task serializes against a concurrent claim/update.
+    let effective_id = match resolve_task_effective_id(&store, &namespace, &id).await {
+        Ok(effective) => effective,
+        Err(e) => return e,
+    };
+
+    // Serialize the load -> decide -> save -> session-file sequence with
+    // claims and completions of the same task, so an update can neither
+    // resurrect a row a completion just finished nor overwrite a claim that
+    // landed in between.
+    let claim_mutex = claim_lock(&effective_id);
+    let _claim_guard = claim_mutex.lock().await;
+
+    let (mut task, mut vector) = match load_task(&store, &namespace, &effective_id).await {
         Ok(found) => found,
         Err(e) => return e,
     };
+    let id = task.id.clone();
     let from = task.status();
+    let mut new_claim = false;
     let history_before = task
         .task_field("history")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
+    // Before an unclaim drops the worktree mark the claim recorded.
+    let session_roots = session_file_roots_for(&args, &task);
 
     // A rename is history, not a transition: without a caller's note the
     // history entry says what the title became, so Working Memory keeps the
@@ -2947,7 +4917,11 @@ pub async fn handle_task_update(
     let rename_note = new_title
         .as_ref()
         .filter(|t| **t != task.payload.content)
-        .map(|t| format!("renamed: '{}' -> '{}'", task.payload.content, t));
+        // A title stored before redaction existed may still hold a secret.
+        .map(|t| {
+            let old_title = crate::secrets::redact(&task.payload.content).0;
+            format!("renamed: '{old_title}' -> '{t}'")
+        });
 
     let ctx = Ctx {
         reason: note.clone().unwrap_or_default(),
@@ -3002,7 +4976,8 @@ pub async fn handle_task_update(
                     // session. A holder-less transition stamps nothing, and a
                     // row still claimed by another holder keeps that holder's
                     // attribution untouched.
-                    let new_claim = unclaimed && caller_session.is_some();
+                    let new_claim_local = unclaimed && caller_session.is_some();
+                    new_claim = new_claim_local;
                     if unclaimed {
                         if let Some(session) = &caller_session {
                             obj.insert("session_id".to_string(), json!(session));
@@ -3018,7 +4993,7 @@ pub async fn handle_task_update(
                             }
                         }
                     }
-                    if new_claim {
+                    if new_claim_local {
                         let (_, scope) = resolve_task_scope(&args, &store, &namespace).await;
                         obj.insert("branch".to_string(), json!(scope.branch));
                         obj.insert("worktree".to_string(), json!(scope.worktree));
@@ -3049,9 +5024,8 @@ pub async fn handle_task_update(
     if let Some(t) = &new_title {
         task.payload.content = t.clone();
         if rename_note.is_some() {
-            match emb.embed(t).await {
-                Ok(v) => vector = v,
-                Err(e) => return format!("ERROR: Failed to embed the task title: {}", e),
+            if let Some(precomputed) = &precomputed_title_vector {
+                vector = precomputed.clone();
             }
         }
     }
@@ -3102,6 +5076,78 @@ pub async fn handle_task_update(
     if let Err(e) = save_task(&store, &namespace, &id, vector, task.payload.clone()).await {
         return e;
     }
+    // The session file is only refreshed for a real claim: a holder-less
+    // transition, or an Open row that retained another holder's attribution,
+    // must not announce this caller's task.
+    let effective_session = task
+        .task_field("session_id")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let caller_session = arg_str(&args, "session_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let caller_matches_holder = matches!(
+        (caller_session.as_ref(), effective_session.as_ref()),
+        (Some(caller), Some(holder)) if caller == holder
+    );
+    let blocked_return =
+        from == Status::Blocked && task.status() == Status::InProgress && caller_matches_holder;
+    let should_refresh = effective_session.is_some() && (new_claim || blocked_return);
+    if from == Status::InProgress && task.status() != Status::InProgress {
+        clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
+    } else if should_refresh {
+        let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+        let registry_root = registry_project_root(&store, &namespace).await;
+        let session_root = session_root_for_write(
+            &args,
+            &store,
+            &namespace,
+            explicit_root.as_deref(),
+            registry_root.as_deref(),
+        )
+        .await;
+        if let Some(root) = session_root {
+            let denied = session_root_denied(
+                &root,
+                &namespace,
+                registry_root.as_deref(),
+                &session_home_dirs(),
+            );
+            let authorized = session_root_authorized(
+                &root,
+                &namespace,
+                registry_root.as_deref(),
+                explicit_root.is_some(),
+            );
+            if let Some(reason) = denied {
+                tracing::warn!(
+                    operation = "task_update",
+                    path = %root.display(),
+                    reason = %reason,
+                    "refusing to write the session file into a root that does not belong to this namespace"
+                );
+            } else if !authorized {
+                tracing::warn!(
+                    operation = "task_update",
+                    path = %root.display(),
+                    "refusing to write the session file without positive proof that the root belongs to this namespace"
+                );
+            } else {
+                let golden = collect_golden_rules(&store, &namespace, None).await;
+                refresh_active_session_file(
+                    &store,
+                    &root,
+                    &namespace,
+                    &golden,
+                    Some((&id, &task.payload)),
+                    Some(&id),
+                )
+                .await;
+            }
+        }
+    }
+    drop(_claim_guard);
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("update-{}", id))
         .to_string();
@@ -3156,20 +5202,100 @@ pub async fn handle_task_update(
         "task": task_summary(&id, &task.payload, false),
         "graph_queries_count": graph_queries_count,
         "graph_lookup_nudge": Value::Null,
+        "ruling_nudge": ruling_nudge(&id, note.as_deref()),
+        "redactions": redactions_json(&redactions),
     }))
 }
 
 // ── tool: neurostrata_task_list ────────────────────────────────────────────
+
+/// Labels a task row that is history, so nobody reads it as live work:
+/// `retired: true` once its `valid_to` has passed (superseded or expired),
+/// `archived: true` when it carries the archive tombstone. The labels stay
+/// apart because archiving leaves `valid_to` as it was.
+fn label_history_row(summary: &mut Value, payload: &MemoryPayload, retired: bool) {
+    if let Some(obj) = summary.as_object_mut() {
+        if retired {
+            obj.insert("retired".to_string(), json!(true));
+        }
+        if crate::handlers::archive_memory::is_archived(payload) {
+            obj.insert("archived".to_string(), json!(true));
+        }
+    }
+}
+
+/// Notes a `neurostrata_task_get` reply carries without `include_history`:
+/// the latest ones, where a handoff note lands.
+const TASK_GET_RECENT_NOTES: usize = 5;
+
+/// `neurostrata_task_get`: one task's status, holder, worktree and notes,
+/// read without claiming it. A claim is a write: it is refused on a task a
+/// live session holds or a finished one, takes over a stale holder, and marks
+/// the task in progress, so it cannot stand in for a read. The reply carries
+/// the latest notes and `history_count`; `include_history: true` returns every
+/// note. A retired or archived row is still returned, labelled as
+/// [`label_history_row`] says.
+pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String {
+    let id = match required_str(&args, "id") {
+        Ok(v) => v.to_string(),
+        Err(e) => return e,
+    };
+    let namespace = match required_str(&args, "namespace") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    // Same typed refusal as claim/update/complete, before resolve_namespace
+    // lists the catalog or load_task reads the caller's id.
+    if let Err(e) = check_namespace(namespace) {
+        return e;
+    }
+    if let Err(e) = crate::domain::validate_id(&id) {
+        return e.to_string();
+    }
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
+        return e.to_string();
+    }
+    let include_history = args
+        .get("include_history")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let task = match load_task(&store, &namespace, &id).await {
+        Ok((task, _)) => task,
+        Err(e) => return e,
+    };
+    let id = task.id.clone();
+    let mut summary = task_summary(&task.id, &task.payload, true);
+    let notes = summary
+        .get("history")
+        .and_then(|h| h.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(obj) = summary.as_object_mut() {
+        if !include_history && notes.len() > TASK_GET_RECENT_NOTES {
+            obj.insert(
+                "history".to_string(),
+                json!(notes[notes.len() - TASK_GET_RECENT_NOTES..]),
+            );
+        }
+        obj.insert("history_count".to_string(), json!(notes.len()));
+    }
+    let retired = gate::is_retired(&task.payload.metadata, chrono::Utc::now().timestamp());
+    label_history_row(&mut summary, &task.payload, retired);
+    let mut reply = json!({ "id": id, "namespace": namespace, "task": summary });
+    add_task_decisions(&mut reply, &store, &namespace, &id).await;
+    encode(&reply)
+}
 
 pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> String {
     let namespace = match required_str(&args, "namespace") {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    if let Err(e) = check_namespace(&namespace) {
+    if let Err(e) = check_namespace(namespace) {
         return e;
     }
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
 
     let status_filter = match arg_str(&args, "status") {
         None => None,
@@ -3200,6 +5326,14 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
         .get("include_history")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // The block is a hybrid search and a graph expansion per in-progress
+    // task. A caller that only asks which task is active (the plugins'
+    // pre-edit hook, on every mutating tool call) opts out; with many tasks
+    // in progress the default listing outlasts the hook's time limit.
+    let include_prompt_injection = args
+        .get("include_prompt_injection")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
@@ -3261,12 +5395,8 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
             let mut summary = task_summary(&m.id, &m.payload, include_history);
             if let Some(obj) = summary.as_object_mut() {
                 obj.insert("ready".to_string(), json!(ready));
-                if retired {
-                    // A row shown as history must say so, so nobody reads it as
-                    // live claimed work.
-                    obj.insert("retired".to_string(), json!(true));
-                }
             }
+            label_history_row(&mut summary, &m.payload, retired);
             summary
         })
         .collect();
@@ -3278,7 +5408,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     // via build_task_graph_context (so archived rules / new rules are reflected).
     // If cached does NOT start with that header (synthetic test fixture), keep it.
     for (i, m) in tasks.iter().enumerate() {
-        if gate::task_status(m) == Status::InProgress {
+        if include_prompt_injection && gate::task_status(m) == Status::InProgress {
             let expected_goal = format!("| Goal: {}\n", m.payload.content);
             let cached = m
                 .payload
@@ -3346,11 +5476,17 @@ pub async fn handle_task_complete(
 ) -> Result<String, String> {
     let id = required_str(&args, "id")?.to_string();
     let namespace_arg = required_str(&args, "namespace")?;
+    check_namespace(namespace_arg)?;
+    crate::domain::validate_id(&id).map_err(|e| e.to_string())?;
     let namespace = crate::server::resolve_namespace(&store, namespace_arg).await;
-    check_namespace(&namespace)?;
+    crate::domain::validate_id_for_namespace(&id, &namespace).map_err(|e| e.to_string())?;
     precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
 
-    let (task, vector) = load_task(&store, &namespace, &id).await?;
+    // `load_task` already resolves the caller's spelling to the effective row,
+    // and the completion's write below takes `claim_lock(&id)`. Taking that
+    // lock here as well would re-enter it and deadlock.
+    let (task, _initial_vector) = load_task(&store, &namespace, &id).await?;
+    let id = task.id.clone();
     // The clock the gate reads with: a lesson row that has been retired is
     // history and discharges nothing, so the completion path asks the same
     // question the gate asks.
@@ -3362,10 +5498,15 @@ pub async fn handle_task_complete(
         ));
     }
 
-    let reason = arg_str(&args, "reason")
-        .or_else(|| arg_str(&args, "close_reason"))
-        .unwrap_or("")
-        .to_string();
+    // The close reason and follow-up task texts are stored and returned like
+    // notes, so each secret in them is replaced, never stored.
+    let mut redactions = Vec::new();
+    let reason = redact_into(
+        arg_str(&args, "reason")
+            .or_else(|| arg_str(&args, "close_reason"))
+            .unwrap_or(""),
+        &mut redactions,
+    );
     let link_memory_id = arg_str(&args, "link_memory_id").map(|s| s.to_string());
     let memory = args.get("memory").cloned();
 
@@ -3417,7 +5558,7 @@ pub async fn handle_task_complete(
                     return Err(format!("ERROR: follow_up_tasks[{}] must be an object.", i));
                 }
                 let title = match item.get("title").and_then(|t| t.as_str()) {
-                    Some(t) => match check_title(t) {
+                    Some(t) => match check_title_redacted(t, &mut redactions) {
                         Ok(v) => v,
                         Err(e) => {
                             return Err(format!("ERROR: follow_up_tasks[{}].title: {}", i, e))
@@ -3433,7 +5574,7 @@ pub async fn handle_task_complete(
                 let description = item
                     .get("description")
                     .and_then(|s| s.as_str())
-                    .map(|s| s.to_string())
+                    .map(|s| redact_into(s, &mut redactions))
                     .filter(|s| !s.is_empty());
                 let task_type = match item.get("task_type").and_then(|t| t.as_str()) {
                     None => "task".to_string(),
@@ -3497,12 +5638,6 @@ pub async fn handle_task_complete(
         }
     }
 
-    let actor = task
-        .task_field("assignee")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-
     let list_now = || async {
         store
             .list(&namespace, None, None)
@@ -3519,26 +5654,37 @@ pub async fn handle_task_complete(
     // verbatim -- linking must never change what the memory ranks for.
     if !edge {
         if let Some(link_id) = &link_memory_id {
-            if link_id == &id {
+            // Defense in depth: a malformed or foreign-prefixed link is a
+            // refused address, never a store read. The task surface has its
+            // own gate; the shared read gate keeps legacy file-path rows
+            // linkable.
+            crate::domain::validate_id_for_read(link_id).map_err(|e| e.to_string())?;
+            crate::domain::validate_id_for_namespace(link_id, &namespace)
+                .map_err(|e| e.to_string())?;
+            let (effective_link_id, existing_vector, mut payload) =
+                match crate::server::lookup_effective_row(store.as_ref(), &namespace, link_id).await
+                {
+                    Ok(Some((effective, vector, payload))) => (effective, vector, payload),
+                    Ok(None) => {
+                        return Err(format!(
+                            "ERROR: no memory with id '{}' in namespace '{}' to link.",
+                            link_id, namespace
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(format!("ERROR: could not read memory '{}': {}", link_id, e))
+                    }
+                };
+            if effective_link_id == id {
                 return Err(format!(
                     "ERROR: link_memory_id must be a memory, not the task itself ('{}').",
                     id
                 ));
             }
-            let (existing_vector, mut payload) = match store.get(&namespace, link_id).await {
-                Ok(Some(found)) => found,
-                Ok(None) => {
-                    return Err(format!(
-                        "ERROR: no memory with id '{}' in namespace '{}' to link.",
-                        link_id, namespace
-                    ))
-                }
-                Err(e) => return Err(format!("ERROR: could not read memory '{}': {}", link_id, e)),
-            };
             if !payload.metadata.is_object() {
                 return Err(format!(
                     "ERROR: memory '{}' has legacy-shaped metadata (not a JSON object) and cannot be linked. Re-add it with object metadata first.",
-                    link_id
+                    effective_link_id
                 ));
             }
             let declared = payload.metadata.get("extracted_from").cloned();
@@ -3548,7 +5694,7 @@ pub async fn handle_task_complete(
                 Some(_) => {
                     return Err(format!(
                         "ERROR: memory '{}' has a malformed 'extracted_from' (it must be an array of task ids).",
-                        link_id
+                        effective_link_id
                     ))
                 }
             };
@@ -3561,12 +5707,12 @@ pub async fn handle_task_complete(
                 .expect("object checked above")
                 .insert("extracted_from".to_string(), Value::Array(arr));
             store
-                .upsert(&namespace, link_id, existing_vector, payload)
+                .upsert(&namespace, &effective_link_id, existing_vector, payload)
                 .await
                 .map_err(|e| {
                     format!(
                         "Failed to link memory '{}' to task '{}': {}",
-                        link_id, id, e
+                        effective_link_id, id, e
                     )
                 })?;
             // Verified after the write: the rule is an edge *after the call*.
@@ -3755,60 +5901,96 @@ pub async fn handle_task_complete(
         return Err(blocked_message(&id));
     }
 
-    // Emit site 3. "The task gave way to the lesson" -- the same `Superseded`
-    // a correction uses, because both are a row being replaced by a row that
-    // carries forward what it established. Only this path emits: Path 1 and
-    // Path 2 add an edge to a memory that already existed, and there is no
-    // move to announce.
-    //
-    // After the gate, not before it: the pulse claims the transition landed,
-    // so a Lock 2 refusal above must leave the bus silent rather than send
-    // every subscriber down a chain that does not exist. The ordering is the
-    // invariant -- nothing re-derives it from the adjacent check.
-    if let Some(lesson_id) = inline_lesson {
-        bus.emit(
-            crate::events::ThalamicPulse::Superseded {
-                old_id: id.clone(),
-                new_id: lesson_id,
-                namespace: namespace.clone(),
-            },
-            &crate::events::RecursionToken::root(),
-        );
-    }
-
-    // The completing session travels into the "done" history entry: without
-    // it the claim/exclusivity trail stops at the finish line.
-    let caller_session = arg_str(&args, "session_id")
-        .map(|s| s.to_string())
-        .or_else(|| {
-            task.task_field("session_id")
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        });
-
-    // With the edge in place the ExtractionRequired guard is satisfied.
-    let ctx = Ctx {
-        reason: reason.clone(),
-        extraction_edge_exists: true,
-        actor,
-        session: caller_session.unwrap_or_default(),
-    };
-    let mut completed = apply(&task, Status::Done, &ctx).map_err(|e| format!("ERROR: {}", e))?;
-    if !reason.trim().is_empty() {
-        if let Some(meta) = completed.payload.metadata.as_object_mut() {
-            if let Some(t) = meta.get_mut("task").and_then(|v| v.as_object_mut()) {
-                t.insert("close_reason".to_string(), json!(reason.trim()));
+    // The completion's write is serialized with claims and updates of this
+    // task. Everything slow (validation, the Lock 2 obligation scan, the
+    // inline extraction) already happened above; the lock is held only across
+    // the reload, the guarded transition, the save and the session-file
+    // cleanup. A claim/update that landed while the extraction ran is visible
+    // in the reload, so this completion cannot overwrite it.
+    let (completed, from_status) = {
+        let claim_mutex = claim_lock(&id);
+        let _claim_guard = claim_mutex.lock().await;
+        let (fresh_task, fresh_vector) = load_task(&store, &namespace, &id).await?;
+        let fresh_status = fresh_task.status();
+        if fresh_status == Status::Done {
+            return Err(format!(
+                "ERROR: task {} is already done. Reopen it first (neurostrata_task_update with status 'open') if there is more work.",
+                id
+            ));
+        }
+        // The completing session travels into the "done" history entry:
+        // without it the claim/exclusivity trail stops at the finish line.
+        let caller_session = arg_str(&args, "session_id")
+            .map(|s| s.to_string())
+            .or_else(|| {
+                fresh_task
+                    .task_field("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+            });
+        let fresh_actor = fresh_task
+            .task_field("assignee")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        // With the edge in place the ExtractionRequired guard is satisfied.
+        let ctx = Ctx {
+            reason: reason.clone(),
+            extraction_edge_exists: true,
+            actor: fresh_actor,
+            session: caller_session.unwrap_or_default(),
+        };
+        let mut completed =
+            apply(&fresh_task, Status::Done, &ctx).map_err(|e| format!("ERROR: {}", e))?;
+        if !reason.trim().is_empty() {
+            if let Some(meta) = completed.payload.metadata.as_object_mut() {
+                if let Some(t) = meta.get_mut("task").and_then(|v| v.as_object_mut()) {
+                    t.insert("close_reason".to_string(), json!(reason.trim()));
+                }
             }
         }
-    }
-    save_task(&store, &namespace, &id, vector, completed.payload.clone()).await?;
+        save_task(
+            &store,
+            &namespace,
+            &id,
+            fresh_vector,
+            completed.payload.clone(),
+        )
+        .await?;
+        // Emit site 3. "The task gave way to the lesson" -- the same
+        // `Superseded` a correction uses, because both are a row being replaced
+        // by a row that carries forward what it established. Only this path
+        // emits: Path 1 and Path 2 add an edge to a memory that already
+        // existed, and there is no move to announce.
+        //
+        // After the gate and after the save: the pulse claims the transition
+        // landed, so a Lock 2 refusal or a concurrent completion must leave
+        // the bus silent rather than send every subscriber down a chain that
+        // does not exist.
+        if let Some(lesson_id) = inline_lesson.as_ref() {
+            bus.emit(
+                crate::events::ThalamicPulse::Superseded {
+                    old_id: id.clone(),
+                    new_id: lesson_id.clone(),
+                    namespace: namespace.clone(),
+                },
+                &crate::events::RecursionToken::root(),
+            );
+        }
+        // The roots are the FRESH task's: a claim/update that landed before
+        // this lock may have moved the worktree mark.
+        let session_roots = session_file_roots_for(&args, &fresh_task);
+        clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
+        (completed, fresh_status)
+    };
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("complete-{}", id))
         .to_string();
     let session_for_receipt = arg_str(&args, "session_id")
         .map(String::from)
         .unwrap_or_else(|| {
-            task.task_field("session_id")
+            completed
+                .task_field("session_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string()
@@ -3924,13 +6106,22 @@ pub async fn handle_task_complete(
     )
     .await;
 
+    let waiting = waiting_memories(&memories, &id, now);
     let mut reply = json!({
         "task": task_summary(&id, &completed.payload, false),
         "extracted_memory_ids": extracted,
         "follow_up_tasks_created": follow_up_created_ids,
         "task_intent_signals": signals,
-        "transition": { "from": task.status().as_str(), "to": "done" },
+        "transition": { "from": from_status.as_str(), "to": "done" },
+        "redactions": redactions_json(&redactions),
     });
+    if !waiting.is_empty() {
+        reply["retire_hint"] = json!(
+            "These memories waited on this task. Keep only what stays true: replace each with \
+             neurostrata_supersede_memory, or retire it with neurostrata_archive_memory."
+        );
+    }
+    reply["waiting_memories"] = json!(waiting);
     reply["learning_hook"] = serde_json::to_value(&learning_report)
         .unwrap_or_else(|_| json!({ "errors": ["serialize learning hook report"] }));
     if !registry_warnings.is_empty() {
@@ -3947,10 +6138,10 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
         Ok(v) => v,
         Err(e) => return e,
     };
-    let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    if let Err(e) = check_namespace(&namespace) {
+    if let Err(e) = check_namespace(namespace) {
         return e;
     }
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
     // One list scan serves both the gate and the R7 advisories: the gate
     // stays metadata-only and the advisory inputs come from the same rows,
     // so the two surfaces cannot disagree about which tasks are active.
@@ -3982,9 +6173,15 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
                 tracing::warn!("dangling_edges query failed for '{namespace}': {e}");
             }
         }
-        let sw = ls.shape_warnings(&namespace).await;
-        if let Some(obj) = json.as_object_mut() {
-            obj.insert("shape_warnings".to_string(), serde_json::Value::Array(sw));
+        // Advisory surface: a busy store omits the block instead of failing the
+        // gate, but the error is surfaced rather than read as "no warnings".
+        match ls.shape_warnings(&namespace).await {
+            Ok(sw) => {
+                if let Some(obj) = json.as_object_mut() {
+                    obj.insert("shape_warnings".to_string(), serde_json::Value::Array(sw));
+                }
+            }
+            Err(e) => tracing::warn!("shape_warnings query failed for '{namespace}': {e}"),
         }
         let ow = ls.ontology_warnings(&namespace).await;
         if let Some(obj) = json.as_object_mut() {
@@ -4030,9 +6227,7 @@ pub async fn handle_task_validate(args: Value, store: Arc<dyn VectorStore>) -> S
     // Same ledger-root policy as the receipt recorder: a caller worktree hint
     // wins, then registry roots, so a receipt written from a worktree is
     // visible to validation even when the daemon runs outside that checkout.
-    let caller_hint = arg_str(&args, "worktree")
-        .or_else(|| arg_str(&args, "project_root"))
-        .or_else(|| arg_str(&args, "cwd"));
+    let caller_hint = explicit_root_arg(&args);
     let ledger: Value = receipt_ledger_root(caller_hint, &store, &namespace)
         .await
         .and_then(|root| {
@@ -4289,10 +6484,10 @@ pub async fn handle_bootstrap(
         Ok(v) => v,
         Err(e) => return e,
     };
-    let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    if let Err(e) = check_namespace(&namespace) {
+    if let Err(e) = check_namespace(namespace) {
         return e;
     }
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
     let project_description = arg_str(&args, "project_description").map(|s| s.to_string());
     let checked = match checked_marker_root(project_root) {
         Ok(root) => root,
@@ -5794,10 +7989,10 @@ pub async fn handle_task_setup(
         Ok(v) => v,
         Err(e) => return e,
     };
-    let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    if let Err(e) = check_namespace(&namespace) {
+    if let Err(e) = check_namespace(namespace) {
         return e;
     }
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
     let checked = match checked_marker_root(project_root) {
         Ok(root) => root,
         Err(e) => return e,
@@ -6449,8 +8644,10 @@ mod tests {
             "  - fact-live -> src/a.rs -> rule-live",
             "- Mandatory Graph-First Lookup Rule: ...",
         ]
-        .join("
-");
+        .join(
+            "
+",
+        );
         task.metadata["task"]["subagent_prompt_injection"] = json!(only_retired_entries);
         let current = task_payload_without_retired_entries(&store, "probe", &task).await;
         assert_eq!(
@@ -6461,8 +8658,10 @@ mod tests {
                 "  - fact-live -> src/a.rs -> rule-live",
                 "- Mandatory Graph-First Lookup Rule: ...",
             ]
-            .join("
-"))
+            .join(
+                "
+"
+            ))
         );
 
         task.metadata["task"]["subagent_prompt_injection"] = json!(block);
@@ -9293,6 +11492,48 @@ exit 0
     }
 
     #[tokio::test]
+    async fn task_create_binds_contained_by_to_the_effective_parent() {
+        let store = store_with_namespace("MyProj").await;
+        // A parent row stored under the namespace's exact spelling, addressed
+        // by a caller through a differently-cased prefix.
+        store
+            .upsert(
+                "MyProj",
+                "MyProj::parent-1",
+                vec![0.0; 4],
+                MemoryPayload {
+                    content: "epic".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "task".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "task": { "status": "open" } }),
+                },
+            )
+            .await
+            .unwrap();
+        let reply = handle_task_create(
+            json!({
+                "namespace": "MyProj",
+                "title": "subtask",
+                "parent_id": "myproj::parent-1"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let child: Value = serde_json::from_str(&reply).expect("json reply");
+        let child_id = child["id"].as_str().unwrap().to_string();
+        let (_, payload) = store.get("MyProj", &child_id).await.unwrap().unwrap();
+        assert_eq!(
+            payload.metadata["contained_by"],
+            json!(["MyProj::parent-1"]),
+            "the edge must name the row that exists, not the caller's spelling"
+        );
+    }
+
+    #[tokio::test]
     async fn task_update_refuses_done_and_points_at_task_complete() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
@@ -9332,6 +11573,40 @@ exit 0
         assert_eq!(history[0]["from"], "open");
         assert_eq!(history[0]["to"], "open");
         assert_eq!(history[0]["note"], "3 of 5: parser done");
+    }
+
+    #[tokio::test]
+    async fn task_update_note_with_a_ruling_carries_a_nudge() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "Owner: reply only, filed #465" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let nudge = parsed["ruling_nudge"]
+            .as_str()
+            .expect("a ruling note carries a nudge");
+        assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+        assert!(nudge.contains("waits_on"), "{nudge}");
+    }
+
+    #[tokio::test]
+    async fn task_update_plain_note_has_null_ruling_nudge() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "3 of 5: parser done" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed.get("ruling_nudge"), Some(&Value::Null));
     }
 
     /// R7 fix round 1: the count-based nudge is retired but its two wire
@@ -9978,7 +12253,10 @@ exit 0
             metadata: json!({ "task": { "status": "open" } }),
         };
         assert_eq!(task_summary("t", &payload, true)["history"], json!([]));
-        assert_eq!(task_summary("t", &payload, false)["history_count"], json!(0));
+        assert_eq!(
+            task_summary("t", &payload, false)["history_count"],
+            json!(0)
+        );
     }
 
     #[tokio::test]
@@ -10438,6 +12716,292 @@ exit 0
         );
     }
 
+    /// An open -> in_progress move with no session claim must not be written
+    /// to `active_session.json`: a hook must not announce an unclaimed task as
+    /// the session's active task.
+    #[tokio::test]
+    async fn in_progress_without_a_session_id_is_not_persisted_as_active() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "cwd": dir.path().to_string_lossy().to_string(),
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(reply.contains("\"in_progress\""), "{reply}");
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert!(
+            payload.metadata["task"].get("session_id").is_none(),
+            "the row has no session claim: {}",
+            payload.metadata["task"]
+        );
+
+        let session_path = dir.path().join(".NeuroStrata").join("active_session.json");
+        let file = std::fs::read_to_string(&session_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .unwrap_or_else(|| json!({}));
+        assert!(
+            file.get("task_id").is_none() && file.get("session_id").is_none(),
+            "an unclaimed task must not be active: {file}"
+        );
+    }
+
+    /// A note is never refused: a secret in it is stored as
+    /// `[REDACTED:<category>]` and the reply says how many and which kinds,
+    /// never the secret. A clean note is stored as written.
+    #[tokio::test]
+    async fn a_note_is_stored_with_its_secrets_redacted() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "keep secrets out", 1).await;
+        let key = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456";
+        let history = || {
+            let store = store.clone();
+            let id = id.clone();
+            async move {
+                let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+                p.metadata["task"]["history"].to_string()
+            }
+        };
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": format!("Handoff: push with {key}") }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.contains(key), "{reply}");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["redactions"], json!([{ "category": "github_pat" }]));
+        let stored = history().await;
+        assert!(!stored.contains(key), "{stored}");
+        assert!(
+            stored.contains("Handoff: push with [REDACTED:github_pat]"),
+            "{stored}"
+        );
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "Handoff: run the suite" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["redactions"], json!([]));
+        assert!(history().await.contains("Handoff: run the suite"));
+    }
+
+    /// Every task text a later session reads back is scrubbed the same way as
+    /// a note: the title and description on create and rename, and the close
+    /// reason and follow-up tasks on complete.
+    #[tokio::test]
+    async fn task_titles_descriptions_and_close_reasons_are_stored_redacted() {
+        let store = store_with_namespace("MyProj").await;
+        let key = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456";
+        let stored = |id: String| {
+            let store = store.clone();
+            async move {
+                let (_, p) = store.get("MyProj", &id).await.unwrap().unwrap();
+                format!("{} {}", p.content, p.metadata)
+            }
+        };
+
+        let reply = handle_task_create(
+            json!({
+                "namespace": "MyProj",
+                "title": format!("rotate {key}"),
+                "description": "then set password=hunter22 everywhere",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            !reply.contains(key) && !reply.contains("hunter22"),
+            "{reply}"
+        );
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(
+            parsed["redactions"],
+            json!([{ "category": "github_pat" }, { "category": "password" }])
+        );
+        let id = parsed["id"].as_str().unwrap().to_string();
+        let row = stored(id.clone()).await;
+        assert!(!row.contains(key) && !row.contains("hunter22"), "{row}");
+        assert!(row.contains("rotate [REDACTED:github_pat]"), "{row}");
+        assert!(
+            row.contains("then set password=[REDACTED:password] everywhere"),
+            "{row}"
+        );
+
+        // A title within the limit as written is not refused because its
+        // marker is longer than the secret it replaced.
+        let near_limit = format!("{} password=hunter22", "x".repeat(180));
+        assert!(near_limit.chars().count() <= MAX_TITLE);
+        let reply = handle_task_create(
+            json!({ "namespace": "MyProj", "title": near_limit }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+        assert_eq!(parsed["redactions"], json!([{ "category": "password" }]));
+
+        // A title over the limit only because of its secret is not refused:
+        // the length is checked on the redacted title.
+        let long_title = format!("{} {key}", "x".repeat(170));
+        assert!(long_title.chars().count() > MAX_TITLE);
+        let reply = handle_task_create(
+            json!({ "namespace": "MyProj", "title": long_title }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+        assert_eq!(parsed["redactions"], json!([{ "category": "github_pat" }]));
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "title": format!("rotate {key} now") }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.contains(key), "{reply}");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["redactions"], json!([{ "category": "github_pat" }]));
+        let row = stored(id.clone()).await;
+        assert!(
+            row.contains("rotate [REDACTED:github_pat] now") && !row.contains(key),
+            "{row}"
+        );
+
+        claim(&store, &id).await;
+        let mem_id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed("the lesson").await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                &mem_id,
+                vector,
+                MemoryPayload {
+                    content: "the lesson".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [id.as_str()] }),
+                },
+            )
+            .await
+            .unwrap();
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "reason": "rotated, old password=hunter22",
+                "follow_up_tasks": [{ "title": "audit", "description": format!("check {key}") }],
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("completes");
+        assert!(
+            !reply.contains(key) && !reply.contains("hunter22"),
+            "{reply}"
+        );
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(
+            parsed["redactions"],
+            json!([{ "category": "password" }, { "category": "github_pat" }])
+        );
+        let row = stored(id.clone()).await;
+        assert!(
+            row.contains("rotated, old password=[REDACTED:password]"),
+            "{row}"
+        );
+        assert!(!row.contains("hunter22"), "{row}");
+        let follow_up = parsed["follow_up_tasks_created"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let row = stored(follow_up).await;
+        assert!(
+            row.contains("check [REDACTED:github_pat]") && !row.contains(key),
+            "{row}"
+        );
+    }
+
+    /// Task text that reaches the store without passing the three tools is
+    /// redacted too: the bootstrap description, a note staged by an action,
+    /// and the rename note that quotes a title stored before redaction.
+    #[tokio::test]
+    async fn every_task_write_path_stores_text_redacted() {
+        let key = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456";
+        let store = temp_store().await;
+        let reply = handle_bootstrap(
+            json!({
+                "namespace": "MyProj",
+                "project_root": "/tmp",
+                "project_description": format!("deploys with {key}"),
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+        let first_id = parsed["first_task"]["id"].as_str().unwrap().to_string();
+        let (_, first) = store.get("MyProj", &first_id).await.unwrap().unwrap();
+        let row = first.metadata.to_string();
+        assert!(
+            row.contains("deploys with [REDACTED:github_pat]") && !row.contains(key),
+            "{row}"
+        );
+
+        let (_, _, staged) = stage_task_transition_at(
+            &first_id,
+            &first,
+            "open",
+            &format!("use {key}"),
+            "a",
+            "s",
+            1,
+        )
+        .expect("staged");
+        let row = staged.metadata.to_string();
+        assert!(
+            row.contains("use [REDACTED:github_pat]") && !row.contains(key),
+            "{row}"
+        );
+
+        let (vector, mut legacy) = store.get("MyProj", &first_id).await.unwrap().unwrap();
+        legacy.content = format!("old title {key}");
+        store
+            .upsert("MyProj", &first_id, vector, legacy)
+            .await
+            .unwrap();
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": first_id, "title": "new title" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.contains(key), "{reply}");
+        let (_, renamed) = store.get("MyProj", &first_id).await.unwrap().unwrap();
+        let row = format!("{} {}", renamed.content, renamed.metadata);
+        assert!(!row.contains(key), "{row}");
+    }
+
     #[test]
     fn zero_action_exempt_shell_payload_allows_git_push_and_rejects_mutations() {
         assert!(crate::server::is_zero_action_exempt_shell_payload(
@@ -10548,6 +13112,8 @@ exit 0
     async fn task_update_open_to_in_progress_never_clobbers_another_holders_attribution() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
+        let other_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other_root.path().join(".git")).unwrap();
 
         // Seed an Open row that still carries a prior holder's attribution.
         let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
@@ -10563,7 +13129,8 @@ exit 0
                 "id": id,
                 "status": "in_progress",
                 "assignee": "agent-new",
-                "session_id": "ses_new"
+                "session_id": "ses_new",
+                "cwd": other_root.path().to_string_lossy().to_string(),
             }),
             emb(),
             store.clone(),
@@ -10576,6 +13143,10 @@ exit 0
         assert_eq!(task_meta["branch"], json!("other/branch"));
         assert_eq!(task_meta["worktree"], json!("/repo/other"));
         assert_eq!(task_meta["session_id"], json!("ses_other"));
+        assert!(
+            !test_session_path(other_root.path()).exists(),
+            "a retained holder's attribution must not refresh the caller's root"
+        );
     }
 
     #[test]
@@ -10693,6 +13264,68 @@ exit 0
             "the persisted holder is the winner: {}",
             holder
         );
+        assert_eq!(
+            payload.metadata["task"]["history"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "only the winning claim is persisted"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_case_variants_of_one_task_share_the_lock() {
+        let real = store_with_namespace("MyProj").await;
+        let generated = create_task(&real, "MyProj", "the work", 2).await;
+        let (vector, payload) = real
+            .get("MyProj", &generated)
+            .await
+            .unwrap()
+            .expect("created task");
+        // Store the same task under an owned qualified id, then address it in
+        // two different prefix cases. Both must canonicalize to one key before
+        // the claim lock, so only one can win.
+        real.upsert("MyProj", "MyProj::task-1", vector, payload)
+            .await
+            .unwrap();
+
+        let store: Arc<dyn VectorStore> = Arc::new(SlowGetStore {
+            inner: real.clone(),
+        });
+        let a = tokio::spawn(handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": "MyProj::task-1",
+                "assignee": "agent-a",
+                "session_id": "ses_a"
+            }),
+            store.clone(),
+        ));
+        let b = tokio::spawn(handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": "myproj::task-1",
+                "assignee": "agent-b",
+                "session_id": "ses_b"
+            }),
+            store.clone(),
+        ));
+        let replies = [a.await.unwrap(), b.await.unwrap()];
+        assert_eq!(
+            replies
+                .iter()
+                .filter(|r| r.contains("\"claimed\": true"))
+                .count(),
+            1,
+            "case variants must serialize on one lock: {:?}",
+            replies
+        );
+        let (_, payload) = real
+            .get("MyProj", "MyProj::task-1")
+            .await
+            .unwrap()
+            .expect("canonical qualified task");
         assert_eq!(
             payload.metadata["task"]["history"]
                 .as_array()
@@ -10830,6 +13463,389 @@ exit 0
                 "existing attribution must not be overwritten"
             );
         });
+    }
+
+    #[tokio::test]
+    async fn task_get_refuses_malformed_addresses_before_store_access() {
+        // A spy makes the ordering claim testable: a typed refusal alone
+        // would still pass if resolve_namespace had listed the catalog first.
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let bad_id = handle_task_get(json!({ "id": "bad/id", "namespace": "MyProj" }), store).await;
+        assert!(bad_id.starts_with("ERROR [ID]:"), "{bad_id}");
+        assert!(bad_id.contains("bad/id"), "{bad_id}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a malformed id must not consult the namespace catalog"
+        );
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let bad_ns = handle_task_get(
+            json!({ "id": "myproj-abc", "namespace": "team:proj" }),
+            store,
+        )
+        .await;
+        assert!(bad_ns.starts_with("ERROR [NAMESPACE]:"), "{bad_ns}");
+        assert!(bad_ns.contains("team:proj"), "{bad_ns}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a malformed namespace must not consult the namespace catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_get_reads_a_task_without_claiming_it() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
+            store.clone(),
+        )
+        .await;
+        for n in 0..7 {
+            handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "note": format!("note {n}"), "session_id": "ses_a" }),
+                emb(),
+                store.clone(),
+            )
+            .await;
+        }
+        let (_, before) = store.get("MyProj", &id).await.unwrap().unwrap();
+
+        let reply: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+        )
+        .expect("task_get replies with json");
+        let task = &reply["task"];
+        assert_eq!(task["status"], json!("in_progress"), "{reply}");
+        assert_eq!(task["assignee"], json!("agent-a"), "{reply}");
+        assert_eq!(task["session_id"], json!("ses_a"), "{reply}");
+        // The claim plus seven notes; the latest five come back, newest last.
+        assert_eq!(task["history_count"], json!(8), "{reply}");
+        let notes = task["history"].as_array().expect("history");
+        assert_eq!(notes.len(), TASK_GET_RECENT_NOTES, "{reply}");
+        assert_eq!(notes.last().unwrap()["note"], json!("note 6"), "{reply}");
+
+        let all: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": id, "namespace": "MyProj", "include_history": true }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(all["task"]["history"].as_array().unwrap().len(), 8, "{all}");
+
+        // Reading changed nothing: same holder, same history, same timestamp.
+        let (_, after) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(before.metadata, after.metadata);
+    }
+
+    #[tokio::test]
+    async fn task_get_reads_a_done_task_and_refuses_a_non_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]["status"] = json!("done");
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+        let reply: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+        )
+        .expect("task_get replies with json");
+        assert_eq!(reply["task"]["status"], json!("done"), "{reply}");
+        assert!(reply["task"].get("retired").is_none(), "{reply}");
+
+        let rule_id = "myproj-rule";
+        store
+            .upsert(
+                "MyProj",
+                rule_id,
+                StubEmbedder.embed("a rule").await.unwrap(),
+                MemoryPayload {
+                    content: "a rule".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        let not_a_task = handle_task_get(
+            json!({ "id": rule_id, "namespace": "MyProj" }),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            not_a_task.contains("is a rule memory, not a task"),
+            "{not_a_task}"
+        );
+
+        let missing =
+            handle_task_get(json!({ "id": "myproj-zzzz", "namespace": "MyProj" }), store).await;
+        assert!(missing.starts_with("ERROR: no task with id"), "{missing}");
+    }
+
+    #[tokio::test]
+    async fn task_get_labels_a_retired_or_archived_task() {
+        let store = store_with_namespace("MyProj").await;
+        // Expired: valid_to in the past. Archived: through the real archive
+        // tool, so the label reads the tombstone archive_memory writes.
+        let expired = create_task(&store, "MyProj", "the old work", 2).await;
+        let (vector, mut payload) = store.get("MyProj", &expired).await.unwrap().unwrap();
+        payload.metadata["valid_to"] = json!(chrono::Utc::now().timestamp() - 60);
+        store
+            .upsert("MyProj", &expired, vector, payload)
+            .await
+            .unwrap();
+        let shelved = create_task(&store, "MyProj", "the shelved work", 2).await;
+        let archived = crate::handlers::archive_memory::archive_memory(
+            json!({ "namespace": "MyProj", "id": shelved }),
+            store.clone(),
+            Arc::new(crate::events::ThalamicBus::new(16)),
+        )
+        .await;
+        assert!(archived.is_archived(), "{archived}");
+
+        let mut read = Vec::new();
+        for id in [&expired, &shelved] {
+            let reply: Value = serde_json::from_str(
+                &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+            )
+            .expect("task_get replies with json");
+            read.push(reply);
+        }
+        assert_eq!(read[0]["task"]["retired"], json!(true), "{}", read[0]);
+        assert!(read[0]["task"].get("archived").is_none(), "{}", read[0]);
+        // Archiving leaves valid_to alone, so an archived task is labelled
+        // archived, not retired.
+        assert_eq!(read[1]["task"]["archived"], json!(true), "{}", read[1]);
+        assert!(read[1]["task"].get("retired").is_none(), "{}", read[1]);
+
+        // task_list labels its rows with the same helper.
+        let list: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({ "namespace": "MyProj", "include_retired": true }),
+                store,
+            )
+            .await,
+        )
+        .unwrap();
+        let row = |title: &str| {
+            list["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["title"] == json!(title))
+                .cloned()
+                .unwrap_or_else(|| panic!("{title} missing from {list}"))
+        };
+        assert_eq!(row("the old work")["retired"], json!(true), "{list}");
+        assert_eq!(row("the shelved work")["archived"], json!(true), "{list}");
+    }
+
+    async fn put_tied_memory(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        memory_type: &str,
+        content: &str,
+        metadata: Value,
+    ) {
+        store
+            .upsert(
+                "MyProj",
+                id,
+                StubEmbedder.embed(content).await.unwrap(),
+                MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: memory_type.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .expect("seed a memory");
+    }
+
+    fn decision_ids(reply: &Value) -> Vec<String> {
+        reply["task_decisions"]
+            .as_array()
+            .unwrap_or_else(|| panic!("task_decisions missing: {reply}"))
+            .iter()
+            .map(|d| d["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Decisions reach the agent by key: every live rule or fact naming the
+    /// task in waits_on or extracted_from (one id or an array) is listed whole;
+    /// rows naming another task, retired, archived or of another type are not.
+    #[tokio::test]
+    async fn task_get_lists_memories_tied_to_the_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        let long = format!("the ruling, whole: {}", "keep every word. ".repeat(60));
+        let past = chrono::Utc::now().timestamp() - 60;
+        let rows = [
+            ("d1", "rule", long.as_str(), json!({ "waits_on": id })),
+            (
+                "d2",
+                "rule",
+                "waits, array",
+                json!({ "waits_on": [other, id] }),
+            ),
+            (
+                "d3",
+                "fact",
+                "extracted, string",
+                json!({ "extracted_from": id }),
+            ),
+            (
+                "d4",
+                "fact",
+                "extracted, array",
+                json!({ "extracted_from": [id] }),
+            ),
+            (
+                "x1",
+                "rule",
+                "another task",
+                json!({ "waits_on": other, "extracted_from": [other] }),
+            ),
+            (
+                "x2",
+                "rule",
+                "a longer id",
+                json!({ "waits_on": format!("{id}x") }),
+            ),
+            (
+                "x3",
+                "rule",
+                "retired",
+                json!({ "waits_on": id, "valid_to": past }),
+            ),
+            (
+                "x4",
+                "fact",
+                "archived",
+                json!({ "extracted_from": [id], "archived": true }),
+            ),
+            // The older tombstone shape: a non-zero number.
+            (
+                "x4b",
+                "fact",
+                "archived the old way",
+                json!({ "extracted_from": [id], "archived": 1 }),
+            ),
+            (
+                "x5",
+                "rule",
+                "superseded",
+                json!({ "waits_on": id, "superseded_by": "d1" }),
+            ),
+            (
+                "x6",
+                "context",
+                "a log line",
+                json!({ "extracted_from": [id] }),
+            ),
+            ("x7", "rule", "mentions only", json!({ "related_to": [id] })),
+            (
+                "x8",
+                "rule",
+                "unresolved mesh variant",
+                json!({ "waits_on": id, "mesh": { "conflict": true } }),
+            ),
+        ];
+        for (row_id, memory_type, content, metadata) in rows {
+            put_tied_memory(&store, row_id, memory_type, content, metadata).await;
+        }
+
+        let reply: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+        )
+        .expect("task_get replies with json");
+        assert_eq!(decision_ids(&reply), ["d1", "d2", "d3", "d4"], "{reply}");
+        let first = &reply["task_decisions"][0];
+        assert_eq!(
+            first["content"],
+            json!(long),
+            "whole content, not a snippet"
+        );
+        assert_eq!(first["memory_type"], json!("rule"));
+        assert!(reply.get("task_decisions_error").is_none(), "{reply}");
+    }
+
+    /// A claim lists the tied memories too, and a repeat claim by the holder
+    /// lists them again: a ruling can be tied to the task after the claim.
+    #[tokio::test]
+    async fn task_claim_lists_memories_tied_to_the_task() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        put_tied_memory(
+            &store,
+            "d1",
+            "rule",
+            "ruled before the claim",
+            json!({ "waits_on": [id] }),
+        )
+        .await;
+        let args = json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" });
+        let fresh: Value =
+            serde_json::from_str(&handle_task_claim(args.clone(), store.clone()).await).unwrap();
+        assert_eq!(fresh["transition"]["to"], json!("in_progress"), "{fresh}");
+        assert_eq!(decision_ids(&fresh), ["d1"], "{fresh}");
+        assert_eq!(
+            fresh["task_decisions"][0]["content"],
+            json!("ruled before the claim")
+        );
+
+        put_tied_memory(
+            &store,
+            "d2",
+            "fact",
+            "ruled during the work",
+            json!({ "extracted_from": id }),
+        )
+        .await;
+        let repeat: Value =
+            serde_json::from_str(&handle_task_claim(args, store.clone()).await).unwrap();
+        assert_eq!(
+            repeat["note"],
+            json!("already claimed by this session"),
+            "{repeat}"
+        );
+        assert_eq!(decision_ids(&repeat), ["d1", "d2"], "{repeat}");
+    }
+
+    #[tokio::test]
+    async fn task_with_no_tied_memories_lists_none() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await,
+        )
+        .unwrap();
+        assert_eq!(read["task_decisions"], json!([]), "{read}");
+        assert!(read.get("task_decisions_error").is_none(), "{read}");
+        let claimed: Value = serde_json::from_str(
+            &handle_task_claim(
+                json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
+                store,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(claimed["task_decisions"], json!([]), "{claimed}");
+        assert!(claimed.get("task_decisions_error").is_none(), "{claimed}");
     }
 
     #[tokio::test]
@@ -11071,6 +14087,1972 @@ exit 0
         assert_eq!(reprioritized["task"]["history_count"], json!(3));
     }
 
+    /// A takeover clears the old holder's session file, so a session started
+    /// there before its first snapshot is not told to work on the task.
+    #[tokio::test]
+    async fn a_takeover_clears_the_old_holders_session_file() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let git_dir = || {
+            let dir = tempfile::tempdir().unwrap();
+            let init = std::process::Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .arg(dir.path())
+                .status()
+                .unwrap();
+            assert!(init.success());
+            dir
+        };
+        let (old, new) = (git_dir(), git_dir());
+        let session = |dir: &tempfile::TempDir| -> serde_json::Value {
+            let path = dir.path().join(".NeuroStrata").join("active_session.json");
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let claim = |session_id: &str, dir: &tempfile::TempDir| {
+            handle_task_claim(
+                json!({
+                    "namespace": "MyProj", "id": id, "assignee": session_id,
+                    "session_id": session_id, "worktree": dir.path().to_string_lossy()
+                }),
+                store.clone(),
+            )
+        };
+        claim("ses_a", &old).await;
+        assert_eq!(session(&old)["task_id"], json!(id), "{}", session(&old));
+
+        // Age the claim past the staleness window.
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]["updated_at"] = json!("2020-01-01T00:00:00Z");
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+
+        let takeover = claim("ses_b", &new).await;
+        assert!(takeover.contains("in_progress"), "{}", takeover);
+        assert_eq!(
+            session(&new)["session_id"],
+            json!("ses_b"),
+            "{}",
+            session(&new)
+        );
+        let old_file = session(&old);
+        assert!(old_file.get("task_id").is_none(), "{}", old_file);
+        assert_eq!(old_file["namespace"], json!("MyProj"), "{}", old_file);
+
+        // A snapshot in the old worktree that listed the task before the
+        // takeover does not write it back: under the lock, its claim is now in
+        // the other worktree.
+        refresh_active_session_file(&store, old.path(), "MyProj", &[], None, Some(&id)).await;
+        let old_file = session(&old);
+        assert!(old_file.get("task_id").is_none(), "{}", old_file);
+        // In its own worktree the same candidate is still written.
+        refresh_active_session_file(&store, new.path(), "MyProj", &[], None, Some(&id)).await;
+        assert_eq!(session(&new)["task_id"], json!(id), "{}", session(&new));
+    }
+
+    /// Write a valid root marker for `namespace` at `root`.
+    fn mark_root(root: &std::path::Path, namespace: &str) {
+        crate::root_marker::write_new_marker(root, &crate::root_marker::RootConfig::new(namespace))
+            .expect("write the root marker");
+    }
+
+    fn git_checkout() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(dir.path())
+            .status()
+            .unwrap();
+        assert!(init.success());
+        dir
+    }
+
+    fn git_checkout_with_commit() -> tempfile::TempDir {
+        let dir = git_checkout();
+        let commit = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args([
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ])
+            .status()
+            .unwrap();
+        assert!(commit.success());
+        dir
+    }
+
+    fn stored_session(root: &std::path::Path) -> Value {
+        std::fs::read_to_string(test_session_path(root))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_else(|| json!({}))
+    }
+
+    async fn seed_filterable_injection(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        goal: &str,
+    ) -> MemoryPayload {
+        let (vector, mut payload) = store.get("MyProj", id).await.unwrap().unwrap();
+        let block = [
+            "### NeuroStrata Task & Graph Context (PASTE INTO ALL SUBAGENT PROMPTS)".to_string(),
+            format!("- Namespace: `MyProj` | Task ID: `{id}` | Goal: {goal}"),
+            TASK_BLOCK_ENTRIES_HEADER.to_string(),
+            "  - [GOLDEN rule] `rule-filter`: run the suite".to_string(),
+            "- Mandatory Graph-First Lookup Rule: ...".to_string(),
+        ]
+        .join("\n");
+        payload.metadata["task"]["subagent_prompt_injection"] = json!(block);
+        store
+            .upsert("MyProj", id, vector, payload.clone())
+            .await
+            .unwrap();
+        payload
+    }
+
+    /// Cross-project root poisoning: a claim, an update, and the direct writer
+    /// all refuse a root that carries another project's marker, another
+    /// namespace's session file, or a different git checkout than the registry.
+    #[tokio::test]
+    async fn session_writes_refuse_a_root_that_belongs_to_another_project() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+
+        // 1. A root marked for another namespace.
+        let foreign_marked = tempfile::tempdir().unwrap();
+        mark_root(foreign_marked.path(), "OtherNs");
+        let claim_id = create_task(&store, "MyProj", "claim elsewhere", 2).await;
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": claim_id, "assignee": "agent-a",
+                "session_id": "ses_a", "cwd": foreign_marked.path().to_string_lossy()
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert!(
+            !test_session_path(foreign_marked.path()).exists(),
+            "a marker for another namespace must not receive this project's session file"
+        );
+
+        let update_id = create_task(&store, "MyProj", "update elsewhere", 2).await;
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": update_id, "status": "in_progress",
+                "session_id": "ses_b", "cwd": foreign_marked.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert!(!test_session_path(foreign_marked.path()).exists());
+
+        // The direct writer refuses it too.
+        persist_active_session_file_with_home(foreign_marked.path(), "MyProj", &[], None, &[]);
+        assert!(!test_session_path(foreign_marked.path()).exists());
+
+        // 2. An existing active_session.json owned by another namespace.
+        let foreign_state = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(foreign_state.path().join(".NeuroStrata")).unwrap();
+        std::fs::write(
+            test_session_path(foreign_state.path()),
+            json!({ "namespace": "OtherNs", "task_id": "other-task" }).to_string(),
+        )
+        .unwrap();
+        let state_id = create_task(&store, "MyProj", "leave the other state", 2).await;
+        handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": state_id, "assignee": "agent-a",
+                "session_id": "ses_c", "cwd": foreign_state.path().to_string_lossy()
+            }),
+            store.clone(),
+        )
+        .await;
+        let file = stored_session(foreign_state.path());
+        assert_eq!(file["namespace"], json!("OtherNs"), "{file}");
+        assert_eq!(file["task_id"], json!("other-task"), "{file}");
+
+        // 3. A different git checkout than the registry's.
+        let (repo_a, repo_b) = (git_checkout(), git_checkout());
+        crate::registry::cache_project_root(
+            &store,
+            Some(&emb()),
+            "MyProj",
+            repo_a.path().to_str().unwrap(),
+        )
+        .await;
+        let repo_id = create_task(&store, "MyProj", "do not cross checkouts", 2).await;
+        handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": repo_id, "assignee": "agent-a",
+                "session_id": "ses_d", "cwd": repo_b.path().to_string_lossy()
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            !test_session_path(repo_b.path()).exists(),
+            "a checkout other than the registry's must not receive the session file"
+        );
+        assert!(!test_session_path(repo_a.path()).exists());
+    }
+
+    /// Positive proof for an update: a marker for this namespace writes the
+    /// session file, including a non-git explicit root with no registry.
+    #[tokio::test]
+    async fn task_update_writes_a_marked_root_or_an_explicit_safe_root() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+
+        let marked_root = tempfile::tempdir().unwrap();
+        mark_root(marked_root.path(), "MyProj");
+        let marked_id = create_task(&store, "MyProj", "marked root", 2).await;
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": marked_id, "status": "in_progress",
+                "session_id": "ses_marked", "cwd": marked_root.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let file = stored_session(marked_root.path());
+        assert_eq!(file["task_id"], json!(marked_id), "{file}");
+        assert_eq!(file["session_id"], json!("ses_marked"), "{file}");
+
+        // No registry root and no marker: the explicit caller root is the
+        // positive proof, once the negative guards pass.
+        let explicit_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(explicit_root.path().join(".NeuroStrata")).unwrap();
+        let explicit_id = create_task(&store, "MyProj", "explicit root", 2).await;
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": explicit_id, "status": "in_progress",
+                "session_id": "ses_explicit", "cwd": explicit_root.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let file = stored_session(explicit_root.path());
+        assert_eq!(file["task_id"], json!(explicit_id), "{file}");
+        assert_eq!(file["session_id"], json!("ses_explicit"), "{file}");
+    }
+
+    /// The registry root and a linked worktree of the same repository are the
+    /// same checkout: an update may write the worktree's session file.
+    #[tokio::test]
+    async fn task_update_accepts_a_worktree_of_the_registry_checkout() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let repo = git_checkout_with_commit();
+        crate::registry::cache_project_root(
+            &store,
+            Some(&emb()),
+            "MyProj",
+            repo.path().to_str().unwrap(),
+        )
+        .await;
+        let worktree = repo.path().join("side-worktree");
+        let added = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["worktree", "add", "-b", "side", worktree.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(added.success());
+
+        let id = create_task(&store, "MyProj", "worktree claim", 2).await;
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_wt", "cwd": worktree.to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let file = stored_session(&worktree);
+        assert_eq!(file["task_id"], json!(id), "{file}");
+        assert_eq!(file["session_id"], json!("ses_wt"), "{file}");
+    }
+
+    /// A refresh from a different git checkout than the namespace's registry
+    /// root must be refused before it creates any state there, while a linked
+    /// worktree of the same repository is still allowed.
+    #[tokio::test]
+    async fn refresh_refuses_a_checkout_other_than_the_registry_root() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let repo = git_checkout_with_commit();
+        crate::registry::cache_project_root(
+            &store,
+            Some(&emb()),
+            "MyProj",
+            repo.path().to_str().unwrap(),
+        )
+        .await;
+        let worktree = repo.path().join("side-worktree");
+        let added = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["worktree", "add", "-b", "side", worktree.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(added.success());
+        let other = git_checkout();
+
+        let id = create_task(&store, "MyProj", "registry-scoped refresh", 2).await;
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": id, "assignee": "agent-r",
+                "session_id": "ses_r", "worktree": worktree.to_string_lossy()
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert_eq!(stored_session(&worktree)["task_id"], json!(id));
+        // Observe the refresh write, not the claim's.
+        std::fs::remove_file(test_session_path(&worktree)).unwrap();
+
+        refresh_active_session_file(&store, other.path(), "MyProj", &[], None, Some(&id)).await;
+        assert!(
+            !other.path().join(".NeuroStrata").exists(),
+            "a different checkout than the registry root must stay untouched"
+        );
+        assert!(!test_session_path(other.path()).exists());
+
+        refresh_active_session_file(&store, &worktree, "MyProj", &[], None, Some(&id)).await;
+        let file = stored_session(&worktree);
+        assert_eq!(
+            file["task_id"],
+            json!(id),
+            "a worktree of the registry checkout is still allowed: {file}"
+        );
+    }
+
+    /// A blank `worktree` is not a root: it must fall through to `cwd` rather
+    /// than shadow it with an unusable path, in claim and update alike.
+    #[tokio::test]
+    async fn a_blank_worktree_falls_through_to_cwd() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+
+        let update_root = git_checkout();
+        let update_id = create_task(&store, "MyProj", "blank worktree update", 2).await;
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": update_id, "status": "in_progress",
+                "session_id": "ses_blank_u", "worktree": "   ",
+                "cwd": update_root.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let file = stored_session(update_root.path());
+        assert_eq!(file["task_id"], json!(update_id), "{file}");
+
+        let claim_root = git_checkout();
+        let claim_id = create_task(&store, "MyProj", "blank worktree claim", 2).await;
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": claim_id, "assignee": "agent-blank",
+                "session_id": "ses_blank_c", "worktree": "   ",
+                "cwd": claim_root.path().to_string_lossy()
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let file = stored_session(claim_root.path());
+        assert_eq!(file["task_id"], json!(claim_id), "{file}");
+    }
+
+    /// An update with neither an explicit root nor a registry root must not
+    /// fall back to the daemon's own checkout.
+    #[tokio::test]
+    async fn task_update_without_a_root_never_writes_the_daemon_checkout() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let daemon = git_checkout();
+        std::env::set_var("NEUROSTRATA_PROJECT_ROOT", daemon.path());
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "no root", 2).await;
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_none"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        std::env::remove_var("NEUROSTRATA_PROJECT_ROOT");
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert!(
+            !test_session_path(daemon.path()).exists(),
+            "the daemon checkout is not a caller root"
+        );
+    }
+
+    /// A completion that lands while a claimed refresh is filtering must not
+    /// leave the finished task active: the claimed branch skips the stale
+    /// write, and the completion's cleanup still clears the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_completion_during_a_claimed_refresh_never_leaves_it_active() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let base = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let id = create_task(&base, "MyProj", "race the claim", 2).await;
+        handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": id, "assignee": "agent-race",
+                "session_id": "ses_race", "worktree": root.path().to_string_lossy()
+            }),
+            base.clone(),
+        )
+        .await;
+        let payload = seed_filterable_injection(&base, &id, "race the claim").await;
+        assert_eq!(stored_session(root.path())["task_id"], json!(id));
+
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let store: Arc<dyn VectorStore> = Arc::new(GatedFilterStore {
+            inner: base.clone(),
+            filter_entered: entered.clone(),
+            filter_release: release.clone(),
+        });
+        let refresh = {
+            let store = store.clone();
+            let root = root.path().to_path_buf();
+            let id = id.clone();
+            tokio::spawn(async move {
+                refresh_active_session_file(
+                    &store,
+                    &root,
+                    "MyProj",
+                    &[],
+                    Some((&id, &payload)),
+                    None,
+                )
+                .await;
+            })
+        };
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(10), entered.acquire())
+            .await
+            .expect("the refresh entered the filter")
+            .expect("the filter semaphore is open");
+        permit.forget();
+
+        // The completion's row write lands between the filter and the persist.
+        let (vector, mut finished) = base.get("MyProj", &id).await.unwrap().unwrap();
+        finished.metadata["task"]["status"] = json!("done");
+        base.upsert("MyProj", &id, vector, finished).await.unwrap();
+
+        // The completion's session cleanup waits for the lock the refresh
+        // holds; it runs as soon as the refresh gives up.
+        let clear = {
+            let store = base.clone();
+            let root = root.path().to_path_buf();
+            let id = id.clone();
+            tokio::spawn(async move {
+                clear_finished_task_from_session_file(&store, "MyProj", &id, &[root]).await;
+            })
+        };
+        release.add_permits(1);
+        tokio::time::timeout(std::time::Duration::from_secs(20), refresh)
+            .await
+            .expect("the refresh finishes")
+            .expect("the refresh task did not panic");
+        tokio::time::timeout(std::time::Duration::from_secs(20), clear)
+            .await
+            .expect("the cleanup finishes")
+            .expect("the cleanup task did not panic");
+
+        let file = stored_session(root.path());
+        assert!(file.get("task_id").is_none(), "{file}");
+        assert!(file.get("session_id").is_none(), "{file}");
+    }
+
+    /// A completion or archive that lands while a snapshot refresh is
+    /// filtering must clear the task fields rather than re-announce it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_completion_or_archive_during_a_snapshot_refresh_clears_the_task() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let base = store_with_namespace("MyProj").await;
+
+        for finish in ["done", "archived"] {
+            let root = git_checkout();
+            let id = create_task(&base, "MyProj", "race the snapshot", 2).await;
+            handle_task_claim(
+                json!({
+                    "namespace": "MyProj", "id": id, "assignee": "agent-race",
+                    "session_id": "ses_race", "worktree": root.path().to_string_lossy()
+                }),
+                base.clone(),
+            )
+            .await;
+            seed_filterable_injection(&base, &id, "race the snapshot").await;
+
+            let entered = Arc::new(tokio::sync::Semaphore::new(0));
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            let store: Arc<dyn VectorStore> = Arc::new(GatedFilterStore {
+                inner: base.clone(),
+                filter_entered: entered.clone(),
+                filter_release: release.clone(),
+            });
+            let refresh = {
+                let store = store.clone();
+                let root = root.path().to_path_buf();
+                let id = id.clone();
+                tokio::spawn(async move {
+                    refresh_active_session_file(&store, &root, "MyProj", &[], None, Some(&id))
+                        .await;
+                })
+            };
+            let permit =
+                tokio::time::timeout(std::time::Duration::from_secs(10), entered.acquire())
+                    .await
+                    .expect("the refresh entered the filter")
+                    .expect("the filter semaphore is open");
+            permit.forget();
+
+            let (vector, mut finished) = base.get("MyProj", &id).await.unwrap().unwrap();
+            if finish == "done" {
+                finished.metadata["task"]["status"] = json!("done");
+            } else {
+                finished.metadata["archived"] = json!(true);
+            }
+            base.upsert("MyProj", &id, vector, finished).await.unwrap();
+
+            release.add_permits(1);
+            tokio::time::timeout(std::time::Duration::from_secs(20), refresh)
+                .await
+                .expect("the refresh finishes")
+                .expect("the refresh task did not panic");
+
+            let file = stored_session(root.path());
+            assert!(file.get("task_id").is_none(), "{finish}: {file}");
+            assert!(file.get("session_id").is_none(), "{finish}: {file}");
+            assert!(file.get("status").is_none(), "{finish}: {file}");
+            assert_eq!(file["namespace"], json!("MyProj"), "{finish}: {file}");
+        }
+    }
+
+    /// Two injection changes in a row mean neither filtered block describes
+    /// the row that is now live. The snapshot refresh must leave the file as
+    /// it is instead of clearing a claim that is still in progress here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_double_injection_change_leaves_the_snapshot_file_alone() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let base = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let id = create_task(&base, "MyProj", "churn the injection", 2).await;
+        handle_task_claim(
+            json!({
+                "namespace": "MyProj", "id": id, "assignee": "agent-churn",
+                "session_id": "ses_churn", "worktree": root.path().to_string_lossy()
+            }),
+            base.clone(),
+        )
+        .await;
+        seed_filterable_injection(&base, &id, "churn A").await;
+        assert_eq!(stored_session(root.path())["task_id"], json!(id));
+
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let store: Arc<dyn VectorStore> = Arc::new(GatedFilterStore {
+            inner: base.clone(),
+            filter_entered: entered.clone(),
+            filter_release: release.clone(),
+        });
+        let refresh = {
+            let store = store.clone();
+            let root = root.path().to_path_buf();
+            let id = id.clone();
+            tokio::spawn(async move {
+                refresh_active_session_file(&store, &root, "MyProj", &[], None, Some(&id)).await;
+            })
+        };
+        for goal in ["churn B", "churn C"] {
+            let permit =
+                tokio::time::timeout(std::time::Duration::from_secs(10), entered.acquire())
+                    .await
+                    .expect("the refresh entered the filter")
+                    .expect("the filter semaphore is open");
+            permit.forget();
+            // The row changes under the filter again, so the next revalidation
+            // sees yet another injection.
+            seed_filterable_injection(&base, &id, goal).await;
+            release.add_permits(1);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(20), refresh)
+            .await
+            .expect("the refresh finishes")
+            .expect("the refresh task did not panic");
+
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["task_id"],
+            json!(id),
+            "Leave keeps the live claim instead of clearing it: {file}"
+        );
+    }
+
+    /// Concurrent update and completion of one task serialize on the claim
+    /// lock: the completion always wins, the file never names the finished
+    /// task, and neither handler deadlocks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_update_and_complete_leave_a_consistent_session_file() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        for iteration in 0..6 {
+            let root = git_checkout();
+            let id = create_task(&store, "MyProj", "stress the race", 2).await;
+            let vector = StubEmbedder.embed("the lesson").await.unwrap();
+            store
+                .upsert(
+                    "MyProj",
+                    &uuid::Uuid::new_v4().to_string(),
+                    vector,
+                    MemoryPayload {
+                        content: "the lesson".to_string(),
+                        user_id: "kenton".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({ "extracted_from": [id.as_str()] }),
+                    },
+                )
+                .await
+                .unwrap();
+
+            let update = {
+                let store = store.clone();
+                let root = root.path().to_path_buf();
+                let id = id.clone();
+                tokio::spawn(async move {
+                    handle_task_update(
+                        json!({
+                            "namespace": "MyProj", "id": id, "status": "in_progress",
+                            "session_id": "ses_update",
+                            "cwd": root.to_string_lossy()
+                        }),
+                        emb(),
+                        store,
+                    )
+                    .await
+                })
+            };
+            let claim = {
+                let store = store.clone();
+                let root = root.path().to_path_buf();
+                let id = id.clone();
+                tokio::spawn(async move {
+                    handle_task_claim(
+                        json!({
+                            "namespace": "MyProj", "id": id,
+                            "assignee": "agent-claim",
+                            "session_id": "ses_claim",
+                            "cwd": root.to_string_lossy()
+                        }),
+                        store,
+                    )
+                    .await
+                })
+            };
+            let complete = {
+                let store = store.clone();
+                let root = root.path().to_path_buf();
+                let id = id.clone();
+                tokio::spawn(async move {
+                    handle_task_complete(
+                        json!({
+                            "namespace": "MyProj", "id": id, "session_id": "ses_complete",
+                            "reason": "the lesson was extracted",
+                            "cwd": root.to_string_lossy()
+                        }),
+                        emb(),
+                        store,
+                        None,
+                        quiet_bus(),
+                    )
+                    .await
+                })
+            };
+            let (update_reply, complete_reply, claim_reply) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    (
+                        update.await.unwrap(),
+                        complete.await.unwrap(),
+                        claim.await.unwrap(),
+                    )
+                })
+                .await
+                .expect("no handler deadlocked");
+
+            assert!(
+                complete_reply.is_ok(),
+                "iteration {iteration}: completion must succeed: {complete_reply:?}"
+            );
+            assert!(
+                update_reply.starts_with("ERROR") || !update_reply.is_empty(),
+                "iteration {iteration}: update returns a reply: {update_reply}"
+            );
+            assert!(
+                claim_reply.starts_with("ERROR") || claim_reply.contains("claimed"),
+                "iteration {iteration}: claim returns a reply: {claim_reply}"
+            );
+            let status = status_of(&store, "MyProj", &id).await;
+            assert_eq!(status, Status::Done, "iteration {iteration}");
+            let file = stored_session(root.path());
+            if let Some(named) = file.get("task_id").and_then(|v| v.as_str()) {
+                assert_eq!(
+                    named, id,
+                    "iteration {iteration}: another task is named: {file}"
+                );
+                assert_eq!(
+                    status,
+                    Status::InProgress,
+                    "iteration {iteration}: a file may name only in-progress work: {file}"
+                );
+            }
+        }
+    }
+
+    /// Cleanup also drops the legacy `active_task_id` key, which the plugin
+    /// still reads as the active task.
+    #[tokio::test]
+    async fn session_file_cleanup_drops_the_legacy_active_task_id() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".NeuroStrata").join("active_session.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({ "namespace": "MyProj", "task_id": id, "active_task_id": id }).to_string(),
+        )
+        .unwrap();
+        // The task is open, not in progress: the file's claim is stale.
+        clear_finished_task_from_session_file(&store, "MyProj", &id, &[dir.path().to_path_buf()])
+            .await;
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            file.get("task_id").is_none() && file.get("active_task_id").is_none(),
+            "{file}"
+        );
+    }
+
+    /// Cleanup for a root that never had NeuroStrata state must not create a
+    /// `.NeuroStrata` folder or a lock-file artifact just to look.
+    #[tokio::test]
+    async fn session_file_cleanup_leaves_a_root_without_state_untouched() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let dir = tempfile::tempdir().unwrap();
+        clear_finished_task_from_session_file(&store, "MyProj", &id, &[dir.path().to_path_buf()])
+            .await;
+        assert!(
+            !dir.path().join(".NeuroStrata").exists(),
+            "cleanup must not create state in a root that has none"
+        );
+        assert!(
+            !dir.path()
+                .join(".NeuroStrata")
+                .join("active_session.json.lock")
+                .exists(),
+            "cleanup must not leave a lock-file artifact"
+        );
+    }
+
+    /// Captures WARN events so a test can prove an error was surfaced rather
+    /// than swallowed by the blocking task boundary.
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = CapturedLogs;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+        }
+    }
+
+    /// Clears the phase seam even when an assertion fails.
+    struct ClearPhaseHookGuard;
+
+    impl Drop for ClearPhaseHookGuard {
+        fn drop(&mut self) {
+            set_clear_phase_hook(None);
+        }
+    }
+
+    struct SessionLockTestHookGuard;
+
+    impl Drop for SessionLockTestHookGuard {
+        fn drop(&mut self) {
+            set_session_lock_test_hook(None);
+        }
+    }
+
+    /// The write phase runs on the blocking pool: an `io::Error` there must be
+    /// logged, not dropped. A linked lock planted between the phases makes the
+    /// repeated safety check fail with `PermissionDenied`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_file_cleanup_surfaces_a_write_phase_lock_error() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &session_path,
+            json!({ "namespace": "MyProj", "task_id": id, "session_id": "ses_1" }).to_string(),
+        )
+        .unwrap();
+        let victim = dir.path().join("victim.json");
+        std::fs::write(&victim, r#"{"kept":true}"#).unwrap();
+        let lock_path = session_lock_path(&session_path);
+
+        let watched = session_path.clone();
+        let link_target = victim.clone();
+        set_clear_phase_hook(Some(Box::new(move |path| {
+            if path == watched.as_path() {
+                let _ = std::os::unix::fs::symlink(&link_target, &lock_path);
+            }
+        })));
+        let _guard = ClearPhaseHookGuard;
+
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        clear_finished_task_from_session_file(&store, "MyProj", &id, &[dir.path().to_path_buf()])
+            .await;
+        drop(_subscriber);
+
+        let text = logs.text();
+        assert!(
+            text.contains("could not lock or write the session file"),
+            "the write-phase io::Error must be surfaced: {text}"
+        );
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        assert_eq!(
+            file["task_id"],
+            json!(id),
+            "the refused write leaves the file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            r#"{"kept":true}"#
+        );
+    }
+
+    /// A session file swapped for a symlink between the phases is a clean
+    /// no-op: neither the link nor its target is written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_file_cleanup_ignores_a_file_swapped_to_a_symlink_between_phases() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &session_path,
+            json!({ "namespace": "MyProj", "task_id": id, "session_id": "ses_1" }).to_string(),
+        )
+        .unwrap();
+        let victim = dir.path().join("victim.json");
+        let victim_state = r#"{"namespace":"Other","task_id":"other"}"#;
+        std::fs::write(&victim, victim_state).unwrap();
+
+        let watched = session_path.clone();
+        let link_target = victim.clone();
+        set_clear_phase_hook(Some(Box::new(move |path| {
+            if path == watched.as_path() {
+                let _ = std::fs::remove_file(&watched);
+                let _ = std::os::unix::fs::symlink(&link_target, &watched);
+            }
+        })));
+        let _guard = ClearPhaseHookGuard;
+
+        clear_finished_task_from_session_file(&store, "MyProj", &id, &[dir.path().to_path_buf()])
+            .await;
+
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            victim_state,
+            "a swapped symlink's target must not be rewritten"
+        );
+        assert!(
+            std::fs::symlink_metadata(&session_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the swapped link is left as it is"
+        );
+    }
+
+    /// The file disappearing between the phases is a clean no-op, not an
+    /// error and never a reason to recreate it.
+    #[tokio::test]
+    async fn session_file_cleanup_tolerates_a_file_removed_between_phases() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &session_path,
+            json!({ "namespace": "MyProj", "task_id": id, "session_id": "ses_1" }).to_string(),
+        )
+        .unwrap();
+
+        let watched = session_path.clone();
+        set_clear_phase_hook(Some(Box::new(move |path| {
+            if path == watched.as_path() {
+                let _ = std::fs::remove_file(&watched);
+            }
+        })));
+        let _guard = ClearPhaseHookGuard;
+
+        clear_finished_task_from_session_file(&store, "MyProj", &id, &[dir.path().to_path_buf()])
+            .await;
+
+        assert!(!session_path.exists(), "a missing file is not recreated");
+        assert_eq!(
+            std::fs::read_dir(session_path.parent().unwrap())
+                .unwrap()
+                .count(),
+            0,
+            "no lock artifact is left behind"
+        );
+    }
+
+    fn test_session_path(root: &std::path::Path) -> std::path::PathBuf {
+        root.join(".NeuroStrata").join("active_session.json")
+    }
+
+    fn write_test_lock(
+        lock_path: &std::path::Path,
+        pid: u32,
+        token: &str,
+        age: std::time::Duration,
+    ) {
+        let created = now_millis().saturating_sub(age.as_millis() as u64);
+        std::fs::write(
+            lock_path,
+            json!({ "pid": pid, "token": token, "created_ms": created }).to_string(),
+        )
+        .unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    #[test]
+    fn session_lock_serializes_holders_and_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+
+        let guard = SessionFileLock::acquire_blocking(&session_path).unwrap();
+        let err = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(40),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+
+        drop(guard);
+        let again = SessionFileLock::acquire_blocking(&session_path).unwrap();
+        drop(again);
+        assert!(
+            !lock_path.exists(),
+            "a released lock leaves no artifact behind"
+        );
+    }
+
+    #[test]
+    fn session_lock_recovers_a_stale_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        write_test_lock(
+            &lock_path,
+            999_999,
+            "stale-holder",
+            std::time::Duration::from_millis(11_000),
+        );
+
+        let guard = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(500),
+        )
+        .unwrap();
+        let held: Value =
+            serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_ne!(held["token"], json!("stale-holder"));
+        assert_eq!(held["pid"], json!(std::process::id()));
+        assert!(held.get("created_ms").is_some());
+        drop(guard);
+        assert!(!lock_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_lock_recovers_a_provably_dead_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        write_test_lock(
+            &lock_path,
+            999_999,
+            "dead-holder",
+            std::time::Duration::from_millis(1_000),
+        );
+
+        let guard = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(500),
+        )
+        .unwrap();
+        let held: Value =
+            serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(held["token"], json!(guard.token));
+        drop(guard);
+    }
+
+    #[test]
+    fn session_lock_release_never_unlinks_another_holders_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        let guard = SessionFileLock::acquire_blocking(&session_path).unwrap();
+
+        // A breaker replaced the lock while this holder still believed it
+        // owned the file. Release must verify the token and leave it alone.
+        std::fs::write(
+            &lock_path,
+            json!({
+                "pid": std::process::id(),
+                "token": "another-holder",
+                "created_ms": now_millis(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        drop(guard);
+        assert!(lock_path.exists(), "another holder's lock must survive");
+        let held: Value =
+            serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(held["token"], json!("another-holder"));
+    }
+
+    fn lock_leftovers(ns_dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(ns_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "active_session.json")
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The stale check and the rename are separated by the `.break` re-read:
+    /// if a live winner replaced the stale lock meanwhile, the breaker must
+    /// leave it alone and never produce a `.stale` rename.
+    #[test]
+    fn session_lock_break_aborts_when_the_lock_became_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        let break_path = session_break_path(&session_path);
+        write_test_lock(
+            &lock_path,
+            999_999,
+            "stale-holder",
+            std::time::Duration::from_millis(11_000),
+        );
+        let observed = read_lock_snapshot(&lock_path).unwrap().unwrap();
+
+        // The stale holder finished and a live winner took the lock between
+        // the stale check and the breaker's serialized re-read.
+        std::fs::remove_file(&lock_path).unwrap();
+        write_test_lock(
+            &lock_path,
+            std::process::id(),
+            "live-holder",
+            std::time::Duration::ZERO,
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        assert!(
+            !break_stale_session_lock(&lock_path, &break_path, &observed, deadline).unwrap(),
+            "a lock that changed must never be renamed"
+        );
+        let held: Value =
+            serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(held["token"], json!("live-holder"));
+        assert!(!break_path.exists(), "the break marker must be released");
+        assert_eq!(
+            lock_leftovers(session_path.parent().unwrap()),
+            vec![String::from("active_session.json.lock")],
+            "no .stale or .break artifact may be left behind"
+        );
+    }
+
+    /// If a breaker renamed the lock we just created, the post-acquire
+    /// barrier must not enter the critical section nor unlink the newer file.
+    #[test]
+    fn session_lock_barrier_detects_a_renamed_fresh_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        let break_path = session_break_path(&session_path);
+        write_lock_payload(&lock_path, "own-token").unwrap();
+        let own = read_lock_snapshot(&lock_path).unwrap().unwrap();
+
+        let renamed = unique_stale_lock_path(&lock_path);
+        std::fs::rename(&lock_path, &renamed).unwrap();
+        write_test_lock(
+            &lock_path,
+            std::process::id(),
+            "newer-holder",
+            std::time::Duration::ZERO,
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut attempt = 0;
+        let outcome = post_acquire_barrier(
+            &lock_path,
+            &break_path,
+            "own-token",
+            &own,
+            deadline,
+            &mut attempt,
+        )
+        .unwrap();
+        assert_eq!(outcome, BarrierOutcome::Retry);
+        let held: Value =
+            serde_json::from_str(&std::fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(
+            held["token"],
+            json!("newer-holder"),
+            "the newer holder's lock must survive"
+        );
+    }
+
+    #[test]
+    fn session_lock_waits_for_a_live_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        let break_path = session_break_path(&session_path);
+        write_test_lock(
+            &break_path,
+            std::process::id(),
+            "live-breaker",
+            std::time::Duration::ZERO,
+        );
+
+        let started = std::time::Instant::now();
+        let err = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(100),
+            "a live break must be waited out, not ignored"
+        );
+        assert!(!lock_path.exists(), "no lock may be created while breaking");
+        assert!(break_path.exists(), "another process's break is not ours");
+    }
+
+    #[test]
+    fn session_lock_recovers_an_age_stale_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        let break_path = session_break_path(&session_path);
+        write_test_lock(
+            &break_path,
+            999_999,
+            "abandoned-breaker",
+            std::time::Duration::from_millis(11_000),
+        );
+
+        let guard = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(800),
+        )
+        .unwrap();
+        drop(guard);
+        assert!(!lock_path.exists());
+        assert!(!break_path.exists());
+        assert_eq!(
+            lock_leftovers(session_path.parent().unwrap()),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Write a raw (possibly empty or malformed) lock file and backdate it, so
+    /// it is stale by age without carrying a parseable token.
+    fn write_raw_stale_entry(path: &std::path::Path, bytes: &[u8], age: std::time::Duration) {
+        std::fs::write(path, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+
+    /// A crashed writer can leave a 0-byte `.break`. It has no token to verify,
+    /// but it is still provably abandoned once stale; leaving it behind would
+    /// lock every later acquisition out forever.
+    #[test]
+    fn session_lock_recovers_an_age_stale_empty_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        let break_path = session_break_path(&session_path);
+        write_raw_stale_entry(&break_path, b"", std::time::Duration::from_millis(11_000));
+
+        let guard = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(800),
+        )
+        .unwrap();
+        drop(guard);
+        assert!(!lock_path.exists());
+        assert!(!break_path.exists());
+        assert_eq!(
+            lock_leftovers(session_path.parent().unwrap()),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A truncated or garbled `.break` is as tokenless as a 0-byte one and
+    /// must recover the same way, including when its JSON carries an empty
+    /// token string.
+    #[test]
+    fn session_lock_recovers_an_age_stale_malformed_break() {
+        for bytes in [
+            b"{\"pid\": 999999, \"token\"".as_slice(),
+            b"{\"pid\": 999999, \"token\": \"\"}".as_slice(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let session_path = test_session_path(dir.path());
+            std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+            let lock_path = session_lock_path(&session_path);
+            let break_path = session_break_path(&session_path);
+            write_raw_stale_entry(&break_path, bytes, std::time::Duration::from_millis(11_000));
+
+            let guard = SessionFileLock::acquire_blocking_within(
+                &session_path,
+                std::time::Duration::from_millis(800),
+            )
+            .unwrap();
+            drop(guard);
+            assert!(!lock_path.exists());
+            assert!(!break_path.exists());
+            assert_eq!(
+                lock_leftovers(session_path.parent().unwrap()),
+                Vec::<String>::new()
+            );
+        }
+    }
+
+    /// A crashed writer can leave a payload with invalid UTF-8 (a split
+    /// multi-byte sequence, arbitrary garbage). It must degrade to a tokenless
+    /// snapshot and recover by age, not abort acquisition with `InvalidData`.
+    #[test]
+    fn session_lock_recovers_an_age_stale_non_utf8_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        write_raw_stale_entry(
+            &lock_path,
+            b"\xff\xfe{\"pid\":999999,\"token\":\"split",
+            std::time::Duration::from_millis(11_000),
+        );
+
+        let guard = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(800),
+        )
+        .unwrap();
+        drop(guard);
+        assert!(!lock_path.exists());
+        assert_eq!(
+            lock_leftovers(session_path.parent().unwrap()),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn session_lock_recovers_an_age_stale_non_utf8_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        let break_path = session_break_path(&session_path);
+        write_raw_stale_entry(
+            &break_path,
+            b"\x80\x81{\"pid\":999999,\"token\":\"split",
+            std::time::Duration::from_millis(11_000),
+        );
+
+        let guard = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(800),
+        )
+        .unwrap();
+        drop(guard);
+        assert!(!lock_path.exists());
+        assert!(!break_path.exists());
+        assert_eq!(
+            lock_leftovers(session_path.parent().unwrap()),
+            Vec::<String>::new()
+        );
+    }
+
+    /// The holder can unlink the entry between `lstat` and `open`; that is an
+    /// absent entry, not a fatal read error.
+    #[test]
+    fn session_lock_read_maps_an_unlink_race_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        write_test_lock(
+            &lock_path,
+            999_999,
+            "vanishing-holder",
+            std::time::Duration::from_millis(11_000),
+        );
+
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        let watched = lock_path.clone();
+        set_session_lock_test_hook(Some(Box::new(move |path, phase| {
+            if phase == "read:before_open"
+                && path == watched.as_path()
+                && !fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = std::fs::remove_file(&watched);
+            }
+        })));
+        let _guard = SessionLockTestHookGuard;
+
+        assert!(
+            read_lock_snapshot(&lock_path).unwrap().is_none(),
+            "an entry unlinked after lstat reads as absent"
+        );
+    }
+
+    /// End to end: a stale lock that vanishes under the `AlreadyExists` read
+    /// must let acquisition retry and succeed instead of bubbling NotFound.
+    #[test]
+    fn session_lock_retries_when_the_stale_lock_vanishes_after_lstat() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        write_test_lock(
+            &lock_path,
+            999_999,
+            "vanishing-holder",
+            std::time::Duration::from_millis(11_000),
+        );
+
+        let fired = std::sync::atomic::AtomicBool::new(false);
+        let watched = lock_path.clone();
+        set_session_lock_test_hook(Some(Box::new(move |path, phase| {
+            if phase == "read:before_open"
+                && path == watched.as_path()
+                && !fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = std::fs::remove_file(&watched);
+            }
+        })));
+        let _guard = SessionLockTestHookGuard;
+
+        let guard = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(500),
+        )
+        .expect("a vanished entry must retry, not abort acquisition");
+        assert_eq!(
+            read_lock_snapshot(&lock_path)
+                .unwrap()
+                .and_then(|snapshot| snapshot.token),
+            Some(guard.token.clone())
+        );
+        drop(guard);
+        assert!(!lock_path.exists());
+        assert_eq!(
+            lock_leftovers(session_path.parent().unwrap()),
+            Vec::<String>::new()
+        );
+    }
+
+    fn test_lock_snapshot(
+        token: Option<&str>,
+        dev_ino: Option<(u64, u64)>,
+        mtime_ms: u64,
+        len: u64,
+    ) -> LockSnapshot {
+        LockSnapshot {
+            token: token.map(str::to_owned),
+            pid: None,
+            dev_ino,
+            mtime: Some(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(mtime_ms),
+            ),
+            len,
+        }
+    }
+
+    /// A token on only one side is never the same entry; two tokenless
+    /// snapshots need mtime/size and, when both expose it, the same inode.
+    #[test]
+    fn same_lock_identity_requires_token_presence_parity_and_metadata() {
+        let one = (1, 10);
+        let two = (1, 11);
+        assert!(same_lock_identity(
+            &test_lock_snapshot(Some("t"), Some(one), 1, 1),
+            &test_lock_snapshot(Some("t"), Some(two), 2, 2),
+        ));
+        assert!(!same_lock_identity(
+            &test_lock_snapshot(Some("t"), Some(one), 1, 1),
+            &test_lock_snapshot(Some("u"), Some(one), 1, 1),
+        ));
+        assert!(!same_lock_identity(
+            &test_lock_snapshot(Some("t"), Some(one), 1, 1),
+            &test_lock_snapshot(None, Some(one), 1, 1),
+        ));
+        assert!(!same_lock_identity(
+            &test_lock_snapshot(None, Some(one), 1, 1),
+            &test_lock_snapshot(Some("t"), Some(one), 1, 1),
+        ));
+        assert!(same_lock_identity(
+            &test_lock_snapshot(None, Some(one), 1, 1),
+            &test_lock_snapshot(None, Some(one), 1, 1),
+        ));
+        assert!(!same_lock_identity(
+            &test_lock_snapshot(None, Some(one), 1, 1),
+            &test_lock_snapshot(None, Some(one), 2, 1),
+        ));
+        assert!(!same_lock_identity(
+            &test_lock_snapshot(None, Some(one), 1, 1),
+            &test_lock_snapshot(None, Some(one), 1, 2),
+        ));
+        assert!(!same_lock_identity(
+            &test_lock_snapshot(None, Some(one), 1, 1),
+            &test_lock_snapshot(None, Some(two), 1, 1),
+        ));
+        assert!(same_lock_identity(
+            &test_lock_snapshot(None, None, 1, 1),
+            &test_lock_snapshot(None, None, 1, 1),
+        ));
+        assert!(!same_lock_identity(
+            &test_lock_snapshot(None, None, 1, 1),
+            &test_lock_snapshot(None, None, 1, 2),
+        ));
+    }
+
+    /// A stale tokenless marker rewritten in place as a fresh live one (same
+    /// inode) must survive the recheck and the rename.
+    #[test]
+    fn session_lock_break_recheck_refuses_a_fresh_live_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let break_path = session_break_path(&session_path);
+        write_raw_stale_entry(&break_path, b"", std::time::Duration::from_millis(11_000));
+        let observed = read_lock_snapshot(&break_path).unwrap().unwrap();
+
+        let watched = break_path.clone();
+        set_session_lock_test_hook(Some(Box::new(move |path, phase| {
+            if path == watched.as_path() && phase == "break:before_recheck" {
+                std::fs::write(
+                    &watched,
+                    json!({
+                        "pid": std::process::id(),
+                        "token": "fresh-live-breaker",
+                        "created_ms": now_millis(),
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+        })));
+        let _guard = SessionLockTestHookGuard;
+
+        assert!(
+            !recover_stale_break(&break_path, &observed),
+            "a fresh live marker must never be recovered"
+        );
+        let current = read_lock_snapshot(&break_path).unwrap().unwrap();
+        assert_eq!(current.token.as_deref(), Some("fresh-live-breaker"));
+    }
+
+    /// A fresh tokenless rewrite (same inode, new mtime) also fails the
+    /// recheck's stale gate.
+    #[test]
+    fn session_lock_break_recheck_refuses_a_fresh_tokenless_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let break_path = session_break_path(&session_path);
+        write_raw_stale_entry(&break_path, b"", std::time::Duration::from_millis(11_000));
+        let observed = read_lock_snapshot(&break_path).unwrap().unwrap();
+
+        let watched = break_path.clone();
+        set_session_lock_test_hook(Some(Box::new(move |path, phase| {
+            if path == watched.as_path() && phase == "break:before_recheck" {
+                std::fs::write(&watched, b"").unwrap();
+            }
+        })));
+        let _guard = SessionLockTestHookGuard;
+
+        assert!(!recover_stale_break(&break_path, &observed));
+        assert!(break_path.exists());
+    }
+
+    /// A stale tokenless marker replaced by a different stale tokenless inode
+    /// with the *same* mtime and size fails the identity gate even though the
+    /// metadata alone would match. Build the sibling replacement while the
+    /// original still exists so the inode is guaranteed distinct (ext4 happily
+    /// reuses an inode when the old name is removed first), then atomically
+    /// rename it over the marker.
+    #[cfg(unix)]
+    #[test]
+    fn session_lock_break_recheck_refuses_a_different_inode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let break_path = session_break_path(&session_path);
+        write_raw_stale_entry(&break_path, b"", std::time::Duration::from_millis(11_000));
+        let observed = read_lock_snapshot(&break_path).unwrap().unwrap();
+        let observed_mtime = observed.mtime.expect("a regular entry has an mtime");
+
+        let watched = break_path.clone();
+        set_session_lock_test_hook(Some(Box::new(move |path, phase| {
+            if path == watched.as_path() && phase == "break:before_recheck" {
+                let replacement = watched.with_file_name("active_session.json.lock.break.next");
+                std::fs::write(&replacement, b"").unwrap();
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&replacement)
+                    .unwrap();
+                file.set_modified(observed_mtime).unwrap();
+                drop(file);
+
+                let original = std::fs::metadata(&watched).unwrap();
+                let next = std::fs::metadata(&replacement).unwrap();
+                assert_eq!(
+                    next.modified().unwrap(),
+                    observed_mtime,
+                    "the replacement must carry the exact observed mtime"
+                );
+                assert_ne!(
+                    (original.dev(), original.ino()),
+                    (next.dev(), next.ino()),
+                    "the replacement must be a different inode"
+                );
+                std::fs::rename(&replacement, &watched).unwrap();
+            }
+        })));
+        let _guard = SessionLockTestHookGuard;
+
+        assert!(
+            !recover_stale_break(&break_path, &observed),
+            "a same-mtime different inode must fail the identity gate"
+        );
+        assert_eq!(
+            std::fs::read(&break_path).unwrap(),
+            Vec::<u8>::new(),
+            "the replacement is left intact"
+        );
+        assert_eq!(
+            lock_leftovers(break_path.parent().unwrap()),
+            vec!["active_session.json.lock.break".to_owned()],
+            "no .stale rename or temp artifact is left behind"
+        );
+    }
+
+    /// The final regular-file gate runs after the recheck, so a symlink
+    /// swapped in immediately before the rename is still refused untouched.
+    #[cfg(unix)]
+    #[test]
+    fn session_lock_break_refuses_a_symlink_swapped_before_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let break_path = session_break_path(&session_path);
+        write_raw_stale_entry(&break_path, b"", std::time::Duration::from_millis(11_000));
+        let observed = read_lock_snapshot(&break_path).unwrap().unwrap();
+        let victim = dir.path().join("victim.json");
+        std::fs::write(&victim, r#"{"kept":true}"#).unwrap();
+
+        let watched = break_path.clone();
+        let link_target = victim.clone();
+        set_session_lock_test_hook(Some(Box::new(move |path, phase| {
+            if path == watched.as_path() && phase == "break:before_rename" {
+                let _ = std::fs::remove_file(&watched);
+                let _ = std::os::unix::fs::symlink(&link_target, &watched);
+            }
+        })));
+        let _guard = SessionLockTestHookGuard;
+
+        assert!(!recover_stale_break(&break_path, &observed));
+        assert!(
+            std::fs::symlink_metadata(&break_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the swapped link must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            r#"{"kept":true}"#
+        );
+    }
+
+    /// A fresh tokenless `.break` is still honored by the TTL: recovery must
+    /// not delete an entry a live (but payload-less) breaker may own yet.
+    #[test]
+    fn session_lock_waits_out_a_fresh_empty_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let break_path = session_break_path(&session_path);
+        std::fs::write(&break_path, b"").unwrap();
+
+        let err = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(break_path.exists(), "a fresh break is not ours to delete");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_lock_recovers_a_dead_pid_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        let break_path = session_break_path(&session_path);
+        write_test_lock(
+            &break_path,
+            999_999,
+            "dead-breaker",
+            std::time::Duration::from_millis(1_000),
+        );
+
+        let guard = SessionFileLock::acquire_blocking_within(
+            &session_path,
+            std::time::Duration::from_millis(800),
+        )
+        .unwrap();
+        drop(guard);
+        assert!(!lock_path.exists());
+        assert!(!break_path.exists());
+    }
+
+    /// Six writers starting against the same abandoned lock must all land:
+    /// the break protocol serializes recovery and every key survives.
+    #[test]
+    fn session_lock_six_writer_stale_herd_keeps_every_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns_dir = dir.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let session_path = test_session_path(dir.path());
+        let lock_path = session_lock_path(&session_path);
+        let break_path = session_break_path(&session_path);
+        std::fs::write(&session_path, json!({ "namespace": "MyProj" }).to_string()).unwrap();
+        write_test_lock(
+            &lock_path,
+            999_999,
+            "stale-holder",
+            std::time::Duration::from_millis(11_000),
+        );
+
+        let mut handles = Vec::new();
+        for writer in 0..6u32 {
+            let path = session_path.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..5u32 {
+                    let guard = SessionFileLock::acquire_blocking_within(
+                        &path,
+                        std::time::Duration::from_millis(2500),
+                    )
+                    .unwrap();
+                    let mut value: Value =
+                        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+                    value[format!("writer_{writer}_{i}")] = json!(i);
+                    let body = serde_json::to_string(&value).unwrap();
+                    harness_plugins::write_atomically(&path, &body).unwrap();
+                    drop(guard);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        assert_eq!(value["namespace"], json!("MyProj"));
+        for writer in 0..6u32 {
+            for i in 0..5u32 {
+                assert_eq!(value[format!("writer_{writer}_{i}")], json!(i));
+            }
+        }
+        assert!(!lock_path.exists());
+        assert!(!break_path.exists());
+        let names = lock_leftovers(&ns_dir);
+        assert_eq!(names, Vec::<String>::new(), "no lock artifacts survive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_lock_refuses_symlinked_lock_and_break_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns_dir = dir.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let session_path = test_session_path(dir.path());
+        let lock_path = session_lock_path(&session_path);
+        let break_path = session_break_path(&session_path);
+        let victim = dir.path().join("victim.json");
+        std::fs::write(&victim, r#"{"kept":true}"#).unwrap();
+        std::os::unix::fs::symlink(&victim, &lock_path).unwrap();
+
+        let err = session_state_is_safe(&ns_dir, &session_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        let started = std::time::Instant::now();
+        let err = SessionFileLock::acquire_blocking(&session_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1000),
+            "a linked lock must be refused fast, not waited on"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            r#"{"kept":true}"#
+        );
+        assert!(!break_path.exists());
+
+        std::fs::remove_file(&lock_path).unwrap();
+        let dangling = dir.path().join("missing-target.json");
+        std::os::unix::fs::symlink(&dangling, &break_path).unwrap();
+        let err = SessionFileLock::acquire_blocking(&session_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            !lock_path.exists(),
+            "no lock may be created past a linked break"
+        );
+        assert!(!dangling.exists(), "a dangling target is never created");
+        assert_eq!(
+            lock_leftovers(&ns_dir),
+            vec![String::from("active_session.json.lock.break")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_lock_release_leaves_a_swapped_symlink_and_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        let lock_path = session_lock_path(&session_path);
+        let victim = dir.path().join("victim.json");
+        std::fs::write(&victim, r#"{"kept":true}"#).unwrap();
+        let guard = SessionFileLock::acquire_blocking(&session_path).unwrap();
+
+        // Swap the regular lock for a symlink before release: neither the
+        // link nor its target may be removed.
+        std::fs::remove_file(&lock_path).unwrap();
+        std::os::unix::fs::symlink(&victim, &lock_path).unwrap();
+        drop(guard);
+        assert!(
+            std::fs::symlink_metadata(&lock_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the swapped symlink must survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            r#"{"kept":true}"#
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_file_write_refuses_a_symlinked_state_dir() {
+        let project = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(target.path(), project.path().join(".NeuroStrata")).unwrap();
+
+        persist_active_session_file_with_home(project.path(), "MyProj", &[], None, &[]);
+        assert!(
+            !target.path().join("active_session.json").exists(),
+            "a linked state folder must not receive session state"
+        );
+        assert!(!target.path().join("active_session.json.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_file_write_refuses_a_symlinked_session_file() {
+        let project = tempfile::tempdir().unwrap();
+        let ns_dir = project.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let victim = project.path().join("victim.json");
+        std::fs::write(&victim, r#"{"kept":true}"#).unwrap();
+        std::os::unix::fs::symlink(&victim, ns_dir.join("active_session.json")).unwrap();
+
+        persist_active_session_file_with_home(project.path(), "MyProj", &[], None, &[]);
+        let after = std::fs::read_to_string(&victim).unwrap();
+        assert_eq!(after, r#"{"kept":true}"#);
+        assert!(
+            !ns_dir.join("active_session.json.lock").exists(),
+            "no lock may be created for a refused session file"
+        );
+    }
+
+    /// Writing a task always overwrites or drops the claim fields the
+    /// previous task left, so a stale `session_id` or injection cannot make
+    /// the new task look like the old session's claim.
+    #[test]
+    fn session_file_write_clears_stale_task_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let ns_dir = dir.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let session_path = test_session_path(dir.path());
+        std::fs::write(
+            &session_path,
+            json!({
+                "namespace": "MyProj",
+                "task_id": "old-task",
+                "active_task_id": "old-task",
+                "status": "in_progress",
+                "session_id": "ses_old",
+                "subagent_prompt_injection": "stale injection",
+                "kept": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let payload = MemoryPayload {
+            content: "the new work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "task": { "status": "in_progress" } }),
+        };
+
+        persist_active_session_file_with_home(
+            dir.path(),
+            "MyProj",
+            &[],
+            Some(("new-task", &payload)),
+            &[],
+        );
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        assert_eq!(file["task_id"], json!("new-task"));
+        assert_eq!(file["kept"], json!(true));
+        assert!(file.get("active_task_id").is_none(), "{file}");
+        assert!(file.get("session_id").is_none(), "{file}");
+        assert!(file.get("subagent_prompt_injection").is_none(), "{file}");
+
+        let claimed = MemoryPayload {
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses_new",
+                    "subagent_prompt_injection": "fresh injection",
+                }
+            }),
+            ..payload
+        };
+        persist_active_session_file_with_home(
+            dir.path(),
+            "MyProj",
+            &[],
+            Some(("new-task", &claimed)),
+            &[],
+        );
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        assert_eq!(file["session_id"], json!("ses_new"));
+        assert_eq!(file["subagent_prompt_injection"], json!("fresh injection"));
+        assert!(file.get("active_task_id").is_none(), "{file}");
+    }
+
     #[tokio::test]
     async fn claim_after_completion_still_refused() {
         let store = store_with_namespace("MyProj").await;
@@ -11303,6 +16285,227 @@ exit 0
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0].as_str(), Some(mem_id.as_str()));
         assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
+    }
+
+    /// Writes a decision row with the given metadata; returns its id.
+    async fn put_decision(
+        store: &Arc<dyn VectorStore>,
+        memory_type: &str,
+        content: &str,
+        metadata: Value,
+    ) -> String {
+        let mem_id = uuid::Uuid::new_v4().to_string();
+        let vector = StubEmbedder.embed(content).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                &mem_id,
+                vector,
+                MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: memory_type.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap();
+        mem_id
+    }
+
+    async fn complete_with_lesson(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "reason": "shipped",
+                "memory": { "content": "the lesson of this work" }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("completes");
+        serde_json::from_str(&reply).expect("json reply")
+    }
+
+    #[tokio::test]
+    async fn completing_a_task_lists_memories_waiting_on_it() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        claim(&store, &id).await;
+
+        let rule = put_decision(
+            &store,
+            "rule",
+            "Reply only on #465. Revisit after the merge.",
+            json!({ "waits_on": id.as_str() }),
+        )
+        .await;
+        let fact = put_decision(
+            &store,
+            "fact",
+            "The race is out of scope",
+            json!({ "waits_on": [id.as_str()] }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "waits elsewhere",
+            json!({ "waits_on": other.as_str() }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "already retired",
+            json!({ "waits_on": id.as_str(), "valid_to": 1 }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "fact",
+            "already archived",
+            json!({ "waits_on": id.as_str(), "archived": true }),
+        )
+        .await;
+        // The older tombstone shape: a non-zero number.
+        put_decision(
+            &store,
+            "fact",
+            "archived the old way",
+            json!({ "waits_on": id.as_str(), "archived": 1 }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "already superseded",
+            json!({ "waits_on": id.as_str(), "superseded_by": "newer" }),
+        )
+        .await;
+        put_decision(
+            &store,
+            "rule",
+            "unresolved mesh variant",
+            json!({ "waits_on": id.as_str(), "mesh": { "conflict": true } }),
+        )
+        .await;
+
+        let parsed = complete_with_lesson(&store, &id).await;
+        let mut listed: Vec<(String, String)> = parsed["waiting_memories"]
+            .as_array()
+            .expect("waiting_memories is a list")
+            .iter()
+            .map(|m| {
+                (
+                    m["id"].as_str().unwrap().to_string(),
+                    m["first_sentence"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        listed.sort();
+        let mut expected = vec![
+            (rule, "Reply only on #465.".to_string()),
+            (fact, "The race is out of scope".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(listed, expected);
+        let hint = parsed["retire_hint"]
+            .as_str()
+            .expect("hint when something waits");
+        assert!(hint.contains("neurostrata_supersede_memory"), "{hint}");
+        assert!(hint.contains("neurostrata_archive_memory"), "{hint}");
+    }
+
+    #[test]
+    fn first_sentence_stops_at_the_first_sentence_end_or_line_end() {
+        assert_eq!(first_sentence("Ship it? Yes. Later"), "Ship it?");
+        assert_eq!(first_sentence("Stop now! Then rest."), "Stop now!");
+        assert_eq!(first_sentence("Use podman. Never docker."), "Use podman.");
+        assert_eq!(first_sentence("one line\nsecond. line"), "one line");
+        assert_eq!(first_sentence("v1.2 ships"), "v1.2 ships");
+        let long = "a".repeat(250);
+        assert_eq!(first_sentence(&long), format!("{}...", "a".repeat(200)));
+    }
+
+    #[tokio::test]
+    async fn completing_a_task_with_nothing_waiting_returns_an_empty_list() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        let parsed = complete_with_lesson(&store, &id).await;
+        assert_eq!(parsed.get("waiting_memories"), Some(&json!([])));
+        assert!(parsed.get("retire_hint").is_none());
+    }
+
+    #[tokio::test]
+    async fn path_2_link_memory_id_reaches_a_canonical_row_through_a_case_variant() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        // The row lives under the stored namespace's exact spelling.
+        let canonical = "MyProj::lesson-1";
+        let vector = StubEmbedder.embed("an existing memory").await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                canonical,
+                vector.clone(),
+                MemoryPayload {
+                    content: "an existing memory".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "access_count": 3 }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "link_memory_id": "myproj::lesson-1",
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the case-variant address resolves to the canonical row");
+
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["task"]["status"], json!("done"));
+        assert_eq!(
+            parsed["extracted_memory_ids"],
+            json!([canonical]),
+            "the reply names the row that was written"
+        );
+        let (kept_vector, kept) = store.get("MyProj", canonical).await.unwrap().unwrap();
+        assert_eq!(kept_vector, vector, "the linked memory keeps its vector");
+        assert_eq!(kept.metadata["extracted_from"], json!([id.as_str()]));
+        assert!(
+            store
+                .get("MyProj", "myproj::lesson-1")
+                .await
+                .unwrap()
+                .is_none(),
+            "linking must not fork a differently-cased twin"
+        );
     }
 
     #[tokio::test]
@@ -11827,6 +17030,234 @@ exit 0
     }
 
     impl crate::traits::AsAny for SlowGetStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Wraps a real store and counts vector searches, so a test can show a
+    /// handler did no search work rather than only that its reply lacks a
+    /// field.
+    struct SearchCountingStore {
+        inner: Arc<dyn VectorStore>,
+        searches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for SearchCountingStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.searches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for SearchCountingStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Wraps a real store and pauses the block filter (`get_many`, which only
+    /// `task_payload_without_retired_entries` calls) so a test can land a
+    /// completion between the refresh's selection and its persist.
+    struct GatedFilterStore {
+        inner: Arc<dyn VectorStore>,
+        filter_entered: Arc<tokio::sync::Semaphore>,
+        filter_release: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for GatedFilterStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+        async fn get_many(
+            &self,
+            namespaces: &[&str],
+            ids: &[String],
+        ) -> anyhow::Result<Vec<(String, MemoryPayload)>> {
+            self.filter_entered.add_permits(1);
+            self.filter_release
+                .acquire()
+                .await
+                .expect("the filter release semaphore is open")
+                .forget();
+            self.inner.get_many(namespaces, ids).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for GatedFilterStore {
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -12771,12 +18202,7 @@ exit 0
 
         // The verbatim spelling a claim stores matches the caller's plain root,
         // and beats an unstamped claim listed earlier.
-        let rows = [
-            open_mine.clone(),
-            other.clone(),
-            unstamped.clone(),
-            mine,
-        ];
+        let rows = [open_mine.clone(), other.clone(), unstamped.clone(), mine];
         assert_eq!(pick(&rows, r"C:\repo\mine").as_deref(), Some("t-mine"));
         // A task claimed in another worktree, or with no worktree stamped
         // (it may come from any folder of the namespace), is never named.
@@ -13017,6 +18443,172 @@ exit 0
             gate_tasks.len(),
             1,
             "exactly one gate-point task for a non-git project"
+        );
+    }
+
+    #[tokio::test]
+    async fn site_refuses_illegal_namespace() {
+        for illegal in ["team:proj", "a b", ".hidden"] {
+            let store = temp_store().await;
+            let reply = handle_task_create(
+                json!({ "namespace": illegal, "title": "probe task" }),
+                emb(),
+                store.clone(),
+            )
+            .await;
+            assert!(
+                reply.starts_with("ERROR [NAMESPACE]"),
+                "{illegal:?} was not refused: {reply}"
+            );
+            assert!(
+                store.list_namespaces().await.unwrap().is_empty(),
+                "{illegal:?} reached the store"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_task_create_refuses_illegal_namespace_before_any_store_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_task_create(
+            json!({ "namespace": "team:proj", "title": "probe task" }),
+            emb(),
+            store,
+        )
+        .await;
+        assert!(reply.starts_with("ERROR [NAMESPACE]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "format validation must run before resolve_namespace consults the store"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_create_refuses_a_malformed_parent_before_catalog_access() {
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_task_create(
+            json!({
+                "namespace": "MyProj",
+                "title": "child task",
+                "parent_id": "bad id",
+            }),
+            emb(),
+            store,
+        )
+        .await;
+        assert!(reply.starts_with("ERROR [ID]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "a malformed parent id must not consult the namespace catalog"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_handlers_refuse_a_foreign_prefix_before_any_store_read() {
+        let id = "other::task-1";
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_task_claim(
+            json!({ "namespace": "probe", "id": id, "session_id": "s-1" }),
+            store,
+        )
+        .await;
+        assert!(reply.contains("names namespace"), "claim: {reply}");
+        assert_eq!(mock.get_calls(), 0, "claim read the store");
+        assert_eq!(mock.upsert_calls(), 0, "claim wrote the store");
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_task_update(
+            json!({ "namespace": "probe", "id": id, "note": "touch" }),
+            emb(),
+            store,
+        )
+        .await;
+        assert!(reply.contains("names namespace"), "update: {reply}");
+        assert_eq!(mock.get_calls(), 0, "update read the store");
+        assert_eq!(mock.upsert_calls(), 0, "update wrote the store");
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_task_get(json!({ "namespace": "probe", "id": id }), store).await;
+        assert!(reply.contains("names namespace"), "get: {reply}");
+        assert_eq!(mock.get_calls(), 0, "get read the store");
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_task_complete(
+            json!({ "namespace": "probe", "id": id }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        )
+        .await
+        .unwrap_or_else(|e| e);
+        assert!(reply.contains("names namespace"), "complete: {reply}");
+        assert_eq!(mock.get_calls(), 0, "complete read the store");
+        assert_eq!(mock.upsert_calls(), 0, "complete wrote the store");
+    }
+
+    #[tokio::test]
+    async fn task_entry_points_refuse_illegal_namespace_before_catalog_access() {
+        // Issue #412: a name refused at one task surface is refused at all of
+        // them, and no handler consults the namespace catalog first.
+        let bad = "team:proj";
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_task_list(json!({ "namespace": bad }), store).await;
+        assert!(reply.starts_with("ERROR [NAMESPACE]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "task_list consulted catalog"
+        );
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_task_validate(json!({ "namespace": bad }), store).await;
+        assert!(reply.starts_with("ERROR [NAMESPACE]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "task_validate consulted catalog"
+        );
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_bootstrap(
+            json!({ "namespace": bad, "project_root": "/tmp" }),
+            emb(),
+            store,
+        )
+        .await;
+        assert!(reply.starts_with("ERROR [NAMESPACE]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "bootstrap consulted catalog"
+        );
+
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        let store: Arc<dyn VectorStore> = mock.clone();
+        let reply = handle_task_setup(
+            json!({ "namespace": bad, "project_root": "/tmp" }),
+            emb(),
+            store,
+        )
+        .await;
+        assert!(reply.starts_with("ERROR [NAMESPACE]"), "{reply}");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            0,
+            "task_setup consulted catalog"
         );
     }
 
@@ -13292,6 +18884,79 @@ exit 0
         assert_eq!(
             DONE_FUNNEL_MESSAGE,
             "ERROR: done is reachable only via neurostrata_task_complete, which requires memory extraction (Lock 2)."
+        );
+    }
+
+    /// A caller that only asks which task is active (the plugins' pre-edit
+    /// hook, on every mutating tool call) passes
+    /// `include_prompt_injection: false` and gets the rows without the
+    /// per-task block, so the listing does not search once per in-progress
+    /// task. Without the argument the block is still built.
+    #[tokio::test]
+    async fn task_list_leaves_out_the_prompt_block_when_asked() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = create_task(&store, "MyProj", "Fix production unwrap", 1).await;
+        handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": task_id,
+                "assignee": "agent-a",
+                "session_id": "ses_lean"
+            }),
+            store.clone(),
+        )
+        .await;
+
+        // The block is built by a search per in-progress task; the wrapper
+        // is not a LadybugStore, so that search goes through `search`.
+        let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counting: Arc<dyn VectorStore> = Arc::new(SearchCountingStore {
+            inner: store.clone(),
+            searches: searches.clone(),
+        });
+        let lean: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({
+                    "namespace": "MyProj",
+                    "status": "in_progress",
+                    "include_prompt_injection": false
+                }),
+                counting.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the lean listing must run no search"
+        );
+        let row = &lean["tasks"][0];
+        assert_eq!(row["id"], json!(task_id), "{lean}");
+        assert_eq!(row["status"], json!("in_progress"), "{lean}");
+        assert_eq!(row["session_id"], json!("ses_lean"), "{lean}");
+        assert!(
+            row.get("subagent_prompt_injection").is_none(),
+            "the lean listing must not build the block: {lean}"
+        );
+
+        let full: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                counting.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(
+            searches.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "the default listing searches to build the block"
+        );
+        assert!(
+            full["tasks"][0]["subagent_prompt_injection"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("### NeuroStrata Task & Graph Context")),
+            "the default listing still carries the block: {full}"
         );
     }
 
@@ -14037,6 +19702,10 @@ exit 0
 
     #[tokio::test]
     async fn task_setup_returns_root_hint_fields() {
+        // The marker-writing call consults NEUROSTRATA_PROJECT_ROOT when it is
+        // set, and sibling tests set it under this lock. Take the same lock so
+        // a concurrent test cannot hand this caller another test's boundary.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let tmp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(tmp.path()).unwrap();
         let repo = base.join("example-project");

@@ -2,9 +2,9 @@
  * @neurostrata/plugin-core — Shared ESM implementation for all NeuroStrata harness adapters.
  *
  * Zero `require()` calls and zero external npm runtime dependencies. Only Node built-ins
- * (node:fs, node:os, node:path) are imported. Every harness adapter (opencode, claude,
- * codex, github-cli) is a thin wrapper that re-exports this module and builds one plugin
- * via `createHarnessPlugin`.
+ * (node:crypto, node:fs, node:os, node:path) are imported. Every harness adapter
+ * (opencode, claude, codex, github-cli, openclaw, hermes) re-exports this module and
+ * builds one plugin via `createHarnessPlugin`.
  *
  * Implements:
  *  - Bug 2: findProjectRoot / discoverProjectNamespace / resolveConfig (never hardcodes "NeuroStrata")
@@ -21,16 +21,24 @@
 // ──────────────────────────────────────────────────────────────────────
 
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync
 } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 
@@ -258,8 +266,10 @@ export function usableNamespace(raw: unknown): string | undefined {
   const trimmed = raw.trim()
   let start = 0
   let end = trimmed.length
-  while (start < end && (trimmed[start] === '"' || trimmed[start] === "'")) start++
-  while (end > start && (trimmed[end - 1] === '"' || trimmed[end - 1] === "'")) end--
+  while (start < end && (trimmed[start] === '"' || trimmed[start] === "'"))
+    start++
+  while (end > start && (trimmed[end - 1] === '"' || trimmed[end - 1] === "'"))
+    end--
   const ns = trimmed.slice(start, end)
   return NAMESPACE_PATTERN.test(ns) ? ns : undefined
 }
@@ -753,9 +763,912 @@ function safeProjectStateDir(
     } catch (err) {
       if ((err as { code?: string })?.code !== 'ENOENT') return false
     }
+    // The lock and break markers are written by this protocol only. A linked
+    // or non-regular entry would turn a lock into an arbitrary-file
+    // read/rename/unlink, so refuse it before any acquisition starts.
+    for (const suffix of ['.lock', '.lock.break']) {
+      try {
+        const st = lstatSync(`${sessionPath}${suffix}`)
+        if (st.isSymbolicLink() || !st.isFile()) return false
+      } catch (err) {
+        if ((err as { code?: string })?.code !== 'ENOENT') return false
+      }
+    }
     return true
   } catch {
     return false
+  }
+}
+
+/**
+ * The lock-file protocol shared with the Rust daemon: an exclusive create
+ * (`'wx'`) of `<session file>.lock` holding a small JSON payload, plus a
+ * short-lived `<session file>.lock.break` marker that serializes stale-lock
+ * breakers. A crashed writer **can** leave a lock file behind: `create_new`
+ * has no kernel cleanup. Kernel advisory locks (`flock`) are released on
+ * process death, but Node's built-ins expose no portable advisory locking
+ * without an external runtime or native addon, so both sides use a file and
+ * recover it by age or a provably dead PID.
+ */
+const SESSION_LOCK_TIMEOUT_MS = 2500
+/** A lock older than this is stale even when its holder cannot be checked. */
+const SESSION_LOCK_STALE_AGE_MS = 10_000
+/** A fresh lock may be broken only once a provably dead PID is this old. */
+const SESSION_LOCK_DEAD_PID_AGE_MS = 500
+/** Never honor a `.break` marker past the acquisition timeout (10s > 2.5s). */
+const SESSION_LOCK_BREAK_TTL_MS = SESSION_LOCK_STALE_AGE_MS
+const SESSION_LOCK_BACKOFF_MS = [5, 10, 20, 25] as const
+/** The same 4 KiB payload cap the Rust reader uses. */
+const SESSION_LOCK_PAYLOAD_CAP = 4096
+const SESSION_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
+const SESSION_LOCK_NO_FOLLOW = (() => {
+  const flags = constants as { O_NOFOLLOW?: number }
+  return typeof flags.O_NOFOLLOW === 'number' ? flags.O_NOFOLLOW : 0
+})()
+/**
+ * `O_NONBLOCK` where the platform has it: a FIFO planted in place of a state
+ * file must not stall a hook inside `open` before its `fstat` can refuse it.
+ */
+const SESSION_LOCK_NO_BLOCK = (() => {
+  const flags = constants as { O_NONBLOCK?: number }
+  return typeof flags.O_NONBLOCK === 'number' ? flags.O_NONBLOCK : 0
+})()
+
+let sessionLockSeq = 0
+let atomicWriteSeq = 0
+
+/**
+ * Deadline clock for the lock protocol. `performance.now()` is monotonic, so
+ * a wall-clock jump can neither stretch a retry window nor time one out
+ * early. Payload `created_ms` stays wall clock: it is read by the Rust side
+ * and compared across processes.
+ */
+function sessionLockNow(): number {
+  return performance.now()
+}
+
+/** One lock warning per operation/path: a busy lock must not spam hooks. */
+const warnedSessionFileOps = new Set<string>()
+
+function warnSessionFile(key: string, message: string): void {
+  if (warnedSessionFileOps.has(key)) return
+  warnedSessionFileOps.add(key)
+  console.error(`[NeuroStrata] warning: ${message}`)
+}
+
+function sessionLockPath(sessionPath: string): string {
+  return `${sessionPath}.lock`
+}
+
+function sessionBreakPath(sessionPath: string): string {
+  return `${sessionLockPath(sessionPath)}.break`
+}
+
+/** `Atomics.wait` is the synchronous sleep a hook process can use. */
+function sleepSync(ms: number): void {
+  if (!(ms > 0)) return
+  Atomics.wait(SESSION_LOCK_SLEEP, 0, 0, ms)
+}
+
+interface LockSnapshot {
+  token: string | null
+  pid: number | null
+  dev: number | null
+  ino: number | null
+  mtimeMs: number
+  size: number
+}
+
+type LockEntry =
+  | { kind: 'missing' }
+  | { kind: 'unsafe'; reason: string }
+  | { kind: 'file'; snapshot: LockSnapshot }
+
+function errnoCode(err: unknown): string | undefined {
+  return (err as { code?: string })?.code
+}
+
+function safeUnlink(path: string): void {
+  try {
+    unlinkSync(path)
+  } catch {
+    // The entry is already gone (or was never ours to remove).
+  }
+}
+
+/**
+ * Read a lock/break entry without following a final symlink. `missing` is a
+ * normal state; `unsafe` is a symlink or non-regular entry the caller must
+ * reject fast instead of waiting on, renaming or unlinking.
+ */
+function readLockEntry(path: string): LockEntry {
+  let st
+  try {
+    st = lstatSync(path)
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return { kind: 'missing' }
+    return { kind: 'unsafe', reason: String((err as Error)?.message ?? err) }
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return {
+      kind: 'unsafe',
+      reason: st.isSymbolicLink() ? 'is a symlink' : 'is not a regular file'
+    }
+  }
+  let fd: number | null = null
+  try {
+    sessionLockTestHooks.beforeLockOpen?.({ path })
+    // `O_NOFOLLOW` closes the lstat/open race where the platform has it; on
+    // Windows the lstat check above is the regular-file gate. `O_NONBLOCK`
+    // keeps a FIFO swapped in between the lstat and the open from blocking
+    // the hook inside `open` before `fstat` can refuse it.
+    fd = openSync(
+      path,
+      constants.O_RDONLY | SESSION_LOCK_NO_FOLLOW | SESSION_LOCK_NO_BLOCK
+    )
+    const fst = fstatSync(fd)
+    if (!fst.isFile()) {
+      return { kind: 'unsafe', reason: 'is not a regular file' }
+    }
+    // Match the Rust reader: a lock/break payload is tiny, and a capped read
+    // keeps a pathological file from being slurped whole. A payload whose JSON
+    // starts past the cap is treated as tokenless, like a corrupt one.
+    const buffer = Buffer.allocUnsafe(SESSION_LOCK_PAYLOAD_CAP)
+    const read = readSync(fd, buffer, 0, SESSION_LOCK_PAYLOAD_CAP, 0)
+    const text = buffer.toString('utf8', 0, read)
+    let parsed: unknown = null
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      parsed = null
+    }
+    const doc =
+      typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null
+    const token =
+      doc && typeof doc.token === 'string' && doc.token.length > 0
+        ? doc.token
+        : null
+    const pid =
+      doc &&
+      typeof doc.pid === 'number' &&
+      Number.isInteger(doc.pid) &&
+      doc.pid > 0
+        ? doc.pid
+        : null
+    return {
+      kind: 'file',
+      snapshot: {
+        token,
+        pid,
+        dev: typeof fst.dev === 'number' ? fst.dev : null,
+        ino: typeof fst.ino === 'number' ? fst.ino : null,
+        mtimeMs: fst.mtimeMs,
+        size: fst.size
+      }
+    }
+  } catch (err) {
+    const code = errnoCode(err)
+    if (code === 'ENOENT') return { kind: 'missing' }
+    return {
+      kind: 'unsafe',
+      reason:
+        code === 'ELOOP'
+          ? 'is a symlink'
+          : String((err as Error)?.message ?? err)
+    }
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // already closed
+      }
+    }
+  }
+}
+
+/**
+ * Whether `pid` is provably dead on this host. `EPERM` (and any platform
+ * limitation) counts as alive, so a lock is only broken early when the
+ * process demonstrably does not exist.
+ */
+function processIsProvablyDead(pid: number): boolean {
+  // The Rust side casts to `pid_t`, so anything above `i32::MAX` is not a
+  // process id there either. Keep the same range so both sides agree.
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (err) {
+    return (err as { code?: string })?.code === 'ESRCH'
+  }
+}
+
+function snapshotAgeMs(snapshot: LockSnapshot): number {
+  return Math.max(0, Date.now() - snapshot.mtimeMs)
+}
+
+/** Age alone is enough; a fresh entry is stale only for a dead PID. */
+function snapshotIsStale(snapshot: LockSnapshot, ttlMs: number): boolean {
+  const age = snapshotAgeMs(snapshot)
+  if (age > ttlMs) return true
+  if (age <= SESSION_LOCK_DEAD_PID_AGE_MS) return false
+  return snapshot.pid !== null && processIsProvablyDead(snapshot.pid)
+}
+
+/**
+ * Tokens decide identity when present: a token on only one side is a
+ * different entry, so a tokenless or corrupt read never matches a tokened
+ * one. Two tokenless snapshots need the untouched mtime/size and, where both
+ * expose dev/ino, the same inode as well.
+ */
+function sameLockIdentity(left: LockSnapshot, right: LockSnapshot): boolean {
+  if (left.token !== null || right.token !== null) {
+    return (
+      left.token !== null && right.token !== null && left.token === right.token
+    )
+  }
+  const sameMeta = left.mtimeMs === right.mtimeMs && left.size === right.size
+  if (
+    left.dev !== null &&
+    right.dev !== null &&
+    left.ino !== null &&
+    right.ino !== null
+  ) {
+    return left.dev === right.dev && left.ino === right.ino && sameMeta
+  }
+  return sameMeta
+}
+
+function sameLockOwner(
+  own: LockSnapshot,
+  current: LockSnapshot,
+  token: string
+): boolean {
+  if (current.token !== token) return false
+  if (
+    own.dev !== null &&
+    current.dev !== null &&
+    own.ino !== null &&
+    current.ino !== null
+  ) {
+    return own.dev === current.dev && own.ino === current.ino
+  }
+  return true
+}
+
+/** Bounded jitter keeps waiters from retrying in lockstep. */
+function sessionLockBackoff(attempt: number): number {
+  const base =
+    SESSION_LOCK_BACKOFF_MS[
+      Math.min(attempt, SESSION_LOCK_BACKOFF_MS.length - 1)
+    ]
+  return base + Math.floor(Math.random() * (Math.floor(base / 2) + 1))
+}
+
+function sleepLockBackoff(deadline: number, attempt: number): void {
+  const now = sessionLockNow()
+  if (now >= deadline) return
+  sleepSync(Math.min(sessionLockBackoff(attempt), deadline - now))
+}
+
+function newSessionLockToken(): string {
+  return `${process.pid}-${Date.now()}-${sessionLockSeq++}-${Math.random()
+    .toString(36)
+    .slice(2)}`
+}
+
+/**
+ * Publish a lock/break payload. The preferred path is a unique temporary file
+ * plus `linkSync`, so the visible name never holds a 0-byte payload; on
+ * filesystems without hard links it falls back to `'wx'` at the final path.
+ * Ephemeral locks are not fsynced: power-loss durability is not needed, and a
+ * crash is recovered by age or a dead PID.
+ */
+function writeLockPayload(path: string, token: string): void {
+  const body = JSON.stringify({
+    pid: process.pid,
+    token,
+    created_ms: Date.now()
+  })
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${sessionLockSeq++}`
+  let tmpCreated = false
+  try {
+    const fd = openSync(tmp, 'wx', 0o600)
+    tmpCreated = true
+    try {
+      writeFileSync(fd, body)
+    } finally {
+      closeSync(fd)
+    }
+    try {
+      linkSync(tmp, path)
+      safeUnlink(tmp)
+      return
+    } catch (err) {
+      if (errnoCode(err) === 'EEXIST') throw err
+      // Hard links unsupported here: fall through to a direct create.
+    }
+  } catch (err) {
+    if (errnoCode(err) === 'EEXIST') {
+      if (tmpCreated) safeUnlink(tmp)
+      throw err
+    }
+    // Temp creation/write failed: fall through to a direct create.
+  }
+  if (tmpCreated) safeUnlink(tmp)
+
+  let fd: number | null = null
+  let created = false
+  try {
+    fd = openSync(path, 'wx', 0o600)
+    created = true
+    try {
+      writeFileSync(fd, body)
+    } finally {
+      // Close before removing: Windows cannot unlink an open file, and the
+      // Rust path drops the handle before `remove_file` for the same reason.
+      closeSync(fd)
+      fd = null
+    }
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // already closed
+      }
+    }
+    if (created) safeUnlink(path)
+    throw err
+  }
+}
+
+/**
+ * Remove an entry only while it still has this token and is still a regular
+ * file (not a symlink swapped in after the read). `true` also covers an
+ * already-absent entry.
+ */
+function releaseSessionEntry(path: string, token: string): boolean {
+  const entry = readLockEntry(path)
+  if (entry.kind === 'missing') return true
+  if (entry.kind !== 'file') return false
+  if (entry.snapshot.token !== token) return false
+  try {
+    const st = lstatSync(path)
+    if (st.isSymbolicLink() || !st.isFile()) return false
+  } catch (err) {
+    return errnoCode(err) === 'ENOENT'
+  }
+  try {
+    unlinkSync(path)
+    return true
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return true
+    warnSessionFile(
+      `unlock-error:${path}`,
+      `could not remove the session file lock ${path} (${String(
+        (err as Error)?.message ?? err
+      )})`
+    )
+    return false
+  }
+}
+
+/**
+ * Remove a stale `.break`, never across a link.
+ *
+ * A marker with a token is released through the token-verified path. A
+ * tokenless one (0-byte, truncated or corrupt: a crashed writer can leave all
+ * three) is re-verified as the same regular non-symlink entry and renamed to
+ * a unique `.stale` name before unlinking, exactly like
+ * `breakStaleSessionLock`. Leaving it behind would make every later
+ * acquisition wait out a marker no live breaker owns.
+ */
+function recoverStaleBreak(breakPath: string, observed: LockSnapshot): boolean {
+  const entry = readLockEntry(breakPath)
+  if (entry.kind !== 'file') return false
+  if (!snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS)) return false
+  if (!sameLockIdentity(observed, entry.snapshot)) return false
+  if (entry.snapshot.token !== null) {
+    return releaseSessionEntry(breakPath, entry.snapshot.token)
+  }
+  // No token to verify against: recheck that the marker is still stale and
+  // still tokenless as the same identity just observed, so a concurrent
+  // breaker's fresh live marker is never the one deleted. The regular,
+  // non-symlink gate runs after that recheck and immediately before the
+  // rename, closing the window in which a symlink could be swapped in.
+  sessionLockTestHooks.beforeBreakRecheck?.({ breakPath })
+  const recheck = readLockEntry(breakPath)
+  if (
+    recheck.kind !== 'file' ||
+    !snapshotIsStale(recheck.snapshot, SESSION_LOCK_BREAK_TTL_MS) ||
+    recheck.snapshot.token !== null ||
+    !sameLockIdentity(entry.snapshot, recheck.snapshot)
+  ) {
+    return false
+  }
+  sessionLockTestHooks.beforeBreakRename?.({ breakPath })
+  let st
+  try {
+    st = lstatSync(breakPath)
+  } catch (err) {
+    return errnoCode(err) === 'ENOENT'
+  }
+  if (st.isSymbolicLink() || !st.isFile()) return false
+  const stale = `${breakPath}.stale.${process.pid}.${Date.now()}.${sessionLockSeq++}`
+  try {
+    renameSync(breakPath, stale)
+  } catch (err) {
+    return errnoCode(err) === 'ENOENT'
+  }
+  safeUnlink(stale)
+  return true
+}
+
+interface SessionLockTestHooks {
+  afterLockCreated?: (info: {
+    lockPath: string
+    breakPath: string
+    token: string
+  }) => void
+  afterBreakAcquired?: (info: {
+    lockPath: string
+    breakPath: string
+    token: string
+  }) => void
+  beforeBreakRecheck?: (info: { breakPath: string }) => void
+  beforeBreakRename?: (info: { breakPath: string }) => void
+  beforeLockOpen?: (info: { path: string }) => void
+}
+
+let sessionLockTestHooks: SessionLockTestHooks = {}
+
+/**
+ * The Dekker barrier after creating `.lock`: wait out a `.break` that raced
+ * in, then verify the `.lock` path still names our token/inode. If a breaker
+ * renamed our lock, do not enter the critical section and never unlink the
+ * newer file.
+ */
+function postAcquireBarrier(
+  lockPath: string,
+  breakPath: string,
+  token: string,
+  own: LockSnapshot,
+  deadline: number,
+  wait: () => void
+): 'ok' | 'retry' | 'timeout' | 'unsafe' {
+  while (true) {
+    if (sessionLockNow() >= deadline) return 'timeout'
+    const entry = readLockEntry(breakPath)
+    if (entry.kind === 'unsafe') {
+      // The Rust side propagates the unsafe-path error from its barrier; do
+      // not mislabel a refused path as a timeout.
+      warnSessionFile(
+        `lock-unsafe:${breakPath}`,
+        `refusing the session lock break marker ${breakPath} because it ${entry.reason}; this update was skipped`
+      )
+      return 'unsafe'
+    }
+    if (entry.kind === 'file') {
+      if (
+        snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
+        recoverStaleBreak(breakPath, entry.snapshot)
+      ) {
+        continue
+      }
+      wait()
+      continue
+    }
+    break
+  }
+  const current = readLockEntry(lockPath)
+  if (current.kind === 'file' && sameLockOwner(own, current.snapshot, token)) {
+    return 'ok'
+  }
+  return 'retry'
+}
+
+/**
+ * Serialized stale-lock breaker. `observed` is the stale snapshot the
+ * acquirer saw; after taking `.break` this re-reads `.lock` and renames only
+ * the same entry. `true` means retry acquisition. `.break` is always released
+ * before returning, so acquisition never runs while holding it.
+ */
+function breakStaleSessionLock(
+  lockPath: string,
+  breakPath: string,
+  observed: LockSnapshot,
+  deadline: number
+): boolean {
+  if (sessionLockNow() >= deadline) return false
+  const token = newSessionLockToken()
+  try {
+    writeLockPayload(breakPath, token)
+  } catch (err) {
+    if (errnoCode(err) !== 'EEXIST') {
+      warnSessionFile(
+        `break-error:${breakPath}`,
+        `could not create the session lock break marker ${breakPath} (${String(
+          (err as Error)?.message ?? err
+        )})`
+      )
+      return false
+    }
+    const entry = readLockEntry(breakPath)
+    if (entry.kind !== 'file') return false
+    if (!snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS))
+      return false
+    if (!recoverStaleBreak(breakPath, entry.snapshot)) return false
+    if (sessionLockNow() >= deadline) return false
+    try {
+      writeLockPayload(breakPath, token)
+    } catch (err2) {
+      if (errnoCode(err2) !== 'EEXIST') {
+        warnSessionFile(
+          `break-error:${breakPath}`,
+          `could not create the session lock break marker ${breakPath} (${String(
+            (err2 as Error)?.message ?? err2
+          )})`
+        )
+      }
+      return false
+    }
+  }
+
+  sessionLockTestHooks.afterBreakAcquired?.({ lockPath, breakPath, token })
+  try {
+    const entry = readLockEntry(lockPath)
+    if (entry.kind === 'missing') return true
+    if (entry.kind !== 'file') return false
+    if (!snapshotIsStale(entry.snapshot, SESSION_LOCK_STALE_AGE_MS))
+      return false
+    if (!sameLockIdentity(observed, entry.snapshot)) return false
+    const stale = `${lockPath}.stale.${process.pid}.${Date.now()}.${sessionLockSeq++}`
+    try {
+      renameSync(lockPath, stale)
+    } catch (err) {
+      return errnoCode(err) === 'ENOENT'
+    }
+    safeUnlink(stale)
+    return true
+  } finally {
+    releaseSessionEntry(breakPath, token)
+  }
+}
+
+interface SessionFileLockHandle {
+  lockPath: string
+  breakPath: string
+  token: string
+}
+
+function acquireSessionFileLock(
+  sessionPath: string,
+  timeoutMs: number = SESSION_LOCK_TIMEOUT_MS
+): SessionFileLockHandle | null {
+  const lockPath = sessionLockPath(sessionPath)
+  const breakPath = sessionBreakPath(sessionPath)
+  const token = newSessionLockToken()
+  const deadline = sessionLockNow() + timeoutMs
+  let attempt = 0
+  while (true) {
+    // Every `continue` lands here, so no retry path can outlive the deadline.
+    if (sessionLockNow() >= deadline) {
+      warnSessionFile(
+        `lock-timeout:${sessionPath}`,
+        `timed out after ${timeoutMs}ms waiting for the session file lock ${lockPath}; this update was skipped`
+      )
+      return null
+    }
+
+    // A live breaker owns the stale-lock decision right now. Wait it out (or
+    // recover it when provably abandoned) before creating a lock that would
+    // race its re-read.
+    const breakEntry = readLockEntry(breakPath)
+    if (breakEntry.kind === 'unsafe') {
+      warnSessionFile(
+        `lock-unsafe:${breakPath}`,
+        `refusing the session lock break marker ${breakPath} because it ${breakEntry.reason}; this update was skipped`
+      )
+      return null
+    }
+    if (breakEntry.kind === 'file') {
+      if (
+        snapshotIsStale(breakEntry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
+        recoverStaleBreak(breakPath, breakEntry.snapshot)
+      ) {
+        continue
+      }
+      sleepLockBackoff(deadline, attempt)
+      attempt++
+      continue
+    }
+
+    try {
+      writeLockPayload(lockPath, token)
+    } catch (err) {
+      const code = errnoCode(err)
+      if (code === 'EINTR') continue
+      if (code !== 'EEXIST') {
+        warnSessionFile(
+          `lock-error:${sessionPath}`,
+          `could not create the session file lock ${lockPath} (${String(
+            (err as Error)?.message ?? err
+          )}); this update was skipped`
+        )
+        return null
+      }
+      const entry = readLockEntry(lockPath)
+      if (entry.kind === 'unsafe') {
+        warnSessionFile(
+          `lock-unsafe:${lockPath}`,
+          `refusing the session file lock ${lockPath} because it ${entry.reason}; this update was skipped`
+        )
+        return null
+      }
+      if (entry.kind === 'missing') continue
+      if (
+        snapshotIsStale(entry.snapshot, SESSION_LOCK_STALE_AGE_MS) &&
+        breakStaleSessionLock(lockPath, breakPath, entry.snapshot, deadline)
+      ) {
+        continue
+      }
+      sleepLockBackoff(deadline, attempt)
+      attempt++
+      continue
+    }
+
+    const ownEntry = readLockEntry(lockPath)
+    if (ownEntry.kind !== 'file' || ownEntry.snapshot.token !== token) {
+      // Already gone or replaced; it is not ours, so release only on a match.
+      releaseSessionEntry(lockPath, token)
+      continue
+    }
+    const own = ownEntry.snapshot
+    sessionLockTestHooks.afterLockCreated?.({ lockPath, breakPath, token })
+    const counter = { value: attempt }
+    const outcome = postAcquireBarrier(
+      lockPath,
+      breakPath,
+      token,
+      own,
+      deadline,
+      () => {
+        sleepLockBackoff(deadline, counter.value)
+        counter.value++
+      }
+    )
+    attempt = counter.value
+    if (outcome === 'ok') return { lockPath, breakPath, token }
+    if (outcome === 'unsafe') {
+      // The barrier already logged the refusal; release and skip, never wait.
+      releaseSessionEntry(lockPath, token)
+      return null
+    }
+    if (outcome === 'timeout') {
+      releaseSessionEntry(lockPath, token)
+      warnSessionFile(
+        `lock-timeout:${sessionPath}`,
+        `timed out after ${timeoutMs}ms waiting for the session file lock ${lockPath}; this update was skipped`
+      )
+      return null
+    }
+  }
+}
+
+/** Remove the lock only while it still carries this holder's token. */
+function releaseSessionFileLock(handle: SessionFileLockHandle): void {
+  releaseSessionEntry(handle.lockPath, handle.token)
+}
+
+export interface SessionFileLockTestHandle {
+  lockPath: string
+  breakPath: string
+  token: string
+}
+
+/**
+ * Internal seams for the deterministic race tests in `test.mjs`. Production
+ * callers never touch this.
+ */
+export const __sessionFileLockTest = {
+  acquire(
+    sessionPath: string,
+    timeoutMs?: number
+  ): SessionFileLockTestHandle | null {
+    return acquireSessionFileLock(sessionPath, timeoutMs)
+  },
+  release(handle: SessionFileLockTestHandle): void {
+    releaseSessionFileLock(handle)
+  },
+  /** Recover a stale marker using its current snapshot, for gate tests. */
+  recoverStaleBreak(breakPath: string): boolean {
+    const entry = readLockEntry(breakPath)
+    if (entry.kind !== 'file') return false
+    return recoverStaleBreak(breakPath, entry.snapshot)
+  },
+  setHooks(hooks: SessionLockTestHooks | null): void {
+    sessionLockTestHooks = hooks ?? {}
+  }
+}
+
+type SessionFileState = Record<string, unknown> | null
+
+type SessionFileRead =
+  | { status: 'missing' }
+  | { status: 'ok'; text: string }
+  | { status: 'refused'; reason: string }
+
+/**
+ * Read a session file once, without following a symlink and never past
+ * `maxBytes`. The `fstat` size check happens before any payload byte is
+ * copied, so an oversized file is refused instead of buffered; the extra
+ * byte detects a file that grew between `fstat` and `read`.
+ */
+function readSessionFileBounded(
+  path: string,
+  maxBytes?: number
+): SessionFileRead {
+  let fd: number | null = null
+  // Gate the final entry before opening it: a symlink or a FIFO is refused
+  // without being followed or opened, so a POSIX FIFO cannot block inside
+  // `open` before the bounded `fstat` below would reject it. `O_NOFOLLOW`
+  // and `O_NONBLOCK` close the lstat/open race where the platform has them;
+  // on Windows the lstat check is the gate.
+  try {
+    const st = lstatSync(path)
+    if (st.isSymbolicLink())
+      return { status: 'refused', reason: 'is a symlink' }
+    if (!st.isFile())
+      return { status: 'refused', reason: 'is not a regular file' }
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return { status: 'missing' }
+    return {
+      status: 'refused',
+      reason: `could not be opened (${String((err as Error)?.message ?? err)})`
+    }
+  }
+  try {
+    fd = openSync(
+      path,
+      constants.O_RDONLY | SESSION_LOCK_NO_FOLLOW | SESSION_LOCK_NO_BLOCK
+    )
+  } catch (err) {
+    if (errnoCode(err) === 'ENOENT') return { status: 'missing' }
+    return {
+      status: 'refused',
+      reason: `could not be opened (${String((err as Error)?.message ?? err)})`
+    }
+  }
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile())
+      return { status: 'refused', reason: 'is not a regular file' }
+    const limit = maxBytes ?? stat.size
+    if (maxBytes !== undefined && stat.size > maxBytes)
+      return {
+        status: 'refused',
+        reason: `exceeds the ${maxBytes}-byte session-file limit`
+      }
+    const buffer = Buffer.alloc(limit + 1)
+    let read = 0
+    while (read < buffer.length) {
+      const count = readSync(fd, buffer, read, buffer.length - read, read)
+      if (count === 0) break
+      read += count
+    }
+    if (read > limit)
+      return {
+        status: 'refused',
+        reason: `exceeds the ${limit}-byte session-file limit`
+      }
+    return { status: 'ok', text: buffer.subarray(0, read).toString('utf8') }
+  } catch (err) {
+    return {
+      status: 'refused',
+      reason: `could not be read (${String((err as Error)?.message ?? err)})`
+    }
+  } finally {
+    try {
+      closeSync(fd)
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+/**
+ * Read-modify-write `active_session.json` under the shared create_new/wx
+ * lock. `mutator` receives the parsed object (`null` when the file is
+ * missing) and returns the object to write, or `undefined` to leave the file
+ * unchanged. An unparsable file is never overwritten. `maxBytes` bounds the
+ * read: a file over the limit is refused untouched, which keeps a large or
+ * corrupt payload from being buffered or replaced. Returns whether the
+ * mutation ran (the write may still have failed, which is logged).
+ */
+export function mutateSessionFileLocked(
+  projectRoot: string,
+  sessionPath: string,
+  mutator: (current: SessionFileState) => SessionFileState | undefined,
+  maxBytes?: number
+): boolean {
+  const stateDir = dirname(sessionPath)
+  // Refuse a linked/non-project state directory before touching the file.
+  if (!safeProjectStateDir(projectRoot, stateDir, sessionPath)) return false
+  // `~/.NeuroStrata` belongs to SynapticMesh, not to a project: never write
+  // session state into the home folder or a markerless descendant of it.
+  if (isHomeWithoutGit(projectRoot)) return false
+  const lock = acquireSessionFileLock(sessionPath)
+  if (lock === null) return false
+  try {
+    let current: SessionFileState = null
+    const read = readSessionFileBounded(sessionPath, maxBytes)
+    if (read.status === 'refused') {
+      warnSessionFile(
+        `unreadable:${sessionPath}`,
+        `${sessionPath} ${read.reason}; leaving it untouched`
+      )
+      return false
+    }
+    if (read.status === 'ok') {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(read.text)
+      } catch (err) {
+        warnSessionFile(
+          `unparsable:${sessionPath}`,
+          `${sessionPath} could not be parsed (${String(
+            (err as Error)?.message ?? err
+          )}); leaving it untouched`
+        )
+        return false
+      }
+      if (
+        typeof parsed !== 'object' ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
+        warnSessionFile(
+          `unparsable:${sessionPath}`,
+          `${sessionPath} does not hold a JSON object; leaving it untouched`
+        )
+        return false
+      }
+      current = parsed as Record<string, unknown>
+    }
+    const next = mutator(current)
+    if (next === undefined) return true
+    return writeJsonAtomically(sessionPath, next)
+  } finally {
+    releaseSessionFileLock(lock)
+  }
+}
+
+/**
+ * True when `root` is the user's home folder (or a markerless descendant of
+ * it) without a `.git`, mirroring the Rust session-file policy: such a folder
+ * is never a project. Comparisons use canonical spellings, like Rust's
+ * `dunce`, so a symlinked HOME or a root reached through a link cannot slip
+ * past the textual check; a home that does not exist falls back to its
+ * resolved spelling through the nearest existing ancestor.
+ */
+function isHomeWithoutGit(
+  root: string,
+  home: string | null = homedir()
+): boolean {
+  const homeCanonical = home ? canonicalThroughExisting(resolve(home)) : null
+  let current = canonicalThroughExisting(resolve(root))
+  while (true) {
+    if (existsSync(join(current, '.git'))) return false
+    if (homeCanonical !== null && sameFolder(current, homeCanonical))
+      return true
+    if (existsSync(join(current, '.NeuroStrata'))) return false
+    const next = dirname(current)
+    if (next === current) return false
+    current = next
   }
 }
 
@@ -795,55 +1708,110 @@ export function resolveHookProjectDir(
   // Refuse a linked/non-project state directory before touching the file at
   // all: reading it can seed a session from another checkout (#378 F8).
   if (!safeProjectStateDir(root, stateDir, sessionPath)) return cwd
-  let state: Record<string, unknown> = {}
-  let unparsable = false
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(sessionPath, 'utf8'))
-    if (
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      !Array.isArray(parsed)
-    ) {
-      state = parsed as Record<string, unknown>
-    } else {
+  const readSessionState = (): {
+    state: Record<string, unknown>
+    unparsable: boolean
+  } => {
+    let state: Record<string, unknown> = {}
+    let unparsable = false
+    // Read through the same bounded, no-follow reader as
+    // `mutateSessionFileLocked`: `safeProjectStateDir` checked the path, but a
+    // symlink or FIFO can be swapped in between that check and this read.
+    const read = readSessionFileBounded(sessionPath)
+    if (read.status === 'ok') {
+      try {
+        const parsed: unknown = JSON.parse(read.text)
+        if (
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          !Array.isArray(parsed)
+        ) {
+          state = parsed as Record<string, unknown>
+        } else {
+          unparsable = true
+        }
+      } catch {
+        unparsable = true
+      }
+    } else if (read.status === 'refused') {
+      // Refused (symlink, FIFO, oversize, unreadable) is treated like
+      // unparsable: never rewrite a file this hook could not inspect.
       unparsable = true
     }
-  } catch (err) {
-    unparsable = (err as { code?: string })?.code !== 'ENOENT'
+    return { state, unparsable }
   }
+  const { state, unparsable } = readSessionState()
   const dirs = asRecord(state.claude_session_dirs)
   const recorded = asString(dirs[sessionId])
   if (asString(event?.hook_event_name) === 'SessionStart') {
     if (recorded) return recorded
     // Only where NeuroStrata state already lives; never create it here.
     if (!isDirectory(stateDir) || unparsable) return cwd
-    const kept = Object.entries(dirs).filter(([id]) => id !== sessionId)
-    kept.push([sessionId, cwd])
-    state.claude_session_dirs = Object.fromEntries(
-      kept.slice(-CLAUDE_SESSION_DIRS_KEEP)
-    )
-    writeJsonAtomically(sessionPath, state)
+    mutateSessionFileLocked(root, sessionPath, (current) => {
+      const merged = current ?? {}
+      const currentDirs = asRecord(merged.claude_session_dirs)
+      // A concurrent same-session SessionStart may have recorded a folder
+      // while this hook was waiting for the lock. First writer wins: rewriting
+      // it could later scope that session to a folder it never recorded.
+      if (asString(currentDirs[sessionId])) return undefined
+      const kept = Object.entries(currentDirs).filter(
+        ([id]) => id !== sessionId
+      )
+      kept.push([sessionId, cwd])
+      return {
+        ...merged,
+        claude_session_dirs: Object.fromEntries(
+          kept.slice(-CLAUDE_SESSION_DIRS_KEEP)
+        )
+      }
+    })
     return cwd
   }
   return recorded ?? cwd
 }
 
 /**
- * Replaces `path` with `value` as JSON through a temporary file in the same
- * folder and a rename, so a reader never sees half a file. Best effort: on
- * failure the old file stays and the temporary one is removed.
+ * Replaces `path` with `value` as JSON through a uniquely named temporary
+ * file in the same folder (an exclusive create, so a planted symlink is not
+ * followed) and a rename, so a reader never sees half a file. Best effort:
+ * on failure the old file stays, the temporary file is removed, and the
+ * failure is logged.
  */
-function writeJsonAtomically(path: string, value: unknown): void {
-  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`
+function writeJsonAtomically(path: string, value: unknown): boolean {
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${atomicWriteSeq++}`
+  let fd: number | null = null
   try {
-    writeFileSync(tmp, JSON.stringify(value, null, 2))
+    fd = openSync(tmp, 'wx', 0o600)
+    writeFileSync(fd, JSON.stringify(value, null, 2))
+    try {
+      fsyncSync(fd)
+    } catch {
+      // The close below still publishes a complete small write.
+    }
+    closeSync(fd)
+    fd = null
     renameSync(tmp, path)
-  } catch {
+    return true
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // already closed
+      }
+    }
     try {
       unlinkSync(tmp)
     } catch {
       // nothing was written
     }
+    warnSessionFile(
+      `write-error:${path}`,
+      `could not write ${path} (${String(
+        (err as Error)?.message ?? err
+      )}); the previous file is unchanged`
+    )
+    return false
   }
 }
 
@@ -1557,34 +2525,1200 @@ export function extractConceptualBridges(hits: unknown[]): ConceptualBridge[] {
  */
 export function persistConceptualBridges(
   projectRoot: string,
-  bridges: ConceptualBridge[]
+  bridges: ConceptualBridge[],
+  home: string = homedir()
 ): void {
-  const nsDir = join(projectRoot, '.NeuroStrata')
+  const root = resolve(projectRoot)
+  // `~/.NeuroStrata` belongs to SynapticMesh, not to a project: never write
+  // session state into the home folder or a markerless descendant of it.
+  if (isHomeWithoutGit(root, home)) return
+  try {
+    if (lstatSync(root).isSymbolicLink() || !lstatSync(root).isDirectory())
+      return
+  } catch {
+    return
+  }
+  const nsDir = join(root, '.NeuroStrata')
   const sessionPath = join(nsDir, 'active_session.json')
-  let active: Record<string, unknown> = {}
-  if (existsSync(sessionPath)) {
+  let nsDirExists = false
+  try {
+    const st = lstatSync(nsDir)
+    if (st.isSymbolicLink() || !st.isDirectory()) return
+    nsDirExists = true
+  } catch (err) {
+    if ((err as { code?: string })?.code !== 'ENOENT') return
+  }
+  if (nsDirExists) {
+    if (!safeProjectStateDir(root, nsDir, sessionPath)) return
+  } else {
+    // The folder is created only after the home and link checks above, and
+    // then re-verified as a real `.NeuroStrata` inside the project.
     try {
-      active = asRecord(JSON.parse(readFileSync(sessionPath, 'utf8')))
+      mkdirSync(nsDir)
+    } catch (err) {
+      if ((err as { code?: string })?.code !== 'EEXIST') return
+    }
+    if (!safeProjectStateDir(root, nsDir, sessionPath)) return
+  }
+  mutateSessionFileLocked(root, sessionPath, (current) => {
+    // An unparsable file never reaches here: the mutation reads it under the
+    // lock and bails instead of replacing it with `{}`.
+    const active: Record<string, unknown> = current ?? {}
+    const existing = Array.isArray(active.conceptual_bridges)
+      ? (active.conceptual_bridges as ConceptualBridge[])
+      : []
+    const byId = new Map<string, ConceptualBridge>()
+    let seq = 0
+    const keyOf = (b: ConceptualBridge) =>
+      b.target_id ?? b.source_id ?? b.via_id ?? `bridge:${seq++}`
+    for (const b of existing) byId.set(keyOf(b), b)
+    for (const b of bridges) byId.set(keyOf(b), b) // newer wins on dup id
+    active.conceptual_bridges = Array.from(byId.values()).slice(0, 4)
+    return active
+  })
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Generational context-graph working set
+// ──────────────────────────────────────────────────────────────────────
+
+export const WORKING_SET_MAX_FRAME_BYTES = 4096
+export const WORKING_SET_MAX_IDLE_TURNS = 3
+export const WORKING_SET_STUB_MAX_BYTES = 192
+export const WORKING_SET_MAX_ROOTS = 32
+export const WORKING_SET_MAX_YOUNG_GEN = 64
+export const WORKING_SET_MAX_STUBS = 128
+export const WORKING_SET_MAX_TOOL_STUBS = 128
+export const WORKING_SET_MAX_TOOL_DIGESTS = 128
+export const WORKING_SET_MAX_EVENT_IDS = 128
+export const WORKING_SET_MAX_INJECTION_KEYS = 128
+export const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576
+export const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072
+export const TOOL_GC_HEAD_BYTES = 512
+export const TOOL_GC_TAIL_BYTES = 512
+export const TOOL_GC_STUB_MAX_BYTES = 512
+export const WORKING_SET_SUMMARY_MAX_BYTES = 512
+export const WORKING_SET_FRAME_OPEN = '[NeuroStrata Active Context]'
+export const WORKING_SET_FRAME_CLOSE = '[NeuroStrata End Active Context]'
+export const WORKING_SET_TIER0_MAX_BYTES = 2048
+export const WORKING_SET_MAX_EDGES = 128
+export const WORKING_SET_STRIDE_MESSAGES = 8
+export const WORKING_SET_HOT_TAIL_MESSAGES = 12
+export const WORKING_SET_TIER0_OPEN =
+  '[NeuroStrata Golden Rules — IMMORTAL PREFIX]'
+export const WORKING_SET_TIER0_CLOSE = '[NeuroStrata End Immortal Prefix]'
+export const WORKING_SET_STRIDE_MARKER =
+  '[NeuroStrata Quantized History Stride '
+
+export type WorkingSetNodeKind =
+  | 'task_header'
+  | 'golden_rule'
+  | 'file'
+  | 'symbol'
+  | 'memory'
+  | 'ast_summary'
+  | 'conceptual_bridge'
+  | 'recall_text'
+export type WorkingSetTier =
+  | 'Immortal'
+  | 'PinnedRoot'
+  | 'YoungGen'
+  | 'EvictedStub'
+export type WorkingSetGcAction =
+  | 'retain_full'
+  | 'promote_to_young_gen'
+  | 'demote_to_stub'
+  | 'retain_stub'
+export type WorkingSetCacheTier =
+  | 'Tier0SystemPrefix'
+  | 'Tier1QuantizedHistory'
+  | 'Tier2TailDelta'
+  | 'EvictedHeapStub'
+export type WorkingSetCacheTierTag =
+  | 'tier0_system_prefix'
+  | 'tier1_quantized_history'
+  | 'tier2_tail_delta'
+  | 'evicted_heap_stub'
+export type WorkingSetStrideAction =
+  | 'retain_raw_message'
+  | 'fold_into_quantized_stub'
+  | 'invalid_message_index'
+export type WorkingSetEdgeKind =
+  | 'GOVERNS'
+  | 'DEPENDS_ON'
+  | 'CALLS'
+  | 'IMPORTS'
+  | 'CONCEPTUAL_BRIDGE'
+  | 'EXTRACTED_FROM'
+export interface WorkingSetEdge {
+  from: string
+  to: string
+  kind: WorkingSetEdgeKind
+  weight_bps: number
+  last_touched_turn: number
+}
+export interface WorkingSetStrideInput {
+  total_messages: number
+  message_index: number
+  hot_tail_count: number
+  stride: number
+  is_protected_system_or_pinned: boolean
+}
+
+export interface WorkingSetScope {
+  projectRoot: string
+  projectId: string
+  namespace: string
+  sessionId: string
+  epoch: number
+}
+export interface WorkingSetTouch {
+  id: string
+  kind: Exclude<WorkingSetNodeKind, 'recall_text'>
+  path?: string
+  symbol?: string
+  memoryId?: string
+}
+export interface WorkingSetExpansionRequest {
+  id: string
+  expandTool: string
+  input: Record<string, unknown>
+}
+export interface WorkingSetNode {
+  id: string
+  kind: WorkingSetNodeKind
+  label: string
+  summary: string
+  governing_ids: string[]
+  byte_cost: number
+  last_touched_turn: number
+  expand_tool: string
+  path?: string
+  symbol?: string
+  memory_type?: string
+}
+export interface WorkingSetStub {
+  id: string
+  kind: WorkingSetNodeKind
+  pointer: string
+  byte_cost: number
+  last_touched_turn: number
+  governing_ids: string[]
+  path?: string
+  memory_type?: string
+  sha256?: string
+}
+export interface ToolOutputStub {
+  id: string
+  tool_name: string
+  rel_path: string
+  sha256: string
+  bytes: number
+  epoch: number
+  last_touched_turn: number
+  governing_ids: string[]
+  pointer: string
+  byte_cost: number
+}
+export interface ToolOutputDigest {
+  id: string
+  project_id: string
+  path_key: string
+  tool_name: string
+  sha256: string
+  bytes: number
+  epoch: number
+  last_touched_turn: number
+  read_count: number
+}
+export interface WorkingSetState {
+  version: 1
+  project_id: string
+  namespace: string
+  session_id: string
+  epoch: number
+  turn_seq: number
+  active_turn_id: string | null
+  recent_event_ids: string[]
+  max_frame_bytes: 4096
+  max_idle_turns: number
+  used_frame_bytes: number
+  frame_fingerprint: string
+  last_injected_fingerprint: string
+  roots: WorkingSetNode[]
+  young_gen: WorkingSetNode[]
+  evicted_stubs: WorkingSetStub[]
+  edges: WorkingSetEdge[]
+  tool_output_stubs: ToolOutputStub[]
+  tool_output_digests: ToolOutputDigest[]
+}
+export interface ActiveSessionState {
+  namespace?: string
+  session_id?: string
+  task_id?: string
+  status?: string
+  golden_rules?: string[]
+  conceptual_bridges?: unknown[]
+  subagent_prompt_injection?: string
+  claude_session_dirs?: Record<string, string>
+  working_set?: WorkingSetState
+  [key: string]: unknown
+}
+export type WorkingSetExpansion = (
+  request: WorkingSetExpansionRequest
+) => Promise<WorkingSetNode | WorkingSetStub | null>
+
+const U32_MAX = 0xffffffff
+const HEX64 = /^[0-9a-f]{64}$/
+const HEX12 = /^[0-9a-f]{12}$/
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/u
+const NODE_KINDS = new Set<WorkingSetNodeKind>([
+  'task_header',
+  'golden_rule',
+  'file',
+  'symbol',
+  'memory',
+  'ast_summary',
+  'conceptual_bridge',
+  'recall_text'
+])
+const EXPAND_TOOLS = new Set([
+  'neurostrata_get_memory',
+  'neurostrata_memories_for_file',
+  'neurostrata_related',
+  'neurostrata_get_snapshot'
+])
+const IMMORTAL_KINDS = new Set<WorkingSetNodeKind>([
+  'task_header',
+  'golden_rule'
+])
+const PINNED_KINDS = new Set<WorkingSetNodeKind>(['file', 'symbol'])
+const YOUNG_KINDS = new Set<WorkingSetNodeKind>([
+  'memory',
+  'ast_summary',
+  'conceptual_bridge'
+])
+const STATE_KEYS = [
+  'version',
+  'project_id',
+  'namespace',
+  'session_id',
+  'epoch',
+  'turn_seq',
+  'active_turn_id',
+  'recent_event_ids',
+  'max_frame_bytes',
+  'max_idle_turns',
+  'used_frame_bytes',
+  'frame_fingerprint',
+  'last_injected_fingerprint',
+  'roots',
+  'young_gen',
+  'evicted_stubs',
+  'edges',
+  'tool_output_stubs',
+  'tool_output_digests'
+]
+const EDGE_KINDS = new Set<WorkingSetEdgeKind>([
+  'GOVERNS',
+  'DEPENDS_ON',
+  'CALLS',
+  'IMPORTS',
+  'CONCEPTUAL_BRIDGE',
+  'EXTRACTED_FROM'
+])
+const EDGE_KEYS = ['from', 'to', 'kind', 'weight_bps', 'last_touched_turn']
+const ONE_HOP_EDGE_KINDS = new Set<WorkingSetEdgeKind>([
+  'GOVERNS',
+  'EXTRACTED_FROM',
+  'CONCEPTUAL_BRIDGE'
+])
+const STRUCTURAL_EDGE_KINDS = new Set<WorkingSetEdgeKind>([
+  'CALLS',
+  'IMPORTS',
+  'DEPENDS_ON'
+])
+const NODE_REQUIRED = [
+  'id',
+  'kind',
+  'label',
+  'summary',
+  'governing_ids',
+  'byte_cost',
+  'last_touched_turn',
+  'expand_tool'
+]
+const NODE_OPTIONAL = ['path', 'symbol', 'memory_type']
+const STUB_REQUIRED = [
+  'id',
+  'kind',
+  'pointer',
+  'byte_cost',
+  'last_touched_turn',
+  'governing_ids'
+]
+const STUB_OPTIONAL = ['path', 'memory_type', 'sha256']
+const TOOL_STUB_KEYS = [
+  'id',
+  'tool_name',
+  'rel_path',
+  'sha256',
+  'bytes',
+  'epoch',
+  'last_touched_turn',
+  'governing_ids',
+  'pointer',
+  'byte_cost'
+]
+const TOOL_DIGEST_KEYS = [
+  'id',
+  'project_id',
+  'path_key',
+  'tool_name',
+  'sha256',
+  'bytes',
+  'epoch',
+  'last_touched_turn',
+  'read_count'
+]
+
+function wsRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+function wsExactKeys(
+  value: Record<string, unknown>,
+  required: string[],
+  optional: string[] = []
+): boolean {
+  const allowed = new Set([...required, ...optional])
+  return (
+    required.every((key) => Object.hasOwn(value, key)) &&
+    Object.keys(value).every((key) => allowed.has(key))
+  )
+}
+function wsU32(value: unknown): value is number {
+  return (
+    Number.isSafeInteger(value) &&
+    (value as number) >= 0 &&
+    (value as number) <= U32_MAX
+  )
+}
+function wsText(
+  value: unknown,
+  maxBytes: number,
+  singleLine = false
+): value is string {
+  return (
+    typeof value === 'string' &&
+    Buffer.byteLength(value) <= maxBytes &&
+    !CONTROL_CHARS.test(value) &&
+    (!singleLine || !/[\r\n]/u.test(value))
+  )
+}
+function wsNormalizedText(text: string): string {
+  return text.replace(/\r\n/g, '\n')
+}
+function wsEscapePointerToken(value: string): string {
+  return value.replace(
+    /[% ,|\[\]\r\n]/gu,
+    (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`
+  )
+}
+function wsEscapeFrameToken(value: string): string {
+  return value.replace(
+    /[%\[\]]/gu,
+    (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`
+  )
+}
+function wsTruncateUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ''
+  let used = 0
+  let out = ''
+  for (const char of text) {
+    const size = Buffer.byteLength(char)
+    if (used + size > maxBytes) break
+    out += char
+    used += size
+  }
+  return out
+}
+function wsTailUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ''
+  const chars = Array.from(text)
+  let used = 0
+  let start = chars.length
+  while (start > 0) {
+    const size = Buffer.byteLength(chars[start - 1])
+    if (used + size > maxBytes) break
+    start--
+    used += size
+  }
+  return chars.slice(start).join('')
+}
+function wsSha(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+function wsCanonicalProjectRoot(projectRoot: string): string | null {
+  try {
+    const real = realpathSync.native(projectRoot)
+    const normalized = real.replace(/\\/g, '/')
+    return normalized.length > 1 ? normalized.replace(/\/+$/u, '') : normalized
+  } catch {
+    return null
+  }
+}
+function wsProjectId(projectRoot: string): string | null {
+  const canonical = wsCanonicalProjectRoot(projectRoot)
+  return canonical === null ? null : wsSha(canonical)
+}
+function wsScope(value: WorkingSetScope): WorkingSetScope | null {
+  const rec = wsRecord(value)
+  if (!rec) return null
+  const projectRoot = wsCanonicalProjectRoot(value.projectRoot)
+  const projectId = wsProjectId(value.projectRoot)
+  if (
+    projectRoot === null ||
+    projectId === null ||
+    value.projectId !== projectId
+  )
+    return null
+  if (!wsText(value.namespace, 128) || !wsText(value.sessionId, 256))
+    return null
+  if (!wsU32(value.epoch)) return null
+  return {
+    projectRoot,
+    projectId,
+    namespace: value.namespace,
+    sessionId: value.sessionId,
+    epoch: value.epoch
+  }
+}
+function wsEmptyFingerprint(): string {
+  return '0'.repeat(64)
+}
+function wsBlankState(scope: WorkingSetScope): WorkingSetState {
+  return {
+    version: 1,
+    project_id: scope.projectId,
+    namespace: scope.namespace,
+    session_id: scope.sessionId,
+    epoch: scope.epoch,
+    turn_seq: 0,
+    active_turn_id: null,
+    recent_event_ids: [],
+    max_frame_bytes: WORKING_SET_MAX_FRAME_BYTES,
+    max_idle_turns: WORKING_SET_MAX_IDLE_TURNS,
+    used_frame_bytes: 0,
+    frame_fingerprint: wsEmptyFingerprint(),
+    last_injected_fingerprint: wsEmptyFingerprint(),
+    roots: [],
+    young_gen: [],
+    evicted_stubs: [],
+    edges: [],
+    tool_output_stubs: [],
+    tool_output_digests: []
+  }
+}
+function wsFallbackScope(value: WorkingSetScope): WorkingSetScope {
+  return {
+    projectRoot: resolve(value.projectRoot || process.cwd()),
+    projectId: HEX64.test(value.projectId) ? value.projectId : '0'.repeat(64),
+    namespace: wsText(value.namespace, 128) ? value.namespace : 'NeuroStrata',
+    sessionId: wsText(value.sessionId, 256)
+      ? value.sessionId
+      : '__no_session__',
+    epoch: wsU32(value.epoch) ? value.epoch : 0
+  }
+}
+function wsNodeTier(
+  node: WorkingSetNode,
+  collection: 'roots' | 'young_gen'
+): WorkingSetTier {
+  if (collection === 'roots')
+    return IMMORTAL_KINDS.has(node.kind) ? 'Immortal' : 'PinnedRoot'
+  return 'YoungGen'
+}
+function wsCanonicalNodeLine(
+  node: WorkingSetNode,
+  collection: 'roots' | 'young_gen'
+): string {
+  const prefix = collection === 'roots' ? 'Root' : 'Young'
+  return `[${prefix}] ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(node.summary)} | expand:${wsEscapeFrameToken(node.expand_tool)}\n`
+}
+function wsTierRank(tier: WorkingSetTier): number {
+  return tier === 'Immortal'
+    ? 0
+    : tier === 'PinnedRoot'
+      ? 1
+      : tier === 'YoungGen'
+        ? 2
+        : 3
+}
+function wsNodeCompare(
+  a: WorkingSetNode,
+  b: WorkingSetNode,
+  aTier: WorkingSetTier,
+  bTier: WorkingSetTier
+): number {
+  return (
+    wsTierRank(aTier) - wsTierRank(bTier) ||
+    b.last_touched_turn - a.last_touched_turn ||
+    b.byte_cost - a.byte_cost ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  )
+}
+function wsStubCompare(a: WorkingSetStub, b: WorkingSetStub): number {
+  return (
+    b.last_touched_turn - a.last_touched_turn ||
+    b.byte_cost - a.byte_cost ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  )
+}
+function wsToolCompare(
+  a: Pick<ToolOutputDigest, 'id' | 'tool_name' | 'sha256'> & {
+    path_key?: string
+    rel_path?: string
+  },
+  b: Pick<ToolOutputDigest, 'id' | 'tool_name' | 'sha256'> & {
+    path_key?: string
+    rel_path?: string
+  }
+): number {
+  return (
+    (a.path_key ?? a.rel_path ?? '').localeCompare(
+      b.path_key ?? b.rel_path ?? ''
+    ) ||
+    a.tool_name.localeCompare(b.tool_name) ||
+    a.sha256.localeCompare(b.sha256) ||
+    a.id.localeCompare(b.id)
+  )
+}
+function wsVisibleIds(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > 8) return null
+  const ids = value.map((id) => (typeof id === 'string' ? id.trim() : ''))
+  if (ids.some((id) => !wsText(id, 256))) return null
+  const sorted = [...new Set(ids)].sort()
+  return sorted.length === value.length &&
+    sorted.every((id, i) => id === value[i])
+    ? sorted
+    : null
+}
+function wsRelPath(value: unknown): value is string {
+  return (
+    wsText(value, 512) &&
+    !value.startsWith('/') &&
+    !value.includes('\\') &&
+    !/^[A-Za-z]:/u.test(value) &&
+    value
+      .split('/')
+      .every((part) => part !== '' && part !== '.' && part !== '..')
+  )
+}
+function wsValidateNode(
+  value: unknown,
+  collection: 'roots' | 'young_gen'
+): WorkingSetNode | null {
+  const rec = wsRecord(value)
+  if (!rec || !wsExactKeys(rec, NODE_REQUIRED, NODE_OPTIONAL)) return null
+  if (!wsText(rec.id, 1024) || !NODE_KINDS.has(rec.kind as WorkingSetNodeKind))
+    return null
+  if (
+    !wsText(rec.label, 128, true) ||
+    !wsText(rec.summary, WORKING_SET_SUMMARY_MAX_BYTES, true)
+  )
+    return null
+  const governing_ids = wsVisibleIds(rec.governing_ids)
+  if (
+    governing_ids === null ||
+    !wsU32(rec.byte_cost) ||
+    rec.byte_cost < 1 ||
+    !wsU32(rec.last_touched_turn)
+  )
+    return null
+  if (typeof rec.expand_tool !== 'string' || !EXPAND_TOOLS.has(rec.expand_tool))
+    return null
+  if (Object.hasOwn(rec, 'path') && !wsRelPath(rec.path)) return null
+  if (Object.hasOwn(rec, 'symbol') && !wsText(rec.symbol, 256, true))
+    return null
+  if (Object.hasOwn(rec, 'memory_type') && !wsText(rec.memory_type, 64, true))
+    return null
+  const kind = rec.kind as WorkingSetNodeKind
+  if (
+    collection === 'roots' &&
+    !IMMORTAL_KINDS.has(kind) &&
+    !PINNED_KINDS.has(kind)
+  )
+    return null
+  if (collection === 'young_gen' && !YOUNG_KINDS.has(kind)) return null
+  const node: WorkingSetNode = {
+    id: rec.id,
+    kind,
+    label: rec.label,
+    summary: rec.summary,
+    governing_ids,
+    byte_cost: rec.byte_cost,
+    last_touched_turn: rec.last_touched_turn,
+    expand_tool: rec.expand_tool,
+    ...(Object.hasOwn(rec, 'path') ? { path: rec.path as string } : {}),
+    ...(Object.hasOwn(rec, 'symbol') ? { symbol: rec.symbol as string } : {}),
+    ...(Object.hasOwn(rec, 'memory_type')
+      ? { memory_type: rec.memory_type as string }
+      : {})
+  }
+  if (
+    node.byte_cost !== Buffer.byteLength(wsCanonicalNodeLine(node, collection))
+  )
+    return null
+  return node
+}
+function wsValidateStub(value: unknown): WorkingSetStub | null {
+  const rec = wsRecord(value)
+  if (!rec || !wsExactKeys(rec, STUB_REQUIRED, STUB_OPTIONAL)) return null
+  if (!wsText(rec.id, 1024) || !NODE_KINDS.has(rec.kind as WorkingSetNodeKind))
+    return null
+  if (
+    !wsText(rec.pointer, WORKING_SET_STUB_MAX_BYTES, true) ||
+    !wsU32(rec.byte_cost) ||
+    !wsU32(rec.last_touched_turn)
+  )
+    return null
+  const governing_ids = wsVisibleIds(rec.governing_ids)
+  if (
+    governing_ids === null ||
+    rec.byte_cost !== Buffer.byteLength(`${rec.pointer}\n`)
+  )
+    return null
+  if (Object.hasOwn(rec, 'path') && !wsRelPath(rec.path)) return null
+  if (Object.hasOwn(rec, 'memory_type') && !wsText(rec.memory_type, 64, true))
+    return null
+  if (Object.hasOwn(rec, 'sha256') && !HEX12.test(rec.sha256 as string))
+    return null
+  const kind = rec.kind as WorkingSetNodeKind
+  if (
+    (kind === 'file' || kind === 'symbol') &&
+    !HEX12.test(rec.sha256 as string)
+  )
+    return null
+  return {
+    id: rec.id,
+    kind,
+    pointer: rec.pointer,
+    byte_cost: rec.byte_cost,
+    last_touched_turn: rec.last_touched_turn,
+    governing_ids,
+    ...(Object.hasOwn(rec, 'path') ? { path: rec.path as string } : {}),
+    ...(Object.hasOwn(rec, 'memory_type')
+      ? { memory_type: rec.memory_type as string }
+      : {}),
+    ...(Object.hasOwn(rec, 'sha256') ? { sha256: rec.sha256 as string } : {})
+  }
+}
+function wsNormalizeToolName(value: string): string | null {
+  const tool = value.trim().toLowerCase()
+  return /^[a-z][a-z0-9_]*$/u.test(tool) ? tool : null
+}
+function wsValidateToolStub(value: unknown): ToolOutputStub | null {
+  const rec = wsRecord(value)
+  if (!rec || !wsExactKeys(rec, TOOL_STUB_KEYS)) return null
+  if (typeof rec.id !== 'string' || !/^tool:[0-9a-f]{64}$/u.test(rec.id))
+    return null
+  if (wsNormalizeToolName(rec.tool_name as string) !== rec.tool_name)
+    return null
+  if (!wsRelPath(rec.rel_path) && rec.rel_path !== '-') return null
+  if (
+    !HEX12.test(rec.sha256 as string) ||
+    !wsU32(rec.bytes) ||
+    !wsU32(rec.epoch) ||
+    !wsU32(rec.last_touched_turn)
+  )
+    return null
+  const governing_ids = wsVisibleIds(rec.governing_ids)
+  if (
+    governing_ids === null ||
+    !wsText(rec.pointer, TOOL_GC_STUB_MAX_BYTES, true) ||
+    !wsU32(rec.byte_cost)
+  )
+    return null
+  if (rec.byte_cost !== Buffer.byteLength(`${rec.pointer}\n`)) return null
+  return rec as unknown as ToolOutputStub
+}
+function wsValidateDigest(value: unknown): ToolOutputDigest | null {
+  const rec = wsRecord(value)
+  if (!rec || !wsExactKeys(rec, TOOL_DIGEST_KEYS)) return null
+  if (typeof rec.id !== 'string' || !/^tool:[0-9a-f]{64}$/u.test(rec.id))
+    return null
+  if (!HEX64.test(rec.project_id as string)) return null
+  if (!wsRelPath(rec.path_key) && rec.path_key !== '-') return null
+  if (wsNormalizeToolName(rec.tool_name as string) !== rec.tool_name)
+    return null
+  if (
+    !HEX12.test(rec.sha256 as string) ||
+    !wsU32(rec.bytes) ||
+    !wsU32(rec.epoch) ||
+    !wsU32(rec.last_touched_turn)
+  )
+    return null
+  if (!wsU32(rec.read_count) || rec.read_count < 1) return null
+  return rec as unknown as ToolOutputDigest
+}
+function wsCanonicalNodeId(value: unknown): value is string {
+  return (
+    wsText(value, 1024) &&
+    /^(?:task|rule|file|symbol|mem|bridge|text|ast):/u.test(value as string)
+  )
+}
+function wsValidateEdge(value: unknown): WorkingSetEdge | null {
+  const rec = wsRecord(value)
+  if (!rec || !wsExactKeys(rec, EDGE_KEYS)) return null
+  if (
+    !wsCanonicalNodeId(rec.from) ||
+    !wsCanonicalNodeId(rec.to) ||
+    !EDGE_KINDS.has(rec.kind as WorkingSetEdgeKind) ||
+    !wsU32(rec.weight_bps) ||
+    rec.weight_bps > 10000 ||
+    !wsU32(rec.last_touched_turn)
+  )
+    return null
+  return {
+    from: rec.from,
+    to: rec.to,
+    kind: rec.kind as WorkingSetEdgeKind,
+    weight_bps: rec.weight_bps,
+    last_touched_turn: rec.last_touched_turn
+  }
+}
+function wsEdgeCompare(a: WorkingSetEdge, b: WorkingSetEdge): number {
+  return (
+    b.last_touched_turn - a.last_touched_turn ||
+    b.weight_bps - a.weight_bps ||
+    (a.from < b.from ? -1 : a.from > b.from ? 1 : 0) ||
+    (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : 0) ||
+    (a.to < b.to ? -1 : a.to > b.to ? 1 : 0)
+  )
+}
+function wsEdgeKey(edge: WorkingSetEdge): string {
+  return `${edge.from}\u0000${edge.kind}\u0000${edge.to}`
+}
+function wsSameOrder<T>(
+  values: T[],
+  sorted: T[],
+  compare: (a: T, b: T) => number
+): boolean {
+  if (values.length !== sorted.length) return false
+  for (let i = 0; i < values.length; i++)
+    if (compare(values[i], sorted[i]) !== 0) return false
+  return true
+}
+function wsValidateState(
+  value: unknown,
+  scope: WorkingSetScope
+): WorkingSetState | null {
+  const rec = wsRecord(value)
+  if (
+    !rec ||
+    !wsExactKeys(
+      rec,
+      STATE_KEYS.filter((key) => key !== 'edges'),
+      ['edges']
+    )
+  )
+    return null
+  if (
+    rec.version !== 1 ||
+    rec.project_id !== scope.projectId ||
+    rec.namespace !== scope.namespace ||
+    rec.session_id !== scope.sessionId ||
+    rec.epoch !== scope.epoch
+  )
+    return null
+  if (
+    !wsU32(rec.turn_seq) ||
+    !wsU32(rec.used_frame_bytes) ||
+    rec.used_frame_bytes > WORKING_SET_MAX_FRAME_BYTES
+  )
+    return null
+  if (
+    rec.max_frame_bytes !== WORKING_SET_MAX_FRAME_BYTES ||
+    !wsU32(rec.max_idle_turns) ||
+    rec.max_idle_turns > 30
+  )
+    return null
+  if (
+    !HEX64.test(rec.frame_fingerprint as string) ||
+    !HEX64.test(rec.last_injected_fingerprint as string)
+  )
+    return null
+  if (rec.active_turn_id !== null && !wsText(rec.active_turn_id, 128))
+    return null
+  if (
+    !Array.isArray(rec.recent_event_ids) ||
+    rec.recent_event_ids.length > WORKING_SET_MAX_EVENT_IDS
+  )
+    return null
+  if (
+    rec.recent_event_ids.some((id) => !wsText(id, 256)) ||
+    new Set(rec.recent_event_ids).size !== rec.recent_event_ids.length
+  )
+    return null
+  if (
+    !Array.isArray(rec.roots) ||
+    !Array.isArray(rec.young_gen) ||
+    !Array.isArray(rec.evicted_stubs) ||
+    (Object.hasOwn(rec, 'edges') && !Array.isArray(rec.edges)) ||
+    !Array.isArray(rec.tool_output_stubs) ||
+    !Array.isArray(rec.tool_output_digests)
+  )
+    return null
+  const rawEdges = (Object.hasOwn(rec, 'edges') ? rec.edges : []) as unknown[]
+  if (rawEdges.length > WORKING_SET_MAX_EDGES) return null
+  const roots = rec.roots.map((node) => wsValidateNode(node, 'roots'))
+  const young = rec.young_gen.map((node) => wsValidateNode(node, 'young_gen'))
+  const stubs = rec.evicted_stubs.map(wsValidateStub)
+  const edges = rawEdges.map(wsValidateEdge)
+  const toolStubs = rec.tool_output_stubs.map(wsValidateToolStub)
+  const digests = rec.tool_output_digests.map(wsValidateDigest)
+  if (
+    [...roots, ...young].some((node) => node === null) ||
+    stubs.some((stub) => stub === null) ||
+    edges.some((edge) => edge === null) ||
+    toolStubs.some((stub) => stub === null) ||
+    digests.some((digest) => digest === null)
+  )
+    return null
+  const rootNodes = roots as WorkingSetNode[]
+  const youngNodes = young as WorkingSetNode[]
+  const stubNodes = stubs as WorkingSetStub[]
+  const edgeNodes = edges as WorkingSetEdge[]
+  const toolStubNodes = toolStubs as ToolOutputStub[]
+  const digestNodes = digests as ToolOutputDigest[]
+  const allIds = [...rootNodes, ...youngNodes, ...stubNodes].map(
+    (node) => node.id
+  )
+  if (new Set(allIds).size !== allIds.length) return null
+  if (
+    new Set(edgeNodes.map(wsEdgeKey)).size !== edgeNodes.length ||
+    !wsSameOrder(edgeNodes, [...edgeNodes].sort(wsEdgeCompare), wsEdgeCompare)
+  )
+    return null
+  if (
+    !wsSameOrder(
+      rootNodes,
+      [...rootNodes].sort((a, b) =>
+        wsNodeCompare(a, b, wsNodeTier(a, 'roots'), wsNodeTier(b, 'roots'))
+      ),
+      (a, b) =>
+        wsNodeCompare(a, b, wsNodeTier(a, 'roots'), wsNodeTier(b, 'roots'))
+    )
+  )
+    return null
+  if (
+    !wsSameOrder(
+      youngNodes,
+      [...youngNodes].sort((a, b) =>
+        wsNodeCompare(a, b, 'YoungGen', 'YoungGen')
+      ),
+      (a, b) => wsNodeCompare(a, b, 'YoungGen', 'YoungGen')
+    )
+  )
+    return null
+  if (
+    !wsSameOrder(stubNodes, [...stubNodes].sort(wsStubCompare), wsStubCompare)
+  )
+    return null
+  if (
+    !wsSameOrder(
+      toolStubNodes,
+      [...toolStubNodes].sort((a, b) => wsToolCompare(a, b)),
+      (a, b) => wsToolCompare(a, b)
+    )
+  )
+    return null
+  if (
+    !wsSameOrder(
+      digestNodes,
+      [...digestNodes].sort(wsToolCompare),
+      wsToolCompare
+    )
+  )
+    return null
+  if (
+    rootNodes.filter((node) => !IMMORTAL_KINDS.has(node.kind)).length >
+      WORKING_SET_MAX_ROOTS ||
+    youngNodes.length > WORKING_SET_MAX_YOUNG_GEN ||
+    stubNodes.length > WORKING_SET_MAX_STUBS ||
+    toolStubNodes.length > WORKING_SET_MAX_TOOL_STUBS ||
+    digestNodes.length > WORKING_SET_MAX_TOOL_DIGESTS
+  )
+    return null
+  const digestIds = new Set(digestNodes.map((digest) => digest.id))
+  if (
+    toolStubNodes.length !== digestNodes.length ||
+    toolStubNodes.some((stub) => !digestIds.has(stub.id))
+  )
+    return null
+  if (
+    digestNodes.some(
+      (digest) =>
+        digest.project_id !== scope.projectId || digest.epoch !== scope.epoch
+    ) ||
+    toolStubNodes.some((stub) => stub.epoch !== scope.epoch)
+  )
+    return null
+  return {
+    version: 1,
+    project_id: scope.projectId,
+    namespace: scope.namespace,
+    session_id: scope.sessionId,
+    epoch: scope.epoch,
+    turn_seq: rec.turn_seq,
+    active_turn_id: rec.active_turn_id,
+    recent_event_ids: [...rec.recent_event_ids],
+    max_frame_bytes: WORKING_SET_MAX_FRAME_BYTES,
+    max_idle_turns: rec.max_idle_turns,
+    used_frame_bytes: rec.used_frame_bytes,
+    frame_fingerprint: rec.frame_fingerprint as string,
+    last_injected_fingerprint: rec.last_injected_fingerprint as string,
+    roots: rootNodes,
+    young_gen: youngNodes,
+    evicted_stubs: stubNodes,
+    edges: edgeNodes,
+    tool_output_stubs: toolStubNodes,
+    tool_output_digests: digestNodes
+  }
+}
+function wsNormalizeState(
+  value: unknown,
+  scope: WorkingSetScope
+): WorkingSetState {
+  return wsValidateState(value, scope) ?? wsBlankState(scope)
+}
+function wsReadBounded(path: string): string | null {
+  let fd: number | null = null
+  // Same pre-open gate as the session-file reader: refuse a symlink or FIFO
+  // before it can be followed or block the open on a POSIX FIFO.
+  try {
+    const st = lstatSync(path)
+    if (st.isSymbolicLink() || !st.isFile()) return null
+  } catch {
+    return null
+  }
+  try {
+    fd = openSync(
+      path,
+      constants.O_RDONLY | SESSION_LOCK_NO_FOLLOW | SESSION_LOCK_NO_BLOCK
+    )
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.size > WORKING_SET_MAX_ACTIVE_SESSION_BYTES)
+      return null
+    const buffer = Buffer.alloc(WORKING_SET_MAX_ACTIVE_SESSION_BYTES + 1)
+    let read = 0
+    while (read < buffer.length) {
+      const count = readSync(fd, buffer, read, buffer.length - read, read)
+      if (count === 0) break
+      read += count
+    }
+    if (read > WORKING_SET_MAX_ACTIVE_SESSION_BYTES) return null
+    return buffer.subarray(0, read).toString('utf8')
+  } catch {
+    return null
+  } finally {
+    if (fd !== null)
+      try {
+        closeSync(fd)
+      } catch {
+        /* best effort */
+      }
+  }
+}
+const warnedWorkingSetParents = new Set<string>()
+function wsReadParent(scope: WorkingSetScope): {
+  path: string
+  status: 'absent' | 'valid' | 'invalid'
+  parent: Record<string, unknown> | null
+} {
+  const stateDir = join(scope.projectRoot, '.NeuroStrata')
+  const path = join(stateDir, 'active_session.json')
+  if (
+    !isDirectory(stateDir) ||
+    !safeProjectStateDir(scope.projectRoot, stateDir, path)
+  ) {
+    return { path, status: 'absent', parent: null }
+  }
+  if (!existsSync(path)) return { path, status: 'absent', parent: null }
+  const text = wsReadBounded(path)
+  let parent: Record<string, unknown> | null = null
+  if (text !== null) {
+    try {
+      parent = wsRecord(JSON.parse(text))
     } catch {
-      active = {}
+      parent = null
     }
   }
-  const existing = Array.isArray(active.conceptual_bridges)
-    ? (active.conceptual_bridges as ConceptualBridge[])
-    : []
-  const byId = new Map<string, ConceptualBridge>()
-  let seq = 0
-  const keyOf = (b: ConceptualBridge) =>
-    b.target_id ?? b.source_id ?? b.via_id ?? `bridge:${seq++}`
-  for (const b of existing) byId.set(keyOf(b), b)
-  for (const b of bridges) byId.set(keyOf(b), b) // newer wins on dup id
-  active.conceptual_bridges = Array.from(byId.values()).slice(0, 4)
-  try {
-    mkdirSync(nsDir, { recursive: true })
-    writeFileSync(sessionPath, JSON.stringify(active, null, 2))
-  } catch {
-    // best-effort; bridge persistence never breaks a file touch
+  if (parent === null) {
+    if (!warnedWorkingSetParents.has(path)) {
+      warnedWorkingSetParents.add(path)
+      console.error(
+        `[NeuroStrata] warning: ignoring invalid active session state at ${path}`
+      )
+    }
+    return { path, status: 'invalid', parent: null }
   }
+  return { path, status: 'valid', parent }
+}
+
+/** Mirrors the first-match Rust/Lean working-set decision table exactly. */
+export function evaluateWorkingSetEviction(input: {
+  tier: WorkingSetTier
+  turn_age: number
+  max_idle_turns: number
+  node_bytes: number
+  projected_frame_bytes: number
+  max_frame_bytes: number
+  is_re_referenced: boolean
+}): WorkingSetGcAction {
+  if (input.tier === 'Immortal') return 'retain_full'
+  if (input.tier === 'EvictedStub') {
+    return input.is_re_referenced &&
+      input.projected_frame_bytes <= input.max_frame_bytes
+      ? 'promote_to_young_gen'
+      : 'retain_stub'
+  }
+  if (input.tier === 'YoungGen') {
+    return (!input.is_re_referenced && input.turn_age > input.max_idle_turns) ||
+      input.projected_frame_bytes > input.max_frame_bytes
+      ? 'demote_to_stub'
+      : 'retain_full'
+  }
+  return !input.is_re_referenced &&
+    input.turn_age > 0 &&
+    input.projected_frame_bytes > input.max_frame_bytes
+    ? 'demote_to_stub'
+    : 'retain_full'
+}
+
+/** Rust `WorkingSetCacheTier::as_tag` mirror. */
+export function workingSetCacheTierAsTag(
+  tier: WorkingSetCacheTier
+): WorkingSetCacheTierTag {
+  switch (tier) {
+    case 'Tier0SystemPrefix':
+      return 'tier0_system_prefix'
+    case 'Tier1QuantizedHistory':
+      return 'tier1_quantized_history'
+    case 'Tier2TailDelta':
+      return 'tier2_tail_delta'
+    case 'EvictedHeapStub':
+      return 'evicted_heap_stub'
+  }
+}
+
+/** Mirrors `evaluate_working_set_cache_tier` exactly. Tier 1 is state-only. */
+export function evaluateWorkingSetCacheTier(
+  tier: WorkingSetTier,
+  hasSystemChannel: boolean
+): WorkingSetCacheTier {
+  if (tier === 'Immortal')
+    return hasSystemChannel ? 'Tier0SystemPrefix' : 'Tier2TailDelta'
+  if (tier === 'EvictedStub') return 'EvictedHeapStub'
+  return 'Tier2TailDelta'
+}
+
+/** Mirrors `compute_working_set_quantized_frontier` exactly. */
+export function computeWorkingSetQuantizedFrontier(
+  totalMessages: number,
+  hotTailCount: number,
+  stride: number
+): number {
+  if (stride === 0 || totalMessages <= hotTailCount) return 0
+  return Math.floor((totalMessages - hotTailCount) / stride) * stride
+}
+
+/** Mirrors `evaluate_working_set_stride_fold` exactly (first match wins). */
+export function evaluateWorkingSetStrideFold(
+  input: WorkingSetStrideInput
+): WorkingSetStrideAction {
+  if (input.message_index >= input.total_messages)
+    return 'invalid_message_index'
+  if (
+    input.is_protected_system_or_pinned ||
+    input.stride === 0 ||
+    input.total_messages <= input.hot_tail_count
+  )
+    return 'retain_raw_message'
+  return input.message_index <
+    computeWorkingSetQuantizedFrontier(
+      input.total_messages,
+      input.hot_tail_count,
+      input.stride
+    )
+    ? 'fold_into_quantized_stub'
+    : 'retain_raw_message'
+}
+
+/** Load and strictly validate the reconstructible local L1 cache. */
+export async function loadWorkingSet(
+  scopeInput: WorkingSetScope
+): Promise<WorkingSetState> {
+  const active = wsScope(scopeInput)
+  if (active === null) return wsBlankState(wsFallbackScope(scopeInput))
+  const clean = wsBlankState(active)
+  const loaded = wsReadParent(active)
+  if (
+    loaded.status !== 'valid' ||
+    !Object.hasOwn(loaded.parent!, 'working_set')
+  )
+    return clean
+  const raw = loaded.parent!.working_set
+  const exact = wsValidateState(raw, active)
+  if (exact !== null) return exact
+  const persisted = wsRecord(raw)
+  if (
+    !persisted ||
+    persisted.project_id !== active.projectId ||
+    persisted.namespace !== active.namespace ||
+    persisted.session_id !== active.sessionId ||
+    !wsU32(persisted.epoch) ||
+    persisted.epoch < active.epoch
+  )
+    return clean
+  const adoptedScope = { ...active, epoch: persisted.epoch }
+  const adopted = wsValidateState(raw, adoptedScope)
+  if (adopted === null) return clean
+  adopted.tool_output_stubs = []
+  adopted.tool_output_digests = []
+  adopted.recent_event_ids = []
+  adopted.frame_fingerprint = wsEmptyFingerprint()
+  adopted.last_injected_fingerprint = wsEmptyFingerprint()
+  return adopted
+}
+
+/** Merge only working_set into a valid parent session file, best effort. */
+export async function persistWorkingSet(
+  scopeInput: WorkingSetScope,
+  stateInput: WorkingSetState
+): Promise<void> {
+  const scope = wsScope(scopeInput)
+  if (scope === null) return
+  // `~/.NeuroStrata` belongs to SynapticMesh, not to a project.
+  if (isHomeWithoutGit(scope.projectRoot)) return
+  const state = wsValidateState(stateInput, scope)
+  if (state === null) return
+  // The session file's create_new/wx lock covers every writer, so a
+  // working-set persist and a task, bridge or session-dir update cannot lose
+  // each other's fields. The parent read is bounded and symlink-refusing: a
+  // file over the cap stays untouched rather than being buffered or replaced.
+  mutateSessionFileLocked(
+    scope.projectRoot,
+    join(scope.projectRoot, '.NeuroStrata', 'active_session.json'),
+    (current) => {
+      const parent = current ?? {}
+      parent.working_set = state
+      return parent
+    },
+    WORKING_SET_MAX_ACTIVE_SESSION_BYTES
+  )
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -1666,6 +3800,1989 @@ export function isFileTouchTool(name: string): boolean {
 
 export function isMutatingTool(name: string): boolean {
   return MUTATING_TOOLS.has(name)
+}
+
+function wsStateScope(state: WorkingSetState): WorkingSetScope {
+  return {
+    projectRoot: '',
+    project_id: state.project_id,
+    projectId: state.project_id,
+    namespace: state.namespace,
+    sessionId: state.session_id,
+    epoch: state.epoch
+  } as WorkingSetScope & { project_id: string }
+}
+function wsCloneState(state: WorkingSetState): WorkingSetState {
+  const cloneNode = (node: WorkingSetNode): WorkingSetNode => ({
+    ...node,
+    governing_ids: [...node.governing_ids]
+  })
+  const cloneStub = (stub: WorkingSetStub): WorkingSetStub => ({
+    ...stub,
+    governing_ids: [...stub.governing_ids]
+  })
+  return {
+    ...state,
+    recent_event_ids: [...state.recent_event_ids],
+    roots: state.roots.map(cloneNode),
+    young_gen: state.young_gen.map(cloneNode),
+    evicted_stubs: state.evicted_stubs.map(cloneStub),
+    edges: (state.edges ?? []).map((edge) => ({ ...edge })),
+    tool_output_stubs: state.tool_output_stubs.map((stub) => ({
+      ...stub,
+      governing_ids: [...stub.governing_ids]
+    })),
+    tool_output_digests: state.tool_output_digests.map((digest) => ({
+      ...digest
+    }))
+  }
+}
+function wsMakeStub(node: WorkingSetNode): WorkingSetStub | null {
+  const path = wsEscapePointerToken(node.path ?? '-')
+  let pointer: string
+  if (node.kind === 'memory') {
+    pointer = `[GCStub ${wsEscapePointerToken(node.id)} | ${wsEscapePointerToken(node.memory_type ?? 'memory')} | governs:${path} | expand:neurostrata_get_memory]`
+  } else if (node.kind === 'file' || node.kind === 'symbol') {
+    const identity =
+      node.kind === 'symbol' && node.symbol
+        ? node.id.startsWith('symbol:')
+          ? node.id
+          : `symbol:${node.path ?? '-'}#${node.symbol}`
+        : node.id
+    pointer = `[GCStub ${wsEscapePointerToken(identity)} | sha256:${wsSha(node.id).slice(0, 12)} | expand:neurostrata_memories_for_file]`
+  } else {
+    pointer = `[GCStub ${wsEscapePointerToken(node.id)} | ${wsEscapePointerToken(node.kind)} | governs:${path} | expand:${wsEscapePointerToken(node.expand_tool)}]`
+  }
+  const byte_cost = Buffer.byteLength(`${pointer}\n`)
+  if (byte_cost > WORKING_SET_STUB_MAX_BYTES) return null
+  return {
+    id: node.id,
+    kind: node.kind,
+    pointer,
+    byte_cost,
+    last_touched_turn: node.last_touched_turn,
+    governing_ids: [...node.governing_ids],
+    ...(node.path ? { path: node.path } : {}),
+    ...(node.memory_type ? { memory_type: node.memory_type } : {}),
+    ...(node.kind === 'file' || node.kind === 'symbol'
+      ? { sha256: wsSha(node.id).slice(0, 12) }
+      : {})
+  }
+}
+function wsDemote(
+  state: WorkingSetState,
+  node: WorkingSetNode,
+  collection: 'roots' | 'young_gen'
+): boolean {
+  const stub = wsMakeStub(node)
+  if (stub === null || stub.byte_cost >= node.byte_cost) return false
+  if (collection === 'roots')
+    state.roots = state.roots.filter((entry) => entry.id !== node.id)
+  else state.young_gen = state.young_gen.filter((entry) => entry.id !== node.id)
+  const prior = state.evicted_stubs.find((entry) => entry.id === node.id)
+  if (prior && prior.kind !== node.kind) return false
+  state.evicted_stubs = [
+    ...state.evicted_stubs.filter((entry) => entry.id !== node.id),
+    stub
+  ]
+  return true
+}
+function wsCapToolPairs(state: WorkingSetState): void {
+  const byId = new Map(
+    state.tool_output_digests.map((digest) => [digest.id, digest])
+  )
+  const pairs = [...byId.values()]
+    .sort(
+      (a, b) =>
+        a.last_touched_turn - b.last_touched_turn || a.id.localeCompare(b.id)
+    )
+    .slice(-WORKING_SET_MAX_TOOL_DIGESTS)
+  const ids = new Set(pairs.map((digest) => digest.id))
+  state.tool_output_digests = pairs.sort(wsToolCompare)
+  state.tool_output_stubs = state.tool_output_stubs
+    .filter((stub) => ids.has(stub.id))
+    .sort((a, b) => wsToolCompare(a, b))
+}
+function wsSortAndCap(state: WorkingSetState): void {
+  state.roots.sort((a, b) =>
+    wsNodeCompare(a, b, wsNodeTier(a, 'roots'), wsNodeTier(b, 'roots'))
+  )
+  const immortal = state.roots.filter((node) => IMMORTAL_KINDS.has(node.kind))
+  const pinned = state.roots.filter((node) => !IMMORTAL_KINDS.has(node.kind))
+  while (pinned.length > WORKING_SET_MAX_ROOTS) {
+    const node = pinned.pop()!
+    if (!wsDemote(state, node, 'roots'))
+      state.roots = state.roots.filter((entry) => entry.id !== node.id)
+  }
+  state.roots = [...immortal, ...pinned].sort((a, b) =>
+    wsNodeCompare(a, b, wsNodeTier(a, 'roots'), wsNodeTier(b, 'roots'))
+  )
+  state.young_gen.sort((a, b) => wsNodeCompare(a, b, 'YoungGen', 'YoungGen'))
+  while (state.young_gen.length > WORKING_SET_MAX_YOUNG_GEN) {
+    const node = state.young_gen.pop()!
+    if (!wsDemote(state, node, 'young_gen'))
+      state.young_gen = state.young_gen.filter((entry) => entry.id !== node.id)
+  }
+  state.evicted_stubs.sort(wsStubCompare)
+  if (state.evicted_stubs.length > WORKING_SET_MAX_STUBS)
+    state.evicted_stubs = state.evicted_stubs.slice(0, WORKING_SET_MAX_STUBS)
+  wsCapToolPairs(state)
+  state.recent_event_ids = state.recent_event_ids.slice(
+    0,
+    WORKING_SET_MAX_EVENT_IDS
+  )
+}
+function wsChargedBytes(state: WorkingSetState): number {
+  const fullBytes = [...state.roots, ...state.young_gen].reduce(
+    (sum, node) => sum + node.byte_cost,
+    0
+  )
+  const stubBytes =
+    state.evicted_stubs.reduce((sum, stub) => sum + stub.byte_cost, 0) +
+    state.tool_output_stubs.reduce((sum, stub) => sum + stub.byte_cost, 0)
+  return fullBytes + Math.min(Math.floor(state.max_frame_bytes / 2), stubBytes)
+}
+
+/** Apply TTL and deterministic pressure demotion without changing immortal nodes. */
+export function sweepWorkingSet(stateInput: WorkingSetState): WorkingSetState {
+  const state = wsCloneState(stateInput)
+  for (const node of [...state.young_gen]) {
+    const age = Math.max(0, state.turn_seq - node.last_touched_turn)
+    const current = node.last_touched_turn === state.turn_seq
+    const action = evaluateWorkingSetEviction({
+      tier: 'YoungGen',
+      turn_age: age,
+      max_idle_turns: state.max_idle_turns,
+      node_bytes: node.byte_cost,
+      projected_frame_bytes: wsChargedBytes(state),
+      max_frame_bytes: state.max_frame_bytes,
+      is_re_referenced: current
+    })
+    if (action === 'demote_to_stub') wsDemote(state, node, 'young_gen')
+  }
+  let charged = wsChargedBytes(state)
+  if (charged > state.max_frame_bytes) {
+    const candidates = [
+      ...state.young_gen.map((node) => ({ node, tier: 'YoungGen' as const })),
+      ...state.roots
+        .filter(
+          (node) =>
+            !IMMORTAL_KINDS.has(node.kind) &&
+            node.last_touched_turn !== state.turn_seq
+        )
+        .map((node) => ({ node, tier: 'PinnedRoot' as const }))
+    ].sort(
+      (a, b) =>
+        wsTierRank(a.tier) - wsTierRank(b.tier) ||
+        Math.max(0, state.turn_seq - b.node.last_touched_turn) -
+          Math.max(0, state.turn_seq - a.node.last_touched_turn) ||
+        b.node.byte_cost - a.node.byte_cost ||
+        (a.node.id < b.node.id ? -1 : a.node.id > b.node.id ? 1 : 0)
+    )
+    for (const candidate of candidates) {
+      if (charged <= state.max_frame_bytes) break
+      const age = Math.max(0, state.turn_seq - candidate.node.last_touched_turn)
+      const action = evaluateWorkingSetEviction({
+        tier: candidate.tier,
+        turn_age: age,
+        max_idle_turns: state.max_idle_turns,
+        node_bytes: candidate.node.byte_cost,
+        projected_frame_bytes: charged,
+        max_frame_bytes: state.max_frame_bytes,
+        is_re_referenced: candidate.node.last_touched_turn === state.turn_seq
+      })
+      if (action !== 'demote_to_stub') continue
+      const collection = candidate.tier === 'YoungGen' ? 'young_gen' : 'roots'
+      const before = charged
+      if (wsDemote(state, candidate.node, collection))
+        charged = wsChargedBytes(state)
+      if (charged >= before) continue
+    }
+  }
+  const liveIds = new Set(
+    [...state.roots, ...state.young_gen, ...state.evicted_stubs].map(
+      (node) => node.id
+    )
+  )
+  state.edges = state.edges
+    .filter((edge) => liveIds.has(edge.from) && liveIds.has(edge.to))
+    .sort(wsEdgeCompare)
+    .slice(0, WORKING_SET_MAX_EDGES)
+  wsSortAndCap(state)
+  return state
+}
+
+/** Record typed graph edges with deterministic dedup, ordering, and cap. */
+export function recordWorkingSetEdges(
+  stateInput: WorkingSetState,
+  edges: Array<
+    Partial<WorkingSetEdge> & Pick<WorkingSetEdge, 'from' | 'to' | 'kind'>
+  >
+): WorkingSetState {
+  const state = wsCloneState(stateInput)
+  const seen = new Set<string>()
+  const collected: WorkingSetEdge[] = []
+  for (const edge of [...edges, ...(state.edges ?? [])]) {
+    if (!wsCanonicalNodeId(edge.from) || !wsCanonicalNodeId(edge.to)) continue
+    if (!EDGE_KINDS.has(edge.kind)) continue
+    const weight = wsU32(edge.weight_bps) ? (edge.weight_bps as number) : 10000
+    if (weight > 10000) continue
+    const last = wsU32(edge.last_touched_turn)
+      ? (edge.last_touched_turn as number)
+      : state.turn_seq
+    if (!wsU32(last)) continue
+    const candidate: WorkingSetEdge = {
+      from: edge.from,
+      to: edge.to,
+      kind: edge.kind,
+      weight_bps: weight,
+      last_touched_turn: last
+    }
+    const key = wsEdgeKey(candidate)
+    if (seen.has(key)) continue
+    seen.add(key)
+    collected.push(candidate)
+  }
+  state.edges = collected.sort(wsEdgeCompare).slice(0, WORKING_SET_MAX_EDGES)
+  return state
+}
+
+function wsTouchForId(
+  state: WorkingSetState,
+  id: string
+): WorkingSetTouch | null {
+  const node =
+    state.roots.find((entry) => entry.id === id) ??
+    state.young_gen.find((entry) => entry.id === id)
+  if (node) {
+    if (node.kind === 'file' || node.kind === 'symbol')
+      return {
+        id,
+        kind: node.kind,
+        ...(node.path ? { path: node.path } : {}),
+        ...(node.symbol ? { symbol: node.symbol } : {})
+      }
+    if (node.kind === 'recall_text') return null
+    if (node.kind === 'memory')
+      return { id, kind: 'memory', memoryId: id.slice(4) }
+    return { id, kind: node.kind }
+  }
+  const stub = state.evicted_stubs.find((entry) => entry.id === id)
+  if (stub) {
+    if (stub.kind === 'recall_text') return null
+    if (stub.kind === 'file' || stub.kind === 'symbol')
+      return {
+        id,
+        kind: stub.kind,
+        ...(stub.path ? { path: stub.path } : {})
+      }
+    if (stub.kind === 'memory')
+      return { id, kind: 'memory', memoryId: id.slice(4) }
+    return { id, kind: stub.kind }
+  }
+  if (id.startsWith('file:')) return { id, kind: 'file', path: id.slice(5) }
+  if (id.startsWith('symbol:')) {
+    const body = id.slice(7)
+    const hash = body.indexOf('#')
+    return hash === -1
+      ? { id, kind: 'symbol', path: body }
+      : {
+          id,
+          kind: 'symbol',
+          path: body.slice(0, hash),
+          symbol: body.slice(hash + 1)
+        }
+  }
+  if (id.startsWith('mem:'))
+    return { id, kind: 'memory', memoryId: id.slice(4) }
+  return null
+}
+
+function wsIncidentNeighbors(
+  state: WorkingSetState,
+  id: string,
+  kinds: Set<WorkingSetEdgeKind>
+): string[] {
+  const neighbors = new Set<string>()
+  for (const edge of state.edges) {
+    if (!kinds.has(edge.kind)) continue
+    if (edge.from === id) neighbors.add(edge.to)
+    else if (edge.to === id) neighbors.add(edge.from)
+  }
+  return [...neighbors]
+}
+
+/**
+ * Deterministic 1-hop normative and 2-hop structural-to-normative spreading.
+ * A visited key terminates cycles on both hops; the 128-edge cap bounds work.
+ */
+function wsSpreadActivationIds(
+  state: WorkingSetState,
+  touchedIds: string[]
+): { activatedIds: string[]; touches: WorkingSetTouch[] } {
+  const candidates = touchedIds.filter((id) => {
+    const kind = wsTouchForId(state, id)?.kind
+    return kind === 'file' || kind === 'symbol' || kind === 'memory'
+  })
+  const activated = new Set<string>()
+  const touches = new Map<string, WorkingSetTouch>()
+  const add = (id: string): void => {
+    if (id === '' || activated.has(id)) return
+    activated.add(id)
+    const touch = wsTouchForId(state, id)
+    if (touch) touches.set(id, touch)
+  }
+  for (const u of candidates)
+    for (const neighbor of wsIncidentNeighbors(state, u, ONE_HOP_EDGE_KINDS))
+      add(neighbor)
+  const visited = new Set<string>()
+  for (const u of candidates) {
+    const kind = wsTouchForId(state, u)?.kind
+    if (kind !== 'file' && kind !== 'symbol') continue
+    for (const w of wsIncidentNeighbors(state, u, STRUCTURAL_EDGE_KINDS)) {
+      if (w === u) continue
+      for (const m of wsIncidentNeighbors(
+        state,
+        w,
+        new Set<WorkingSetEdgeKind>(['GOVERNS'])
+      )) {
+        const key = `${u}\u0000${w}\u0000${m}`
+        if (visited.has(key)) continue
+        visited.add(key)
+        add(m)
+      }
+    }
+  }
+  return { activatedIds: [...activated].sort(), touches: [...touches.values()] }
+}
+
+function wsNormalizeTouchPath(raw: string, projectRoot: string): string | null {
+  const spelling = raw.replace(/\\/g, '/')
+  if (CONTROL_CHARS.test(spelling)) return null
+  const absolute = resolve(projectRoot, spelling)
+  const rel = relative(projectRoot, absolute).replace(/\\/g, '/')
+  return wsRelPath(rel) ? rel : null
+}
+function wsTouchNode(
+  touch: WorkingSetTouch,
+  turn: number,
+  projectRoot: string
+): WorkingSetNode | null {
+  if (!wsText(touch.id, 1024) || !NODE_KINDS.has(touch.kind)) return null
+  const path =
+    touch.path === undefined
+      ? undefined
+      : wsNormalizeTouchPath(touch.path, projectRoot)
+  if (touch.path !== undefined && path === null) return null
+  if (touch.symbol !== undefined && !wsText(touch.symbol, 256, true))
+    return null
+  const label = wsTruncateUtf8(
+    touch.symbol ?? path ?? touch.memoryId ?? touch.id,
+    128
+  )
+  const summary = wsTruncateUtf8(
+    touch.symbol
+      ? `${path ?? '-'}#${touch.symbol}`
+      : (path ?? touch.memoryId ?? touch.id),
+    WORKING_SET_SUMMARY_MAX_BYTES
+  )
+  const collection =
+    IMMORTAL_KINDS.has(touch.kind) || PINNED_KINDS.has(touch.kind)
+      ? 'roots'
+      : 'young_gen'
+  const expand_tool =
+    touch.kind === 'task_header' || touch.kind === 'golden_rule'
+      ? 'neurostrata_get_snapshot'
+      : touch.kind === 'file' || touch.kind === 'symbol'
+        ? 'neurostrata_memories_for_file'
+        : touch.kind === 'conceptual_bridge' || touch.kind === 'ast_summary'
+          ? 'neurostrata_related'
+          : 'neurostrata_get_memory'
+  const node: WorkingSetNode = {
+    id: touch.id,
+    kind: touch.kind,
+    label,
+    summary,
+    governing_ids: [],
+    byte_cost: 1,
+    last_touched_turn: turn,
+    expand_tool,
+    ...(path ? { path } : {}),
+    ...(touch.symbol ? { symbol: touch.symbol } : {})
+  }
+  node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, collection))
+  return node
+}
+function wsExpansionInput(
+  stub: WorkingSetStub,
+  namespace: string
+): Record<string, unknown> {
+  if (stub.kind === 'file' || stub.kind === 'symbol')
+    return { namespace, path: stub.path ?? '-' }
+  if (stub.kind === 'memory')
+    return {
+      namespace,
+      id: stub.id.startsWith('mem:') ? stub.id.slice(4) : stub.id
+    }
+  return { namespace, id: stub.id }
+}
+function wsExpansionTool(stub: WorkingSetStub): string {
+  if (stub.kind === 'file' || stub.kind === 'symbol')
+    return 'neurostrata_memories_for_file'
+  if (stub.kind === 'memory') return 'neurostrata_get_memory'
+  return 'neurostrata_related'
+}
+
+/** Advance one deterministic turn, mark touches, and retry fitting page faults. */
+export async function advanceWorkingSetTurn(
+  stateInput: WorkingSetState,
+  namespace: string,
+  sessionId: string,
+  projectRoot: string,
+  touched: WorkingSetTouch[],
+  expand: WorkingSetExpansion
+): Promise<WorkingSetState> {
+  const scope = wsScope({
+    projectRoot,
+    projectId: wsProjectId(projectRoot) ?? '',
+    namespace,
+    sessionId,
+    epoch: stateInput.epoch
+  })
+  if (
+    scope === null ||
+    stateInput.project_id !== scope.projectId ||
+    stateInput.namespace !== namespace ||
+    stateInput.session_id !== sessionId
+  )
+    return wsCloneState(stateInput)
+  const state = wsCloneState(stateInput)
+  if (state.turn_seq === U32_MAX) {
+    state.turn_seq = 0
+    state.active_turn_id = null
+    state.recent_event_ids = []
+    state.frame_fingerprint = wsEmptyFingerprint()
+    state.last_injected_fingerprint = wsEmptyFingerprint()
+    workingSetInjectionFingerprints.delete(workingSetInjectionKey(scope))
+    for (const node of [...state.roots, ...state.young_gen])
+      node.last_touched_turn = 0
+    for (const item of [
+      ...state.evicted_stubs,
+      ...state.edges,
+      ...state.tool_output_stubs,
+      ...state.tool_output_digests
+    ])
+      item.last_touched_turn = 0
+  } else {
+    state.turn_seq++
+  }
+  const turn = state.turn_seq
+  const touches = new Map<string, WorkingSetTouch>()
+  for (const touch of touched)
+    if (wsText(touch.id, 1024)) touches.set(touch.id, touch)
+  const activation = wsSpreadActivationIds(state, [...touches.keys()])
+  for (const touch of activation.touches)
+    if (!touches.has(touch.id)) touches.set(touch.id, touch)
+  for (const touch of touches.values()) {
+    const full =
+      state.roots.find((node) => node.id === touch.id) ??
+      state.young_gen.find((node) => node.id === touch.id)
+    if (full) {
+      if (full.kind !== touch.kind) continue
+      full.last_touched_turn = turn
+      continue
+    }
+    const prior = state.evicted_stubs.find((stub) => stub.id === touch.id)
+    if (prior) {
+      if (prior.kind !== touch.kind) continue
+      prior.last_touched_turn = turn
+      try {
+        const expanded = await expand({
+          id: prior.id,
+          expandTool: wsExpansionTool(prior),
+          input: wsExpansionInput(prior, namespace)
+        })
+        const candidate =
+          expanded === null
+            ? null
+            : wsValidateNode(
+                expanded,
+                YOUNG_KINDS.has(expanded.kind) ? 'young_gen' : 'roots'
+              )
+        if (
+          candidate === null ||
+          candidate.id !== prior.id ||
+          candidate.kind !== prior.kind
+        )
+          continue
+        const projectedFull =
+          wsChargedBytes(state) - prior.byte_cost + candidate.byte_cost
+        if (
+          evaluateWorkingSetEviction({
+            tier: 'EvictedStub',
+            turn_age: 0,
+            max_idle_turns: state.max_idle_turns,
+            node_bytes: candidate.byte_cost,
+            projected_frame_bytes: projectedFull,
+            max_frame_bytes: state.max_frame_bytes,
+            is_re_referenced: true
+          }) !== 'promote_to_young_gen'
+        )
+          continue
+        candidate.last_touched_turn = turn
+        state.evicted_stubs = state.evicted_stubs.filter(
+          (stub) => stub.id !== prior.id
+        )
+        if (
+          IMMORTAL_KINDS.has(candidate.kind) ||
+          PINNED_KINDS.has(candidate.kind)
+        )
+          state.roots.push(candidate)
+        else state.young_gen.push(candidate)
+      } catch {
+        // Expansion is advisory; a denied or unavailable page fault stays resident.
+      }
+      continue
+    }
+    const node = wsTouchNode(touch, turn, projectRoot)
+    if (node === null) continue
+    if (IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind))
+      state.roots.push(node)
+    else state.young_gen.push(node)
+  }
+  return sweepWorkingSet(state)
+}
+function wsEligibleTool(toolName: string): string | null {
+  const normalized = wsNormalizeToolName(toolName)
+  if (normalized === null) return null
+  const approved = new Set(
+    [...READ_FILE_TOOLS].map((tool) => tool.toLowerCase())
+  )
+  return approved.has(normalized) ? normalized : null
+}
+function wsToolPath(
+  filePath: string | null,
+  toolName: string,
+  projectRoot?: string
+): string | null {
+  if (toolName === 'grep' || toolName === 'glob' || toolName === 'mcp_glob')
+    return '-'
+  if (filePath === null || filePath.trim() === '') return null
+  return projectRoot === undefined
+    ? wsRelPath(filePath.trim())
+      ? filePath.trim()
+      : null
+    : wsNormalizeTouchPath(filePath, projectRoot)
+}
+function wsGoverningIds(value: string[]): string[] | null {
+  if (!Array.isArray(value) || value.length > 8) return null
+  const ids = value.map((id) => (typeof id === 'string' ? id.trim() : ''))
+  if (ids.some((id) => !wsText(id, 256))) return null
+  return [...new Set(ids)].sort()
+}
+function wsToolPointer(
+  path: string,
+  sha256: string,
+  bytes: number,
+  governingIds: string[]
+): string | null {
+  const base = `[NeuroStrata GC Stub -> path=${wsEscapePointerToken(path)} | sha256=${sha256} | bytes=${bytes}`
+  const withIds = `${base} | governing_ids=[${governingIds.map(wsEscapePointerToken).join(',')}]]`
+  const pointer =
+    Buffer.byteLength(withIds) <= TOOL_GC_STUB_MAX_BYTES
+      ? withIds
+      : `${base} | governing_ids=[]]`
+  return Buffer.byteLength(pointer) <= TOOL_GC_STUB_MAX_BYTES ? pointer : null
+}
+function wsOutputSummary(raw: string): { head: string; tail: string } {
+  const normalized = wsNormalizedText(raw)
+  const bytes = Buffer.byteLength(normalized)
+  if (bytes <= 1024) return { head: normalized, tail: '' }
+  return {
+    head: wsTruncateUtf8(normalized, TOOL_GC_HEAD_BYTES),
+    tail: wsTailUtf8(normalized, TOOL_GC_TAIL_BYTES)
+  }
+}
+function wsDehydratedText(raw: string, pointer: string): string {
+  const { head, tail } = wsOutputSummary(raw)
+  return [
+    '[NeuroStrata GC Summary — head]',
+    head,
+    '[NeuroStrata GC Summary — tail]',
+    tail,
+    pointer,
+    ''
+  ].join('\n')
+}
+
+/** Pure size-based dehydration; duplicate history belongs to the scoped helper. */
+export function dehydrateToolOutput(
+  rawText: string,
+  toolName: string,
+  filePath: string | null,
+  governingIds: string[]
+): { text: string; dehydrated: boolean; digest?: ToolOutputDigest } {
+  const tool = wsEligibleTool(toolName)
+  const path = tool === null ? null : wsToolPath(filePath, tool)
+  const ids = wsGoverningIds(governingIds)
+  if (
+    tool === null ||
+    path === null ||
+    ids === null ||
+    typeof rawText !== 'string'
+  )
+    return { text: rawText, dehydrated: false }
+  const normalized = wsNormalizedText(rawText)
+  const bytes = Buffer.byteLength(normalized)
+  if (bytes <= TOOL_GC_INLINE_THRESHOLD_BYTES)
+    return { text: rawText, dehydrated: false }
+  const sha256 = wsSha(normalized).slice(0, 12)
+  const pointer = wsToolPointer(path, sha256, bytes, ids)
+  if (pointer === null) return { text: rawText, dehydrated: false }
+  return { text: wsDehydratedText(rawText, pointer), dehydrated: true }
+}
+function wsRecordToolOutput(
+  state: WorkingSetState,
+  scope: WorkingSetScope,
+  rawText: string,
+  toolName: string,
+  filePath: string | null,
+  governingIds: string[]
+): { text: string; dehydrated: boolean; digest?: ToolOutputDigest } {
+  const tool = wsEligibleTool(toolName)
+  const path =
+    tool === null ? null : wsToolPath(filePath, tool, scope.projectRoot)
+  const ids = wsGoverningIds(governingIds)
+  if (
+    tool === null ||
+    path === null ||
+    ids === null ||
+    typeof rawText !== 'string'
+  )
+    return { text: rawText, dehydrated: false }
+  const normalized = wsNormalizedText(rawText)
+  const bytes = Buffer.byteLength(normalized)
+  const sha256 = wsSha(normalized).slice(0, 12)
+  const pointer = wsToolPointer(path, sha256, bytes, ids)
+  if (pointer === null) return { text: rawText, dehydrated: false }
+  const id = `tool:${wsSha(`${scope.projectId}\n${scope.namespace}\n${scope.sessionId}\n${scope.epoch}\n${tool}\n${path}\n${sha256}`)}`
+  const repeated = state.tool_output_digests.some(
+    (digest) => digest.path_key === path && digest.epoch === scope.epoch
+  )
+  const prior = state.tool_output_digests.find((digest) => digest.id === id)
+  const digest: ToolOutputDigest = {
+    id,
+    project_id: scope.projectId,
+    path_key: path,
+    tool_name: tool,
+    sha256,
+    bytes,
+    epoch: scope.epoch,
+    last_touched_turn: state.turn_seq,
+    read_count: prior ? Math.min(U32_MAX, prior.read_count + 1) : 1
+  }
+  const stub: ToolOutputStub = {
+    id,
+    tool_name: tool,
+    rel_path: path,
+    sha256,
+    bytes,
+    epoch: scope.epoch,
+    last_touched_turn: state.turn_seq,
+    governing_ids: ids,
+    pointer,
+    byte_cost: Buffer.byteLength(`${pointer}\n`)
+  }
+  state.tool_output_digests = [
+    ...state.tool_output_digests.filter((entry) => entry.id !== id),
+    digest
+  ]
+  state.tool_output_stubs = [
+    ...state.tool_output_stubs.filter((entry) => entry.id !== id),
+    stub
+  ]
+  wsCapToolPairs(state)
+  const dehydrated = repeated || bytes > TOOL_GC_INLINE_THRESHOLD_BYTES
+  return {
+    text: dehydrated ? wsDehydratedText(rawText, pointer) : rawText,
+    dehydrated,
+    digest
+  }
+}
+
+/** Scoped duplicate-aware read dehydration with digest/stub pair persistence. */
+export async function dehydrateRepeatedReadOutput(
+  scopeInput: WorkingSetScope,
+  rawText: string,
+  toolName: string,
+  filePath: string | null,
+  governingIds: string[]
+): Promise<{ text: string; dehydrated: boolean; digest?: ToolOutputDigest }> {
+  const scope = wsScope(scopeInput)
+  if (scope === null) return { text: rawText, dehydrated: false }
+  const state = await loadWorkingSet(scope)
+  const result = wsRecordToolOutput(
+    state,
+    scope,
+    rawText,
+    toolName,
+    filePath,
+    governingIds
+  )
+  const swept = sweepWorkingSet(state)
+  await persistWorkingSet(scope, swept)
+  return result
+}
+function wsRecallStub(
+  state: WorkingSetState,
+  block: string,
+  memoryIds: string[]
+): { text: string; changed: boolean } {
+  const normalized = wsNormalizedText(block)
+  const ids = wsGoverningIds(memoryIds)
+  if (ids === null) return { text: block, changed: false }
+  const resident = new Set(
+    [...state.roots, ...state.young_gen, ...state.evicted_stubs].map(
+      (node) => node.id
+    )
+  )
+  const allResident =
+    ids.length > 0 && ids.every((id) => resident.has(`mem:${id}`))
+  const duplicateText =
+    ids.length === 0 &&
+    state.evicted_stubs.some((stub) => stub.id === `text:${wsSha(normalized)}`)
+  if (
+    Buffer.byteLength(normalized) <= TOOL_GC_INLINE_THRESHOLD_BYTES &&
+    !allResident &&
+    !duplicateText
+  )
+    return { text: block, changed: false }
+  const pointers: string[] = []
+  const additions: WorkingSetStub[] = []
+  if (ids.length > 0) {
+    for (const id of ids) {
+      const node: WorkingSetNode = {
+        id: `mem:${id}`,
+        kind: 'memory',
+        label: id,
+        summary: '',
+        governing_ids: [id],
+        byte_cost: WORKING_SET_STUB_MAX_BYTES + 1,
+        last_touched_turn: state.turn_seq,
+        expand_tool: 'neurostrata_get_memory',
+        memory_type: 'memory'
+      }
+      const stub = wsMakeStub(node)
+      if (stub === null) continue
+      pointers.push(stub.pointer)
+      additions.push(stub)
+    }
+  } else {
+    const sha = wsSha(normalized)
+    const pointer = `[GCStub text:${sha} | bytes=${Buffer.byteLength(normalized)} | expand:none]`
+    const stub: WorkingSetStub = {
+      id: `text:${sha}`,
+      kind: 'recall_text',
+      pointer,
+      byte_cost: Buffer.byteLength(`${pointer}\n`),
+      last_touched_turn: state.turn_seq,
+      governing_ids: []
+    }
+    pointers.push(pointer)
+    additions.push(stub)
+  }
+  if (pointers.length === 0) return { text: block, changed: false }
+  for (const stub of additions)
+    state.evicted_stubs = [
+      ...state.evicted_stubs.filter((entry) => entry.id !== stub.id),
+      stub
+    ]
+  const { head, tail } = wsOutputSummary(block)
+  return {
+    text: [
+      '[NeuroStrata GC Summary — head]',
+      head,
+      '[NeuroStrata GC Summary — tail]',
+      tail,
+      ...pointers,
+      ''
+    ].join('\n'),
+    changed: true
+  }
+}
+
+function wsHeaderValue(value: unknown, maxBytes: number): string {
+  const text = typeof value === 'string' ? value : ''
+  const clean = text.replace(CONTROL_CHARS, '')
+  if (Buffer.byteLength(clean) > maxBytes) return wsSha(clean)
+  return wsEscapeFrameToken(clean || '-')
+}
+function wsRenderNodeLine(
+  node: WorkingSetNode,
+  collection: 'roots' | 'young_gen',
+  summary = node.summary
+): string {
+  const prefix = collection === 'roots' ? 'Root' : 'Young'
+  return `[${prefix}] ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(summary)} | expand:${wsEscapeFrameToken(node.expand_tool)}\n`
+}
+function wsFitNodeLine(
+  node: WorkingSetNode,
+  collection: 'roots' | 'young_gen',
+  available: number
+): { line: string; node: WorkingSetNode } | null {
+  const full = wsRenderNodeLine(node, collection)
+  if (Buffer.byteLength(full) <= available) return { line: full, node }
+  if (IMMORTAL_KINDS.has(node.kind)) return null
+  const fixed = Buffer.byteLength(wsRenderNodeLine(node, collection, ''))
+  if (fixed >= available) return null
+  const summary = wsTruncateUtf8(node.summary, available - fixed)
+  if (summary === '') return null
+  const shortened = { ...node, summary }
+  shortened.byte_cost = Buffer.byteLength(
+    wsCanonicalNodeLine(shortened, collection)
+  )
+  return { line: wsRenderNodeLine(shortened, collection), node: shortened }
+}
+function wsGoldenProjection(node: WorkingSetNode, summary: string): string {
+  return `  - ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(summary)}\n`
+}
+
+/** Render one bounded, marker-safe frame; state nodes are never demoted here. */
+export function renderWorkingSetFrame(
+  state: WorkingSetState,
+  activeSession: Record<string, unknown>
+): { text: string; usedBytes: number; fingerprint: string } {
+  const close = `${WORKING_SET_FRAME_CLOSE}\n`
+  const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
+  const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
+  const workingHeading = '[NeuroStrata Working Set]\n'
+  const roots = [...state.roots].sort((a, b) =>
+    wsNodeCompare(a, b, wsNodeTier(a, 'roots'), wsNodeTier(b, 'roots'))
+  )
+  const young = [...state.young_gen].sort((a, b) =>
+    wsNodeCompare(a, b, 'YoungGen', 'YoungGen')
+  )
+  const golden = roots.filter((node) => node.kind === 'golden_rule')
+  if (golden.length === 0 && Array.isArray(activeSession.golden_rules)) {
+    for (const value of activeSession.golden_rules) {
+      if (typeof value !== 'string' || value.trim() === '') continue
+      const summary = wsNormalizedText(value).trim()
+      const id = `rule:${wsSha(summary)}`
+      const node: WorkingSetNode = {
+        id,
+        kind: 'golden_rule',
+        label: id,
+        summary: wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
+        governing_ids: [],
+        byte_cost: 1,
+        last_touched_turn: state.turn_seq,
+        expand_tool: 'neurostrata_get_snapshot'
+      }
+      node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, 'roots'))
+      golden.push(node)
+    }
+  }
+  const immortal = [
+    ...golden.map((node) => ({
+      node,
+      line: wsGoldenProjection(node, node.summary)
+    })),
+    ...roots
+      .filter((node) => node.kind === 'task_header')
+      .map((node) => ({ node, line: wsRenderNodeLine(node, 'roots') }))
+  ]
+  const baseBytes = Buffer.byteLength(
+    header + goldenHeading + workingHeading + close
+  )
+  const goldenLines: string[] = []
+  const workingLines: string[] = []
+  if (
+    immortal.every(
+      ({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
+    ) &&
+    baseBytes +
+      immortal.reduce((sum, entry) => sum + Buffer.byteLength(entry.line), 0) <=
+      WORKING_SET_MAX_FRAME_BYTES
+  ) {
+    goldenLines.push(
+      ...immortal
+        .filter((entry) => entry.node.kind === 'golden_rule')
+        .map((entry) => entry.line)
+    )
+    workingLines.push(
+      ...immortal
+        .filter((entry) => entry.node.kind === 'task_header')
+        .map((entry) => entry.line)
+    )
+    const candidates: Array<{
+      line: string
+      node?: WorkingSetNode
+      collection?: 'roots' | 'young_gen'
+    }> = [
+      ...roots
+        .filter((node) => !IMMORTAL_KINDS.has(node.kind))
+        .map((node) => ({
+          line: wsRenderNodeLine(node, 'roots'),
+          node,
+          collection: 'roots' as const
+        })),
+      ...young.map((node) => ({
+        line: wsRenderNodeLine(node, 'young_gen'),
+        node,
+        collection: 'young_gen' as const
+      })),
+      ...[...state.evicted_stubs]
+        .sort(wsStubCompare)
+        .map((stub) => ({ line: `[Stub] ${stub.pointer}\n` })),
+      ...[...state.tool_output_stubs]
+        .sort(wsToolCompare)
+        .map((stub) => ({ line: `[ToolStub] ${stub.pointer}\n` }))
+    ]
+    let used =
+      baseBytes +
+      goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0) +
+      workingLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
+    for (const candidate of candidates) {
+      const available =
+        WORKING_SET_MAX_FRAME_BYTES - used - Buffer.byteLength(close)
+      if (candidate.node && candidate.collection) {
+        const fitted = wsFitNodeLine(
+          candidate.node,
+          candidate.collection,
+          available
+        )
+        if (fitted) {
+          workingLines.push(fitted.line)
+          used += Buffer.byteLength(fitted.line)
+        }
+      } else if (Buffer.byteLength(candidate.line) <= available) {
+        workingLines.push(candidate.line)
+        used += Buffer.byteLength(candidate.line)
+      }
+    }
+  } else if (golden.length > 0) {
+    const availableBytes = WORKING_SET_MAX_FRAME_BYTES - baseBytes
+    const taskHeaders = immortal.filter(
+      (entry) => entry.node.kind === 'task_header'
+    )
+    const minimumGolden = golden.map((node) => wsGoldenProjection(node, ''))
+    const taskHeaderBytes = taskHeaders.reduce(
+      (sum, entry) => sum + Buffer.byteLength(entry.line),
+      0
+    )
+    const minimumBytes =
+      taskHeaderBytes +
+      minimumGolden.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
+    let shortenedGolden: string[] | null = null
+    if (
+      taskHeaders.every(
+        ({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
+      ) &&
+      minimumGolden.every(
+        (line) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
+      ) &&
+      minimumBytes <= availableBytes
+    ) {
+      let perRuleBudget = Math.floor(
+        (availableBytes - minimumBytes) / golden.length
+      )
+      while (perRuleBudget >= 0) {
+        const candidate = golden.map((node) =>
+          wsGoldenProjection(node, wsTruncateUtf8(node.summary, perRuleBudget))
+        )
+        const candidateBytes =
+          taskHeaderBytes +
+          candidate.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
+        if (
+          candidate.every(
+            (line) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES
+          ) &&
+          candidateBytes <= availableBytes
+        ) {
+          shortenedGolden = candidate
+          break
+        }
+        perRuleBudget--
+      }
+    }
+    if (shortenedGolden !== null) {
+      goldenLines.push(...shortenedGolden)
+      workingLines.push(...taskHeaders.map((entry) => entry.line))
+    } else {
+      const idsHash = wsSha(
+        golden
+          .map((node) => node.id)
+          .sort()
+          .join('\n')
+      )
+      goldenLines.push(
+        `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
+      )
+    }
+  }
+  let text =
+    header +
+    goldenHeading +
+    goldenLines.join('') +
+    workingHeading +
+    workingLines.join('') +
+    close
+  if (Buffer.byteLength(text) > WORKING_SET_MAX_FRAME_BYTES) {
+    text = `${WORKING_SET_FRAME_OPEN}\n${goldenHeading}${workingHeading}${close}`
+  }
+  return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
+}
+
+function wsGoldenRules(
+  state: WorkingSetState,
+  activeSession: Record<string, unknown>
+): Array<{ id: string; summary: string }> {
+  const fromState = state.roots
+    .filter((node) => node.kind === 'golden_rule')
+    .map((node) => ({ id: node.id, summary: node.summary }))
+  if (fromState.length > 0 || !Array.isArray(activeSession.golden_rules))
+    return fromState
+  const rules: Array<{ id: string; summary: string }> = []
+  for (const value of activeSession.golden_rules) {
+    if (typeof value !== 'string' || value.trim() === '') continue
+    const summary = wsNormalizedText(value).trim()
+    rules.push({ id: `rule:${wsSha(summary)}`, summary })
+  }
+  return rules
+}
+
+/** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
+export function renderWorkingSetTier0Prefix(
+  state: WorkingSetState,
+  activeSession?: ActiveSessionState | null
+): { text: string; usedBytes: number; fingerprint: string } {
+  const parent = wsRecord(activeSession) ?? {}
+  const open = `${WORKING_SET_TIER0_OPEN}\n`
+  const close = `${WORKING_SET_TIER0_CLOSE}\n`
+  const rules = wsGoldenRules(state, parent)
+  const projections = rules.map((rule) =>
+    wsGoldenProjection(
+      { id: rule.id } as WorkingSetNode,
+      wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)
+    )
+  )
+  let body = projections.join('')
+  if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
+    const idsHash = wsSha(
+      rules
+        .map((rule) => rule.id)
+        .sort()
+        .join('\n')
+    )
+    body = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
+    while (
+      Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES &&
+      body.length > 0
+    )
+      body = wsTruncateUtf8(body, Buffer.byteLength(body) - 1)
+  }
+  const text = open + body + close
+  return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
+}
+
+/** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
+export function renderWorkingSetDeltaFrame(
+  state: WorkingSetState,
+  activeSession?: ActiveSessionState | null,
+  options?: { omitImmortalRules?: boolean; maxBytes?: number }
+): { text: string; usedBytes: number; fingerprint: string } {
+  const parent = wsRecord(activeSession) ?? {}
+  const close = `${WORKING_SET_FRAME_CLOSE}\n`
+  const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
+  const tier0Bytes = renderWorkingSetTier0Prefix(state, activeSession).usedBytes
+  const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes)
+  const budget = Math.min(
+    wsU32(options?.maxBytes) ? (options!.maxBytes as number) : maxAllowed,
+    maxAllowed
+  )
+  const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
+  const workingHeading = '[NeuroStrata Working Set]\n'
+  const goldenLines = options?.omitImmortalRules
+    ? []
+    : wsGoldenRules(state, parent).map((rule) =>
+        wsGoldenProjection(
+          { id: rule.id } as WorkingSetNode,
+          wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)
+        )
+      )
+  const baseBytes =
+    Buffer.byteLength(header + workingHeading + close) +
+    (options?.omitImmortalRules ? 0 : Buffer.byteLength(goldenHeading)) +
+    goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
+  const candidates: string[] = [
+    ...state.roots
+      .filter((node) => !IMMORTAL_KINDS.has(node.kind))
+      .map((node) => wsRenderNodeLine(node, 'roots')),
+    ...state.young_gen.map((node) => wsRenderNodeLine(node, 'young_gen')),
+    ...[...state.edges]
+      .sort(wsEdgeCompare)
+      .map(
+        (edge) =>
+          `[Edge] ${wsEscapeFrameToken(edge.from)} -${edge.kind}-> ${wsEscapeFrameToken(edge.to)}\n`
+      ),
+    ...[...state.evicted_stubs]
+      .sort(wsStubCompare)
+      .map((stub) => `[Stub] ${stub.pointer}\n`),
+    ...[...state.tool_output_stubs]
+      .sort((a, b) => wsToolCompare(a, b))
+      .map((stub) => `[ToolStub] ${stub.pointer}\n`)
+  ]
+  let used = baseBytes
+  const workingLines: string[] = []
+  for (const line of candidates) {
+    if (used + Buffer.byteLength(line) + Buffer.byteLength(close) > budget)
+      continue
+    workingLines.push(line)
+    used += Buffer.byteLength(line)
+  }
+  let text =
+    header +
+    (options?.omitImmortalRules ? '' : goldenHeading) +
+    goldenLines.join('') +
+    workingHeading +
+    workingLines.join('') +
+    close
+  if (Buffer.byteLength(text) > budget) {
+    text = `${header}${workingHeading}${close}`
+    if (Buffer.byteLength(text) > budget) text = wsTruncateUtf8(text, budget)
+  }
+  return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
+}
+
+/** Deterministic compaction checkpoint; replaces a lossy host LLM summary. */
+export function renderWorkingSetCompactionSummary(
+  state: WorkingSetState,
+  activeSession?: ActiveSessionState | null
+): string {
+  const parent = wsRecord(activeSession) ?? {}
+  const rules = wsGoldenRules(state, parent)
+  const lines = [
+    '[NeuroStrata Compaction Summary]',
+    ...rules.map((rule) => `[Rules] ${rule.id} ${rule.summary}`),
+    `[Task] ${asString(parent.task_id ?? parent.active_task_id) ?? '-'} ${asString(parent.status) ?? '-'}`,
+    `[Roots] ${state.roots
+      .filter((node) => !IMMORTAL_KINDS.has(node.kind))
+      .map((node) => node.id)
+      .join(',')}`,
+    `[Edges] ${state.edges
+      .map((edge) => `${edge.from} -${edge.kind}-> ${edge.to}`)
+      .join(',')}`,
+    `[Restore] stubs=${state.evicted_stubs.length + state.tool_output_stubs.length} heap=LadybugDB`,
+    WORKING_SET_FRAME_CLOSE
+  ]
+  return wsTruncateUtf8(lines.join('\n'), WORKING_SET_SUMMARY_MAX_BYTES)
+}
+
+function wsPartText(value: unknown): string {
+  if (typeof value === 'string') return value
+  const rec = wsRecord(value)
+  return typeof rec?.text === 'string' ? rec.text : ''
+}
+function wsMessageText(value: unknown): string {
+  const direct = wsPartText(value)
+  if (direct !== '') return direct
+  const rec = wsRecord(value)
+  const content = rec?.content
+  if (typeof content === 'string') return content
+  if (Array.isArray(content))
+    return content.map((part) => wsPartText(part)).join('\n')
+  return ''
+}
+function wsMessageIsProtected(value: unknown): boolean {
+  const rec = wsRecord(value)
+  if (rec?.role === 'system' || rec?.role === 'developer') return true
+  const text = wsMessageText(value)
+  return (
+    text.includes(WORKING_SET_TIER0_OPEN) ||
+    text.includes(WORKING_SET_TIER0_CLOSE) ||
+    text.includes(WORKING_SET_FRAME_OPEN)
+  )
+}
+
+/** Tier 1: fold pre-frontier history into stride-stable deterministic stubs. */
+export function projectWorkingSetMessages(
+  messages: unknown[],
+  state: WorkingSetState,
+  options?: { hotTailCount?: number; stride?: number }
+): {
+  messages: unknown[]
+  quantizedFrontier: number
+  foldedCount: number
+} {
+  if (!Array.isArray(messages))
+    return { messages, quantizedFrontier: 0, foldedCount: 0 }
+  const hotTailCount = wsU32(options?.hotTailCount)
+    ? (options!.hotTailCount as number)
+    : WORKING_SET_HOT_TAIL_MESSAGES
+  const stride = wsU32(options?.stride)
+    ? (options!.stride as number)
+    : WORKING_SET_STRIDE_MESSAGES
+  const frontier = computeWorkingSetQuantizedFrontier(
+    messages.length,
+    hotTailCount,
+    stride
+  )
+  if (frontier === 0)
+    return { messages: [...messages], quantizedFrontier: 0, foldedCount: 0 }
+  const roots = state.roots.length
+  const stubs = state.evicted_stubs.length + state.tool_output_stubs.length
+  const projected: unknown[] = []
+  for (let start = 0; start < frontier; start += stride) {
+    const end = Math.min(start + stride, frontier)
+    let folded = 0
+    const retained: unknown[] = []
+    for (let index = start; index < end; index++) {
+      if (wsMessageIsProtected(messages[index])) retained.push(messages[index])
+      else folded++
+    }
+    if (folded > 0)
+      projected.push(
+        `${WORKING_SET_STRIDE_MARKER}${start}..${end}] folded_messages=${folded} | heap=LadybugDB | working_set_roots=${roots} | stubs=${stubs}`
+      )
+    projected.push(...retained)
+  }
+  return {
+    messages: [...projected, ...messages.slice(frontier)],
+    quantizedFrontier: frontier,
+    foldedCount: frontier
+  }
+}
+
+/** Replace or append the immutable-prefix system part in place. */
+export function upsertWorkingSetSystemPrefix(
+  system: unknown[],
+  tier0Text: string
+): boolean {
+  if (!Array.isArray(system)) return false
+  let index = -1
+  for (let i = 0; i < system.length; i++) {
+    if (wsPartText(system[i]).includes(WORKING_SET_TIER0_OPEN)) {
+      index = i
+      break
+    }
+  }
+  if (index !== -1) {
+    if (wsPartText(system[index]) === tier0Text) return false
+    const record = wsRecord(system[index])
+    system[index] =
+      record && typeof record.text === 'string'
+        ? { ...record, text: tier0Text }
+        : { type: 'text', text: tier0Text }
+    return true
+  }
+  system.push({ type: 'text', text: tier0Text })
+  return true
+}
+
+/** Attach or update the volatile delta on the tail without touching prefix. */
+export function upsertWorkingSetMessageTailDelta(
+  messages: unknown[],
+  deltaText: string
+): boolean {
+  if (!Array.isArray(messages)) return false
+  let index = -1
+  for (let i = 0; i < messages.length; i++) {
+    if (wsMessageText(messages[i]).includes(WORKING_SET_FRAME_OPEN)) {
+      index = i
+      break
+    }
+  }
+  if (index !== -1) {
+    if (wsMessageText(messages[index]) === deltaText) return false
+    const record = wsRecord(messages[index])
+    messages[index] =
+      record && typeof record.content === 'string'
+        ? { ...record, content: deltaText }
+        : typeof messages[index] === 'string'
+          ? deltaText
+          : { role: 'user', content: deltaText }
+    return true
+  }
+  messages.push({ role: 'user', content: deltaText })
+  return true
+}
+
+function wsRegex(pattern: RegExp): RegExp {
+  return new RegExp(pattern.source, 'g')
+}
+function wsReplaceCompleteFrames(
+  text: string,
+  replacement: string
+): { text: string; found: boolean } {
+  const openTag = '[NeuroStrata Active Context]'
+  const closeTag = '[NeuroStrata End Active Context]'
+  const result: string[] = []
+  let i = 0
+  let found = false
+  while (i < text.length) {
+    const openIdx = text.indexOf(openTag, i)
+    if (openIdx === -1) {
+      result.push(text.slice(i))
+      break
+    }
+    const afterOpen = text.slice(openIdx + openTag.length)
+    const closeIdx = afterOpen.indexOf(closeTag)
+    if (closeIdx === -1) {
+      result.push(text.slice(i))
+      break
+    }
+    const frameEnd = openIdx + openTag.length + closeIdx + closeTag.length
+    const afterClose = text.slice(frameEnd)
+    const newlineMatch = afterClose.match(/^\r?\n/)
+    const newlineLen = newlineMatch ? newlineMatch[0].length : 0
+    result.push(text.slice(i, openIdx))
+    result.push(replacement)
+    found = true
+    i = frameEnd + newlineLen
+  }
+  return { text: result.join(''), found }
+}
+
+function wsStripFrames(text: string): { text: string; found: boolean } {
+  const replaced = wsReplaceCompleteFrames(text, '')
+  if (!replaced.found) return { text: replaced.text, found: false }
+  const legacyOpen = '[NeuroStrata '
+  let i = 0
+  const legacyLines: string[] = []
+  while (i < replaced.text.length) {
+    const openIdx = replaced.text.indexOf(legacyOpen, i)
+    if (openIdx === -1) {
+      legacyLines.push(replaced.text.slice(i))
+      break
+    }
+    const afterOpen = replaced.text.slice(openIdx + legacyOpen.length)
+    const closeBrIdx = afterOpen.indexOf(']')
+    if (closeBrIdx === -1) {
+      legacyLines.push(replaced.text.slice(i))
+      break
+    }
+    const header = replaced.text.slice(
+      openIdx,
+      openIdx + legacyOpen.length + closeBrIdx + 1
+    )
+    const afterCloseBr = replaced.text.slice(
+      openIdx + legacyOpen.length + closeBrIdx + 1
+    )
+    if (afterCloseBr.startsWith('\n') || afterCloseBr === '') {
+      legacyLines.push(header)
+      i = openIdx + legacyOpen.length + closeBrIdx + 1
+      if (replaced.text[i] === '\n') i++
+      continue
+    }
+    const nextOpen = replaced.text.indexOf(legacyOpen, openIdx + 1)
+    const nextEnd = replaced.text.indexOf('\n', openIdx)
+    const endIdx =
+      nextOpen === -1
+        ? nextEnd === -1
+          ? replaced.text.length
+          : nextEnd
+        : Math.min(nextOpen, nextEnd)
+    legacyLines.push('')
+    i = endIdx
+  }
+  const found = replaced.found || legacyLines.some((l) => l !== '')
+  return { text: legacyLines.join('\n'), found }
+}
+
+/** Upsert one mutable frame using context[], content, then additionalContext. */
+export function upsertWorkingSetFrame(sink: unknown, frame: string): boolean {
+  const rec = wsRecord(sink)
+  if (!rec) return false
+  if (Array.isArray(rec.context)) {
+    const kept: unknown[] = []
+    let replaced = false
+    let changed = false
+    for (const value of rec.context) {
+      if (typeof value !== 'string') {
+        kept.push(value)
+        continue
+      }
+      if (value === frame) {
+        if (replaced) {
+          changed = true
+          continue
+        }
+        replaced = true
+        kept.push(frame)
+        continue
+      }
+      const stripped = wsStripFrames(value)
+      if (!stripped.found) {
+        kept.push(value)
+        continue
+      }
+      changed = true
+      if (!replaced) {
+        kept.push(
+          stripped.text
+            ? `${stripped.text}${stripped.text.endsWith('\n') ? '' : '\n'}${frame}`
+            : frame
+        )
+        replaced = true
+      }
+    }
+    if (!replaced) {
+      kept.unshift(frame)
+      changed = true
+    }
+    if (changed) rec.context = kept
+    return changed
+  }
+  for (const key of ['content', 'additionalContext']) {
+    if (typeof rec[key] !== 'string') continue
+    const old = rec[key] as string
+    if (old === frame) return false
+    const complete = wsReplaceCompleteFrames(old, frame)
+    if (complete.found) {
+      rec[key] = complete.text
+    } else {
+      const openIdx = old.indexOf(WORKING_SET_FRAME_OPEN)
+      if (openIdx !== -1) {
+        rec[key] = old.slice(0, openIdx) + frame
+      } else {
+        rec[key] = `${frame}${old}`
+      }
+    }
+    return true
+  }
+  return false
+}
+
+function wsActiveParent(scope: WorkingSetScope): Record<string, unknown> {
+  const loaded = wsReadParent(scope)
+  return loaded.status === 'valid' && loaded.parent ? loaded.parent : {}
+}
+function wsRememberEvent(state: WorkingSetState, eventId?: string): boolean {
+  if (!eventId || !wsText(eventId, 256)) return true
+  if (state.recent_event_ids.includes(eventId)) return false
+  state.recent_event_ids = [eventId, ...state.recent_event_ids].slice(
+    0,
+    WORKING_SET_MAX_EVENT_IDS
+  )
+  return true
+}
+function wsSeedActive(
+  state: WorkingSetState,
+  parent: Record<string, unknown>
+): void {
+  const taskId = asString(parent.task_id ?? parent.active_task_id)
+  if (!taskId || !wsText(taskId, 1024)) return
+  const id = `task:${taskId}`
+  if (state.roots.some((node) => node.id === id)) return
+  const node = wsTouchNode({ id, kind: 'task_header' }, state.turn_seq, '')
+  if (node) state.roots.push(node)
+}
+export function wsSyncBridges(
+  state: WorkingSetState,
+  parent: Record<string, unknown>
+): void {
+  if (!Array.isArray(parent.conceptual_bridges)) return
+  for (const value of parent.conceptual_bridges.slice(0, 4)) {
+    const bridge = wsRecord(value)
+    const target =
+      typeof value === 'string'
+        ? value.trim()
+        : asString(bridge?.target_id ?? bridge?.id)
+    if (!target) continue
+    const id = target.startsWith('bridge:') ? target : `bridge:${target}`
+    if (
+      state.young_gen.some((node) => node.id === id) ||
+      state.evicted_stubs.some((stub) => stub.id === id) ||
+      state.roots.some((node) => node.id === id)
+    )
+      continue
+    const summary =
+      typeof value === 'string'
+        ? value.trim()
+        : (asString(bridge?.target_summary ?? bridge?.content) ?? target)
+    const node = wsTouchNode(
+      { id, kind: 'conceptual_bridge', memoryId: target },
+      state.turn_seq,
+      ''
+    )
+    if (!node) continue
+    node.summary = wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES)
+    node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, 'young_gen'))
+    state.young_gen.push(node)
+  }
+}
+async function wsExpansion(
+  request: WorkingSetExpansionRequest
+): Promise<WorkingSetNode | null> {
+  if (!mcpClient) return null
+  try {
+    const text = await mcpClient.callTool(request.expandTool, request.input)
+    const body = wsRecord(JSON.parse(text))
+    const value = wsRecord(body?.memory) ?? wsRecord(body?.node) ?? body
+    if (!value) return null
+    const id = asString(value.id)
+    const kind = asString(value.kind) as WorkingSetNodeKind | undefined
+    if (!id || !kind || !NODE_KINDS.has(kind) || kind === 'recall_text')
+      return null
+    const summary = asString(value.summary) ?? asString(value.content) ?? id
+    const collection =
+      IMMORTAL_KINDS.has(kind) || PINNED_KINDS.has(kind) ? 'roots' : 'young_gen'
+    const expand_tool =
+      kind === 'file' || kind === 'symbol'
+        ? 'neurostrata_memories_for_file'
+        : kind === 'task_header' || kind === 'golden_rule'
+          ? 'neurostrata_get_snapshot'
+          : kind === 'ast_summary' || kind === 'conceptual_bridge'
+            ? 'neurostrata_related'
+            : 'neurostrata_get_memory'
+    const node: WorkingSetNode = {
+      id,
+      kind,
+      label: wsTruncateUtf8(asString(value.label) ?? id, 128),
+      summary: wsTruncateUtf8(summary, WORKING_SET_SUMMARY_MAX_BYTES),
+      governing_ids:
+        wsGoverningIds(
+          Array.isArray(value.governing_ids)
+            ? (value.governing_ids as string[])
+            : []
+        ) ?? [],
+      byte_cost: 1,
+      last_touched_turn: 0,
+      expand_tool,
+      ...(typeof value.path === 'string' ? { path: value.path } : {}),
+      ...(typeof value.symbol === 'string' ? { symbol: value.symbol } : {}),
+      ...(typeof value.memory_type === 'string'
+        ? { memory_type: value.memory_type }
+        : {})
+    }
+    node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, collection))
+    return wsValidateNode(node, collection)
+  } catch {
+    return null
+  }
+}
+function wsFinalize(
+  state: WorkingSetState,
+  scope: WorkingSetScope,
+  parent: Record<string, unknown>
+): {
+  state: WorkingSetState
+  frame: string
+  fingerprint: string
+  usedBytes: number
+} {
+  wsSeedActive(state, parent)
+  wsSyncBridges(state, parent)
+  const swept = sweepWorkingSet(state)
+  const rendered = renderWorkingSetFrame(swept, parent)
+  swept.used_frame_bytes = rendered.usedBytes
+  swept.frame_fingerprint = rendered.fingerprint
+  return { state: swept, frame: rendered.text, ...rendered }
+}
+
+/** Observe or advance one native turn, deduplicating native event/turn identity. */
+export async function runWorkingSetTurnBoundary(
+  scopeInput: WorkingSetScope,
+  eventId?: string,
+  turnId?: string
+): Promise<{
+  frame: string
+  fingerprint: string
+  changed: boolean
+  duplicateEvent?: boolean
+}> {
+  const scope = wsScope(scopeInput)
+  if (!scope)
+    return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false }
+  const before = await loadWorkingSet(scope)
+  const parent = wsActiveParent(scope)
+  const state = before
+  if (!wsRememberEvent(state, eventId)) {
+    const rendered = renderWorkingSetFrame(state, parent)
+    return {
+      frame: rendered.text,
+      fingerprint: rendered.fingerprint,
+      changed: false,
+      duplicateEvent: true
+    }
+  }
+  const hasTurnId = !!turnId && wsText(turnId, 128)
+  const newTurn = hasTurnId && turnId !== state.active_turn_id
+  if (hasTurnId ? !newTurn : !eventId) {
+    if (eventId) {
+      await persistWorkingSet(scope, state)
+    }
+    const rendered = renderWorkingSetFrame(state, parent)
+    return {
+      frame: rendered.text,
+      fingerprint: rendered.fingerprint,
+      changed: false
+    }
+  }
+  const advanced = await advanceWorkingSetTurn(
+    state,
+    scope.namespace,
+    scope.sessionId,
+    scope.projectRoot,
+    [],
+    wsExpansion
+  )
+  advanced.active_turn_id = newTurn ? turnId! : advanced.active_turn_id
+  const final = wsFinalize(advanced, scope, parent)
+  const changed =
+    final.fingerprint !== before.frame_fingerprint ||
+    final.state.turn_seq !== before.turn_seq
+  if (
+    before.last_injected_fingerprint !== wsEmptyFingerprint() &&
+    renderWorkingSetFrame({ ...final.state, turn_seq: before.turn_seq }, parent)
+      .fingerprint === before.last_injected_fingerprint
+  ) {
+    final.state.last_injected_fingerprint = final.fingerprint
+    rememberWorkingSetInjection(scope, final.fingerprint)
+  }
+  await persistWorkingSet(scope, final.state)
+  return { frame: final.frame, fingerprint: final.fingerprint, changed }
+}
+
+async function runWorkingSetContextCycleInternal(
+  scopeInput: WorkingSetScope,
+  markInjected: boolean
+): Promise<{ frame: string; fingerprint: string; changed: boolean }> {
+  const scope = wsScope(scopeInput)
+  if (!scope)
+    return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false }
+  const state = await loadWorkingSet(scope)
+  const parent = wsActiveParent(scope)
+  const final = wsFinalize(state, scope, parent)
+  const remembered = workingSetInjectionFingerprints.get(
+    workingSetInjectionKey(scope)
+  )
+  const changed =
+    final.fingerprint !== state.frame_fingerprint ||
+    (final.fingerprint !== state.last_injected_fingerprint &&
+      final.fingerprint !== remembered)
+  if (!changed)
+    return {
+      frame: final.frame,
+      fingerprint: final.fingerprint,
+      changed: false
+    }
+  if (markInjected) final.state.last_injected_fingerprint = final.fingerprint
+  await persistWorkingSet(scope, final.state)
+  return { frame: final.frame, fingerprint: final.fingerprint, changed: true }
+}
+
+/** Render current state without advancing turns or marking touches. */
+export async function runWorkingSetContextCycle(
+  scopeInput: WorkingSetScope,
+  eventId?: string
+): Promise<{ frame: string; fingerprint: string; changed: boolean }> {
+  return runWorkingSetContextCycleInternal(scopeInput, true)
+}
+
+/** Linear, bounded extraction of explicit prompt anchors (no model parsing). */
+function wsPromptAnchors(
+  promptText: string,
+  projectRoot: string
+): WorkingSetTouch[] {
+  if (typeof promptText !== 'string' || promptText.length > 16384) return []
+  const tokens: string[] = []
+  let token = ''
+  for (const char of promptText) {
+    const split =
+      /\s/u.test(char) ||
+      char === '`' ||
+      char === '"' ||
+      char === "'" ||
+      char === '(' ||
+      char === ')' ||
+      char === ',' ||
+      char === ';'
+    if (split) {
+      if (token !== '') {
+        tokens.push(token)
+        token = ''
+      }
+    } else token += char
+    if (tokens.length >= 64) break
+  }
+  if (token !== '' && tokens.length < 64) tokens.push(token)
+  const touches = new Map<string, WorkingSetTouch>()
+  const add = (touch: WorkingSetTouch | null): void => {
+    if (touch && wsText(touch.id, 1024) && !touches.has(touch.id))
+      touches.set(touch.id, touch)
+  }
+  for (const raw of tokens) {
+    let value = raw
+    while (value.length > 0 && '.,[]{}<>'.includes(value[0]))
+      value = value.slice(1)
+    while (value.length > 0 && '.,[]{}<>:'.includes(value[value.length - 1]))
+      value = value.slice(0, -1)
+    if (value.startsWith('mem:')) {
+      add({ id: value, kind: 'memory', memoryId: value.slice(4) })
+      continue
+    }
+    if (value.startsWith('path:') || value.startsWith('file:')) {
+      const rel = wsNormalizeTouchPath(
+        value.slice(value.indexOf(':') + 1),
+        projectRoot
+      )
+      if (rel !== null) add({ id: `file:${rel}`, kind: 'file', path: rel })
+      continue
+    }
+    if (value.startsWith('symbol:')) {
+      const body = value.slice(7)
+      const hash = body.indexOf('#')
+      if (hash > 0) {
+        const rel = wsNormalizeTouchPath(body.slice(0, hash), projectRoot)
+        const symbol = body.slice(hash + 1)
+        if (rel !== null && wsText(symbol, 256, true))
+          add({
+            id: `symbol:${rel}#${symbol}`,
+            kind: 'symbol',
+            path: rel,
+            symbol
+          })
+      }
+      continue
+    }
+    if (value.includes('/') && !value.includes('://')) {
+      const rel = wsNormalizeTouchPath(value, projectRoot)
+      if (rel !== null) add({ id: `file:${rel}`, kind: 'file', path: rel })
+    }
+  }
+  return [...touches.values()].slice(0, 32)
+}
+
+/** Pre-turn activation: mark anchors, spread edges, and persist L1 state. */
+export async function runWorkingSetPromptCycle(input: {
+  scope: WorkingSetScope
+  promptText: string
+  turnId?: string
+  eventId?: string
+}): Promise<{
+  frame: string
+  fingerprint: string
+  changed: boolean
+  activatedIds: string[]
+}> {
+  const empty = {
+    frame: '',
+    fingerprint: wsEmptyFingerprint(),
+    changed: false,
+    activatedIds: []
+  }
+  const scope = wsScope(input.scope)
+  if (!scope) return empty
+  const before = await loadWorkingSet(scope)
+  if (input.eventId && !wsRememberEvent(before, input.eventId)) return empty
+  const newTurn =
+    !!input.turnId &&
+    wsText(input.turnId, 128) &&
+    input.turnId !== before.active_turn_id
+  if (input.turnId && !newTurn) return empty
+  const touches = wsPromptAnchors(input.promptText, scope.projectRoot)
+  const activation = wsSpreadActivationIds(
+    before,
+    touches.map((touch) => touch.id)
+  )
+  const state = await advanceWorkingSetTurn(
+    before,
+    scope.namespace,
+    scope.sessionId,
+    scope.projectRoot,
+    touches,
+    wsExpansion
+  )
+  if (newTurn) state.active_turn_id = input.turnId!
+  const parent = wsActiveParent(scope)
+  const final = wsFinalize(state, scope, parent)
+  const changed =
+    final.fingerprint !== before.frame_fingerprint ||
+    final.state.turn_seq !== before.turn_seq
+  await persistWorkingSet(scope, final.state)
+  return {
+    frame: final.frame,
+    fingerprint: final.fingerprint,
+    changed,
+    activatedIds: activation.activatedIds
+  }
+}
+
+/** Mark deterministic file/symbol/memory touches without advancing the turn. */
+export async function markWorkingSetTouches(
+  scopeInput: WorkingSetScope,
+  touched: WorkingSetTouch[],
+  eventId?: string
+): Promise<void> {
+  const scope = wsScope(scopeInput)
+  if (!scope) return
+  const state = await loadWorkingSet(scope)
+  if (!wsRememberEvent(state, eventId)) return
+  const parent = wsActiveParent(scope)
+  for (const touch of touched) {
+    const normPath =
+      touch.path === undefined
+        ? null
+        : wsNormalizeTouchPath(touch.path, scope.projectRoot)
+    const existing =
+      state.roots.find(
+        (node) =>
+          node.id === touch.id ||
+          (normPath !== null &&
+            node.kind === touch.kind &&
+            node.path === normPath &&
+            node.symbol === touch.symbol)
+      ) ??
+      state.young_gen.find(
+        (node) =>
+          node.id === touch.id ||
+          (normPath !== null &&
+            node.kind === touch.kind &&
+            node.path === normPath &&
+            node.symbol === touch.symbol)
+      )
+    if (existing) {
+      if (existing.kind !== touch.kind) continue
+      existing.last_touched_turn = state.turn_seq
+      continue
+    }
+    const stubIdx = state.evicted_stubs.findIndex(
+      (stub) =>
+        stub.id === touch.id ||
+        (normPath !== null &&
+          stub.kind === touch.kind &&
+          stub.path === normPath)
+    )
+    if (stubIdx !== -1) {
+      const prior = state.evicted_stubs[stubIdx]
+      if (prior.kind !== touch.kind) continue
+      const node = wsTouchNode(touch, state.turn_seq, scope.projectRoot)
+      if (!node) continue
+      node.governing_ids = [...prior.governing_ids]
+      if (prior.memory_type) node.memory_type = prior.memory_type
+      const collection =
+        IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind)
+          ? 'roots'
+          : 'young_gen'
+      node.byte_cost = Buffer.byteLength(wsCanonicalNodeLine(node, collection))
+      state.evicted_stubs.splice(stubIdx, 1)
+      if (collection === 'roots') state.roots.push(node)
+      else state.young_gen.push(node)
+      continue
+    }
+    const node = wsTouchNode(touch, state.turn_seq, scope.projectRoot)
+    if (!node) continue
+    if (IMMORTAL_KINDS.has(node.kind) || PINNED_KINDS.has(node.kind))
+      state.roots.push(node)
+    else state.young_gen.push(node)
+  }
+  const final = wsFinalize(state, scope, parent)
+  await persistWorkingSet(scope, final.state)
+}
+
+/** Shared tool cycle: observe touches, dehydrate text, and return one frame. */
+export async function runWorkingSetToolCycle(input: {
+  scope: WorkingSetScope
+  turnId?: string
+  eventId?: string
+  toolName: string
+  toolInput: unknown
+  rawText: string | null
+  outputIsText: boolean
+  isError: boolean
+  advanceTurn: boolean
+}): Promise<{
+  replacementText: string | null
+  frame: string
+  fingerprint: string
+  dehydrated: boolean
+  changed: boolean
+}> {
+  const scope = wsScope(input.scope)
+  if (!scope)
+    return {
+      replacementText: null,
+      frame: '',
+      fingerprint: wsEmptyFingerprint(),
+      dehydrated: false,
+      changed: false
+    }
+  const current = await loadWorkingSet(scope)
+  const beforeFingerprint = current.frame_fingerprint
+  const beforeInjected = current.last_injected_fingerprint
+  if (
+    input.eventId &&
+    wsText(input.eventId, 256) &&
+    current.recent_event_ids.includes(input.eventId)
+  ) {
+    const rendered = renderWorkingSetFrame(current, wsActiveParent(scope))
+    return {
+      replacementText: null,
+      frame: rendered.text,
+      fingerprint: rendered.fingerprint,
+      dehydrated: false,
+      changed: false
+    }
+  }
+  const args = asRecord(input.toolInput) ?? {}
+  const filePath = asString(
+    args.file_path ?? args.filePath ?? args.path ?? args.notebook_path
+  )
+  const touched: WorkingSetTouch[] = []
+  if (filePath && isFileTouchTool(input.toolName))
+    touched.push({
+      id: `file:${filePath.replace(/\\/g, '/')}`,
+      kind: 'file',
+      path: filePath
+    })
+  if (input.advanceTurn) {
+    const boundary = await runWorkingSetTurnBoundary(
+      scope,
+      input.eventId,
+      input.turnId
+    )
+    if (!boundary.duplicateEvent) {
+      await markWorkingSetTouches(scope, touched)
+    }
+  } else {
+    await markWorkingSetTouches(scope, touched, input.eventId)
+  }
+  let replacementText: string | null = null
+  let dehydrated = false
+  if (
+    !input.isError &&
+    input.outputIsText &&
+    typeof input.rawText === 'string'
+  ) {
+    const result = await dehydrateRepeatedReadOutput(
+      scope,
+      input.rawText,
+      input.toolName,
+      filePath ?? null,
+      []
+    )
+    dehydrated = result.dehydrated
+    if (dehydrated) replacementText = result.text
+  }
+  const state = await loadWorkingSet(scope)
+  const parent = wsActiveParent(scope)
+  const final = wsFinalize(state, scope, parent)
+  const changed =
+    final.fingerprint !== beforeFingerprint &&
+    final.fingerprint !== beforeInjected
+  if (changed && !input.advanceTurn) {
+    final.state.last_injected_fingerprint = final.fingerprint
+    rememberWorkingSetInjection(scope, final.fingerprint)
+  }
+  await persistWorkingSet(scope, final.state)
+  return {
+    replacementText,
+    frame: final.frame,
+    fingerprint: final.fingerprint,
+    dehydrated,
+    changed
+  }
 }
 
 // Tool output (stdout / file contents) is not user or assistant speech: intent
@@ -2703,7 +6820,12 @@ export const cachedSubagentPromptByTask = cachedTaskInjection
  */
 export async function resolveActiveTaskFromDaemon(
   namespace: string,
-  preferredTaskId?: string | null
+  preferredTaskId?: string | null,
+  // false: the caller needs the active task id only. The daemon builds each
+  // row's prompt block with a search per in-progress task, which outlasts the
+  // request limit when many tasks are in progress; the pre-edit guard does not
+  // read the block. Nothing is cached then, so a later subagent call asks again.
+  withPromptInjection = true
 ): Promise<{
   taskId: string | null
   sessionId: string | null
@@ -2716,10 +6838,14 @@ export async function resolveActiveTaskFromDaemon(
       promptInjection: null
     }
   }
+  const cacheInjection = (id: string, block: string | null) => {
+    if (withPromptInjection) cachedTaskInjection.set(id, block)
+  }
   try {
     const text = await mcpClient.callTool('neurostrata_task_list', {
       namespace,
-      status: 'in_progress'
+      status: 'in_progress',
+      ...(withPromptInjection ? {} : { include_prompt_injection: false })
     })
     let body: Record<string, unknown> = {}
     try {
@@ -2741,10 +6867,7 @@ export async function resolveActiveTaskFromDaemon(
       const rec = item as Record<string, unknown>
       const recId = asString(rec.id)
       if (recId) {
-        cachedTaskInjection.set(
-          recId,
-          asString(rec.subagent_prompt_injection) ?? null
-        )
+        cacheInjection(recId, asString(rec.subagent_prompt_injection) ?? null)
       }
       if (asString(rec.status) !== 'in_progress') continue
       if (!firstInProgress) firstInProgress = rec
@@ -2798,10 +6921,10 @@ export async function resolveActiveTaskFromDaemon(
             activeSessionId = sessionId
           }
         }
-        cachedTaskInjection.set(taskId, promptInjection)
+        cacheInjection(taskId, promptInjection)
       }
       if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
-        cachedTaskInjection.set(preferredTaskId, promptInjection)
+        cacheInjection(preferredTaskId, promptInjection)
       }
       return {
         taskId: preferredTaskId ?? taskId ?? null,
@@ -2812,7 +6935,7 @@ export async function resolveActiveTaskFromDaemon(
       }
     }
     if (preferredTaskId && !cachedTaskInjection.has(preferredTaskId)) {
-      cachedTaskInjection.set(preferredTaskId, null)
+      cacheInjection(preferredTaskId, null)
     }
   } catch {
     // fail-soft: daemon unreachable or "Unknown tool"
@@ -3036,6 +7159,127 @@ export function extractDaemonMemoryAdvisory(
   ].join(' ')
 }
 
+const WS_RECALL_EXCLUDED_HEADINGS = new Set([
+  'AST',
+  'Governing',
+  'File',
+  'Active',
+  'End',
+  'Plugin',
+  'Working',
+  'GC',
+  'Tool'
+])
+
+function isAsciiRecallKind(kind: string): boolean {
+  if (!kind || WS_RECALL_EXCLUDED_HEADINGS.has(kind)) return false
+  const first = kind.charCodeAt(0)
+  const firstAlpha =
+    (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+  if (!firstAlpha) return false
+  for (let i = 1; i < kind.length; i++) {
+    const code = kind.charCodeAt(i)
+    const ok =
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 95 ||
+      code === 45
+    if (!ok) return false
+  }
+  return true
+}
+
+function splitFirstToken(input: string): [string, string] {
+  const trimmed = input.trim()
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed.charCodeAt(i)
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {
+      return [trimmed.slice(0, i), trimmed.slice(i + 1).trim()]
+    }
+  }
+  return [trimmed, '']
+}
+
+export function wsRecallMemoryIds(block: string): string[] {
+  const ids: string[] = []
+  const prefix = '[NeuroStrata'
+  let cursor = 0
+  while (cursor < block.length) {
+    const open = block.indexOf(prefix, cursor)
+    if (open < 0) break
+    const afterPrefix = open + prefix.length
+    const nextChar = block.charCodeAt(afterPrefix)
+    if (nextChar !== 32 && nextChar !== 9) {
+      cursor = afterPrefix
+      continue
+    }
+    const close = block.indexOf(']', afterPrefix + 1)
+    if (close < 0) break
+    const newline = block.indexOf('\n', afterPrefix + 1)
+    if (newline >= 0 && newline < close) {
+      cursor = newline + 1
+      continue
+    }
+    const inner = block.slice(afterPrefix + 1, close).trim()
+    cursor = close + 1
+    if (!inner || inner.includes('—') || inner.includes('|')) continue
+    const [firstToken, afterFirst] = splitFirstToken(inner)
+    let rest = ''
+    if (firstToken === 'Golden') {
+      const [secondToken, afterSecond] = splitFirstToken(afterFirst)
+      if (secondToken !== 'Rule') continue
+      rest = afterSecond
+    } else if (isAsciiRecallKind(firstToken)) {
+      rest = afterFirst
+    } else {
+      continue
+    }
+    const validFromIdx = rest.indexOf('(valid_from')
+    if (validFromIdx >= 0) {
+      rest = rest.slice(0, validFromIdx).trim()
+    }
+    if (!rest || rest === 'Manifest') continue
+    const [memId] = splitFirstToken(rest)
+    if (memId && !memId.startsWith('(')) ids.push(memId)
+  }
+  return [...new Set(ids)].slice(0, 8)
+}
+
+async function dehydrateWorkingSetRecall(
+  scope: WorkingSetScope,
+  block: string
+): Promise<string> {
+  if (!block) return block
+  try {
+    const state = await loadWorkingSet(scope)
+    const result = wsRecallStub(state, block, wsRecallMemoryIds(block))
+    if (!result.changed) return block
+    await persistWorkingSet(scope, sweepWorkingSet(state))
+    return result.text
+  } catch {
+    return block
+  }
+}
+
+function workingSetHookScope(
+  config: ResolvedConfig,
+  sessionId: string | null | undefined
+): WorkingSetScope | null {
+  if (!sessionId) return null
+  const projectRoot = effectiveProjectRoot(config)
+  const projectId = wsProjectId(projectRoot)
+  if (projectId === null) return null
+  const scope: WorkingSetScope = {
+    projectRoot,
+    projectId,
+    namespace: config.namespace,
+    sessionId,
+    epoch: currentSessionEpoch(sessionId)
+  }
+  return wsScope(scope)
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // Epoch-tracked session hooks (context / compaction)
 // ──────────────────────────────────────────────────────────────────────
@@ -3047,6 +7291,42 @@ export interface SessionEpochState {
 }
 
 const sessionEpochs = new Map<string, SessionEpochState>()
+const workingSetInjectionFingerprints = new Map<string, string>()
+
+function workingSetInjectionKey(scope: WorkingSetScope): string {
+  return JSON.stringify([
+    scope.projectId,
+    scope.namespace,
+    scope.sessionId,
+    scope.epoch
+  ])
+}
+
+function rememberWorkingSetInjection(
+  scope: WorkingSetScope,
+  fingerprint: string
+): void {
+  const key = workingSetInjectionKey(scope)
+  workingSetInjectionFingerprints.delete(key)
+  workingSetInjectionFingerprints.set(key, fingerprint)
+  while (
+    workingSetInjectionFingerprints.size > WORKING_SET_MAX_INJECTION_KEYS
+  ) {
+    const oldest = workingSetInjectionFingerprints.keys().next().value
+    if (oldest === undefined) break
+    workingSetInjectionFingerprints.delete(oldest)
+  }
+}
+
+function forgetWorkingSetInjections(
+  sessionId: string | null | undefined
+): void {
+  const sid = sessionId ?? '__default__'
+  for (const key of workingSetInjectionFingerprints.keys()) {
+    const scope = JSON.parse(key) as [string, string, string, number]
+    if (scope[2] === sid) workingSetInjectionFingerprints.delete(key)
+  }
+}
 
 function sessionEpochState(
   sessionId: string | null | undefined
@@ -3075,6 +7355,7 @@ export function incrementSessionEpoch(
   st.epoch += 1
   st.seenFiles.clear()
   st.baselineInjectedEpoch = -1
+  forgetWorkingSetInjections(sessionId)
 }
 
 export function sessionSeenFiles(
@@ -3085,10 +7366,12 @@ export function sessionSeenFiles(
 
 export function resetSessionEpoch(sessionId: string | null | undefined): void {
   sessionEpochs.delete(sessionId ?? '__default__')
+  forgetWorkingSetInjections(sessionId)
 }
 
 export function resetAllSessionEpochs(): void {
   sessionEpochs.clear()
+  workingSetInjectionFingerprints.clear()
 }
 
 /**
@@ -3102,71 +7385,74 @@ export async function sessionContextHandler(
   config: ResolvedConfig
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
-  const st = sessionEpochState(sessionId)
-  const projectRoot = effectiveProjectRoot(config)
-
-  let active: Record<string, unknown> | null = null
-  const sessionPath = join(projectRoot, '.NeuroStrata', 'active_session.json')
-  if (existsSync(sessionPath)) {
-    try {
-      active = asRecord(JSON.parse(readFileSync(sessionPath, 'utf8')))
-    } catch {
-      active = null
-    }
-  }
-
-  const taskId = asString(active?.task_id)
-  const goldenRules = Array.isArray(active?.golden_rules)
-    ? (active.golden_rules as unknown[]).filter(
+  const scope = workingSetHookScope(config, sessionId)
+  if (!scope || !event || typeof event !== 'object') return
+  const loaded = wsReadParent(scope)
+  if (loaded.status !== 'valid' || !loaded.parent) return
+  const active = loaded.parent
+  const taskId = asString(active.task_id ?? active.active_task_id)
+  const goldenRules = Array.isArray(active.golden_rules)
+    ? active.golden_rules.filter(
         (g): g is string => typeof g === 'string' && g.trim() !== ''
       )
     : []
-  if (!active || (!taskId && goldenRules.length === 0)) return // nothing to baseline-inject
+  const bridges = Array.isArray(active.conceptual_bridges)
+    ? active.conceptual_bridges
+    : []
+  if (!taskId && goldenRules.length === 0 && bridges.length === 0) return
 
-  if (st.baselineInjectedEpoch !== st.epoch) {
-    st.baselineInjectedEpoch = st.epoch
-    const ns = asString(active.namespace) ?? config.namespace
-    const parts: string[] = []
-    if (taskId) {
-      const status = asString(active.status) ?? ''
-      parts.push(
-        `[NeuroStrata Active Context] Namespace: ${markdownCodeSpanValue(ns)} | Active Task: ${markdownCodeSpanValue(taskId)} [${markdownCodeSpanValue(status)}]`
-      )
-    }
-    if (goldenRules.length > 0) {
-      parts.push(
-        `[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n${goldenRules.map((g) => `  - ${g}`).join('\n')}`
-      )
-    }
-    let extra = ''
-    const injection = asString(active.subagent_prompt_injection)
-    if (injection) extra += `\n${injection.trim()}`
-    const bridges = active.conceptual_bridges
-    if (bridges !== undefined && bridges !== null && Array.isArray(bridges)) {
-      const formatted = bridges
-        .map((b) => {
-          if (typeof b === 'string') return b
-          const bridge = b as Record<string, unknown>
-          const type = bridge.memory_type ?? bridge.target_type ?? 'memory'
-          const id = bridge.id ?? bridge.target_id
-          const content = bridge.content ?? bridge.target_summary ?? ''
-          const why = bridge.why_connected ?? bridge.path ?? ''
-          return `[${type}] ${id}: ${content} (${why})`
-        })
-        .join('; ')
-      extra += `\n[NeuroStrata Conceptual Bridges] ${formatted}`
-    }
-    const full = parts.join('\n') + extra
-    if (typeof event.additionalContext === 'string') {
-      event.additionalContext += `\n${full}`
+  try {
+    const cycle = await runWorkingSetContextCycle(scope)
+    if (!cycle.changed) return
+    if (Array.isArray(event.system) && Array.isArray(event.messages)) {
+      const state = await loadWorkingSet(scope)
+      const tier0 = renderWorkingSetTier0Prefix(state, active)
+      const delta = renderWorkingSetDeltaFrame(state, active, {
+        omitImmortalRules: true
+      })
+      upsertWorkingSetSystemPrefix(event.system, tier0.text)
+      event.messages = projectWorkingSetMessages(event.messages, state).messages
+      upsertWorkingSetMessageTailDelta(event.messages, delta.text)
     } else {
-      event.additionalContext = full
+      if (
+        !Array.isArray(event.context) &&
+        typeof event.content !== 'string' &&
+        typeof event.additionalContext !== 'string'
+      ) {
+        event.additionalContext = ''
+      }
+      if (!upsertWorkingSetFrame(event, cycle.frame)) return
     }
-    if (Array.isArray(event?.context)) {
-      event.context.push(full)
-    }
+    sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch
+    rememberWorkingSetInjection(scope, cycle.fingerprint)
+  } catch {
+    // Working-set injection is advisory; never block the host context hook.
   }
-  // Same epoch: leave event.additionalContext untouched.
+}
+
+/** `session.hook("prompt")` handler: activate anchors before the model call. */
+export async function sessionPromptHandler(
+  event: any,
+  config: ResolvedConfig
+): Promise<{ changed: boolean; activatedIds: string[] }> {
+  const idle = { changed: false, activatedIds: [] }
+  const sessionId = asString(event?.sessionID ?? event?.session_id)
+  const scope = workingSetHookScope(config, sessionId)
+  if (!scope || !event || typeof event !== 'object') return idle
+  try {
+    const promptText = wsMessageText(
+      event.prompt ?? event.text ?? event.message ?? event.userPrompt ?? event
+    )
+    const cycle = await runWorkingSetPromptCycle({
+      scope,
+      promptText,
+      turnId: asString(event.turnID ?? event.turnId ?? event.turn_id),
+      eventId: asString(event.eventID ?? event.eventId ?? event.id)
+    })
+    return { changed: cycle.changed, activatedIds: cycle.activatedIds }
+  } catch {
+    return idle
+  }
 }
 
 /**
@@ -3180,6 +7466,22 @@ export async function sessionCompactionHandler(
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
   incrementSessionEpoch(sessionId)
+  const scope = workingSetHookScope(config, sessionId)
+  if (!scope || wsReadParent(scope).status !== 'valid') return
+  try {
+    await runWorkingSetContextCycleInternal(scope, false)
+    if (event && typeof event === 'object') {
+      const parent = wsActiveParent(scope)
+      event.result = {
+        summary: renderWorkingSetCompactionSummary(
+          await loadWorkingSet(scope),
+          parent
+        )
+      }
+    }
+  } catch {
+    // Compaction remains best-effort; the next context hook can retry.
+  }
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -3430,18 +7732,85 @@ const executeAfterHandler = async (
                   ? event.content
                   : ''
 
-  const sessionId = asString(event?.sessionID ?? event?.session_id)
+  const sessionId = asString(
+    event?.sessionID ?? event?.session_id ?? meta?.sessionID ?? meta?.session_id
+  )
   const epoch = currentSessionEpoch(sessionId)
+  const scope = workingSetHookScope(config, sessionId)
+  const resultContent = event?.result?.content
+  const outputIsText = Array.isArray(resultContent)
+    ? resultContent.every(
+        (part: any) =>
+          part && part.type === 'text' && typeof part.text === 'string'
+      )
+    : [
+        event?.result?.output,
+        event?.output,
+        event?.result,
+        event?.response,
+        event?.content
+      ].some((value) => typeof value === 'string')
+  const nativeEventId = asString(
+    event?.callID ??
+      event?.call_id ??
+      event?.toolCallId ??
+      event?.tool_call_id ??
+      event?.tool_use_id ??
+      meta?.callID ??
+      meta?.call_id ??
+      meta?.toolCallId ??
+      meta?.tool_call_id ??
+      meta?.tool_use_id
+  )
+  const workingSetEventId = nativeEventId
+    ? `opencode:execute.after:${nativeEventId}`
+    : undefined
+  const toolInput = asRecord(
+    event?.args ??
+      event?.input ??
+      event?.toolInput ??
+      meta?.args ??
+      meta?.input ??
+      meta?.toolInput
+  )
+  const isError =
+    event?.status === 'error' ||
+    event?.isError === true ||
+    targetRec?.isError === true ||
+    asRecord(event?.result).isError === true
+  let replacementText: string | null = null
+  if (scope) {
+    try {
+      const cycle = await runWorkingSetToolCycle({
+        scope,
+        turnId: asString(
+          event?.turnID ?? event?.turn_id ?? meta?.turnID ?? meta?.turn_id
+        ),
+        eventId: workingSetEventId,
+        toolName,
+        toolInput,
+        rawText: outputIsText ? rawText : null,
+        outputIsText,
+        isError,
+        advanceTurn: true
+      })
+      replacementText = cycle.replacementText
+    } catch {
+      // Working-set collection is advisory and must not block tool execution.
+    }
+  }
 
   const suffixParts: string[] = []
 
   // 1. Pending recall block delivered by execute.before (legacy V1 / Claude / Hermes).
-  const pendingBlock =
+  let pendingBlock =
     consumePendingRecall(meta, targetRec) ??
     (targetRec
       ? (targetRec.neurostrataContext as string | undefined)
       : undefined) ??
     (meta ? (meta.neurostrataContext as string | undefined) : undefined)
+  if (pendingBlock && scope)
+    pendingBlock = await dehydrateWorkingSetRecall(scope, pendingBlock)
   if (pendingBlock) suffixParts.push(pendingBlock)
 
   // 2. Task-intent nudge on non-NeuroStrata-native tools. Read-only
@@ -3489,9 +7858,9 @@ const executeAfterHandler = async (
         }
         if (snippets.length > 0) {
           confirmPrefetchDelivery(config.namespace, fp)
-          suffixParts.push(
-            `[NeuroStrata File Context — ${normalizedPath}]\n${snippets.slice(0, 2).join('\n')}`
-          )
+          let block = `[NeuroStrata File Context — ${normalizedPath}]\n${snippets.slice(0, 2).join('\n')}`
+          if (scope) block = await dehydrateWorkingSetRecall(scope, block)
+          suffixParts.push(block)
         }
       }
     }
@@ -3499,14 +7868,16 @@ const executeAfterHandler = async (
 
   const legacyPrefix = pendingBlock ? `${pendingBlock}\n\n` : ''
   const newSuffix = suffixParts.slice(pendingBlock ? 1 : 0).join('\n\n')
-  const combined = rawText
-    ? `${legacyPrefix}${rawText}${newSuffix ? '\n\n' + newSuffix : ''}`
+  const outputText = replacementText ?? rawText
+  const combined = outputText
+    ? `${legacyPrefix}${outputText}${newSuffix ? '\n\n' + newSuffix : ''}`
     : `${legacyPrefix}${newSuffix}`
 
   // Only mutate the event when there is actually something to prepend or
   // append; otherwise leave event.result.content / output / content untouched
   // (preserving the tool's original output, including V2 content arrays).
-  const hasAnything = !!pendingBlock || newSuffix !== ''
+  const hasAnything =
+    !!pendingBlock || newSuffix !== '' || replacementText !== null
   if (hasAnything && event && typeof event === 'object') {
     // OpenCode V2: mutate event.result.content in-place (and result.output).
     if (event.result && typeof event.result === 'object') {
@@ -3521,6 +7892,8 @@ const executeAfterHandler = async (
       if (typeof event.result.output === 'string')
         event.result.output = combined
     }
+    if (typeof event.result === 'string') event.result = combined
+    if (typeof event.response === 'string') event.response = combined
     // Preserve legacy top-level fields for V1 / Claude / Hermes harnesses.
     if (newSuffix !== '') {
       if (typeof event.additionalContext === 'string') {
@@ -3610,7 +7983,10 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     }
     for (const fp of inspection.queriedFiles) {
       try {
-        await prefetchMemoriesForFile(config.namespace, fp)
+        await prefetchMemoriesForFile(config.namespace, fp, {
+          recordLedgerDir: config.projectRoot,
+          projectRoot: config.projectRoot
+        })
       } catch {
         // prefetch never blocks execution
       }
@@ -3631,7 +8007,11 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Enhancement 1: resolve active task from daemon before subagent injection & mutating guard.
   if (!activeTaskId && (isSubagentTool(toolName) || isMutatingTool(toolName))) {
     try {
-      await resolveActiveTaskFromDaemon(config.namespace)
+      await resolveActiveTaskFromDaemon(
+        config.namespace,
+        null,
+        isSubagentTool(toolName)
+      )
     } catch {
       // fail-soft
     }
@@ -3678,7 +8058,10 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     filePath = extractFilePath(args, altArgs, input?.input)
     if (filePath) {
       try {
-        snippets = await prefetchMemoriesForFile(config.namespace, filePath)
+        snippets = await prefetchMemoriesForFile(config.namespace, filePath, {
+          recordLedgerDir: config.projectRoot,
+          projectRoot: config.projectRoot
+        })
       } catch {
         snippets = []
       }
@@ -3836,6 +8219,9 @@ export async function initialize(ctx: any): Promise<void> {
     )
     ctx.session.hook('compaction', (event: any) =>
       sessionCompactionHandler(event, config)
+    )
+    ctx.session.hook('prompt', (event: any) =>
+      sessionPromptHandler(event, config)
     )
   }
 
@@ -4045,7 +8431,7 @@ export async function handleHookEvent(
     if (isMutatingTool(toolNameRaw)) {
       if (!activeTaskId) {
         try {
-          await resolveActiveTaskFromDaemon(config.namespace)
+          await resolveActiveTaskFromDaemon(config.namespace, null, false)
         } catch {
           // fail-soft
         }
