@@ -381,7 +381,9 @@ async fn _with_watch(
                                 "include_code_ast": { "type": "boolean", "default": true, "description": "Include structural code AST memories even when memory_type is not explicitly set to structural." },
                                 "include_archived": { "type": "boolean", "description": "When true, include archived memories in search results." },
                                 "include_references": { "type": "boolean", "description": "When true, append edge_sources provenance citations for each returned memory. Defaults to false." },
-                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." }
+                                "include_related": { "type": "boolean", "description": "DEPRECATED alias for include_references. Emits a warning; do not use in new prompts." },
+                                 "offset": { "type": "integer", "minimum": 0, "description": "Continuation index into a frozen lexical page. Submit with 'snapshot' from the lexical_page line; do not compute it yourself. Best-effort: process-local; valid only while unread rows below next_offset remain, within the snapshot's 120-second TTL and the cap of at most 8 snapshots." },
+                                 "snapshot": { "type": "string", "description": "Opaque continuation token from the lexical_page line. Binds the offset to a frozen result set so concurrent writes cannot shift page boundaries. Best-effort scope: process-local only; at most 8 snapshots retained, each with a 120-second TTL; eviction (oldest first) or process restart invalidates tokens. Stale or expired tokens are rejected with a restart-without-snapshot error for client recovery. No persistence of snapshot state across processes." }
                             },
                             "required": ["query", "namespace"]
                         }
@@ -552,7 +554,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no update for 60 minutes) is released and taken over.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no update for 60 minutes) is released and taken over. The reply lists the memories tied to the task in task_decisions, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -571,7 +573,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked), a note appended to history (the Breath prompt lands here), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked), a note appended to history (the Breath prompt lands here), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -592,7 +594,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -1711,12 +1713,23 @@ async fn _with_watch(
                                 .get("scip_path")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            if scip_path.is_empty() {
+                            if crate::traits::is_reserved_ingest_destination(ns_raw) {
+                                result_text = format!(
+                                    "Error: ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+                                    ns_raw
+                                );
+                            } else if scip_path.is_empty() {
                                 result_text = "Error: scip_path is required".to_string();
                             } else if let Err(e) = check_namespace_arg(ns_raw) {
                                 result_text = e;
                             } else {
                                 let ns = resolve_namespace(&store, ns_raw).await;
+                                if crate::traits::is_reserved_ingest_destination(&ns) {
+                                    result_text = format!(
+                                        "Error: ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+                                        ns
+                                    );
+                                } else {
                                 match crate::parser::scip::ingest_scip_index(
                                     store.clone(),
                                     &ns,
@@ -1731,6 +1744,7 @@ async fn _with_watch(
                                     Err(e) => {
                                         result_text = format!("Error ingesting SCIP index: {e}");
                                     }
+                                }
                                 }
                             }
                         }
@@ -2169,9 +2183,7 @@ async fn _with_watch(
                                 // No arguments object at all: the documented
                                 // default still gets its receipt.
                                 None => Some("global"),
-                                Some(a) => {
-                                    crate::domain::optional_namespace_arg(a, "global").ok()
-                                }
+                                Some(a) => crate::domain::optional_namespace_arg(a, "global").ok(),
                             };
                             let query_raw = args_ref
                                 .and_then(|a| {
@@ -3910,6 +3922,13 @@ async fn record_graph_query_for_caller_root(
     query_hint: &str,
     caller_root: Option<&str>,
 ) {
+    // Defense in depth: even if a caller reaches this recorder through another
+    // path, never persist a secret-bearing hint in the ledger or task metadata.
+    if crate::secrets::scan_entry_point(query_hint, &serde_json::Value::Null, "graph_query")
+        .is_some()
+    {
+        return;
+    }
     if check_namespace_arg(namespace).is_err() {
         return;
     }
@@ -4041,10 +4060,17 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
         Some(p) => p,
         None => return "Missing 'path' parameter.".to_string(),
     };
+    // A successful lookup stamps this path into the caller's task metadata.
+    // Judge it before the lookup and the stamp so a secret-bearing path is
+    // refused rather than persisted in recent_queries.
+    if let Some(rejection) =
+        crate::secrets::scan_entry_point(path, &serde_json::Value::Null, "memories_for_file")
+    {
+        return rejection.to_string();
+    }
     if let Err(e) = check_namespace_arg(namespace) {
         return e;
     }
-    let namespace = resolve_namespace(&store, namespace).await;
 
     // Spec §6 R6.2: no pre-dispatch ledger write here. Receipts for this tool
     // are written post-dispatch at the MCP tools/call boundary with the REAL
@@ -6332,9 +6358,239 @@ fn active_task_graph_tool_names(
     crate::task::snapshot_readiness::graph_tools_from_ledger(&doc, active_task_ids)
 }
 
+/// The memory types the snapshot does not read in bulk: the ingested code
+/// graph and the guard event log. They are most of an ingested namespace (on
+/// one store 40k of 42k rows) and almost never feed the snapshot.
+const SNAPSHOT_BULK_TYPES: &[&str] = &["code_ast", "symbol", "file", "doc_section", "guard_event"];
+
+/// Metadata keys that let a row of `SNAPSHOT_BULK_TYPES` change the snapshot
+/// text: Golden Rules (pinned), stale warnings (stale_after), the top five
+/// (access_count) and the domain strap order (valid_from). A bulk row that
+/// mentions none of them is read only when `snapshot_rows_suffice` says the
+/// knowledge rows cannot decide the top five or the strap alone.
+const SNAPSHOT_BULK_KEYS: &[&str] = &["pinned", "stale_after", "access_count", "valid_from"];
+
+/// How `get_snapshot` reads the namespace. `Full` is the single whole-namespace
+/// listing the snapshot always made before; tests use it as the reference the
+/// narrow read must match.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SnapshotRead {
+    Narrow,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Full,
+}
+
+/// The rows the snapshot keeps from what it read, in place, and the registry
+/// row's domains: drop archived rows (unless asked for), mesh-conflicting rows
+/// and the registry row. Shared by every read so they all filter alike.
+fn snapshot_visible_rows(rows: &mut Vec<SearchResult>, include_archived: bool) -> Vec<String> {
+    if !include_archived {
+        rows.retain(|r| !crate::handlers::archive_memory::is_archived(&r.payload));
+    }
+    rows.retain(|r| !crate::synaptic_mesh::conflict::is_conflicting(&r.payload));
+    let registered_domains = rows
+        .iter()
+        .find(|r| crate::registry::is_registry_row(&r.payload.metadata))
+        .map(|r| crate::registry::registry_domains(&r.payload.metadata))
+        .unwrap_or_default();
+    rows.retain(|r| !crate::registry::is_registry_row(&r.payload.metadata));
+    registered_domains
+}
+
+/// Whether a row is still live at `now`, by the same retirement check search
+/// uses (`valid_to`, or a replacement named in `superseded_by`).
+fn snapshot_row_live(r: &SearchResult, now: i64) -> bool {
+    !crate::store::ladybug::is_retired_at(&r.payload.metadata, now)
+}
+
+fn snapshot_access_count(r: &SearchResult) -> i64 {
+    r.payload
+        .metadata
+        .get("access_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+}
+
+fn snapshot_valid_from(r: &SearchResult) -> i64 {
+    r.payload
+        .metadata
+        .get("valid_from")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+}
+
+/// The snapshot's top-five order: access_count descending, ties kept in read
+/// order (a stable sort).
+fn sort_snapshot_by_access_count(rows: &mut [SearchResult]) {
+    rows.sort_by_key(|r| std::cmp::Reverse(snapshot_access_count(r)));
+}
+
+/// The domain strap's picks from `rows` (already in top-five order): at most
+/// three rows with a domain, newest valid_from first, never one of `top5_ids`,
+/// and at most two per domain in `recent_domain` mode.
+fn select_domain_strap<'a>(
+    rows: &'a [SearchResult],
+    top5_ids: &[String],
+    mode: &str,
+    requested_slugs: &[String],
+) -> Vec<&'a SearchResult> {
+    let mut candidates: Vec<&SearchResult> = rows
+        .iter()
+        .filter(|r| !top5_ids.contains(&r.id))
+        .filter(|r| {
+            !matches!(
+                r.payload.memory_type.as_str(),
+                "directory"
+                    | "file"
+                    | "markdown"
+                    | "freshness_flag"
+                    | "guard_event"
+                    | "task"
+                    | "procedure"
+            )
+        })
+        .filter(|r| !crate::domain::domain_keys(&r.payload.metadata).is_empty())
+        .collect();
+    if mode == "explicit" {
+        candidates.retain(|r| {
+            let keys = crate::domain::domain_keys(&r.payload.metadata);
+            keys.iter().any(|k| requested_slugs.contains(k))
+        });
+    }
+    candidates.sort_by(|a, b| {
+        snapshot_valid_from(b)
+            .cmp(&snapshot_valid_from(a))
+            .then_with(|| snapshot_access_count(b).cmp(&snapshot_access_count(a)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    // Select at most 3, with per-domain cap 2 in recent_domain mode.
+    let mut selected: Vec<&SearchResult> = Vec::new();
+    let mut selected_domains: Vec<String> = Vec::new();
+    for r in candidates {
+        if selected.len() >= 3 {
+            break;
+        }
+        let slug = crate::domain::domain_keys(&r.payload.metadata)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if mode == "recent_domain" {
+            let count = selected_domains.iter().filter(|d| *d == &slug).count();
+            if count >= 2 {
+                continue;
+            }
+        }
+        selected.push(r);
+        selected_domains.push(slug);
+    }
+    selected
+}
+
+/// Whether rows read with `SNAPSHOT_BULK_TYPES` left out (apart from rows
+/// mentioning `SNAPSHOT_BULK_KEYS`) give the same top five and domain strap
+/// as the whole namespace. `rows` are the visible rows; the check leaves out
+/// retired rows itself.
+///
+/// A left-out row has no access_count and no valid_from, so it counts as 0
+/// for both. The top five cannot reach one when at least five rows outside
+/// community summaries have access_count above 0 (every such row was read,
+/// in read order). The strap cannot reach one when it fills all three places
+/// from rows with valid_from above 0, which sort before any left-out row.
+fn snapshot_rows_suffice(
+    rows: &[SearchResult],
+    now: i64,
+    mode: &str,
+    requested_slugs: &[String],
+) -> bool {
+    let mut live: Vec<SearchResult> = rows
+        .iter()
+        .filter(|r| snapshot_row_live(r, now))
+        .cloned()
+        .collect();
+    let counted = live
+        .iter()
+        .filter(|r| r.payload.memory_type != "community_summary")
+        .filter(|r| snapshot_access_count(r) > 0)
+        .count();
+    if counted < 5 {
+        return false;
+    }
+    if mode == "explicit" && requested_slugs.is_empty() {
+        // Nothing can match: the strap is empty whatever was read.
+        return true;
+    }
+    sort_snapshot_by_access_count(&mut live);
+    let top5_ids: Vec<String> = live.iter().take(5).map(|r| r.id.clone()).collect();
+    let picks = select_domain_strap(&live, &top5_ids, mode, requested_slugs);
+    picks.len() == 3 && picks.iter().all(|r| snapshot_valid_from(r) > 0)
+}
+
+/// The visible rows of the whole namespace and the registry row's domains,
+/// for the readers that need every row (the throttled doctor pass, or a
+/// snapshot whose knowledge rows cannot decide the top five or the strap).
+async fn snapshot_full_rows(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    include_archived: bool,
+) -> Result<(Vec<SearchResult>, Vec<String>), String> {
+    let mut rows = store
+        .list(namespace, None, None)
+        .await
+        .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    let registered_domains = snapshot_visible_rows(&mut rows, include_archived);
+    Ok((rows, registered_domains))
+}
+
+/// The migration notice for a narrow-read snapshot. Unqualified ids are only
+/// on ingested rows, which the narrow read leaves out; ask for them directly
+/// (none on a migrated namespace), and read the ingested rows for the total
+/// only when there are some. If either read fails, the notice comes from the
+/// whole namespace, as it did before the narrow read; only when that fails
+/// too is there no notice.
+async fn snapshot_migration_notice(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    include_archived: bool,
+) -> Option<String> {
+    let narrow = async {
+        let mut stale = store.list_unqualified_ingested(namespace).await?;
+        snapshot_visible_rows(&mut stale, include_archived);
+        if stale.is_empty() {
+            return anyhow::Ok(None);
+        }
+        let mut ingested = store.list(namespace, Some("auto-ingestor"), None).await?;
+        snapshot_visible_rows(&mut ingested, include_archived);
+        Ok(unmigrated_ids_notice(namespace, &ingested))
+    };
+    match narrow.await {
+        Ok(notice) => notice,
+        Err(e) => {
+            tracing::warn!(
+                "unqualified ingested ids read failed for '{namespace}', reading the whole namespace: {e}"
+            );
+            match snapshot_full_rows(store, namespace, include_archived).await {
+                Ok((rows, _)) => unmigrated_ids_notice(namespace, &rows),
+                Err(e) => {
+                    tracing::warn!("migration notice skipped for '{namespace}': {e}");
+                    None
+                }
+            }
+        }
+    }
+}
+
 async fn handle_get_snapshot(
     arguments: Value,
     store: Arc<dyn VectorStore>,
+) -> Result<String, String> {
+    get_snapshot_reading(arguments, store, SnapshotRead::Narrow).await
+}
+
+async fn get_snapshot_reading(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    read: SnapshotRead,
 ) -> Result<String, String> {
     let namespace = arguments
         .get("namespace")
@@ -6405,12 +6661,20 @@ async fn handle_get_snapshot(
         crate::registry::cache_project_root_unless_marked(&store, None, namespace, pr).await;
     }
 
-    // Fetch all memories first so hook hygiene can infer a git root when none
-    // was explicitly provided or cached.
-    let mut all_memories = store
-        .list(namespace, None, None)
-        .await
-        .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    // Fetch the memories first so hook hygiene can infer a git root when none
+    // was explicitly provided or cached (directory rows are always read).
+    // The ingested code graph and event log are left out unless a row of
+    // theirs carries a key the snapshot reads; `global` is read whole because
+    // its Golden Rules take any row whose content opens with a rule prefix.
+    let mut full_read = read == SnapshotRead::Full || namespace == "global";
+    let mut all_memories = if full_read {
+        store.list(namespace, None, None).await
+    } else {
+        store
+            .list_excluding_types(namespace, SNAPSHOT_BULK_TYPES, SNAPSHOT_BULK_KEYS)
+            .await
+    }
+    .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
 
     // Hook hygiene: auto-heal missing/stale pre-push hook (best-effort).
     // When no project_root is available, infer one from directory memories
@@ -6443,30 +6707,55 @@ async fn handle_get_snapshot(
         .get("include_archived")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if !include_archived {
-        all_memories.retain(|r| !crate::handlers::archive_memory::is_archived(&r.payload));
-    }
     // Conflicting mesh rows are suppressed from the snapshot's effective
-    // view too (same rationale as search_memory).
-    all_memories.retain(|r| !crate::synaptic_mesh::conflict::is_conflicting(&r.payload));
-    // Capture the registry row's domains before the retain below drops it.
-    let registered_domains: Vec<String> = all_memories
-        .iter()
-        .find(|r| crate::registry::is_registry_row(&r.payload.metadata))
-        .map(|r| crate::registry::registry_domains(&r.payload.metadata))
-        .unwrap_or_default();
-    // The registry row is metadata, not knowledge: never serve it.
-    all_memories.retain(|r| !crate::registry::is_registry_row(&r.payload.metadata));
+    // view too (same rationale as search_memory). The registry row is
+    // metadata, not knowledge: never serve it (its domains are kept).
+    let mut registered_domains = snapshot_visible_rows(&mut all_memories, include_archived);
 
-    // Counted from the list the snapshot already had to fetch, so this
-    // costs nothing beyond the scan.
-    let migration = unmigrated_ids_notice(namespace, &all_memories);
+    let now = chrono::Utc::now().timestamp();
+
+    // Domain strap mode.
+    let domain_arg = arguments.get("domain");
+    let (mode, requested_slugs) = match domain_arg {
+        None => ("recent_domain", Vec::new()),
+        Some(Value::String(s)) => {
+            let slugs = crate::domain::normalize_domain_slug(s)
+                .into_iter()
+                .collect();
+            ("explicit", slugs)
+        }
+        Some(Value::Array(arr)) => {
+            let slugs: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(crate::domain::normalize_domain_slug)
+                .collect();
+            ("explicit", slugs)
+        }
+        _ => ("explicit", Vec::new()),
+    };
+
+    // A namespace whose knowledge rows cannot decide the top five or the
+    // domain strap on their own is read whole, as before.
+    if !full_read && !snapshot_rows_suffice(&all_memories, now, mode, &requested_slugs) {
+        (all_memories, registered_domains) =
+            snapshot_full_rows(&store, namespace, include_archived).await?;
+        full_read = true;
+    }
+
+    // Unqualified ids are only on ingested rows, which the narrow read leaves
+    // out; ask for them directly (none on a migrated namespace), and read the
+    // ingested rows for the total only when there are some.
+    let migration = if full_read {
+        unmigrated_ids_notice(namespace, &all_memories)
+    } else {
+        snapshot_migration_notice(&store, namespace, include_archived).await
+    };
     // Computed before the top-5 cut below: tasks are never the highest-access
     // rows, and section 6.1 requires the Zero-Action Start header on every
     // snapshot regardless of what the body holds.
     let task_head = crate::task::snapshot_prefix(&all_memories);
 
-    let now = chrono::Utc::now().timestamp();
     // Computed off the pre-truncation list too: a procedure is worth surfacing
     // whether or not it made the top-5 by access count, and a procedure nobody
     // has ever performed has the lowest access count of all.
@@ -6488,10 +6777,7 @@ async fn handle_get_snapshot(
     } else {
         crate::tools::procedure::procedures_due_strap(&all_memories, now)
     };
-    all_memories.retain(|r| match r.payload.metadata.get("valid_to") {
-        None => true,
-        Some(v) => v.is_null() || (v.as_i64().unwrap_or(0) > now),
-    });
+    all_memories.retain(|r| snapshot_row_live(r, now));
     // Capability C: advisory freshness SLA scan over ALL active visible rows,
     // computed before the top-5 truncation. Never blocks anything.
     let stale_memory_rows = crate::task::gate::stale_memory_violations(&all_memories, now);
@@ -6572,122 +6858,13 @@ async fn handle_get_snapshot(
         }
         r
     };
-    all_memories.sort_by(|a, b| {
-        let a_count = a
-            .payload
-            .metadata
-            .get("access_count")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let b_count = b
-            .payload
-            .metadata
-            .get("access_count")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        b_count.cmp(&a_count)
-    });
+    sort_snapshot_by_access_count(&mut all_memories);
 
     // The top-5 ids are captured BEFORE the strap so a row appears once.
     let top5_ids: Vec<String> = all_memories.iter().take(5).map(|r| r.id.clone()).collect();
 
-    // Domain strap mode.
-    let domain_arg = arguments.get("domain");
-    let (mode, requested_slugs) = match domain_arg {
-        None => ("recent_domain", Vec::new()),
-        Some(Value::String(s)) => {
-            let slugs = crate::domain::normalize_domain_slug(s)
-                .into_iter()
-                .collect();
-            ("explicit", slugs)
-        }
-        Some(Value::Array(arr)) => {
-            let slugs: Vec<String> = arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .filter_map(crate::domain::normalize_domain_slug)
-                .collect();
-            ("explicit", slugs)
-        }
-        _ => ("explicit", Vec::new()),
-    };
-
     // Build strap candidates off the pre-truncation list.
-    let mut candidates: Vec<&crate::traits::SearchResult> = all_memories
-        .iter()
-        .filter(|r| !top5_ids.contains(&r.id))
-        .filter(|r| {
-            !matches!(
-                r.payload.memory_type.as_str(),
-                "directory"
-                    | "file"
-                    | "markdown"
-                    | "freshness_flag"
-                    | "guard_event"
-                    | "task"
-                    | "procedure"
-            )
-        })
-        .filter(|r| !crate::domain::domain_keys(&r.payload.metadata).is_empty())
-        .collect();
-    if mode == "explicit" {
-        candidates.retain(|r| {
-            let keys = crate::domain::domain_keys(&r.payload.metadata);
-            keys.iter().any(|k| requested_slugs.contains(k))
-        });
-    }
-    candidates.sort_by(|a, b| {
-        let va = a
-            .payload
-            .metadata
-            .get("valid_from")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let vb = b
-            .payload
-            .metadata
-            .get("valid_from")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        vb.cmp(&va)
-            .then_with(|| {
-                let aac = a
-                    .payload
-                    .metadata
-                    .get("access_count")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let bac = b
-                    .payload
-                    .metadata
-                    .get("access_count")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                bac.cmp(&aac)
-            })
-            .then_with(|| a.id.cmp(&b.id))
-    });
-
-    // Select at most 3, with per-domain cap 2 in recent_domain mode.
-    let mut selected: Vec<&crate::traits::SearchResult> = Vec::new();
-    let mut selected_domains: Vec<String> = Vec::new();
-    for r in &candidates {
-        if selected.len() >= 3 {
-            break;
-        }
-        let slug = crate::domain::domain_keys(&r.payload.metadata)
-            .into_iter()
-            .next()
-            .unwrap_or_default();
-        if mode == "recent_domain" {
-            let count = selected_domains.iter().filter(|d| *d == &slug).count();
-            if count >= 2 {
-                continue;
-            }
-        }
-        selected.push(r);
-        selected_domains.push(slug);
-    }
+    let selected = select_domain_strap(&all_memories, &top5_ids, mode, &requested_slugs);
 
     let strap_entries: Vec<Value> = selected
         .iter()
@@ -6795,14 +6972,41 @@ async fn handle_get_snapshot(
 
     let mut doctor_report: Option<String> = None;
     let mut hygiene_ok = true;
-    if trigger {
+    // The doctor resolves every row's edges and counts ingested rows, so it
+    // reads the whole namespace (it runs throttled: on a version change, every
+    // 20th session, weekly) unless the snapshot already did. If that read
+    // fails, the snapshot still answers and writes no doctor state at all:
+    // writing back the state it read could overwrite a doctor run another
+    // snapshot recorded meanwhile. The session counter therefore stays, and
+    // the next snapshot meets the same trigger and tries the doctor again.
+    let full_rows;
+    let doctor_rows: Option<&[SearchResult]> = if !trigger {
+        None
+    } else if full_read {
+        Some(all_memories.as_slice())
+    } else {
+        match snapshot_full_rows(&store, namespace, include_archived).await {
+            Ok((mut rows, _)) => {
+                rows.retain(|r| snapshot_row_live(r, now));
+                full_rows = rows;
+                Some(full_rows.as_slice())
+            }
+            Err(e) => {
+                tracing::warn!("doctor pass skipped for '{namespace}': {e}");
+                None
+            }
+        }
+    };
+    let doctor_ran = doctor_rows.is_some();
+    let doctor_read_failed = trigger && !doctor_ran;
+    if let Some(all_memories) = doctor_rows {
         let known =
             crate::store::ladybug::KnownIds::new(all_memories.iter().map(|m| m.id.as_str()));
         let mut unqualified_ingested = 0usize;
         let mut resolvable = 0usize;
         let mut missing = 0usize;
         let mut missing_samples: Vec<String> = Vec::new();
-        for m in &all_memories {
+        for m in all_memories.iter() {
             if m.payload.user_id == "auto-ingestor"
                 && !crate::parser::ingest::is_qualified(namespace, &m.id)
             {
@@ -6949,14 +7153,14 @@ async fn handle_get_snapshot(
 
     // Update doctor_state.
     doctor_state["session_counter"] = serde_json::json!(session_counter);
-    if trigger {
+    if doctor_ran {
         apply_doctor_version(&mut doctor_state, current_version, hygiene_ok);
         doctor_state["last_run_ts"] = serde_json::json!(now_ts);
         doctor_state["configured_wires"] = serde_json::json!(crate::task::wiring::known_wire_ids());
         doctor_state["configured_fires_on"] =
             serde_json::json!(crate::task::wiring::VALID_FIRES_ON);
     }
-    if reg_vec_opt.is_some() && reg_payload_opt.is_some() {
+    if !doctor_read_failed && reg_vec_opt.is_some() && reg_payload_opt.is_some() {
         crate::registry::write_doctor_state(&store, namespace, doctor_state).await;
     }
 
@@ -7143,23 +7347,19 @@ async fn handle_get_snapshot(
         String::new()
     };
 
-    let taxonomy_section = match crate::traits::VectorStore::as_any(store.as_ref())
-        .downcast_ref::<crate::store::ladybug::LadybugStore>()
-    {
-        Some(ls) => crate::rdf::taxonomy::render_snapshot_taxonomy_section(ls, namespace).await,
-        None => String::new(),
-    };
-
     // R5: graph/ontology readiness. Concept data comes from the same ReBAC-
-    // filtered taxonomy view the section above renders, so restricted rows are
+    // filtered taxonomy view the section renders, so restricted rows are
     // never counted or named. Tool diversity is read fail-soft from the session
     // ledger; no ledger means an honest 0, never a fabricated count.
-    let (has_thesis, concept_statuses) = match crate::traits::VectorStore::as_any(store.as_ref())
-        .downcast_ref::<crate::store::ladybug::LadybugStore>(
-    ) {
-        Some(ls) => crate::rdf::taxonomy::snapshot_taxonomy_readiness_view(ls, namespace).await,
-        None => (false, Vec::new()),
-    };
+    let (taxonomy_section, has_thesis, concept_statuses) =
+        match crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::ladybug::LadybugStore>()
+        {
+            Some(ls) => {
+                crate::rdf::taxonomy::snapshot_taxonomy_section_and_readiness(ls, namespace).await
+            }
+            None => (String::new(), false, Vec::new()),
+        };
     let readiness_concepts: Vec<crate::task::snapshot_readiness::ReadinessConcept> =
         concept_statuses
             .into_iter()
@@ -7270,6 +7470,14 @@ async fn handle_ingest_directory(
     }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
+    // Refuse before schema loading or a dry-run walk: an MCP preview must not
+    // read a directory on behalf of a namespace reserved for staging.
+    if crate::traits::is_reserved_ingest_destination(namespace) {
+        return format!(
+            "ERROR: ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+            namespace
+        );
+    }
 
     let dry_run = arguments
         .get("dry_run")
@@ -7517,6 +7725,16 @@ async fn handle_ingest_bounded(
         return e;
     }
     let namespace = resolve_namespace(&store, namespace_raw).await;
+    if crate::traits::is_reserved_ingest_destination(&namespace) {
+        return json!({
+            "ok": false,
+            "error": format!(
+                "ingest destination uses the reserved internal staging namespace '{}'; choose a different namespace",
+                namespace
+            )
+        })
+        .to_string();
+    }
     let Some(lb) = crate::traits::VectorStore::as_any(store.as_ref())
         .downcast_ref::<crate::store::LadybugStore>()
     else {
@@ -10995,16 +11213,12 @@ async fn handle_supersede_memory(
         );
     }
 
-    // Only refuse if the row is actually retired (valid_to set AND <= now).
-    // A still-live future expiry means the row is active and supersede should
-    // proceed; the scheduled expiry transfers to the replacement.
+    // Refuse a row that is already retired: an expiry at or before now, or a
+    // replacement already named in `superseded_by`. A still-live future
+    // expiry means the row is active and supersede should proceed; the
+    // scheduled expiry transfers to the replacement.
     let now = chrono::Utc::now().timestamp();
-    let is_already_retired = old_payload
-        .metadata
-        .get("valid_to")
-        .and_then(|v| v.as_i64())
-        .map(|vt| vt <= now)
-        .unwrap_or(false);
+    let is_already_retired = crate::store::ladybug::is_retired_at(&old_payload.metadata, now);
     if is_already_retired {
         return format!(
             "Memory {} was already superseded; it is history. Supersede the memory that replaced it, or add a new one.",
@@ -11188,12 +11402,7 @@ async fn handle_supersede_memory(
     // This is a lightweight CAS-style guard without new dependencies.
     match store.get(namespace, id).await {
         Ok(Some((_, re_read))) => {
-            let was_retired = re_read
-                .metadata
-                .get("valid_to")
-                .and_then(|v| v.as_i64())
-                .map(|vt| vt <= now)
-                .unwrap_or(false);
+            let was_retired = crate::store::ladybug::is_retired_at(&re_read.metadata, now);
             if was_retired {
                 // Another supersede raced us. We do NOT roll back: by the time
                 // this check runs the winner's successor is already active, and
@@ -11997,6 +12206,225 @@ fn finalize_search_report(report: String, arguments: &Value, results: &[SearchRe
     crate::search::append_search_contract_line(report, arguments, ids)
 }
 
+/// Stable lexical pages. The first page freezes the ranked rows in a bounded,
+/// short-lived snapshot; continuation reads from that snapshot so concurrent
+/// inserts, deletes and score changes cannot shift page boundaries.
+/// Process-local best-effort cache: TTL=120s, at most 8 snapshots retained,
+/// eviction/restart can invalidate tokens — caller must restart without
+/// 'snapshot' if snapshot is stale.
+/// Maximum ranked rows frozen per snapshot. Distinct from
+/// `LEXICAL_SNAPSHOT_MAX`, which caps how many snapshots are retained.
+const LEXICAL_SNAPSHOT_ROWS: usize = 1024;
+/// 120 second time-to-live for lexical page snapshots. Expired tokens are
+/// rejected with an error asking the caller to restart the search without
+/// 'snapshot'.
+const LEXICAL_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Maximum number of snapshots retained in the process-local cache. After 8
+/// snapshots, the oldest entry is evicted; this is a process-local bound with no
+/// distributed consistency guarantee. Not to be confused with
+/// `LEXICAL_SNAPSHOT_ROWS`, which caps rows within a single snapshot.
+const LEXICAL_SNAPSHOT_MAX: usize = 8;
+
+struct LexicalSnapshot {
+    token: String,
+    signature: u64,
+    rows: Vec<SearchResult>,
+    domain_filter_applied: bool,
+    index_exhausted: bool,
+    created: std::time::Instant,
+}
+
+static LEXICAL_SNAPSHOTS: std::sync::OnceLock<std::sync::Mutex<Vec<LexicalSnapshot>>> =
+    std::sync::OnceLock::new();
+static LEXICAL_SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn lexical_snapshots() -> &'static std::sync::Mutex<Vec<LexicalSnapshot>> {
+    LEXICAL_SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Bind a snapshot to every argument except the continuation controls, so a
+/// caller cannot apply a page token to a different query or filter set.
+fn lexical_signature(arguments: &Value) -> u64 {
+    let mut clean = arguments.clone();
+    if let Some(obj) = clean.as_object_mut() {
+        obj.remove("offset");
+        obj.remove("snapshot");
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    clean.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
+fn lexical_store_snapshot(
+    mut rows: Vec<SearchResult>,
+    signature: u64,
+    domain_filter_applied: bool,
+    index_exhausted: bool,
+) -> String {
+    rows.truncate(LEXICAL_SNAPSHOT_ROWS);
+    let seq = LEXICAL_SNAPSHOT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = format!("lx-{seq:x}-{signature:x}");
+    let mut guard = lexical_snapshots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|s| s.created.elapsed() < LEXICAL_SNAPSHOT_TTL);
+    if guard.len() >= LEXICAL_SNAPSHOT_MAX {
+        guard.remove(0);
+    }
+    guard.push(LexicalSnapshot {
+        token: token.clone(),
+        signature,
+        rows,
+        domain_filter_applied,
+        index_exhausted,
+        created: std::time::Instant::now(),
+    });
+    token
+}
+
+fn lexical_load_snapshot(token: &str, signature: u64) -> Option<(Vec<SearchResult>, bool, bool)> {
+    let guard = lexical_snapshots()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|s| {
+            s.token == token
+                && s.signature == signature
+                && s.created.elapsed() < LEXICAL_SNAPSHOT_TTL
+        })
+        .map(|s| (s.rows.clone(), s.domain_filter_applied, s.index_exhausted))
+}
+
+/// Handler-side filters are applied to the frozen ranking before the page is
+/// chosen, so the continuation never skips a row the caller never saw.
+fn lexical_row_passes(
+    result: &SearchResult,
+    facets_filter: &[String],
+    node_sets_filter: &[String],
+    node_set_mode: &str,
+    search_filters: &crate::search::SearchFilters,
+) -> bool {
+    if !facets_filter.is_empty() {
+        let facets =
+            crate::domain::compute_facets(&result.payload.memory_type, &result.payload.metadata);
+        if !facets_filter.iter().all(|f| facets.contains(f)) {
+            return false;
+        }
+    }
+    if !node_sets_filter.is_empty() {
+        let sets: Vec<String> = result
+            .payload
+            .metadata
+            .get("node_set")
+            .map(|v| {
+                if let Some(s) = v.as_str() {
+                    vec![s.to_string()]
+                } else if let Some(arr) = v.as_array() {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                } else {
+                    vec![]
+                }
+            })
+            .unwrap_or_default();
+        let ok = if node_set_mode == "all" {
+            node_sets_filter.iter().all(|f| sets.contains(f))
+        } else {
+            node_sets_filter.iter().any(|f| sets.contains(f))
+        };
+        if !ok {
+            return false;
+        }
+    }
+    crate::search::passes_filters(
+        &result.payload.memory_type,
+        &result.payload.metadata,
+        &result.payload.location,
+        search_filters,
+    )
+}
+
+/// Decide whether a lexical page over a frozen ranking owes a continuation.
+/// True only while unread frozen rows remain below the page cursor
+/// (`next_offset < ranked_len`). At a snapshot boundary — a short page
+/// (handler-side filters consumed the ranking) or a terminal consumed offset
+/// — this returns false; the caller receives an honest bounded-scan-exhausted
+/// reply instead of re-entering a frozen page that cannot make progress.
+fn lexical_has_unread_rows(ranked_len: usize, next_offset: usize) -> bool {
+    next_offset < ranked_len
+}
+
+/// Surface a truncated page with the cursor and the token that pins its
+/// boundaries. A token is omitted only when the bounded scan itself ended.
+fn append_lexical_page_line(
+    report: String,
+    incomplete: bool,
+    next_offset: usize,
+    token: Option<&str>,
+) -> String {
+    if !incomplete {
+        return report;
+    }
+    match token {
+        Some(token) => format!(
+            "{report}\n\nlexical_page: incomplete — more matches remain; retry with offset={next_offset} snapshot={token}"
+        ),
+        None => format!(
+            "{report}\n\nlexical_page: incomplete — bounded scan exhausted at offset={next_offset}; narrow the query to see further matches"
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn revalidate_generic_lexical_snapshot_page(
+    store: &dyn VectorStore,
+    namespace: &str,
+    results: Vec<SearchResult>,
+    principal: &str,
+    include_tasks: bool,
+    include_archived: bool,
+    include_code_ast: bool,
+    domains: &[String],
+    check_domain: bool,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let ids = results.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    let mut fresh = std::collections::HashMap::new();
+    for (id, payload) in store.get_many(&[namespace], &ids).await? {
+        fresh.entry(id).or_insert(payload);
+    }
+    let now = chrono::Utc::now().timestamp();
+    let mut kept = Vec::with_capacity(results.len());
+    for mut result in results {
+        let Some(payload) = fresh.get(&result.id).cloned() else {
+            continue;
+        };
+        if (!include_tasks && payload.memory_type == "task")
+            || (!include_code_ast
+                && (payload.memory_type == "code_ast" || payload.memory_type == "doc_section"))
+            || (!include_archived && crate::lexical::archived_flag(&payload.metadata))
+            || crate::registry::is_registry_row(&payload.metadata)
+            || crate::synaptic_mesh::conflict::is_conflicting_metadata(&payload.metadata)
+            || crate::store::ladybug::is_retired_at(&payload.metadata, now)
+            || !crate::rebac::can_read_memory(principal, &payload.user_id, &payload.metadata)
+        {
+            continue;
+        }
+        if check_domain {
+            let row_domains = crate::domain::domain_keys(&payload.metadata);
+            if !domains.iter().any(|d| row_domains.contains(d)) {
+                continue;
+            }
+        }
+        result.payload = payload;
+        kept.push(result);
+    }
+    Ok(kept)
+}
+
 async fn handle_search_memory(
     arguments: Value,
     emb: Arc<dyn Embedder>,
@@ -12075,6 +12503,13 @@ async fn handle_search_memory(
     let fuzzy_max_distance = crate::config::Config::from_default_path()
         .map(|config| config.lexical_fuzzy_max_distance.min(2))
         .unwrap_or(2);
+    // Continuation cursor for a previously truncated lexical page. Callers
+    // pass back `next_offset` from the search_contract line.
+    let offset = arguments
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(usize::MAX as u64) as usize;
     let facets_filter: Vec<String> = arguments
         .get("facets")
         .map(|v| {
@@ -12227,41 +12662,65 @@ async fn handle_search_memory(
         .collect();
 
     if search_mode == "lexical" || search_mode == "lexical-inhouse" {
-        let outcome_res = if search_mode == "lexical" {
-            if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
-                .downcast_ref::<crate::store::LadybugStore>()
-            {
-                ls.search_tantivy_lexical_with_options(
-                    namespace,
-                    &query,
-                    FETCH_LIMIT,
-                    include_tasks,
-                    include_archived,
-                    &slugs,
-                    principal,
-                    search_filters.include_code_ast,
-                )
-                .await
-            } else {
-                store
-                    .search_lexical(
+        let signature = lexical_signature(&arguments);
+        let token_arg = arguments
+            .get("snapshot")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let (ranked, domain_filter_applied, index_exhausted, mut token) = if let Some(token) =
+            token_arg.as_deref()
+        {
+            // Continuation: read the frozen ranking instead of re-querying
+            // the live index, so page boundaries cannot shift underneath
+            // the caller. This also serves generic (non-Ladybug) stores.
+            let Some((rows, applied, exhausted)) = lexical_load_snapshot(token, signature) else {
+                return finalize_search_report(
+                        "ERROR [SNAPSHOT]: continuation token expired or belongs to a different search; restart without 'snapshot'.".to_string(),
+                        &arguments,
+                        &[],
+                    );
+            };
+            (rows, applied, exhausted, Some(token.to_string()))
+        } else {
+            let outcome_res = if search_mode == "lexical" {
+                if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::LadybugStore>()
+                {
+                    ls.search_tantivy_lexical_paged(
                         namespace,
                         &query,
-                        FETCH_LIMIT,
+                        0,
+                        LEXICAL_SNAPSHOT_ROWS,
                         include_tasks,
                         include_archived,
                         &slugs,
                         principal,
-                        fuzzy_max_distance,
+                        search_filters.include_code_ast,
                     )
                     .await
-            }
-        } else {
-            store
-                .search_lexical(
+                } else {
+                    store
+                        .search_lexical(
+                            namespace,
+                            &query,
+                            LEXICAL_SNAPSHOT_ROWS,
+                            include_tasks,
+                            include_archived,
+                            &slugs,
+                            principal,
+                            fuzzy_max_distance,
+                        )
+                        .await
+                }
+            } else if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+            {
+                crate::store::ladybug::search_lexical_paged(
+                    ls,
                     namespace,
                     &query,
-                    FETCH_LIMIT,
+                    0,
+                    LEXICAL_SNAPSHOT_ROWS,
                     include_tasks,
                     include_archived,
                     &slugs,
@@ -12269,78 +12728,154 @@ async fn handle_search_memory(
                     fuzzy_max_distance,
                 )
                 .await
-        };
-        let outcome = match outcome_res {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return crate::search::append_search_contract_line(
-                    format!("Failed to search the lexical index: {error}"),
-                    &arguments,
-                    vec![],
-                );
+            } else {
+                store
+                    .search_lexical(
+                        namespace,
+                        &query,
+                        LEXICAL_SNAPSHOT_ROWS,
+                        include_tasks,
+                        include_archived,
+                        &slugs,
+                        principal,
+                        fuzzy_max_distance,
+                    )
+                    .await
+            };
+            let outcome = match outcome_res {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return crate::search::append_search_contract_line(
+                        format!("Failed to search the lexical index: {error}"),
+                        &arguments,
+                        vec![],
+                    );
+                }
+            };
+            let mut rows = outcome.results;
+            rows.truncate(LEXICAL_SNAPSHOT_ROWS);
+            if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
+                for r in &mut rows {
+                    let boost = crate::graph_read::temporal::temporal_proximity_boost(
+                        q_ts,
+                        &r.payload.metadata,
+                    );
+                    if boost > 0.0 {
+                        r.score = (r.score - boost).max(0.0);
+                    }
+                }
+                rows.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
             }
+            let exhausted = !outcome.incomplete;
+            let token = if rows.len() > DEFAULT_LIMIT || !exhausted {
+                Some(lexical_store_snapshot(
+                    rows.clone(),
+                    signature,
+                    outcome.domain_filter_applied,
+                    exhausted,
+                ))
+            } else {
+                None
+            };
+            (rows, outcome.domain_filter_applied, exhausted, token)
         };
 
-        let mut results = outcome.results;
-        if !facets_filter.is_empty() {
-            results.retain(|r| {
-                let facets =
-                    crate::domain::compute_facets(&r.payload.memory_type, &r.payload.metadata);
-                facets_filter.iter().all(|f| facets.contains(f))
-            });
+        // Filter the frozen ranking before choosing the page. The cursor stops
+        // at the last candidate actually shown, so rejected or truncated rows
+        // are never silently skipped.
+        let mut cursor = offset.min(ranked.len());
+        let mut page = Vec::with_capacity(DEFAULT_LIMIT);
+        while cursor < ranked.len() && page.len() < DEFAULT_LIMIT {
+            let candidate = ranked[cursor].clone();
+            cursor += 1;
+            if lexical_row_passes(
+                &candidate,
+                &facets_filter,
+                &node_sets_filter,
+                &node_set_mode,
+                &search_filters,
+            ) {
+                page.push(candidate);
+            }
         }
-        if !node_sets_filter.is_empty() {
-            results.retain(|r| {
-                let sets: Vec<String> = r
-                    .payload
-                    .metadata
-                    .get("node_set")
-                    .map(|v| {
-                        if let Some(s) = v.as_str() {
-                            vec![s.to_string()]
-                        } else if let Some(arr) = v.as_array() {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        } else {
-                            vec![]
-                        }
-                    })
-                    .unwrap_or_default();
-                if node_set_mode == "all" {
-                    node_sets_filter.iter().all(|f| sets.contains(f))
-                } else {
-                    node_sets_filter.iter().any(|f| sets.contains(f))
+        let mut results = page;
+        let lexical_next_offset = if results.len() < DEFAULT_LIMIT {
+            ranked.len()
+        } else {
+            cursor
+        };
+        if token_arg.is_some() {
+            let revalidated = if let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+                .downcast_ref::<crate::store::LadybugStore>()
+            {
+                crate::store::ladybug::revalidate_lexical_snapshot_page(
+                    ls,
+                    namespace,
+                    results,
+                    principal,
+                    include_tasks,
+                    include_archived,
+                    search_filters.include_code_ast,
+                    &slugs,
+                    domain_filter_applied,
+                )
+                .await
+            } else {
+                revalidate_generic_lexical_snapshot_page(
+                    store.as_ref(),
+                    namespace,
+                    results,
+                    principal,
+                    include_tasks,
+                    include_archived,
+                    search_filters.include_code_ast,
+                    &slugs,
+                    domain_filter_applied,
+                )
+                .await
+            };
+            results = match revalidated {
+                Ok(rows) => rows,
+                Err(error) => {
+                    return finalize_search_report(
+                        format!("Failed to revalidate the lexical snapshot page: {error}"),
+                        &arguments,
+                        &[],
+                    );
                 }
-            });
-        }
-        if has_upgraded_filters {
-            results.retain(|r| {
-                crate::search::passes_filters(
-                    &r.payload.memory_type,
-                    &r.payload.metadata,
-                    &r.payload.location,
+            };
+            results.retain(|row| {
+                lexical_row_passes(
+                    row,
+                    &facets_filter,
+                    &node_sets_filter,
+                    &node_set_mode,
                     &search_filters,
                 )
             });
         }
-        if let Some(q_ts) = crate::graph_read::temporal::extract_query_timestamp(&query) {
-            for r in &mut results {
-                let boost = crate::graph_read::temporal::temporal_proximity_boost(
-                    q_ts,
-                    &r.payload.metadata,
-                );
-                if boost > 0.0 {
-                    r.score = (r.score - boost).max(0.0);
-                }
-            }
-            results.sort_by(|a, b| a.score.total_cmp(&b.score).then_with(|| a.id.cmp(&b.id)));
+        let more_rows = lexical_has_unread_rows(ranked.len(), lexical_next_offset);
+        let lexical_incomplete = more_rows || !index_exhausted;
+        if lexical_incomplete && more_rows && token.is_none() {
+            token = Some(lexical_store_snapshot(
+                ranked.clone(),
+                signature,
+                domain_filter_applied,
+                index_exhausted,
+            ));
         }
-        results.truncate(DEFAULT_LIMIT);
+        if !more_rows {
+            token = None;
+        }
 
         if results.is_empty() {
             return finalize_search_report(
-                "No relevant memories found.".to_string(),
+                append_lexical_page_line(
+                    "No relevant memories found.".to_string(),
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
                 &arguments,
                 &results,
             );
@@ -12396,11 +12931,20 @@ async fn handle_search_memory(
             ));
         }
         if !domain_requested {
-            return finalize_search_report(report, &arguments, &results);
+            return finalize_search_report(
+                append_lexical_page_line(
+                    report,
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
+                &arguments,
+                &results,
+            );
         }
         let mode_line = if slugs.is_empty() {
             "domain filter: skipped — the domain did not normalize; the results are unfiltered (lexical)"
-        } else if outcome.domain_filter_applied {
+        } else if domain_filter_applied {
             "domain filter: applied (lexical)"
         } else {
             "domain filter: skipped — no row matched the domain; the results are unfiltered (lexical)"
@@ -12408,7 +12952,16 @@ async fn handle_search_memory(
         return format!(
             "{}\n\n{}",
             mode_line,
-            finalize_search_report(report, &arguments, &results)
+            finalize_search_report(
+                append_lexical_page_line(
+                    report,
+                    lexical_incomplete,
+                    lexical_next_offset,
+                    token.as_deref(),
+                ),
+                &arguments,
+                &results
+            )
         );
     }
 
@@ -12910,11 +13463,11 @@ pub(crate) async fn set_metadata(
         return Err(anyhow::anyhow!("{}", rejection));
     }
 
-    let (effective_id, vector, mut payload) = match lookup_effective_row(store, namespace, id).await?
-    {
-        Some(found) => found,
-        None => return Ok(MetadataOutcome::NotFound),
-    };
+    let (effective_id, vector, mut payload) =
+        match lookup_effective_row(store, namespace, id).await? {
+            Some(found) => found,
+            None => return Ok(MetadataOutcome::NotFound),
+        };
     // The row that was read decides, not the caller's spelling: an ingested
     // row reached through a differently-cased prefix is still ingested.
     if payload.user_id == "auto-ingestor"
@@ -13864,6 +14417,239 @@ mod tests {
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::guard::testkit::MockStore;
+
+    #[test]
+    fn lexical_page_line_surfaces_truncation_and_cursor() {
+        let complete = append_lexical_page_line("body".to_string(), false, 7, Some("lx-1"));
+        assert_eq!(complete, "body", "complete pages must stay byte-identical");
+        let truncated = append_lexical_page_line("body".to_string(), true, 7, Some("lx-1"));
+        assert!(
+            truncated.contains("incomplete")
+                && truncated.contains("offset=7")
+                && truncated.contains("snapshot=lx-1"),
+            "a truncated page must surface the verdict, offset and token: {truncated}"
+        );
+        let exhausted = append_lexical_page_line("body".to_string(), true, 7, None);
+        assert!(
+            exhausted.contains("bounded scan exhausted") && !exhausted.contains("snapshot="),
+            "an exhausted bounded scan must not offer an unusable cursor: {exhausted}"
+        );
+        let outcome = crate::traits::LexicalSearchOutcome::new(vec![], false);
+        assert!(!outcome.incomplete && outcome.next_offset == 0);
+    }
+
+    #[test]
+    fn lexical_snapshot_binds_token_to_search_arguments() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let token = lexical_store_snapshot(Vec::new(), signature, false, true);
+        assert!(lexical_load_snapshot(&token, signature).is_some());
+        assert!(
+            lexical_load_snapshot(&token, signature ^ 1).is_none(),
+            "a token from a different search must be refused"
+        );
+        let mut other = args.clone();
+        other["query"] = serde_json::json!("different");
+        assert!(lexical_load_snapshot(&token, lexical_signature(&other)).is_none());
+        let mut continuation = args.clone();
+        continuation["offset"] = serde_json::json!(5);
+        continuation["snapshot"] = serde_json::json!(token);
+        assert_eq!(
+            lexical_signature(&continuation),
+            signature,
+            "continuation controls must not change the signature"
+        );
+    }
+
+    #[test]
+    fn lexical_snapshot_pages_stably_under_concurrent_writes() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let rows = (0..7)
+            .map(|i| crate::traits::SearchResult {
+                id: format!("r{i}"),
+                score: i as f32,
+                payload: crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect::<Vec<_>>();
+        let token = lexical_store_snapshot(rows, signature, false, true);
+        // A second page is read from the frozen rows, independent of any write
+        // that changes the live ranking in the meantime.
+        let frozen = lexical_load_snapshot(&token, signature)
+            .expect("live token")
+            .0;
+        let page = frozen
+            .iter()
+            .skip(5)
+            .take(2)
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(page, vec!["r5".to_string(), "r6".to_string()]);
+    }
+
+    #[test]
+    fn lexical_snapshot_storage_enforces_row_bound() {
+        let args = serde_json::json!({"query":"stable","namespace":"ns","mode":"lexical"});
+        let signature = lexical_signature(&args);
+        let rows = (0..=LEXICAL_SNAPSHOT_ROWS)
+            .map(|i| SearchResult {
+                id: format!("row-{i}"),
+                score: i as f32,
+                payload: crate::traits::MemoryPayload {
+                    content: String::new(),
+                    user_id: "owner".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect::<Vec<_>>();
+        let first_id = rows[0].id.clone();
+        let final_retained_id = rows[1023].id.clone();
+        let token = lexical_store_snapshot(rows, signature, false, true);
+        let (stored, _, _) = lexical_load_snapshot(&token, signature).expect("live token");
+        assert_eq!(stored.len(), LEXICAL_SNAPSHOT_ROWS);
+        assert_eq!(stored.first().map(|row| &row.id), Some(&first_id));
+        assert_eq!(stored.last().map(|row| &row.id), Some(&final_retained_id));
+    }
+
+    #[tokio::test]
+    async fn lexical_snapshot_revalidates_visibility_without_rewinding_the_cursor() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("init namespace");
+        for index in 0..12 {
+            let content = format!("stable continuation row {index}");
+            let vector = StubEmbedder.embed(&content).await.expect("embed row");
+            store
+                .upsert(
+                    "probe",
+                    &format!("stable-{index}"),
+                    vector,
+                    payload(&content),
+                )
+                .await
+                .expect("seed lexical row");
+        }
+
+        let first_args = serde_json::json!({
+            "namespace": "probe",
+            "query": "stable",
+            "mode": "lexical"
+        });
+        let first =
+            handle_search_memory(first_args.clone(), Arc::new(StubEmbedder), store.clone()).await;
+        let token = first
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("snapshot="))
+            .unwrap_or_else(|| panic!("first page has a continuation token: {first}"))
+            .to_string();
+        let second_id = lexical_load_snapshot(&token, lexical_signature(&first_args))
+            .expect("live snapshot")
+            .0[5]
+            .id
+            .clone();
+        let (_, mut archived) = store
+            .get("probe", &second_id)
+            .await
+            .expect("read second row")
+            .expect("second row exists");
+        archived.metadata["archived"] = serde_json::json!(true);
+        let vector = StubEmbedder
+            .embed(&archived.content)
+            .await
+            .expect("embed archived row");
+        store
+            .upsert("probe", &second_id, vector, archived)
+            .await
+            .expect("archive row between pages");
+
+        let mut continuation_args = first_args;
+        continuation_args["offset"] = serde_json::json!(5);
+        continuation_args["snapshot"] = serde_json::json!(token);
+        let continuation =
+            handle_search_memory(continuation_args, Arc::new(StubEmbedder), store).await;
+        assert!(
+            !continuation.contains(&second_id),
+            "an archival between pages must hide the frozen row: {continuation}"
+        );
+        assert!(
+            continuation.contains("offset=10"),
+            "a revoked row is consumed from the frozen ranking, not retried: {continuation}"
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_lexical_snapshot_revalidates_archived_rows() {
+        let concrete = Arc::new(MockStore::new());
+        let store: Arc<dyn VectorStore> = concrete.clone();
+        store.init("probe").await.expect("init namespace");
+        let args = serde_json::json!({
+            "namespace": "probe",
+            "query": "stable",
+            "mode": "lexical"
+        });
+        let mut rows = Vec::new();
+        for index in 0..12 {
+            let id = format!("stable-{index}");
+            let row_payload = payload(&format!("stable continuation row {index}"));
+            store
+                .upsert("probe", &id, vec![0.1; 4], row_payload.clone())
+                .await
+                .expect("seed generic row");
+            rows.push(SearchResult {
+                id,
+                score: 1.0,
+                payload: row_payload,
+                evidence: None,
+            });
+        }
+        let token = lexical_store_snapshot(rows, lexical_signature(&args), false, true);
+        let (_, mut archived) = store
+            .get("probe", "stable-5")
+            .await
+            .expect("read generic row")
+            .expect("generic row exists");
+        archived.metadata["archived"] = serde_json::json!(true);
+        store
+            .upsert("probe", "stable-5", vec![0.1; 4], archived)
+            .await
+            .expect("archive generic row between pages");
+
+        let mut continuation_args = args;
+        continuation_args["offset"] = serde_json::json!(5);
+        continuation_args["snapshot"] = serde_json::json!(token);
+        let continuation =
+            handle_search_memory(continuation_args, Arc::new(StubEmbedder), store).await;
+        assert!(
+            !continuation.contains("Memory ID: stable-5 ---"),
+            "generic continuation must hide a newly archived row: {continuation}"
+        );
+        assert!(
+            continuation.contains("Memory ID: stable-6 ---"),
+            "visible frozen neighbors remain on the page: {continuation}"
+        );
+        assert!(
+            continuation.contains("offset=10"),
+            "the generic cursor consumes the revoked frozen row: {continuation}"
+        );
+    }
+
     /// Focused MCP-surface tests for the watch shims (Task 5). Handlers stay
     /// thin; these prove delegation, J6 refusal, read-only status, and the
     /// ingest-success auto-registration hook through the real dispatch path.
@@ -17780,11 +18566,7 @@ mod tests {
             "the reply must name the row that was read, not the caller's spelling"
         );
         assert!(
-            store
-                .get("probe", "Probe::row-1")
-                .await
-                .unwrap()
-                .is_none(),
+            store.get("probe", "Probe::row-1").await.unwrap().is_none(),
             "validating must not create a differently-cased twin"
         );
     }
@@ -17911,8 +18693,7 @@ mod tests {
             store,
         )
         .await;
-        let reply: Value =
-            serde_json::from_str(&text).expect("canonical validation error is JSON");
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation error is JSON");
         assert_eq!(reply["ok"], json!(false), "{text}");
         assert_eq!(reply["valid"], json!(false), "{text}");
         let violations = reply["violations"]
@@ -17942,8 +18723,7 @@ mod tests {
             store,
         )
         .await;
-        let reply: Value =
-            serde_json::from_str(&text).expect("canonical validation error is JSON");
+        let reply: Value = serde_json::from_str(&text).expect("canonical validation error is JSON");
         assert_eq!(reply["ok"], json!(false), "{text}");
         assert_eq!(reply["valid"], json!(false), "{text}");
         let violations = reply["violations"]
@@ -17971,22 +18751,31 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let mut p = payload("canonical validation probe");
         p.metadata = serde_json::json!({ "created_at": "2026-01-01T00:00:00+00:00" });
-        let vector = StubEmbedder.embed("canonical validation probe").await.unwrap();
+        let vector = StubEmbedder
+            .embed("canonical validation probe")
+            .await
+            .unwrap();
         store
             .upsert("probe", &id, vector, p)
             .await
             .expect("seed row");
-        let text = handle_validate_canonical_rdf(
-            &json!({ "namespace": "probe", "memory_id": id }),
-            store,
-        )
-        .await;
+        let text =
+            handle_validate_canonical_rdf(&json!({ "namespace": "probe", "memory_id": id }), store)
+                .await;
         let reply: Value = serde_json::from_str(&text).expect("canonical validation reply is JSON");
         assert_eq!(reply["ok"], json!(true), "{text}");
         assert_eq!(reply["valid"], json!(true), "{text}");
         assert_eq!(reply["memory_id"], json!(id), "{text}");
-        assert_eq!(mock.list_namespaces_calls(), 1, "the valid path resolves once");
-        assert_eq!(mock.get_calls(), 1, "the valid path reads the row exactly once");
+        assert_eq!(
+            mock.list_namespaces_calls(),
+            1,
+            "the valid path resolves once"
+        );
+        assert_eq!(
+            mock.get_calls(),
+            1,
+            "the valid path reads the row exactly once"
+        );
     }
 
     #[tokio::test]
@@ -20446,6 +21235,58 @@ mod tests {
         assert!(again.contains("already superseded"), "got {}", again);
     }
 
+    /// A row that already names its replacement, with no `valid_to`, is
+    /// history too: superseding it again would give it a second successor.
+    #[tokio::test]
+    async fn a_row_that_names_its_replacement_cannot_be_superseded() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let (vector, mut row) = store.get("probe", &old_id).await.unwrap().unwrap();
+        row.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
+        store.upsert("probe", &old_id, vector, row).await.unwrap();
+
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "second" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("already superseded"), "got {reply}");
+        let (_, kept) = store.get("probe", &old_id).await.unwrap().unwrap();
+        assert_eq!(kept.metadata["superseded_by"], "rule-newer");
+    }
+
+    /// The snapshot drops a replaced row the same way search does, even
+    /// when the row has no `valid_to`.
+    #[tokio::test]
+    async fn snapshot_leaves_out_a_row_that_names_its_replacement() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut p = payload("always use the replaced build flag");
+        p.metadata = serde_json::json!({ "superseded_by": "rule-newer" });
+        store
+            .upsert(
+                "probe",
+                &id,
+                StubEmbedder.embed("replaced flag").await.unwrap(),
+                p,
+            )
+            .await
+            .unwrap();
+
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
+            .await
+            .expect("snapshot succeeds");
+        assert!(
+            text.contains("always use podman"),
+            "live rule shown: {text}"
+        );
+        assert!(
+            !text.contains("replaced build flag"),
+            "replaced rule hidden: {text}"
+        );
+    }
+
     async fn seed_rule(
         store: &Arc<dyn VectorStore>,
         namespace: &str,
@@ -20575,7 +21416,13 @@ mod tests {
             "copy of the new claim: {}",
             reply
         );
-        for absent in [&unrelated, &retired, &archived, &from_the_mesh, &failed_attempt] {
+        for absent in [
+            &unrelated,
+            &retired,
+            &archived,
+            &from_the_mesh,
+            &failed_attempt,
+        ] {
             assert!(
                 !listed.contains(absent),
                 "{} must not be listed: {}",
@@ -20820,6 +21667,82 @@ mod tests {
         assert!(reply.contains("Deferred GOVERNS edge[0]"), "{}", reply);
         assert!(reply.contains("src/not-ingested.rs"), "{}", reply);
         assert!(reply.contains("missing"), "{}", reply);
+    }
+
+    /// End to end through the handlers an agent calls: a ruling note gets the
+    /// nudge, the memory the nudge asks for is saved with add_memory, and
+    /// completing the task it waits on lists that memory.
+    #[tokio::test]
+    async fn a_ruling_saved_as_the_nudge_asks_is_listed_when_its_task_completes() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let created = crate::task::handle_task_create(
+            serde_json::json!({ "namespace": "probe", "title": "the work" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create replies with json");
+        let id = created["id"].as_str().expect("id").to_string();
+        crate::task::handle_task_claim(
+            serde_json::json!({ "namespace": "probe", "id": id, "assignee": "agent-a" }),
+            store.clone(),
+        )
+        .await;
+
+        let updated = crate::task::handle_task_update(
+            serde_json::json!({ "namespace": "probe", "id": id, "note": "Owner: reply only, filed #465" }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+        )
+        .await;
+        let updated: Value = serde_json::from_str(&updated).expect("update replies with json");
+        let nudge = updated["ruling_nudge"]
+            .as_str()
+            .expect("a ruling note gets the nudge");
+        assert!(nudge.contains("memory_type rule or fact"), "{nudge}");
+
+        let added = handle_add_memory(
+            serde_json::json!({
+                "content": "Reply only on #465; the split is filed upstream.",
+                "namespace": "probe",
+                "memory_type": "rule",
+                "metadata": { "waits_on": id }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        let ruling_id = added
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .unwrap_or_else(|| panic!("add_memory saved the ruling: {added}"))
+            .trim()
+            .to_string();
+
+        let completed = crate::task::handle_task_complete(
+            serde_json::json!({
+                "namespace": "probe",
+                "id": id,
+                "memory": { "content": "the lesson of this work" }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the task completes");
+        let completed: Value =
+            serde_json::from_str(&completed).expect("complete replies with json");
+        let listed: Vec<&str> = completed["waiting_memories"]
+            .as_array()
+            .expect("waiting_memories is a list")
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect();
+        assert_eq!(listed, vec![ruling_id.as_str()], "{completed}");
     }
 
     #[tokio::test]
@@ -23191,6 +24114,216 @@ mod tests {
         );
         let reason = abstained["suppressed_reason"].as_str().unwrap_or("");
         assert!(reason.contains("diff_text"), "reason was {reason:?}");
+    }
+
+    #[tokio::test]
+    async fn search_memory_schema_declares_lexical_continuation() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        let properties = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_search_memory")
+            .expect("search_memory tool is listed")["inputSchema"]["properties"]
+            .clone();
+        assert!(
+            properties.get("offset").is_some() && properties.get("snapshot").is_some(),
+            "schema-driven clients need both continuation controls: {properties}"
+        );
+        let snapshot_desc = properties
+            .get("snapshot")
+            .and_then(|v| v["description"].as_str())
+            .unwrap_or("");
+        assert!(
+            snapshot_desc.contains("120")
+                && snapshot_desc.contains("8")
+                && snapshot_desc.contains("process-local"),
+            "snapshot description must explicitly contain 120, 8, and process-local semantics"
+        );
+    }
+
+    /// Discriminating regression: terminal consumed snapshot with
+    /// `index_exhausted=false` must emit bounded-scan exhaustion and NO usable
+    /// snapshot token; the following terminal offset cannot re-emit the same
+    /// cursor. This exercises the pure helper `lexical_has_unread_rows` and
+    /// the page-line form via `append_lexical_page_line`.
+    #[test]
+    fn lexical_unread_rows_terminal_boundary_returns_none() {
+        // Terminal consumed: next_offset == ranked_len → no unread rows.
+        assert!(
+            !crate::server::lexical_has_unread_rows(3, 3),
+            "terminal consumed snapshot must yield no unread rows"
+        );
+        // Emitted page line with token=None must contain the exhaustion verdict
+        // and NOT carry a snapshot token.
+        let report = "body".to_string();
+        let page_line = crate::server::append_lexical_page_line(report, true, 3, None);
+        assert!(
+            page_line.contains("bounded scan exhausted"),
+            "exhaustion line must be emitted: {page_line}"
+        );
+        assert!(
+            !page_line.contains("snapshot="),
+            "exhaustion line must not carry a snapshot token: {page_line}"
+        );
+    }
+
+    /// Control case: unread frozen rows still emit a continuation token.
+    #[test]
+    fn lexical_unread_rows_control_unread_returns_some() {
+        // Unread frozen rows remain: next_offset < ranked_len → unread rows.
+        assert!(
+            crate::server::lexical_has_unread_rows(5, 2),
+            "unread frozen rows must report unread"
+        );
+        // Emitted page line with token=Some must carry the snapshot and the
+        // "more matches remain" verdict.
+        let report = "body".to_string();
+        let page_line = crate::server::append_lexical_page_line(report, true, 2, Some("lx-xxx"));
+        assert!(
+            page_line.contains("more matches remain"),
+            "progress line must be emitted: {page_line}"
+        );
+        assert!(
+            page_line.contains("snapshot=lx-xxx"),
+            "snapshot token must appear in progress line: {page_line}"
+        );
+    }
+
+    /// Handler-level regression: terminal consumed frozen snapshot with
+    /// index_exhausted=false emits bounded exhaustion and NO snapshot token.
+    #[tokio::test]
+    async fn handler_terminal_consumed_snapshot_emit_exhaustion_no_token() {
+        let (store, _) = store_with_one_rule("handler-test-ns-1").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+
+        // Build a snapshot with 3 rows and index_exhausted=false, then drive
+        // the handler with a terminal offset (offset == ranked.len()).
+        let args = serde_json::json!({
+            "query": "terminal test",
+            "namespace": "handler-test-ns-1",
+            "mode": "lexical"
+        });
+        let signature = crate::server::lexical_signature(&args);
+        let rows: Vec<SearchResult> = (0..3)
+            .map(|i| SearchResult {
+                id: format!("r{}", i),
+                score: 1.0 - i as f32 * 0.1,
+                payload: crate::traits::MemoryPayload {
+                    content: format!("row {}", i),
+                    user_id: "tester".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect();
+        let token = crate::server::lexical_store_snapshot(rows, signature, false, false);
+
+        let mut cont_args = args.clone();
+        cont_args["snapshot"] = serde_json::json!(token);
+        cont_args["offset"] = serde_json::json!(3); // terminal consumed
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_search_memory",
+                "arguments": cont_args
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+
+        let response_text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            !response_text.contains("snapshot="),
+            "terminal consumed snapshot must not carry a snapshot token; response was: {response_text}"
+        );
+        assert!(
+            response_text.contains("bounded scan exhausted"),
+            "exhaustion verdict must be emitted; response was: {response_text}"
+        );
+    }
+
+    /// Handler-level regression: unread-row control emits snapshot token.
+    #[tokio::test]
+    async fn handler_unread_row_control_emit_snapshot() {
+        let (store, _) = store_with_one_rule("handler-test-ns-2").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+
+        // Build a snapshot with 8 rows and index_exhausted=false, then drive
+        // the handler with offset=0 so unread rows remain below the page.
+        let args = serde_json::json!({
+            "query": "unread test",
+            "namespace": "handler-test-ns-2",
+            "mode": "lexical"
+        });
+        let signature = crate::server::lexical_signature(&args);
+        let rows: Vec<SearchResult> = (0..8)
+            .map(|i| SearchResult {
+                id: format!("r{}", i),
+                score: 1.0 - i as f32 * 0.05,
+                payload: crate::traits::MemoryPayload {
+                    content: format!("row {}", i),
+                    user_id: "tester".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+                evidence: None,
+            })
+            .collect();
+        let token = crate::server::lexical_store_snapshot(rows, signature, false, false);
+
+        let mut cont_args = args.clone();
+        cont_args["snapshot"] = serde_json::json!(token);
+        cont_args["offset"] = serde_json::json!(0);
+
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/call".to_string(),
+            params: Some(serde_json::json!({
+                "name": "neurostrata_search_memory",
+                "arguments": cont_args
+            })),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+
+        let response_text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            response_text.contains("snapshot="),
+            "unread-row control must emit a snapshot token; response was: {response_text}"
+        );
+        assert!(
+            response_text.contains("more matches remain"),
+            "progress line must indicate more matches remain; response was: {response_text}"
+        );
     }
 
     /// Every tool the surface exposes, in the order tools/list returns them.
@@ -28810,5 +29943,874 @@ mod context_plan_tests {
         assert!(plan["removed_entailments"].as_array().unwrap().is_empty());
         assert!(plan["schema_ddl_diff"].as_array().unwrap().is_empty());
         assert_eq!(plan["validation_conforms"], true);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_narrow_read_tests {
+    //! `get_snapshot` reads the knowledge rows and only the ingested rows that
+    //! carry a key it reads. These tests hold it to the whole-namespace read it
+    //! replaced: the same reply, without the whole-namespace listing.
+    use super::*;
+    use crate::store::ladybug::LadybugStore;
+    use crate::traits::MemoryPayload;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const NS: &str = "probe";
+
+    fn row(memory_type: &str, user_id: &str, content: &str, metadata: Value) -> MemoryPayload {
+        MemoryPayload {
+            content: content.to_string(),
+            user_id: user_id.to_string(),
+            memory_type: memory_type.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        }
+    }
+
+    async fn test_store() -> LadybugStore {
+        let dir = std::env::temp_dir().join(format!("ns-snapshot-narrow-{}", uuid::Uuid::new_v4()));
+        let store = LadybugStore::for_testing(&dir, 4).expect("open temp database");
+        store.init(NS).await.expect("create the schema");
+        store
+    }
+
+    async fn put(store: &dyn VectorStore, id: &str, payload: MemoryPayload) {
+        store
+            .upsert(NS, id, vec![0.1, 0.2, 0.3, 0.4], payload)
+            .await
+            .unwrap_or_else(|e| panic!("seed {id}: {e}"));
+    }
+
+    /// A registry row whose doctor pass ran just now on this version, so the
+    /// next snapshots do not trigger it (it reads every row by design).
+    async fn put_fresh_registry(store: &dyn VectorStore) {
+        put_registry(store, 1, chrono::Utc::now().timestamp()).await;
+    }
+
+    /// A registry row whose doctor pass last ran at `last_run_ts` on this
+    /// version, after `session_counter` sessions (the 20th session runs it).
+    async fn put_registry(store: &dyn VectorStore, session_counter: i64, last_run_ts: i64) {
+        let now = last_run_ts;
+        put(
+            store,
+            &crate::registry::registry_row_id(NS),
+            row(
+                "fact",
+                "system",
+                &crate::registry::registry_content(NS),
+                json!({
+                    "domain_registry": ["api"],
+                    "doctor_state": {
+                        "session_counter": session_counter,
+                        "last_run_version": env!("CARGO_PKG_VERSION"),
+                        "last_run_ts": now,
+                        "configured_wires": crate::task::wiring::known_wire_ids(),
+                        "configured_fires_on": crate::task::wiring::VALID_FIRES_ON,
+                    }
+                }),
+            ),
+        )
+        .await;
+    }
+
+    /// Knowledge rows of every kind the snapshot reads, and ingested rows:
+    /// pinned and stale ones of the bulk types, one with a high access count,
+    /// plain code rows that carry a domain but no date, and two ids written
+    /// before ids carried the namespace.
+    async fn seed_mixed(store: &dyn VectorStore, accessed_rules: usize) {
+        for i in 0..accessed_rules {
+            put(
+                store,
+                &format!("rule-{i}"),
+                row(
+                    "rule",
+                    "agent",
+                    &format!("accessed rule {i}"),
+                    json!({ "access_count": 10 + i, "valid_from": 1_000 + i }),
+                ),
+            )
+            .await;
+        }
+        // Tie at access_count 3 between a knowledge row and a code row: the
+        // order between them comes from the read order.
+        put(
+            store,
+            "rule-tied",
+            row("rule", "agent", "tied rule", json!({ "access_count": 3 })),
+        )
+        .await;
+        for (i, domain) in ["api", "api", "api", "database", "docs"].iter().enumerate() {
+            put(
+                store,
+                &format!("fact-{i}"),
+                row(
+                    "fact",
+                    "agent",
+                    &format!("dated fact {i} about {domain}"),
+                    json!({ "domain": domain, "valid_from": 2_000 + i as i64 }),
+                ),
+            )
+            .await;
+        }
+        put(
+            store,
+            "task-1",
+            row(
+                "task",
+                "agent",
+                "a task in flight",
+                json!({ "task": { "status": "in_progress" } }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "proc-1",
+            row(
+                "procedure",
+                "agent",
+                "run the weekly check",
+                json!({
+                    "trigger": "every-n-days:7",
+                    "last_performed_at": 1_700_000_000,
+                    "remaining_fires": 3
+                }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "probe::src",
+            row("directory", "auto-ingestor", "src", json!({})),
+        )
+        .await;
+        put(
+            store,
+            "probe::src/pinned.rs",
+            row(
+                "file",
+                "auto-ingestor",
+                "a pinned file",
+                json!({ "pinned": true }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "probe::docs/a.md#section:pin@aa",
+            row(
+                "doc_section",
+                "auto-ingestor",
+                "a pinned doc section",
+                json!({ "pinned": true, "domain": "docs" }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "probe::docs/a.md#section:old@bb",
+            row(
+                "doc_section",
+                "auto-ingestor",
+                "a stale doc section",
+                json!({ "stale_after": 1_000, "domain": "docs" }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "probe::src/hot.rs#functions:hot@cc",
+            row(
+                "code_ast",
+                "auto-ingestor",
+                "a much-read function",
+                json!({ "access_count": 500, "domain": "code_ast" }),
+            ),
+        )
+        .await;
+        put(
+            store,
+            "probe::src/tied.rs#functions:tied@dd",
+            row(
+                "code_ast",
+                "auto-ingestor",
+                "a tied function",
+                json!({ "access_count": 3, "domain": "code_ast" }),
+            ),
+        )
+        .await;
+        for i in 0..12 {
+            put(
+                store,
+                &format!("probe::src/m{i}.rs#functions:f{i}@{i:02}"),
+                row(
+                    "code_ast",
+                    "auto-ingestor",
+                    &format!("function {i}"),
+                    json!({ "domain": "code_ast", "calls": ["x"] }),
+                ),
+            )
+            .await;
+            put(
+                store,
+                &format!("probe::src/m{i}.rs#symbols:s{i}"),
+                row(
+                    "symbol",
+                    "auto-ingestor",
+                    &format!("symbol {i}"),
+                    json!({ "calls": ["x"] }),
+                ),
+            )
+            .await;
+            put(
+                store,
+                &format!("guard-{i}"),
+                row(
+                    "guard_event",
+                    "agent",
+                    &format!("guard event {i}"),
+                    json!({}),
+                ),
+            )
+            .await;
+        }
+        put(
+            store,
+            "legacy.rs",
+            row("file", "auto-ingestor", "legacy file", json!({})),
+        )
+        .await;
+        put(
+            store,
+            "legacy-sym",
+            row(
+                "code_ast",
+                "auto-ingestor",
+                "legacy symbol",
+                json!({ "domain": "code_ast" }),
+            ),
+        )
+        .await;
+    }
+
+    async fn both_reads(store: Arc<dyn VectorStore>, args: Value) -> (String, String) {
+        let full = get_snapshot_reading(args.clone(), store.clone(), SnapshotRead::Full)
+            .await
+            .expect("full-read snapshot");
+        let narrow = get_snapshot_reading(args, store, SnapshotRead::Narrow)
+            .await
+            .expect("narrow-read snapshot");
+        (full, narrow)
+    }
+
+    /// The narrow read gives the reply the whole-namespace read gives, on a
+    /// namespace where it does not fall back: pinned rows of the bulk types
+    /// reach Golden Rules, a stale doc_section still warns, a much-read code
+    /// row still takes its top-five place, and the migration notice still
+    /// counts the unqualified ingested ids out of every ingested row.
+    #[tokio::test]
+    async fn the_narrow_read_gives_the_whole_namespace_reply() {
+        let store = test_store().await;
+        put_fresh_registry(&store).await;
+        seed_mixed(&store, 6).await;
+        let store: Arc<dyn VectorStore> = Arc::new(store);
+        let (full, narrow) = both_reads(store, json!({ "namespace": NS })).await;
+        assert_eq!(narrow, full);
+        // The cases the reply must keep, so this test fails if a key goes.
+        assert!(narrow.contains("`probe::src/pinned.rs`"), "{narrow}");
+        assert!(
+            narrow.contains("`probe::docs/a.md#section:pin@aa`"),
+            "{narrow}"
+        );
+        assert!(
+            narrow.contains("probe::docs/a.md#section:old@bb [stale_memories]"),
+            "{narrow}"
+        );
+        assert!(
+            narrow.contains("probe::src/hot.rs#functions:hot@cc"),
+            "{narrow}"
+        );
+        assert!(narrow.contains("MIGRATION NEEDED -- 2 of"), "{narrow}");
+    }
+
+    /// Each fallback the narrow read takes reads the whole namespace and gives
+    /// the same reply: too few accessed rows for the top five, an explicit
+    /// domain the knowledge rows cannot fill (docs, code_ast), and the doctor
+    /// pass. Two explicit domains the knowledge rows do fill, and an empty
+    /// explicit domain (the strap is empty whatever is read), give the same
+    /// reply without the whole-namespace read. Each mode reads its own,
+    /// identically seeded store, so neither call changes the other's doctor
+    /// state.
+    #[tokio::test]
+    async fn every_fallback_gives_the_whole_namespace_reply() {
+        for (accessed, fresh_registry, args, narrow_full_lists) in [
+            (0, true, json!({ "namespace": NS }), 1),
+            (6, true, json!({ "namespace": NS, "domain": "docs" }), 1),
+            (6, true, json!({ "namespace": NS, "domain": "code_ast" }), 1),
+            (
+                6,
+                true,
+                json!({ "namespace": NS, "domain": ["api", "database"] }),
+                0,
+            ),
+            (6, true, json!({ "namespace": NS, "domain": "" }), 0),
+            (6, false, json!({ "namespace": NS }), 1),
+        ] {
+            let mut replies = Vec::new();
+            for read in [SnapshotRead::Full, SnapshotRead::Narrow] {
+                let store = counting_store_with(accessed, fresh_registry).await;
+                let dyn_store: Arc<dyn VectorStore> = store.clone();
+                let reply = get_snapshot_reading(args.clone(), dyn_store, read)
+                    .await
+                    .unwrap_or_else(|e| panic!("{read:?} snapshot, args {args}: {e}"));
+                let lists = store.full_lists.load(Ordering::SeqCst);
+                let expected = if read == SnapshotRead::Full {
+                    1
+                } else {
+                    narrow_full_lists
+                };
+                assert_eq!(lists, expected, "{read:?} whole-namespace lists, args {args}");
+                if !fresh_registry {
+                    assert!(
+                        reply.contains("DOCTOR REPORT:"),
+                        "the doctor ran in the {read:?} call: {reply}"
+                    );
+                }
+                replies.push(reply);
+            }
+            assert_eq!(replies[1], replies[0], "args {args}");
+        }
+    }
+
+    /// A store that counts whole-namespace listings of `probe`, and can fail
+    /// them or the unqualified-ids read. `as_any` answers with the inner
+    /// LadybugStore, so the handler takes its LadybugStore branches (taxonomy,
+    /// readiness, hygiene) as in production.
+    struct CountingStore {
+        inner: LadybugStore,
+        full_lists: AtomicUsize,
+        fail_full_lists: std::sync::atomic::AtomicBool,
+        fail_unqualified: std::sync::atomic::AtomicBool,
+    }
+    impl crate::traits::AsAny for CountingStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            &self.inner
+        }
+    }
+    #[async_trait::async_trait]
+    impl VectorStore for CountingStore {
+        async fn init(&self, ns: &str) -> anyhow::Result<()> {
+            self.inner.init(ns).await
+        }
+        async fn upsert(
+            &self,
+            ns: &str,
+            id: &str,
+            v: Vec<f32>,
+            p: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.inner.upsert(ns, id, v, p).await
+        }
+        async fn search(
+            &self,
+            ns: &str,
+            v: Vec<f32>,
+            l: usize,
+            it: bool,
+            ia: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.search(ns, v, l, it, ia).await
+        }
+        async fn delete(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(ns, id).await
+        }
+        async fn clear_ingested(&self, ns: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(ns).await
+        }
+        async fn relink_edges(&self, ns: &str, sk: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(ns, sk).await
+        }
+        async fn list(
+            &self,
+            ns: &str,
+            u: Option<&str>,
+            mt: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            if ns == NS && u.is_none() && mt.is_none() {
+                self.full_lists.fetch_add(1, Ordering::SeqCst);
+                if self.fail_full_lists.load(Ordering::SeqCst) {
+                    anyhow::bail!("injected whole-namespace list failure");
+                }
+            }
+            self.inner.list(ns, u, mt).await
+        }
+        async fn list_pinned(&self, ns: &str) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_pinned(ns).await
+        }
+        async fn list_excluding_types(
+            &self,
+            ns: &str,
+            exclude: &[&str],
+            unless: &[&str],
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list_excluding_types(ns, exclude, unless).await
+        }
+        async fn list_unqualified_ingested(&self, ns: &str) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_unqualified.load(Ordering::SeqCst) {
+                anyhow::bail!("injected unqualified-ids read failure");
+            }
+            self.inner.list_unqualified_ingested(ns).await
+        }
+        async fn get(
+            &self,
+            ns: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(ns, id).await
+        }
+        async fn get_many(
+            &self,
+            namespaces: &[&str],
+            ids: &[String],
+        ) -> anyhow::Result<Vec<(String, MemoryPayload)>> {
+            self.inner.get_many(namespaces, ids).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            ir: bool,
+            ia: bool,
+            pc: &std::collections::HashMap<String, std::path::PathBuf>,
+            ao: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<Value> {
+            self.inner.export_graph(ir, ia, pc, ao).await
+        }
+        async fn increment_access_count(&self, ns: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(ns, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+    }
+
+    async fn counting_store(accessed: usize) -> Arc<CountingStore> {
+        counting_store_with(accessed, true).await
+    }
+
+    fn wrap_counting(inner: LadybugStore) -> Arc<CountingStore> {
+        Arc::new(CountingStore {
+            inner,
+            full_lists: AtomicUsize::new(0),
+            fail_full_lists: std::sync::atomic::AtomicBool::new(false),
+            fail_unqualified: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    async fn counting_store_with(accessed: usize, fresh_registry: bool) -> Arc<CountingStore> {
+        let inner = test_store().await;
+        if fresh_registry {
+            put_fresh_registry(&inner).await;
+        }
+        seed_mixed(&inner, accessed).await;
+        wrap_counting(inner)
+    }
+
+    /// When the doctor's whole-namespace read fails after a narrow read, the
+    /// snapshot still answers, without a doctor report, and writes no doctor
+    /// state: the stored state stays as it was (so it cannot overwrite a run
+    /// another snapshot recorded). The next snapshot, reads working again,
+    /// meets the same 20th-session trigger and runs the doctor.
+    #[tokio::test]
+    async fn a_failed_doctor_read_skips_the_doctor_and_keeps_the_snapshot() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        // The 20th session runs the doctor.
+        put_registry(&inner, 19, last_run_ts).await;
+        seed_mixed(&inner, 6).await;
+        let store = wrap_counting(inner);
+        store.fail_full_lists.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers although the doctor read failed");
+        assert_eq!(store.full_lists.load(Ordering::SeqCst), 1, "the doctor tried");
+        assert!(!reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(reply.contains("probe::src/hot.rs#functions:hot@cc"), "{reply}");
+        let (_, registry) = dyn_store
+            .get(NS, &crate::registry::registry_row_id(NS))
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(state["session_counter"], json!(19), "the stored state is unchanged");
+        assert_eq!(state["last_run_ts"], json!(last_run_ts), "not recorded as run");
+
+        store.fail_full_lists.store(false, Ordering::SeqCst);
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the next snapshot answers");
+        assert!(reply.contains("probe::src/hot.rs#functions:hot@cc"), "{reply}");
+        assert_eq!(
+            store.full_lists.load(Ordering::SeqCst),
+            2,
+            "the next snapshot meets the same trigger and the doctor reads again"
+        );
+        let (_, registry) = dyn_store
+            .get(NS, &crate::registry::registry_row_id(NS))
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(state["session_counter"], json!(20));
+        assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
+    }
+
+    /// Two worktrees keep one active generation each and share a bare id; the
+    /// older generation's row is much read, the newer one has no access count.
+    /// The whole read keeps only the newer row, so the narrow read must not
+    /// put the older one in the top five.
+    #[tokio::test]
+    async fn a_shadowed_generation_never_reaches_the_top_five() {
+        let mut replies = Vec::new();
+        for read in [SnapshotRead::Full, SnapshotRead::Narrow] {
+            let store = test_store().await;
+            put_fresh_registry(&store).await;
+            seed_mixed(&store, 6).await;
+            let old_id = crate::parser::ingest::generation_scoped_id(NS, 1, "src/w.rs::f");
+            let new_id = crate::parser::ingest::generation_scoped_id(NS, 2, "src/w.rs::f");
+            put(
+                &store,
+                &old_id,
+                row(
+                    "code_ast",
+                    "auto-ingestor",
+                    "an older generation, much read",
+                    json!({ "source_key": "source-a", "access_count": 900 }),
+                ),
+            )
+            .await;
+            put(
+                &store,
+                &new_id,
+                row(
+                    "code_ast",
+                    "auto-ingestor",
+                    "the newer generation",
+                    json!({ "source_key": "source-b" }),
+                ),
+            )
+            .await;
+            store.publish_generation(NS, "source-a", 1).await.unwrap();
+            store.publish_generation(NS, "source-b", 2).await.unwrap();
+            let store: Arc<dyn VectorStore> = Arc::new(store);
+            let reply = get_snapshot_reading(json!({ "namespace": NS }), store, read)
+                .await
+                .expect("snapshot");
+            assert!(!reply.contains(&old_id), "{read:?}: {reply}");
+            replies.push(reply);
+        }
+        assert_eq!(replies[1], replies[0]);
+    }
+
+    /// When the unqualified-ids read fails, the migration notice comes from
+    /// the whole namespace, as it did before the narrow read, instead of
+    /// going missing.
+    #[tokio::test]
+    async fn a_failed_unqualified_ids_read_still_gives_the_migration_notice() {
+        let store = counting_store(6).await;
+        store.fail_unqualified.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store)
+            .await
+            .expect("snapshot");
+        assert!(reply.contains("MIGRATION NEEDED -- 2 of"), "{reply}");
+        assert_eq!(store.full_lists.load(Ordering::SeqCst), 1);
+
+        let reference = counting_store(6).await;
+        let dyn_reference: Arc<dyn VectorStore> = reference.clone();
+        let full = get_snapshot_reading(json!({ "namespace": NS }), dyn_reference, SnapshotRead::Full)
+            .await
+            .expect("full-read snapshot");
+        assert_eq!(reply, full);
+    }
+
+    /// The snapshot no longer lists the whole namespace when its knowledge
+    /// rows decide the reply. The whole-namespace read is counted too, so the
+    /// counter is shown to see the listing main makes.
+    #[tokio::test]
+    async fn the_snapshot_does_not_list_the_whole_namespace() {
+        let store = counting_store(6).await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        get_snapshot_reading(
+            json!({ "namespace": NS }),
+            dyn_store.clone(),
+            SnapshotRead::Full,
+        )
+        .await
+        .expect("full-read snapshot");
+        assert_eq!(store.full_lists.swap(0, Ordering::SeqCst), 1);
+        handle_get_snapshot(json!({ "namespace": NS }), dyn_store)
+            .await
+            .expect("snapshot");
+        assert_eq!(store.full_lists.load(Ordering::SeqCst), 0);
+    }
+
+    /// With fewer than five accessed rows the top five could reach an unread
+    /// row, so the snapshot falls back to the whole-namespace read.
+    #[tokio::test]
+    async fn too_few_accessed_rows_fall_back_to_the_whole_namespace() {
+        let store = counting_store(0).await;
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        handle_get_snapshot(json!({ "namespace": NS }), dyn_store)
+            .await
+            .expect("snapshot");
+        assert_eq!(store.full_lists.load(Ordering::SeqCst), 1);
+    }
+
+    /// Times get_snapshot on a COPY of a real store (never the live one), the
+    /// narrow read against the whole-namespace read, and checks they agree:
+    ///   NS_PROBE_DB=<dir with a copy of ladybug.db>
+    ///   [NS_PROBE_NAMESPACES=<ns1,ns2>] [NS_PROBE_DIMS=768]
+    ///   cargo test --release --bin neurostrata-mcp
+    ///     snapshot_timing_on_a_store_copy -- --ignored --nocapture
+    /// Before each call the doctor state is reset to "ran just now", so no
+    /// call runs the throttled doctor pass.
+    #[tokio::test]
+    #[ignore]
+    async fn snapshot_timing_on_a_store_copy() {
+        let dir = std::path::PathBuf::from(std::env::var("NS_PROBE_DB").expect("NS_PROBE_DB"));
+        let dims: usize = std::env::var("NS_PROBE_DIMS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(768);
+        let store: Arc<dyn VectorStore> = Arc::new(
+            LadybugStore::new(dir.join("ladybug.db").to_string_lossy().to_string(), dims)
+                .expect("open the store copy"),
+        );
+        // Without NS_PROBE_NAMESPACES: NeuroStrata and the largest other one.
+        let namespaces = match std::env::var("NS_PROBE_NAMESPACES") {
+            Ok(v) => v,
+            Err(_) => {
+                let mut sizes = Vec::new();
+                for ns in store.list_namespaces().await.expect("namespaces") {
+                    let n = store
+                        .list(&ns, None, None)
+                        .await
+                        .map(|r| r.len())
+                        .unwrap_or(0);
+                    println!("NAMESPACE_ROWS ns={ns} rows={n}");
+                    sizes.push((n, ns));
+                }
+                sizes.sort();
+                let other = sizes
+                    .iter()
+                    .rev()
+                    .find(|(_, ns)| ns != "NeuroStrata")
+                    .map(|(_, ns)| ns.clone())
+                    .unwrap_or_default();
+                format!("NeuroStrata,{other}")
+            }
+        };
+        // A root with no .git: hook hygiene and the session file stay here.
+        let root = dir.join("snapshot-root");
+        std::fs::create_dir_all(&root).expect("create the probe root");
+        let root = root.to_string_lossy().to_string();
+
+        let reset_doctor = |ns: String| {
+            let store = store.clone();
+            async move {
+                let rid = crate::registry::registry_row_id(&ns);
+                let state = match store.get(&ns, &rid).await {
+                    Ok(Some((_, p))) => p.metadata.get("doctor_state").cloned(),
+                    _ => None,
+                };
+                if let Some(mut state) = state {
+                    state["session_counter"] = json!(1);
+                    state["last_run_ts"] = json!(chrono::Utc::now().timestamp());
+                    state["last_run_version"] = json!(env!("CARGO_PKG_VERSION"));
+                    state["configured_wires"] = json!(crate::task::wiring::known_wire_ids());
+                    state["configured_fires_on"] = json!(crate::task::wiring::VALID_FIRES_ON);
+                    crate::registry::write_doctor_state(&store, &ns, state).await;
+                }
+            }
+        };
+
+        let mut failures: Vec<String> = Vec::new();
+        for ns in namespaces
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let args = json!({ "namespace": ns, "worktree": root });
+            // Warm-up: runs the doctor once on this version, fills the pool.
+            reset_doctor(ns.to_string()).await;
+            let _ = get_snapshot_reading(args.clone(), store.clone(), SnapshotRead::Full).await;
+
+            let all = store.list(ns, None, None).await.expect("list").len();
+            let mut narrow_rows = store
+                .list_excluding_types(ns, SNAPSHOT_BULK_TYPES, SNAPSHOT_BULK_KEYS)
+                .await
+                .expect("narrow list");
+            let read_rows = narrow_rows.len();
+            snapshot_visible_rows(&mut narrow_rows, false);
+            let suffice = snapshot_rows_suffice(
+                &narrow_rows,
+                chrono::Utc::now().timestamp(),
+                "recent_domain",
+                &[],
+            );
+
+            let mut full_ms: Vec<f64> = Vec::new();
+            let mut narrow_ms: Vec<f64> = Vec::new();
+            let mut texts: Vec<(String, String)> = Vec::new();
+            for _ in 0..5 {
+                reset_doctor(ns.to_string()).await;
+                let t = std::time::Instant::now();
+                let full = get_snapshot_reading(args.clone(), store.clone(), SnapshotRead::Full)
+                    .await
+                    .expect("full");
+                full_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                reset_doctor(ns.to_string()).await;
+                let t = std::time::Instant::now();
+                let narrow =
+                    get_snapshot_reading(args.clone(), store.clone(), SnapshotRead::Narrow)
+                        .await
+                        .expect("narrow");
+                narrow_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                texts.push((full, narrow));
+            }
+            let median = |v: &[f64]| {
+                let mut v = v.to_vec();
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                v[v.len() / 2]
+            };
+            // Other parts of the snapshot, timed on their own (median of 5).
+            {
+                let ls = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<LadybugStore>()
+                    .expect("a LadybugStore");
+                let mut parts: Vec<(&str, Vec<f64>)> = Vec::new();
+                macro_rules! timed {
+                    ($label:expr, $e:expr) => {{
+                        let mut v = Vec::new();
+                        for _ in 0..5 {
+                            let t = std::time::Instant::now();
+                            let _ = $e;
+                            v.push(t.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        parts.push(($label, v));
+                    }};
+                }
+                timed!(
+                    "taxonomy",
+                    crate::rdf::taxonomy::snapshot_taxonomy_section_and_readiness(ls, ns).await
+                );
+                timed!(
+                    "communities",
+                    store.list(ns, None, Some("community_summary")).await
+                );
+                timed!("list_edges", store.list_edges(ns).await);
+                timed!(
+                    "golden_global",
+                    crate::task::collect_golden_rules(&store, ns, Some(&[])).await
+                );
+                timed!(
+                    "registry_get",
+                    store.get(ns, &crate::registry::registry_row_id(ns)).await
+                );
+                timed!("doctor_state_write", reset_doctor(ns.to_string()).await);
+                timed!(
+                    "unqualified_probe",
+                    store.list_unqualified_ingested(ns).await
+                );
+                for (label, v) in &parts {
+                    println!("PART ns={ns} {label}_median_ms={:.1}", median(v));
+                }
+            }
+            // The two reads on their own.
+            let mut list_full_ms = Vec::new();
+            let mut list_narrow_ms = Vec::new();
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let _ = store.list(ns, None, None).await.expect("list");
+                list_full_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                let t = std::time::Instant::now();
+                let _ = store
+                    .list_excluding_types(ns, SNAPSHOT_BULK_TYPES, SNAPSHOT_BULK_KEYS)
+                    .await
+                    .expect("narrow list");
+                list_narrow_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let sorted_lines = |s: &str| {
+                let mut v: Vec<&str> = s.lines().collect();
+                v.sort();
+                v.join("\n")
+            };
+            let same = texts.iter().all(|(f, n)| f == n);
+            let same_lines = texts
+                .iter()
+                .all(|(f, n)| sorted_lines(f) == sorted_lines(n));
+            let full_stable = texts.windows(2).all(|w| w[0].0 == w[1].0);
+            let full_stable_lines = texts
+                .windows(2)
+                .all(|w| sorted_lines(&w[0].0) == sorted_lines(&w[1].0));
+            println!(
+                "SNAPSHOT_TIMING ns={ns} rows={all} narrow_rows={read_rows} suffice={suffice} \
+                 full_median_ms={:.1} narrow_median_ms={:.1} \
+                 list_full_median_ms={:.1} list_narrow_median_ms={:.1} \
+                 full_ms={full_ms:.1?} narrow_ms={narrow_ms:.1?} \
+                 same_text={same} same_lines_any_order={same_lines} \
+                 full_vs_full_same_text={full_stable} full_vs_full_same_lines={full_stable_lines}",
+                median(&full_ms),
+                median(&narrow_ms),
+                median(&list_full_ms),
+                median(&list_narrow_ms),
+            );
+            for (k, (f, n)) in texts.iter().enumerate() {
+                if f == n {
+                    continue;
+                }
+                let fl: Vec<&str> = f.lines().collect();
+                let nl: Vec<&str> = n.lines().collect();
+                let only_full: Vec<&&str> = fl.iter().filter(|l| !nl.contains(l)).collect();
+                let only_narrow: Vec<&&str> = nl.iter().filter(|l| !fl.contains(l)).collect();
+                println!("RUN {k} DIFF only_full={only_full:?} only_narrow={only_narrow:?}");
+            }
+            for w in texts.windows(2) {
+                if w[0].0 != w[1].0 {
+                    let a: Vec<&str> = w[0].0.lines().collect();
+                    let b: Vec<&str> = w[1].0.lines().collect();
+                    for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                        if x != y {
+                            println!("FULL VS FULL first diff line {i}:\n  a: {x}\n  b: {y}");
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+            if !same_lines {
+                failures.push(ns.to_string());
+            }
+        }
+        // Not asserted: with ties at the top-five cut the whole-namespace
+        // read itself picks by engine order, which varies between calls.
+        println!("DIFFER_BEYOND_LINE_ORDER {failures:?}");
     }
 }

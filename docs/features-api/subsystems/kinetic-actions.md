@@ -10,7 +10,7 @@ Every `neurostrata_action` mutation passes through a deterministic 5-stage fail-
 4. **Digital Twin Preconditions** — enforce `TwinVarPrecondition` bounds over current twin state.
 5. **Post-Image SHACL** — validate the staged post-image across all rows plus the `action_receipt` row, in a single atomic LadybugDB write turn with active-head CAS revalidation.
 
-Only `validate` never writes; `apply` commits all effects (`SupersedeMemory`, `UpsertMemory`, `SetTwinState`, `LinkEdge`, `TransitionTask`) plus a bitemporal `action_receipt` in one transaction. `TransitionTask` only targets `open`, `in_progress`, or `blocked` and never bypasses Lock 2 (`neurostrata_task_complete`).
+Only `validate` never writes; `apply` commits all effects (`SupersedeMemory`, `UpsertMemory`, `SetTwinState`, `LinkEdge`, `TransitionTask`) plus a bitemporal `action_receipt` in one transaction. `TransitionTask` only targets `open`, `in_progress`, or `blocked` and never bypasses Lock 2 (`neurostrata_task_complete`). It acquires the same per-task claim lock as the task handlers, so an action-driven transition cannot race a concurrent claim, update, or completion on that task.
 
 ## Atomic Apply & Revert Receipts
 
@@ -33,5 +33,8 @@ v1.19.0 wires deterministic trajectory mining and outcome-verified reflection in
 - **ReBAC / privacy / SHACL** — every write goes through `LadybugStore::commit_action_batch` (single-writer turn, expected-head CAS, privacy-aware staged writes). Inert action-type candidates pass `ActionTypeDefinition::validate_definition` and `OntologyIndex::validate_strict_post_image` before any write; `learner_writable` adds a foreign-owner ACL check because ReBAC admin bypass cannot express it. Failures are collected in a report, never reported as reflection success.
 
 No online training, no autonomous self-modification, and no unimplemented triggers: mined procedure and action-type candidates stay inert until defined and applied through the existing gated mechanisms.
+
+## Row ID Generation Changes
+`stage_action`, `revert_action`, and `define_action` no longer wrap IDs with `crate::domain::generated_id`. Twin rows now use the plain `twin-{id}-v{version}-{hash}` form; action-type rows use `action-type-{slug}-{uuid}`. Legacy pre-facet `delta.after_payload` metadata is normalized via `materialize_facets_bitemporal` before comparing `expected_after_fp`.
 
 Source of truth: `src/rdf/action.rs`.

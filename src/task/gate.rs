@@ -208,7 +208,10 @@ pub fn stale_memory_violations(memories: &[SearchResult], now: i64) -> Vec<Viola
 /// (`store::ladybug::is_retired_at`), which treats an unparseable expiry as
 /// expired and hides the row from search. The store hides; the gate
 /// refuses to forgive. A row the gate still judges is at least still
-/// visible in `task_list`.
+/// visible in `task_list`. For the same reason a `superseded_by` without a
+/// `valid_to` does not retire a row here, though the store hides it: every
+/// supersede writes both, and `proofs/NeuroStrata/TaskGate.lean` models
+/// `isRetired` on `valid_to` alone.
 pub(crate) fn is_retired(metadata: &Value, now: i64) -> bool {
     crate::formal_kernel::is_retired_at(metadata.get("valid_to").and_then(Value::as_i64), now)
 }
@@ -535,7 +538,14 @@ pub fn evaluate_scoped(
                     .and_then(|t| t.get("grandfathered"))
                     .and_then(|g| g.as_bool())
                     .unwrap_or(false);
-                if !grandfathered && !extraction_exists(memories, &row.id, now) {
+                // A parked follow-up is staged by a completion that has not
+                // committed yet: it is not real done work until activated, so
+                // it must not block the gate as an unextracted completion.
+                let staged_follow_up = meta
+                    .and_then(|t| t.get("follow_up_staged"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !grandfathered && !staged_follow_up && !extraction_exists(memories, &row.id, now) {
                     let violation = Violation {
                         id: row.id.clone(),
                         kind: "done_without_extraction",
