@@ -819,7 +819,18 @@ impl EventOutbox {
     /// OS lock is held. `self.inner` is a snapshot taken at open time; without
     /// this refresh a second handle could allocate the same sequence and its
     /// offsets write could clobber the first handle's acknowledgments (#8).
+    /// The entry list is also refreshed from the WAL so prefix/compaction
+    /// decisions see deliveries appended by another handle.
     fn merge_disk_state(&self, inner: &mut Inner) {
+        let path = self.entries_path();
+        if let Ok(raw) = std::fs::read(&path) {
+            let (entries, corrupt, _corrupt_high_seq, opaque_lines, opaque_markers) =
+                parse_entries(&raw, &path);
+            inner.entries = entries;
+            inner.corrupt_skipped = corrupt;
+            inner.opaque_lines = opaque_lines;
+            inner.opaque_markers = opaque_markers;
+        }
         let disk = read_offsets(&self.dir);
         inner.offsets.base_seq = inner.offsets.base_seq.max(disk.base_seq);
         if inner.offsets.generation == 0 {

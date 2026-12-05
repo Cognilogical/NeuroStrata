@@ -856,16 +856,23 @@ impl ThalamicBus {
 
     fn enqueue(&self, event: ThalamicPulse, delivery: Option<DurableDelivery>) {
         self.metrics.events_emitted.fetch_add(1, Ordering::Relaxed);
-        if delivery.is_some() && self.queue.durable_len() >= MAX_DURABLE_QUEUED {
-            // The append already made this durable. Leave it in the outbox and
-            // let the dispatcher's top-up load it when capacity frees; a new
-            // enqueue here would grow memory without bound under sustained
-            // publish load.
-            tracing::debug!(
-                "durable queue at {} entries; delivery left in the outbox for top-up",
-                MAX_DURABLE_QUEUED
-            );
-            return;
+        if let Some(ref d) = delivery {
+            if self.queue.durable_len() >= MAX_DURABLE_QUEUED {
+                // The append already made this durable. Leave it in the outbox and
+                // let the dispatcher's top-up load it when capacity frees; a new
+                // enqueue here would grow memory without bound under sustained
+                // publish load. Release the preload reservation so top-up can pick
+                // this delivery up once capacity frees.
+                self.inflight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(d.generation, d.seq));
+                tracing::debug!(
+                    "durable queue at {} entries; delivery left in the outbox for top-up",
+                    MAX_DURABLE_QUEUED
+                );
+                return;
+            }
         }
         let evicted = self
             .queue

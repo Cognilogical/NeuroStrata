@@ -343,21 +343,6 @@ fn apply_one(
             // mark-committed). Idempotent: nothing to write, nothing to commit.
             return Ok((ApplyOutcome::AlreadyApplied, None));
         }
-        // Durable revision ids are UUIDv5 derived from a bus key: they carry
-        // NO chronological ordering. Order by the durable event's sequence;
-        // fall back to UUIDv7 ordering only for local/legacy revisions that
-        // have no bus sequence. An older replay must be consumed as a no-op
-        // instead of rolling a newer lifecycle back.
-        let stale = match (existing.bus_seq, record.bus_seq) {
-            (Some(committed), Some(incoming)) => incoming <= committed,
-            (None, None) => existing.update_id > record.update_id,
-            // One side has no durable identity: the durable/live operation is
-            // the later mutation, never a stale replay of a durable one.
-            (Some(_), None) | (None, Some(_)) => false,
-        };
-        if stale {
-            return Ok((ApplyOutcome::AlreadyApplied, None));
-        }
         // Guard against silent overwrite of independently authored records
         // that map to the same deterministic UUID (#249):
         // - If the on-disk record was created by a different node (`created_by != node_id`)
@@ -370,6 +355,24 @@ fn apply_one(
         let foreign_author = existing.lifecycle.created_by != node_id;
         let independent_collision = (foreign_author && (entry.op == OP_CREATED || is_taxonomy))
             || (is_taxonomy && entry.op == OP_CREATED && existing.content != record.content);
+
+        // Durable revision ids are UUIDv5 derived from a bus key: they carry
+        // NO chronological ordering. Order by the durable event's sequence;
+        // fall back to UUIDv7 ordering only for local/legacy revisions that
+        // have no bus sequence. An older replay must be consumed as a no-op
+        // instead of rolling a newer lifecycle back. Do not let an unrelated
+        // outbox history suppress an independent collision before conflict
+        // handling can preserve it.
+        let stale = match (existing.bus_seq, record.bus_seq) {
+            (Some(committed), Some(incoming)) => incoming <= committed,
+            (None, None) => existing.update_id > record.update_id,
+            // One side has no durable identity: the durable/live operation is
+            // the later mutation, never a stale replay of a durable one.
+            (Some(_), None) | (None, Some(_)) => false,
+        };
+        if stale && !independent_collision {
+            return Ok((ApplyOutcome::AlreadyApplied, None));
+        }
         if independent_collision {
             if let Some((pkey, did, pubkey)) = &signing_keypair {
                 if let Err(e) = sign_record_with_keypair(&mut record, pkey, did, pubkey) {
