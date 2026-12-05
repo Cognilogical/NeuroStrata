@@ -14401,8 +14401,13 @@ impl LadybugStore {
         let location = payload.location.clone();
         let location_lines = payload.location_lines.clone();
         let metadata = payload.metadata.to_string();
+        // An in-place update rewrites the row's payload fields in full, so
+        // it is a growing write for the cap even though it creates no row:
+        // admit it with the payload's estimate instead of the unmetered
+        // compatibility wrapper.
+        let incoming = estimate_memory_write_bytes(0, id, namespace, payload);
         let updated = self
-            .write_with_deadline("updating a legacy row", move |conn| {
+            .write_with_deadline_within_cap("updating a legacy row", Some(incoming), move |conn| {
                 let safe_ns = escape_ladybug_string(&namespace_owned);
                 let safe_id = escape_ladybug_string(&id_owned);
                 let exists = conn
@@ -16826,7 +16831,10 @@ impl VectorStore for LadybugStore {
         let keep = keep.to_vec();
         // A reconcile rewrites provenance metadata and can re-add retained
         // bindings; pay for every edge before the write (#453 follow-up).
-        let incoming = estimate_edge_targets_bytes(&rel_type, &id, keep.iter().map(String::as_str));
+        // The rewrite serializes the row's whole metadata column, so the
+        // existing metadata length pays too, not only the edge targets.
+        let incoming = estimate_edge_targets_bytes(&rel_type, &id, keep.iter().map(String::as_str))
+            .saturating_add(self.metadata_len_for_estimate(&namespace, &id).await?);
         self.write_with_deadline_within_cap(
             "reconciling declared edges",
             Some(incoming),
@@ -16853,6 +16861,10 @@ impl VectorStore for LadybugStore {
         let declared_owned = declared.to_vec();
         // Rebinding and stale-edge reconciliation are ONE admitted write: a
         // refused second phase must not leave the first phase's edges behind.
+        // Both phases rewrite the row's metadata column in full (the
+        // rebind adds provenance; the reconcile can rewrite it again), so
+        // the existing metadata length is charged twice, once per rewrite.
+        let metadata_len = self.metadata_len_for_estimate(&namespace, &id).await?;
         let incoming = estimate_edge_targets_bytes(&rel_type, &id, keep.iter().map(String::as_str))
             .saturating_add(estimate_edge_targets_bytes(
                 &rel_type,
@@ -16862,7 +16874,8 @@ impl VectorStore for LadybugStore {
             .saturating_add(estimate_maintenance_wal_bytes(
                 &[&namespace, &id, &rel_type],
                 1,
-            ));
+            ))
+            .saturating_add(metadata_len.saturating_mul(2));
         let created = self
             .write_with_deadline_within_cap(
                 "rebinding declared edges",
