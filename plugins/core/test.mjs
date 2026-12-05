@@ -4900,6 +4900,24 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
       }
     })
 
+    // A CLI-hook event without `cwd` falls back to the hook process's folder,
+    // which for these harnesses is the session's folder (ruled on in #519).
+    it('a relative file_path on an event without cwd is joined onto the hook process folder', async () => {
+      const { server, url, counters } = await createMockDaemonServer()
+      try {
+        await start(url)
+        await handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'read',
+          tool_input: { file_path: 'lib.rs' }
+        })
+        assert.deepEqual(counters.memoriesForFilePaths, [resolve(process.cwd(), 'lib.rs')])
+      } finally {
+        server.close()
+        resetModuleState()
+      }
+    })
+
     it('absolute POSIX and Windows paths pass through unchanged', async () => {
       const { server, url, counters } = await createMockDaemonServer()
       try {
