@@ -1970,13 +1970,18 @@ fn resolve_store_limits(
 fn configured_store_limits() -> (Option<u64>, Option<u64>) {
     match crate::config::Config::default_path() {
         Ok(path) if !path.exists() => (None, None),
-        _ => match crate::config::Config::load() {
-            Ok(config) => (config.store.buffer_pool_bytes, config.store.max_db_bytes),
-            Err(e) => {
-                tracing::warn!("could not read the config for store limits, using defaults: {e}");
-                (None, None)
-            }
-        },
+        Ok(path) => {
+            let config = crate::config::Config::load().unwrap_or_else(|e| {
+                panic!(
+                    "could not read {} for store limits, refusing to open without the configured                      cap: {e}. Fix the config, or remove it to use the built-in defaults.",
+                    path.display()
+                )
+            });
+            (config.store.buffer_pool_bytes, config.store.max_db_bytes)
+        }
+        Err(e) => panic!(
+            "could not determine the config path for store limits, refusing to open uncapped: {e}"
+        ),
     }
 }
 
@@ -6526,7 +6531,7 @@ impl LadybugStore {
         } else {
             incoming_bytes
         };
-        let cap_lock_path = incoming_bytes.map(|_| cap_lock_path_for(&local_path));
+        let cap_lock_path = incoming_bytes.map(|_| cap_lock_path_for(&local_path));>>>>>>> e43b21e3 (fix: fail closed on store-limit config load and skip cap lock when uncapped)
         let dirty = Arc::clone(&self.dirty);
 
         // One deadline covers both the wait for the writer's turn and the
