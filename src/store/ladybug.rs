@@ -19811,6 +19811,7 @@ fn read_metadata_fallback_rows(
     safe_ns: &str,
     memory_types: &[String],
     active_gens: &std::collections::HashSet<u64>,
+    published_gens: &std::collections::HashSet<u64>,
     #[cfg(test)] shared: bool,
     #[cfg(test)] scans: &FormScanCounts,
 ) -> Result<Vec<MetadataFallbackRow>> {
@@ -19859,19 +19860,25 @@ fn read_metadata_fallback_rows(
         if is_archived(&metadata) || is_mesh_conflicting(&metadata) {
             continue;
         }
-        // `ns::path` (and a legacy generation-pinned `ns::G::path`) in this
-        // namespace names the same file as the bare path, from any worktree.
-        // An exact-target row names other rows by id, so its targets are
-        // never read as `ns::path` aliases.
+        // `ns::path` (and a legacy `ns::G::path` whose generation is no longer
+        // published) in this namespace names the same file as the bare path,
+        // from any worktree. A target pinned to a published generation stays
+        // with that worktree: its edge finds it there, and another worktree's
+        // caller must not get it. An exact-target row names other rows by id,
+        // so its targets are never read as `ns::path` aliases.
         let exact = metadata
             .get("exact_edge_targets")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let pinned_to_live = |declared: &str| {
+            crate::parser::ingest::split_scoped_id(declared)
+                .is_some_and(|(_, generation, _)| published_gens.contains(&generation))
+        };
         let declared_paths: Vec<String> = match metadata.get("governs") {
             Some(Value::Array(governs)) => governs
                 .iter()
                 .filter_map(Value::as_str)
-                .map(|declared| match exact {
+                .map(|declared| match exact || pinned_to_live(declared) {
                     true => declared,
                     false => {
                         crate::parser::ingest::own_namespace_path(safe_ns, declared).unwrap_or(declared)
@@ -19926,8 +19933,12 @@ fn add_metadata_fallback_hits(
     now: i64,
     form: &mut FileFormHits,
 ) {
+    // A row the edges already found is reported once, as linked, and carries
+    // its own fan-out; reading it again here would cost a census query.
+    let edge_ids: std::collections::HashSet<String> =
+        form.hits.iter().map(|hit| hit.id.clone()).collect();
     for row in declarations {
-        if is_retired_at(&row.metadata, now) {
+        if edge_ids.contains(&row.id) || is_retired_at(&row.metadata, now) {
             continue;
         }
         let declared = row.declared_paths.iter().find(|declared| {
@@ -20646,6 +20657,10 @@ impl LadybugStore {
                     }
                     None => active_generations_of(conn, &ns),
                 };
+                let published_gens = match &source {
+                    Some(_) => active_generations_of(conn, &ns),
+                    None => active_gens.clone(),
+                };
 
                 let targets = discover_candidates(
                     conn,
@@ -20695,6 +20710,7 @@ impl LadybugStore {
                             &safe_ns,
                             &types,
                             &active_gens,
+                            &published_gens,
                             #[cfg(test)]
                             shared,
                             #[cfg(test)]
