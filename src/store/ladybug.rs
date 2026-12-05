@@ -19811,7 +19811,7 @@ fn read_metadata_fallback_rows(
     safe_ns: &str,
     memory_types: &[String],
     active_gens: &std::collections::HashSet<u64>,
-    published_gens: &std::collections::HashSet<u64>,
+    published_gens: Option<&std::collections::HashSet<u64>>,
     #[cfg(test)] shared: bool,
     #[cfg(test)] scans: &FormScanCounts,
 ) -> Result<Vec<MetadataFallbackRow>> {
@@ -19860,19 +19860,23 @@ fn read_metadata_fallback_rows(
         if is_archived(&metadata) || is_mesh_conflicting(&metadata) {
             continue;
         }
-        // `ns::path` (and a legacy `ns::G::path` whose generation is no longer
-        // published) in this namespace names the same file as the bare path,
-        // from any worktree. A target pinned to a published generation stays
-        // with that worktree: its edge finds it there, and another worktree's
-        // caller must not get it. An exact-target row names other rows by id,
-        // so its targets are never read as `ns::path` aliases.
+        // `ns::path` in this namespace names the same file as the bare path,
+        // from any worktree, and so does `ns::G::path` when G is the caller's
+        // own generation or is no longer published. A target pinned to another
+        // worktree's published generation stays with that worktree, so its
+        // rule never reaches this caller. When publication could not be read
+        // (`None`), every pin outside the caller's generations is treated as
+        // another worktree's. An exact-target row names other rows by id, so
+        // its targets are never read as `ns::path` aliases.
         let exact = metadata
             .get("exact_edge_targets")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let pinned_to_live = |declared: &str| {
-            crate::parser::ingest::split_scoped_id(declared)
-                .is_some_and(|(_, generation, _)| published_gens.contains(&generation))
+            crate::parser::ingest::split_scoped_id(declared).is_some_and(|(_, generation, _)| {
+                !active_gens.contains(&generation)
+                    && published_gens.is_none_or(|published| published.contains(&generation))
+            })
         };
         let declared_paths: Vec<String> = match metadata.get("governs") {
             Some(Value::Array(governs)) => governs
@@ -20657,9 +20661,19 @@ impl LadybugStore {
                     }
                     None => active_generations_of(conn, &ns),
                 };
+                // Read in the same store turn as `active_gens`. A failed read
+                // is `None`: the fallback then keeps other worktrees' pins out.
                 let published_gens = match &source {
-                    Some(_) => active_generations_of(conn, &ns),
-                    None => active_gens.clone(),
+                    Some(_) => match active_generations_checked(conn, &ns) {
+                        Ok(gens) => Some(gens),
+                        Err(error) => {
+                            tracing::warn!(
+                                "memories_for_file could not read published generations: {error}"
+                            );
+                            None
+                        }
+                    },
+                    None => Some(active_gens.clone()),
                 };
 
                 let targets = discover_candidates(
@@ -20710,7 +20724,7 @@ impl LadybugStore {
                             &safe_ns,
                             &types,
                             &active_gens,
-                            &published_gens,
+                            published_gens.as_ref(),
                             #[cfg(test)]
                             shared,
                             #[cfg(test)]
@@ -30421,6 +30435,57 @@ eurostrata\src\daemon.rs",
             .expect("graph read succeeds");
         let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, ["ordinary"], "{hits:?}");
+    }
+
+    /// With no edge to lean on, the fallback reads a pin to the caller's own
+    /// generation or to a retired one as the bare path, and keeps a pin to
+    /// another worktree's published generation with that worktree.
+    #[tokio::test]
+    async fn a_fallback_pin_reaches_its_own_worktree_and_no_other() {
+        let store = retired_test_store().await;
+        for (id, target) in [
+            ("pin-a", "probe::1::src/a.rs"),
+            ("pin-b", "probe::2::src/a.rs"),
+            ("pin-retired", "probe::7::src/a.rs"),
+        ] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.0; 4],
+                    retired_test_payload(
+                        "fact",
+                        "agent",
+                        json!({ "governs": [target], "valid_from": 1_700_000_000 }),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        store.publish_generation("probe", "key-a", 1).await.unwrap();
+        store.publish_generation("probe", "key-b", 2).await.unwrap();
+
+        for (source, expected) in [
+            ("key-a", ["pin-a", "pin-retired"]),
+            ("key-b", ["pin-b", "pin-retired"]),
+        ] {
+            let hits = store
+                .memories_for_file(
+                    "probe",
+                    Some(source),
+                    "src/a.rs",
+                    None,
+                    false,
+                    &["fact".to_string()],
+                    &[],
+                    20,
+                )
+                .await
+                .expect("graph read succeeds");
+            let mut ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected, "caller {source}: {hits:?}");
+        }
     }
 
     #[test]
