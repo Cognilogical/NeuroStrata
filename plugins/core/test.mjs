@@ -202,6 +202,7 @@ import {
   WORKING_SET_SUMMARY_MAX_BYTES,
   WORKING_SET_FRAME_OPEN,
   WORKING_SET_FRAME_CLOSE,
+  WORKING_SET_STRIDE_MARKER,
   loadWorkingSet,
   persistWorkingSet,
   advanceWorkingSetTurn,
@@ -211,6 +212,7 @@ import {
   dehydrateRepeatedReadOutput,
   renderWorkingSetFrame,
   upsertWorkingSetFrame,
+  projectWorkingSetMessages,
   runWorkingSetToolCycle,
   runWorkingSetContextCycle,
   runWorkingSetTurnBoundary,
@@ -8294,6 +8296,160 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       await sessionContextHandler(next, config)
       assert.equal(next.context.length, 1)
       assert.ok(next.context[0].includes('task:task-compact'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  // OpenCode 2.0.32 hands the context hook message objects of a class with a
+  // static user(text) factory and part-list content, and maps over that list.
+  class OpenCodeMessage {
+    constructor(fields) {
+      Object.assign(this, fields)
+    }
+    static user(text) {
+      return new OpenCodeMessage({
+        role: 'user',
+        content: [{ type: 'text', text }]
+      })
+    }
+  }
+  const assertOpenCodeMessages = (messages) => {
+    for (const message of messages) {
+      assert.ok(message instanceof OpenCodeMessage)
+      assert.ok(Array.isArray(message.content))
+      for (const part of message.content) assert.equal(typeof part.text, 'string')
+    }
+  }
+
+  it('keeps OpenCode v2 messages as part lists when the context hook adds the frame', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-messages-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const frameCount = (messages) =>
+        messages.filter((message) =>
+          message.content.some((part) =>
+            part.text.includes(WORKING_SET_FRAME_OPEN)
+          )
+        ).length
+      const first = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('read src/context/model.rs')]
+      }
+      await sessionContextHandler(first, config)
+      assert.equal(first.messages.length, 2)
+      assertOpenCodeMessages(first.messages)
+      assert.equal(frameCount(first.messages), 1)
+      assert.ok(
+        first.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
+      )
+      // The host's prompt stays first and unchanged.
+      assert.equal(first.messages[0].content[0].text, 'read src/context/model.rs')
+
+      // A changed frame replaces the earlier one in place, in the same shape.
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.task_id = 'task-changed'
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+      const changed = {
+        sessionID: scope.sessionId,
+        system: [...first.system],
+        messages: [...first.messages]
+      }
+      await sessionContextHandler(changed, config)
+      assert.equal(changed.messages.length, 2)
+      assertOpenCodeMessages(changed.messages)
+      assert.equal(frameCount(changed.messages), 1)
+      assert.equal(changed.messages[0], first.messages[0])
+      assert.notEqual(changed.messages[1], first.messages[1])
+      assert.ok(
+        changed.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
+      )
+      // The replacement carries the changed task, not the earlier frame text.
+      assert.ok(changed.messages[1].content[0].text.includes('task-changed'))
+      assert.notEqual(
+        changed.messages[1].content[0].text,
+        first.messages[1].content[0].text
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('folds old OpenCode v2 messages into messages of the same shape', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-fold-')
+    try {
+      const messages = Array.from({ length: 20 }, (_, i) =>
+        OpenCodeMessage.user(`message ${i}`)
+      )
+      const projected = projectWorkingSetMessages(
+        messages,
+        wsState(wsScope(root))
+      )
+      assert.equal(projected.quantizedFrontier, 8)
+      assertOpenCodeMessages(projected.messages)
+      // The first eight messages become one marker; the tail stays in order.
+      assert.equal(projected.messages.length, 13)
+      assert.ok(
+        projected.messages[0].content[0].text.startsWith(
+          WORKING_SET_STRIDE_MARKER
+        )
+      )
+      assert.deepEqual(projected.messages.slice(1), messages.slice(8))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the OpenCode v2 execute.after content a part list', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-after-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const after = await registerAfter(root)
+      const raw = `HEAD${'x'.repeat(4000)}TAIL`
+      // Shape captured from OpenCode 2.0.32 for a read.
+      const read = {
+        tool: 'read',
+        sessionID: scope.sessionId,
+        agent: 'build',
+        messageID: 'msg-read',
+        id: 'call-read',
+        input: { path: join(root, 'src/a.ts'), limit: 20 },
+        status: 'completed',
+        result: {
+          output: { type: 'text-page', content: raw, offset: 1, next: 21 },
+          content: [{ type: 'text', text: raw }],
+          metadata: { truncated: true }
+        }
+      }
+      await after(read)
+      assert.ok(Array.isArray(read.result.content))
+      assert.ok(read.result.content.at(-1).text.includes('[NeuroStrata GC'))
+      assert.equal(typeof read.result.output, 'object')
+
+      // A result with text only in output still gets a part list, not a string.
+      const outputOnly = {
+        tool: 'read',
+        sessionID: scope.sessionId,
+        id: 'call-output-only',
+        input: { path: join(root, 'src/b.ts') },
+        status: 'completed',
+        result: { output: `B${raw}` }
+      }
+      await after(outputOnly)
+      assert.ok(Array.isArray(outputOnly.result.content))
+      assert.equal(outputOnly.result.content.length, 1)
+      assert.equal(outputOnly.result.content[0].type, 'text')
+      assert.equal(outputOnly.result.output, outputOnly.result.content[0].text)
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()

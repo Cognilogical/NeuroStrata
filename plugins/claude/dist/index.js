@@ -4077,6 +4077,23 @@ function wsMessageText(value) {
         return content.map((part) => wsPartText(part)).join('\n');
     return '';
 }
+/**
+ * A user message in the host's own shape. OpenCode v2 hands the context hook
+ * message objects whose class has a static `user(text)` factory and whose
+ * content is a list of parts; it maps over that list, so a bare string or a
+ * `{ role, content: string }` record crashes the session. Hosts whose
+ * messages carry string content get a string-content message.
+ */
+function wsUserMessage(messages, text) {
+    for (const message of messages) {
+        const ctor = message?.constructor;
+        if (ctor && ctor !== Object && typeof ctor.user === 'function')
+            return ctor.user(text);
+    }
+    return typeof wsRecord(messages[0])?.content === 'string'
+        ? { role: 'user', content: text }
+        : { role: 'user', content: [{ type: 'text', text }] };
+}
 function wsMessageIsProtected(value) {
     const rec = wsRecord(value);
     if (rec?.role === 'system' || rec?.role === 'developer')
@@ -4113,7 +4130,7 @@ export function projectWorkingSetMessages(messages, state, options) {
                 folded++;
         }
         if (folded > 0)
-            projected.push(`${WORKING_SET_STRIDE_MARKER}${start}..${end}] folded_messages=${folded} | heap=LadybugDB | working_set_roots=${roots} | stubs=${stubs}`);
+            projected.push(wsUserMessage(messages, `${WORKING_SET_STRIDE_MARKER}${start}..${end}] folded_messages=${folded} | heap=LadybugDB | working_set_roots=${roots} | stubs=${stubs}`));
         projected.push(...retained);
     }
     return {
@@ -4160,16 +4177,10 @@ export function upsertWorkingSetMessageTailDelta(messages, deltaText) {
     if (index !== -1) {
         if (wsMessageText(messages[index]) === deltaText)
             return false;
-        const record = wsRecord(messages[index]);
-        messages[index] =
-            record && typeof record.content === 'string'
-                ? { ...record, content: deltaText }
-                : typeof messages[index] === 'string'
-                    ? deltaText
-                    : { role: 'user', content: deltaText };
+        messages[index] = wsUserMessage(messages, deltaText);
         return true;
     }
-    messages.push({ role: 'user', content: deltaText });
+    messages.push(wsUserMessage(messages, deltaText));
     return true;
 }
 function wsRegex(pattern) {
@@ -6529,13 +6540,17 @@ const executeAfterHandler = async (output, secondArg) => {
     const hasAnything = !!pendingBlock || newSuffix !== '' || replacementText !== null;
     if (hasAnything && event && typeof event === 'object') {
         // OpenCode V2: mutate event.result.content in-place (and result.output).
+        // Content stays a list of parts unless the host sent a string: OpenCode
+        // maps over it, so writing a string there crashes the session.
         if (event.result && typeof event.result === 'object') {
-            if (Array.isArray(event.result.content)) {
-                const nonText = event.result.content.filter((p) => p && p.type !== 'text');
-                event.result.content = [...nonText, { type: 'text', text: combined }];
+            if (typeof event.result.content === 'string') {
+                event.result.content = combined;
             }
             else {
-                event.result.content = combined;
+                const nonText = Array.isArray(event.result.content)
+                    ? event.result.content.filter((p) => p && p.type !== 'text')
+                    : [];
+                event.result.content = [...nonText, { type: 'text', text: combined }];
             }
             if (typeof event.result.output === 'string')
                 event.result.output = combined;
