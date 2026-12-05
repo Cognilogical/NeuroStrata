@@ -3630,10 +3630,46 @@ async fn load_autobriefing_taxonomy_view(
 /// Render the context-budgeted `### Project Thesis & Domain Expertise:` section (`<= 800` chars)
 /// for `neurostrata_get_snapshot`. Only includes unrestricted (`is_public_access_policy`) rows.
 pub async fn render_snapshot_taxonomy_section(store: &LadybugStore, namespace: &str) -> String {
-    let Some(view) = load_autobriefing_taxonomy_view(store, namespace).await else {
-        return String::new();
-    };
+    match load_autobriefing_taxonomy_view(store, namespace).await {
+        Some(view) => render_taxonomy_section_from_view(&view),
+        None => String::new(),
+    }
+}
 
+/// The snapshot's taxonomy section and its R5 readiness view (whether an
+/// unrestricted thesis is visible, plus one `(slug, read-time
+/// epistemic_status)` pair per visible concept), built from one view so the
+/// readiness totals cannot diverge from the section or leak a
+/// ReBAC-restricted row. The view comes from the typed probe: a namespace
+/// with no visible concept is not read whole. Fail-soft: an unreadable store
+/// yields an empty section and view.
+pub async fn snapshot_taxonomy_section_and_readiness(
+    store: &LadybugStore,
+    namespace: &str,
+) -> (String, bool, Vec<(String, String)>) {
+    match load_autobriefing_taxonomy_view(store, namespace).await {
+        Some(view) => {
+            let (has_thesis, concepts) = readiness_from_view(&view);
+            (
+                render_taxonomy_section_from_view(&view),
+                has_thesis,
+                concepts,
+            )
+        }
+        None => (String::new(), false, Vec::new()),
+    }
+}
+
+fn readiness_from_view(view: &PrincipalTaxonomyView) -> (bool, Vec<(String, String)>) {
+    let concepts = view
+        .concepts
+        .values()
+        .map(|c| (c.slug.clone(), c.epistemic_status.clone()))
+        .collect();
+    (view.thesis.is_some(), concepts)
+}
+
+fn render_taxonomy_section_from_view(view: &PrincipalTaxonomyView) -> String {
     let statuses: Vec<EpistemicStatus> = view
         .concepts
         .values()
@@ -3747,34 +3783,6 @@ pub async fn render_snapshot_taxonomy_section(store: &LadybugStore, namespace: &
     } else {
         out
     }
-}
-
-/// R5 readiness view: whether an unrestricted thesis is visible plus one
-/// `(slug, read-time epistemic_status)` pair per visible concept. Reuses the
-/// same filtered view helpers as `render_snapshot_taxonomy_section`, so the
-/// snapshot readiness totals cannot diverge from the taxonomy section or leak
-/// a ReBAC-restricted row. Fail-soft: an unreadable store yields an empty view.
-pub async fn snapshot_taxonomy_readiness_view(
-    store: &LadybugStore,
-    namespace: &str,
-) -> (bool, Vec<(String, String)>) {
-    let now_ts = chrono::Utc::now().timestamp();
-    let Ok((active_rows, active_edges)) =
-        load_active_rows_and_edges(store, namespace, now_ts).await
-    else {
-        return (false, Vec::new());
-    };
-    let unrestricted_rows: Vec<(String, MemoryPayload)> = active_rows
-        .into_iter()
-        .filter(|(_id, pl)| is_public_access_policy(&pl.metadata))
-        .collect();
-    let view = build_principal_taxonomy_view(&unrestricted_rows, &active_edges, "admin");
-    let concepts = view
-        .concepts
-        .values()
-        .map(|c| (c.slug.clone(), c.epistemic_status.clone()))
-        .collect();
-    (view.thesis.is_some(), concepts)
 }
 
 /// Build context-budgeted (`<= 1200` chars) unrestricted Project Thesis and up to 3 matched
@@ -5529,6 +5537,29 @@ mod tests {
             "concept-present namespace must short-circuit after the first typed probe ('concept') without probing 'thesis'"
         );
         assert_eq!(test_full_taxonomy_read_count(ns_concept), 1);
+
+        // 4. The snapshot's combined section and readiness: the section is the
+        // one rendered above, the readiness equals what the whole-namespace
+        // read gives, and only a namespace with a visible concept is read whole
+        // (once, for both).
+        for (ns, full_reads) in [(ns_hidden, 0), (ns_thesis_only, 0), (ns_concept, 1)] {
+            let now_ts = chrono::Utc::now().timestamp();
+            let (rows, edges) = load_active_rows_and_edges(&store, ns, now_ts)
+                .await
+                .expect("full read");
+            let rows: Vec<(String, MemoryPayload)> = rows
+                .into_iter()
+                .filter(|(_id, pl)| is_public_access_policy(&pl.metadata))
+                .collect();
+            let whole = readiness_from_view(&build_principal_taxonomy_view(&rows, &edges, "admin"));
+            let section = render_snapshot_taxonomy_section(&store, ns).await;
+            reset_test_taxonomy_read_counters(ns);
+            let (combined_section, has_thesis, concepts) =
+                snapshot_taxonomy_section_and_readiness(&store, ns).await;
+            assert_eq!(test_full_taxonomy_read_count(ns), full_reads, "{ns}");
+            assert_eq!(combined_section, section, "{ns}");
+            assert_eq!((has_thesis, concepts), whole, "{ns}");
+        }
     }
 
     #[tokio::test]
