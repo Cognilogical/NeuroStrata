@@ -494,7 +494,7 @@ async fn _with_watch(
                             "properties": {
                                 "id": { "type": "string", "description": "The id of the memory being corrected. Get it from a search result or neurostrata_get_memory." },
                                 "namespace": { "type": "string", "description": "The namespace the memory lives in." },
-                                "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it." },
+                                "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it. As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact." },
                                 "governs": { "type": "array", "items": { "type": "string" }, "description": "Replacement structural pointers. Passed = replaces the inherited value wholesale; absent = the old value carries over and the reply names it." },
                                 "related_to": { "type": "array", "items": { "type": "string" }, "description": "Replacement related_to ids. Passed = replaces; absent = carries over and is reported." },
                                 "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported." },
@@ -638,7 +638,7 @@ async fn _with_watch(
                                     "type": "object",
                                     "description": "Write the extraction inline; it lands with the completion, through the same pipeline as neurostrata_add_memory.",
                                     "properties": {
-                                        "content": { "type": "string", "description": "What did you learn? What rule does this task prove? One topic, with its conditions and reason; leave out what was done, status and ids (those go in the task notes)." },
+                                        "content": { "type": "string", "description": "What did you learn? What rule does this task prove? One topic, with its conditions and reason; leave out what was done, status, dates and ids, unless they are part of the fact (those go in the task notes)." },
                                         "memory_type": { "type": "string", "description": "Defaults to 'fact'." },
                                         "metadata": { "type": "object", "description": "Optional key-value map persisted exactly as neurostrata_add_memory persists one (e.g. source {kind, ref, captured_at} for a Source-necessary rule); extracted_from is stamped with this task if absent." },
                                         "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/symbol location anchors (same as neurostrata_add_memory; omit for conversational or documentless knowledge-base memories)." }
@@ -24649,8 +24649,20 @@ mod tests {
         assert_eq!(
             complete,
             "What did you learn? What rule does this task prove? One topic, with its conditions and reason; \
-             leave out what was done, status and ids (those go in the task notes)."
+             leave out what was done, status, dates and ids, unless they are part of the fact (those go in the \
+             task notes)."
         );
+        let supersede = tool("neurostrata_supersede_memory")["inputSchema"]["properties"]["content"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            supersede.ends_with(
+                "As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out \
+                 status, next steps, ids, dates and history, unless they are part of the fact."
+            ),
+            "{supersede}"
+        );
+        assert!(supersede.starts_with("The corrected text, written in full."), "{supersede}");
     }
 
     #[tokio::test]
