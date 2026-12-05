@@ -14900,6 +14900,155 @@ fn legacy_row_still_present(conn: &Connection, namespace: &str, id: &str) -> Res
     Ok(result.next().is_some())
 }
 
+impl LadybugStore {
+    /// The write behind `append_record` and `put_record`: one write turn,
+    /// no store reads before it.
+    ///
+    /// `upsert` reads the store before it writes: a legacy-alias lookup, an
+    /// ontology refresh (a typed scan of the namespace) and the symbol list
+    /// for mention detection. A machine-made record with no edges, topology or
+    /// domain has nothing for the first two to resolve, and on a large store
+    /// the ontology read alone took 114-127 ms of a 170-373 ms audit write
+    /// (median of 9). The bus that writes these records drops a subscriber at
+    /// 250 ms. Mention detection is skipped on purpose: a machine-made
+    /// record's text is not about the code its words happen to match, so it
+    /// gets no `mentions` and no mention-detector edges, and an update in
+    /// place removes any it carried. Metadata `upsert` would resolve first is
+    /// refused rather than stored unresolved.
+    async fn write_machine_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+        replace: bool,
+    ) -> Result<()> {
+        crate::domain::validate_id_for_namespace(id, namespace)?;
+        let id = crate::domain::canonicalize_id_for_namespace(id, namespace)?;
+        crate::domain::validate_namespace(namespace)?;
+        crate::domain::validate_id(&id)?;
+        if namespace == QUARANTINE_NAMESPACE {
+            anyhow::bail!("namespace '_quarantine' is reserved for store migration");
+        }
+        if let Some(key) = [
+            "related_to",
+            "contained_by",
+            "governs",
+            "extracted_from",
+            "depends_on",
+            "topology",
+            "domain",
+            "mentions",
+        ]
+        .iter()
+        .find(|key| payload.metadata.get(**key).is_some())
+        {
+            anyhow::bail!("a machine-made record does not resolve metadata.{key}; use upsert");
+        }
+        // `upsert` refreshes the namespace's ontology after writing these two.
+        if payload.memory_type == "action_type" || id == crate::registry::registry_row_id(namespace)
+        {
+            anyhow::bail!("an action type or registry row refreshes the ontology; use upsert");
+        }
+        self.guard_first_write()?;
+        self.check_data_bearing_identity()?;
+        let first_write_flip = self.first_write_flip();
+
+        let mut payload = payload;
+        if payload.metadata.is_object() {
+            crate::domain::materialize_facets_bitemporal(
+                &payload.memory_type,
+                &mut payload.metadata,
+                chrono::Utc::now().timestamp(),
+            );
+        }
+        let safe_id = escape_ladybug_string(&id);
+        let safe_ns = escape_ladybug_string(namespace);
+        let fields = [
+            ("content", escape_ladybug_string(&payload.content)),
+            ("user_id", escape_ladybug_string(&payload.user_id)),
+            ("memory_type", escape_ladybug_string(&payload.memory_type)),
+            (
+                "agent_name",
+                escape_ladybug_string(payload.agent_name.as_deref().unwrap_or("unknown")),
+            ),
+            ("location", escape_ladybug_string(&payload.location)),
+            (
+                "location_lines",
+                escape_ladybug_string(&payload.location_lines),
+            ),
+            (
+                "metadata",
+                escape_ladybug_string(&serde_json::to_string(&payload.metadata)?),
+            ),
+        ];
+        let vec_str = cypher_float_array(&vector);
+        let create = format!(
+            "CREATE (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}', {}, embedding: {vec_str}}})",
+            fields
+                .iter()
+                .map(|(k, v)| format!("{k}: '{v}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let update = format!(
+            "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) SET {}, m.embedding = {vec_str}",
+            fields
+                .iter()
+                .map(|(k, v)| format!("m.{k} = '{v}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let owner_query =
+            format!("MATCH (m:Memory {{id: '{safe_id}'}}) RETURN m.namespace LIMIT 1");
+        let drop_mentions = format!(
+            "MATCH (a:Memory {{id: '{safe_id}'}})-[r:RELATES_TO]->(b:Memory) WHERE r.extractor = 'mention-detector' DELETE r"
+        );
+        let namespace_owned = namespace.to_string();
+        let what = if replace {
+            "writing a record"
+        } else {
+            "appending a record"
+        };
+        self.write_with_deadline(what, move |conn| {
+            if replace {
+                let owner = conn
+                    .query(&owner_query)?
+                    .next()
+                    .map(|row| format!("{}", row[0]));
+                match owner {
+                    Some(owner) if owner != namespace_owned => anyhow::bail!(
+                        "cross-namespace id collision: record belongs to namespace '{owner}', cannot write it into '{namespace_owned}'"
+                    ),
+                    Some(_) => {
+                        // Links first: if this fails, the row is unchanged.
+                        conn.query(&drop_mentions)?;
+                        conn.query(&update)?;
+                    }
+                    None => {
+                        conn.query(&create)?;
+                    }
+                }
+            } else {
+                conn.query(&create)?;
+            }
+            first_write_flip.flip_store_state_to_data();
+            Ok(())
+        })
+        .await?;
+        self.metrics.record(
+            namespace,
+            crate::telemetry::anomaly::MetricKind::MemoryCount,
+            "upsert",
+            chrono::Utc::now().timestamp(),
+            1.0,
+            std::collections::BTreeMap::new(),
+        );
+        self.lexical_apply_doc(Self::lexical_doc(namespace, &id, &payload));
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl VectorStore for LadybugStore {
     async fn init(&self, namespace: &str) -> Result<()> {
@@ -16374,6 +16523,34 @@ impl VectorStore for LadybugStore {
             // released by the deadline before the write landed.
         }
         outcome
+    }
+
+    /// One `CREATE` in one write turn, for a fresh machine-made record. The
+    /// engine refuses an id that already exists, so this can never overwrite
+    /// or move a row. See `write_machine_record` for what it skips.
+    async fn append_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        self.write_machine_record(namespace, id, vector, payload, false)
+            .await
+    }
+
+    /// The same one-turn write for a machine-made record under a fixed id:
+    /// the row is updated in place when this namespace owns it, created when
+    /// no row has the id, and refused when another namespace owns it.
+    async fn put_record(
+        &self,
+        namespace: &str,
+        id: &str,
+        vector: Vec<f32>,
+        payload: MemoryPayload,
+    ) -> Result<()> {
+        self.write_machine_record(namespace, id, vector, payload, true)
+            .await
     }
 
     /// CAS-by-write-turn: the read and the write happen inside one turn, and
@@ -19012,6 +19189,27 @@ impl crate::traits::AsAny for LadybugStore {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// A vector spelled as a Cypher float array. lbug has no native bind for it,
+/// and ARRAY_DISTANCE refuses a pure-integer array, so every element carries
+/// a decimal point (0 -> 0.0).
+fn cypher_float_array(vector: &[f32]) -> String {
+    format!(
+        "[{}]",
+        vector
+            .iter()
+            .map(|f| {
+                let s = format!("{}", f);
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    s
+                } else {
+                    format!("{}.0", s)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
 
 /// A zero vector of `dimensions` floats, decimal-formatted for the engine's
@@ -27369,6 +27567,298 @@ eurostrata\src\daemon.rs",
         // The original row stays intact in ns-a.
         let original = store.get("ns-a", "shared-id").await.expect("read ns-a row");
         assert!(original.is_some(), "original row must remain untouched");
+    }
+
+    fn audit_test_payload(trace: &str) -> MemoryPayload {
+        MemoryPayload {
+            content: format!(
+                "guard_validate [allow] Bash: trace {trace}, payload_hash 7, rules none"
+            ),
+            user_id: "system".to_string(),
+            memory_type: "guard_event".to_string(),
+            agent_name: Some("thalamic_bus".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"trace_id": trace, "verdict": "allow", "rule_ids_triggered": []}),
+        }
+    }
+
+    /// The lean path must store the same row `upsert` would for an audit
+    /// record: same fields, same metadata after the write-time stamping.
+    #[tokio::test]
+    async fn append_record_stores_the_row_upsert_would() {
+        let store = retired_test_store().await;
+        store
+            .upsert(
+                "ns-a",
+                "ns-a::guard_event::via-upsert",
+                vec![0.0; 4],
+                audit_test_payload("t-1"),
+            )
+            .await
+            .expect("upsert the reference row");
+        store
+            .append_record(
+                "ns-a",
+                "ns-a::guard_event::via-append",
+                vec![0.0; 4],
+                audit_test_payload("t-1"),
+            )
+            .await
+            .expect("append the same record");
+        let (_, upserted) = store
+            .get("ns-a", "ns-a::guard_event::via-upsert")
+            .await
+            .unwrap()
+            .expect("the upserted row exists");
+        let (vector, appended) = store
+            .get("ns-a", "ns-a::guard_event::via-append")
+            .await
+            .unwrap()
+            .expect("the appended row exists");
+        assert_eq!(vector, vec![0.0; 4]);
+        assert_eq!(appended.content, upserted.content);
+        assert_eq!(appended.user_id, upserted.user_id);
+        assert_eq!(appended.memory_type, upserted.memory_type);
+        assert_eq!(appended.agent_name, upserted.agent_name);
+        assert_eq!(appended.metadata, upserted.metadata);
+    }
+
+    /// `CREATE` is the id check: an existing id, in this namespace or under
+    /// another namespace's prefix, is refused and the stored row is untouched.
+    #[tokio::test]
+    async fn append_record_never_overwrites_or_moves_a_row() {
+        let store = retired_test_store().await;
+        let mut original = audit_test_payload("t-original");
+        original.content = "the original row".to_string();
+        store
+            .upsert("ns-a", "ns-a::guard_event::taken", vec![0.0; 4], original)
+            .await
+            .expect("seed the row");
+        let err = store
+            .append_record(
+                "ns-a",
+                "ns-a::guard_event::taken",
+                vec![0.0; 4],
+                audit_test_payload("t-2"),
+            )
+            .await
+            .expect_err("an existing id is refused");
+        assert!(
+            err.to_string().to_lowercase().contains("primary key"),
+            "the engine's CREATE refuses the duplicate: {err}"
+        );
+        let err = store
+            .append_record(
+                "ns-b",
+                "ns-a::guard_event::taken",
+                vec![0.0; 4],
+                audit_test_payload("t-3"),
+            )
+            .await
+            .expect_err("another namespace's id is refused");
+        // Refused by the id's namespace prefix, before any statement runs.
+        assert!(
+            !err.to_string().to_lowercase().contains("primary key"),
+            "the prefix check refuses it, not CREATE: {err}"
+        );
+        let (_, kept) = store
+            .get("ns-a", "ns-a::guard_event::taken")
+            .await
+            .unwrap()
+            .expect("the row is still in ns-a");
+        assert_eq!(kept.content, "the original row");
+        assert!(store
+            .get("ns-b", "ns-a::guard_event::taken")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// Edges, topology and domain are what `upsert` resolves before writing;
+    /// the lean path refuses them instead of storing them unresolved.
+    #[tokio::test]
+    async fn append_record_refuses_metadata_it_does_not_resolve() {
+        let store = retired_test_store().await;
+        for key in [
+            "related_to",
+            "contained_by",
+            "governs",
+            "extracted_from",
+            "depends_on",
+            "topology",
+            "domain",
+            "mentions",
+        ] {
+            let mut payload = audit_test_payload("t-4");
+            payload.metadata[key] = json!(["src/main.rs"]);
+            let id = format!("ns-a::guard_event::{key}");
+            let err = store
+                .append_record("ns-a", &id, vec![0.0; 4], payload)
+                .await
+                .expect_err("metadata to resolve is refused");
+            assert!(err.to_string().contains(key), "unexpected error: {err}");
+            assert!(
+                store.get("ns-a", &id).await.unwrap().is_none(),
+                "nothing is written"
+            );
+        }
+        let mut action = audit_test_payload("t-9");
+        action.memory_type = "action_type".to_string();
+        let err = store
+            .append_record("ns-a", "ns-a::action", vec![0.0; 4], action)
+            .await
+            .expect_err("an action type refreshes the ontology; it goes through upsert");
+        assert!(
+            err.to_string().contains("ontology"),
+            "unexpected error: {err}"
+        );
+        let registry = crate::registry::registry_row_id("ns-a");
+        let err = store
+            .put_record("ns-a", &registry, vec![0.0; 4], audit_test_payload("t-10"))
+            .await
+            .expect_err("the registry row refreshes the ontology; it goes through upsert");
+        assert!(
+            err.to_string().contains("ontology"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// `put_record` keeps one row per id: the first write creates it, the
+    /// next updates it in place, and the row reads back as `upsert` writes it.
+    #[tokio::test]
+    async fn put_record_creates_then_updates_one_row_like_upsert() {
+        let store = retired_test_store().await;
+        let mut first = audit_test_payload("t-5");
+        first.content = "first flip".to_string();
+        store
+            .put_record("ns-a", "ns-a::flag", vec![0.0; 4], first)
+            .await
+            .expect("the first put creates the row");
+        let mut second = audit_test_payload("t-6");
+        second.content = "second flip".to_string();
+        store
+            .put_record("ns-a", "ns-a::flag", vec![0.0; 4], second.clone())
+            .await
+            .expect("the second put updates it");
+        store
+            .upsert("ns-a", "ns-a::flag-via-upsert", vec![0.0; 4], second)
+            .await
+            .expect("upsert the reference row");
+
+        let (_, put) = store
+            .get("ns-a", "ns-a::flag")
+            .await
+            .unwrap()
+            .expect("the row exists");
+        let (_, upserted) = store
+            .get("ns-a", "ns-a::flag-via-upsert")
+            .await
+            .unwrap()
+            .expect("the reference row exists");
+        assert_eq!(put.content, "second flip", "updated in place");
+        assert_eq!(put.user_id, upserted.user_id);
+        assert_eq!(put.memory_type, upserted.memory_type);
+        assert_eq!(put.agent_name, upserted.agent_name);
+        assert_eq!(put.metadata, upserted.metadata);
+        let rows = store
+            .list("ns-a", None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.id == "ns-a::flag")
+            .count();
+        assert_eq!(rows, 1, "two puts leave one row");
+    }
+
+    /// An update in place removes the row's mention-detector links (it gets
+    /// no new ones) and keeps every other link.
+    #[tokio::test]
+    async fn put_record_drops_old_mention_links_and_keeps_the_rest() {
+        let store = retired_test_store().await;
+        store
+            .put_record(
+                "ns-a",
+                "ns-a::flag",
+                vec![0.0; 4],
+                audit_test_payload("t-11"),
+            )
+            .await
+            .expect("create the row");
+        store
+            .upsert(
+                "ns-a",
+                "ns-a::target",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .expect("seed a link target");
+        store
+            .with_conn(|conn| {
+                for extractor in ["mention-detector", "upsert"] {
+                    conn.query(&format!(
+                        "MATCH (a:Memory {{id: 'ns-a::flag'}}), (b:Memory {{id: 'ns-a::target'}}) CREATE (a)-[:RELATES_TO {{source: 'ns-a', extractor: '{extractor}'}}]->(b)"
+                    ))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed one mention link and one declared link");
+
+        store
+            .put_record(
+                "ns-a",
+                "ns-a::flag",
+                vec![0.0; 4],
+                audit_test_payload("t-12"),
+            )
+            .await
+            .expect("update in place");
+
+        let extractors: Vec<String> = store
+            .with_conn(|conn| {
+                let mut rows = conn.query(
+                    "MATCH (a:Memory {id: 'ns-a::flag'})-[r:RELATES_TO]->(b:Memory) RETURN r.extractor",
+                )?;
+                let mut out = Vec::new();
+                while let Some(row) = rows.next() {
+                    out.push(format!("{}", row[0]));
+                }
+                Ok(out)
+            })
+            .await
+            .expect("read the links");
+        assert_eq!(extractors, vec!["upsert".to_string()]);
+    }
+
+    /// A row with this id that another namespace owns is refused inside the
+    /// write turn, and left untouched.
+    #[tokio::test]
+    async fn put_record_never_moves_another_namespaces_row() {
+        let store = retired_test_store().await;
+        let mut seeded = audit_test_payload("t-7");
+        seeded.content = "owned by ns-a".to_string();
+        seed_foreign_prefixed_row(&store, "ns-a", "ns-b::flag", &seeded).await;
+        let err = store
+            .put_record(
+                "ns-b",
+                "ns-b::flag",
+                vec![0.0; 4],
+                audit_test_payload("t-8"),
+            )
+            .await
+            .expect_err("another namespace's row is refused");
+        assert!(
+            err.to_string().contains("cross-namespace"),
+            "unexpected error: {err}"
+        );
+        let (_, kept) = store
+            .get("ns-a", "ns-b::flag")
+            .await
+            .unwrap()
+            .expect("the row is still in ns-a");
+        assert_eq!(kept.content, "owned by ns-a");
     }
 
     #[tokio::test]

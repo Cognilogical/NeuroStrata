@@ -53,6 +53,14 @@ Three further optional seams govern staged publications. `async fn publish_gener
 
 `any_metadata_contains(namespaces, memory_types, needle)` is optional. It answers whether any row of those types in those namespaces has stored metadata text containing `needle`, and the guard uses it to skip listing rule rows when none carries `trigger_pattern` (it passes the quoted key, `"trigger_pattern"`, which every JSON layout of that key contains). The default returns `Ok(None)` ("can't tell"), and the caller then lists as before. A store that overrides it must never answer `Some(false)` while a matching row's metadata, written out as JSON text, contains `needle`; a false `Some(true)` only costs the listing.
 
+Machine-made records written by the event bus, such as the guard's `guard_event` audit rows and the export freshness flag, go through two more optional seams:
+
+- `async fn append_record(&self, namespace: &str, id: &str, vector: Vec<f32>, payload: MemoryPayload) -> Result<()>` — write one new row under a fresh id
+- `async fn put_record(&self, namespace: &str, id: &str, vector: Vec<f32>, payload: MemoryPayload) -> Result<()>` — write a row under a fixed id: update it in place when this namespace owns it, create it when no row has the id
+
+Both default to `upsert`. `LadybugStore` writes each in one write turn, with the same facet stamping and lexical document as `upsert` but without its pre-write reads (ontology refresh, legacy-alias lookup, symbol list) and without mention detection on the text; an update in place removes the row's old mention-detector links. An override must never overwrite a row through `append_record` (`CREATE` refuses an existing id) and never move or touch another namespace's row through either. Both refuse what `upsert` would resolve first: edge fields, `topology`, `domain`, `mentions`, `action_type` rows and the namespace registry row.
+
+
 
 Both traits are generic over storage backend. The default implementation uses a local in-memory store; custom implementations can target GPU-accelerated indexes or distributed stores.
 
