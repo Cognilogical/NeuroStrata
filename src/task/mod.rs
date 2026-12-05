@@ -1688,29 +1688,68 @@ fn task_block_entry_id(line: &str) -> Option<&str> {
     (!id.is_empty()).then_some(id)
 }
 
-/// Best-effort persistence of `.NeuroStrata/active_session.json` so harness
-/// plugins can inject Golden Rules and active task context on session startup
-/// (`sessionContextHandler`) even before the first tool call.
-pub fn persist_active_session_file(
-    project_root: &std::path::Path,
-    namespace: &str,
-    golden_rules: &[SearchResult],
-    active_task: Option<(&str, &MemoryPayload)>,
-) {
-    persist_active_session_file_with_home(
-        project_root,
-        namespace,
-        golden_rules,
-        active_task,
-        &session_home_dirs(),
-    );
-}
-
+#[cfg(test)]
 fn persist_active_session_file_with_home(
     project_root: &std::path::Path,
     namespace: &str,
     golden_rules: &[SearchResult],
     active_task: Option<(&str, &MemoryPayload)>,
+    homes: &[std::path::PathBuf],
+) {
+    persist_session_file_dropping_stale(
+        project_root,
+        namespace,
+        golden_rules,
+        active_task,
+        &[],
+        homes,
+    );
+}
+
+/// The key in `active_session.json` that holds each session's own claim:
+/// `{ "<session_id>": { "task_id": "...", "status": "..." } }`. The
+/// top-level task fields name the latest claim written to this folder,
+/// whichever session made it; with two sessions in one folder a plugin shows
+/// each session its own entry here, and the top-level task only to a session
+/// that has none. Entries are added by a claim that carries a session id and
+/// removed when that task leaves `in_progress` (complete, release, block) or a
+/// snapshot finds it no longer held (archived, taken over).
+const SESSION_CLAIMS_KEY: &str = "sessions";
+
+/// Take the per-session claims out of a session object; a missing or
+/// malformed value reads as none.
+fn take_session_claims(active: &mut Map<String, Value>) -> Map<String, Value> {
+    match active.remove(SESSION_CLAIMS_KEY) {
+        Some(Value::Object(claims)) => claims,
+        _ => Map::new(),
+    }
+}
+
+/// Put the per-session claims back; an empty map leaves no key, so a file
+/// without claims looks as it did before the map existed.
+fn put_session_claims(active: &mut Map<String, Value>, claims: Map<String, Value>) {
+    if !claims.is_empty() {
+        active.insert(SESSION_CLAIMS_KEY.to_string(), Value::Object(claims));
+    }
+}
+
+/// The task a session's own entry names; an entry without a task id reads as
+/// the empty string so a cleanup can still remove it.
+fn session_claim_task<'a>(claims: &'a Map<String, Value>, session: &str) -> Option<&'a str> {
+    claims
+        .get(session)
+        .map(|entry| entry.get("task_id").and_then(Value::as_str).unwrap_or(""))
+}
+
+/// The session-file write. `stale_session_claims` are `(session, task)`
+/// entries a snapshot found no longer held; each is dropped while it still
+/// names that task.
+fn persist_session_file_dropping_stale(
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: &[SearchResult],
+    active_task: Option<(&str, &MemoryPayload)>,
+    stale_session_claims: &[(String, String)],
     homes: &[std::path::PathBuf],
 ) {
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
@@ -1761,6 +1800,40 @@ fn persist_active_session_file_with_home(
         })
         .collect();
     active.insert("golden_rules".to_string(), json!(golden_strings));
+
+    let mut claims = take_session_claims(&mut active);
+    // Only an entry that still names the task found stale is dropped: a
+    // claim written since then keeps its entry.
+    for (session, task_id) in stale_session_claims {
+        if session_claim_task(&claims, session) == Some(task_id.as_str()) {
+            claims.remove(session);
+        }
+    }
+    if let Some((tid, payload)) = active_task {
+        let task_obj = payload.metadata.get("task");
+        let holder = task_obj
+            .and_then(|t| t.get("session_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // A claim without a session id leaves the map as it is.
+        if let Some(holder) = holder {
+            let status = task_obj
+                .and_then(|t| t.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("in_progress");
+            // One task has one holder: an entry of a session that held it
+            // before goes.
+            claims.retain(|session, entry| {
+                session == holder || entry.get("task_id").and_then(Value::as_str) != Some(tid)
+            });
+            claims.insert(
+                holder.to_string(),
+                json!({ "task_id": tid, "status": status }),
+            );
+        }
+    }
+    put_session_claims(&mut active, claims);
 
     if let Some((tid, payload)) = active_task {
         active.insert("task_id".to_string(), json!(tid));
@@ -3078,7 +3151,7 @@ async fn revalidated_refresh_write(
     inactive
 }
 
-/// Run [`persist_active_session_file_with_home`] on the blocking pool: the
+/// Run [`persist_session_file_dropping_stale`] on the blocking pool: the
 /// shared lock protocol may sleep through its bounded retry window, and an
 /// async caller must not block a runtime worker. The file lock itself is
 /// never an OS lock, so nothing is held across an `.await`.
@@ -3087,18 +3160,21 @@ async fn persist_active_session_file_async(
     namespace: &str,
     golden_rules: &[SearchResult],
     active_task: Option<(String, MemoryPayload)>,
+    stale_session_claims: Vec<(String, String)>,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
     let rules = golden_rules.to_vec();
     if let Err(err) = tokio::task::spawn_blocking(move || {
-        persist_active_session_file(
+        persist_session_file_dropping_stale(
             &root,
             &namespace,
             &rules,
             active_task
                 .as_ref()
                 .map(|(id, payload)| (id.as_str(), payload)),
+            &stale_session_claims,
+            &session_home_dirs(),
         );
     })
     .await
@@ -3112,7 +3188,7 @@ async fn persist_active_session_file_async(
     }
 }
 
-/// [`persist_active_session_file`] under [`SESSION_FILE_LOCK`]. `claimed` is
+/// [`persist_session_file_dropping_stale`] under [`SESSION_FILE_LOCK`]. `claimed` is
 /// the row a claim has just saved, written as is. Otherwise a task is named
 /// only when its row is in progress at write time and its claim is in this
 /// worktree: the task the file already names (a claim that may have landed
@@ -3131,6 +3207,15 @@ pub(crate) async fn refresh_active_session_file(
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
     let registry_root = registry_project_root(store, namespace).await;
+    // The per-session entries are checked before the lock for the same reason:
+    // one row read per entry. Only the few found stale are read again under
+    // the lock (`still_stale`), so a claim that lands in between keeps its
+    // entry.
+    let stale = if claimed.is_none() {
+        stale_session_claims(store, namespace, project_root).await
+    } else {
+        Vec::new()
+    };
     let _session_guard = SESSION_FILE_LOCK.lock().await;
     // The file is only ever this namespace's: a root that carries another
     // project's marker or session state -- including a different git checkout
@@ -3172,6 +3257,7 @@ pub(crate) async fn refresh_active_session_file(
                 namespace,
                 golden_rules,
                 Some((claimed_id.to_string(), payload)),
+                Vec::new(),
             )
             .await;
         }
@@ -3246,7 +3332,79 @@ pub(crate) async fn refresh_active_session_file(
         (RefreshWrite::Clear, _) => None,
         (RefreshWrite::Leave, _) => return,
     };
-    persist_active_session_file_async(project_root, namespace, golden_rules, fresh).await;
+    let stale = still_stale(store, namespace, stale).await;
+    persist_active_session_file_async(project_root, namespace, golden_rules, fresh, stale).await;
+}
+
+/// The per-session entries of the session file at `project_root` whose task
+/// is no longer that session's claim in progress (completed elsewhere,
+/// archived, released, taken over), as `(session, task)` pairs. An entry
+/// whose row cannot be read is kept: a read error is never taken as
+/// "finished".
+async fn stale_session_claims(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    project_root: &std::path::Path,
+) -> Vec<(String, String)> {
+    let Some(mut active) = read_session_object(
+        &project_root
+            .join(".NeuroStrata")
+            .join("active_session.json"),
+    ) else {
+        return Vec::new();
+    };
+    let claims = take_session_claims(&mut active);
+    let entries = claims
+        .keys()
+        .map(|session| {
+            let task = session_claim_task(&claims, session).unwrap_or("");
+            (session.clone(), task.to_string())
+        })
+        .collect();
+    still_stale(store, namespace, entries).await
+}
+
+/// The `(session, task)` entries whose task is no longer that session's
+/// claim in progress. An entry whose row cannot be read is kept out.
+async fn still_stale(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    entries: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut stale = Vec::new();
+    for (session, task_id) in entries {
+        #[cfg(test)]
+        run_stale_read_hook();
+        let held = if task_id.is_empty() {
+            Ok(false)
+        } else {
+            in_progress_task(store, namespace, &task_id)
+                .await
+                .map(|row| {
+                    row.is_some_and(|task| file_names_current_claim(Some(session.as_str()), &task))
+                })
+        };
+        if held == Ok(false) {
+            stale.push((session, task_id));
+        }
+    }
+    stale
+}
+
+/// Test seam: runs before each row read of the stale-entry check.
+#[cfg(test)]
+static STALE_READ_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_stale_read_hook() {
+    if let Some(hook) = STALE_READ_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        hook();
+    }
 }
 
 /// Deterministic seam for the two-phase cleanup test: it runs between the
@@ -3279,7 +3437,10 @@ fn run_clear_phase_hook(session_path: &std::path::Path) {
 /// [`caller_session_root`]), and the namespace's registered project root. So
 /// the next session start does not announce a finished task. Only a file that still names this task is
 /// touched: another task claimed since keeps its fields, and so does this
-/// task when the same session has claimed it again meanwhile. The row is read
+/// task when the same session has claimed it again meanwhile. Each session's
+/// own entry under [`SESSION_CLAIMS_KEY`] that names this task goes the same
+/// way, also when the top-level fields name another session's later claim.
+/// The row is read
 /// outside the lock (so a slow store does not block session hooks), then the
 /// file is re-read under the lock and cleared only if it still names the same
 /// task and session. Both locked sections run on the blocking pool: the lock
@@ -3321,62 +3482,72 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let read_ns_dir = ns_dir.clone();
         let read_path = session_path.clone();
         let read_task = task_id.to_string();
-        let named_session =
-            match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Option<String>>> {
-                // A root with no session file has nothing to clear: do not
-                // create the `.NeuroStrata` folder or its lock file just to
-                // look, and do not follow a symlink standing in for the file.
-                match std::fs::symlink_metadata(&read_path) {
-                    Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
-                    _ => return Ok(None),
-                }
-                session_state_is_safe(&read_ns_dir, &read_path)?;
-                let _file_lock = SessionFileLock::acquire_blocking(&read_path)?;
-                let Some(active) = read_session_object(&read_path) else {
-                    return Ok(None);
-                };
-                if active.get("task_id").and_then(|v| v.as_str()) != Some(read_task.as_str()) {
-                    return Ok(None);
-                }
-                Ok(Some(
+        // The top-level claim (`Some` with the session id it names, when it
+        // names this task) and the sessions whose own entry names this task.
+        type Named = (Option<Option<String>>, Vec<String>);
+        let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {
+            // A root with no session file has nothing to clear: do not
+            // create the `.NeuroStrata` folder or its lock file just to
+            // look, and do not follow a symlink standing in for the file.
+            match std::fs::symlink_metadata(&read_path) {
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+                _ => return Ok(None),
+            }
+            session_state_is_safe(&read_ns_dir, &read_path)?;
+            let _file_lock = SessionFileLock::acquire_blocking(&read_path)?;
+            let Some(mut active) = read_session_object(&read_path) else {
+                return Ok(None);
+            };
+            let top = (active.get("task_id").and_then(|v| v.as_str()) == Some(read_task.as_str()))
+                .then(|| {
                     active
                         .get("session_id")
                         .and_then(|v| v.as_str())
-                        .map(String::from),
-                ))
-            })
-            .await
-            {
-                Ok(Ok(named)) => named,
-                Ok(Err(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                    tracing::warn!(
-                        operation = "clear_finished_task",
-                        path = %session_path.display(),
-                        error = %err,
-                        "refusing to clear the session file through an unsafe path"
-                    );
-                    continue;
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        operation = "clear_finished_task",
-                        path = %session_path.display(),
-                        error = %err,
-                        "could not lock the session file to read its claim; leaving it as it is"
-                    );
-                    continue;
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        operation = "clear_finished_task",
-                        path = %session_path.display(),
-                        error = %err,
-                        "the blocking session-file read task failed"
-                    );
-                    continue;
-                }
-            };
-        let Some(named_session) = named_session else {
+                        .map(String::from)
+                });
+            let claims = take_session_claims(&mut active);
+            let sessions: Vec<String> = claims
+                .keys()
+                .filter(|session| session_claim_task(&claims, session) == Some(read_task.as_str()))
+                .cloned()
+                .collect();
+            if top.is_none() && sessions.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some((top, sessions)))
+        })
+        .await
+        {
+            Ok(Ok(named)) => named,
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                tracing::warn!(
+                    operation = "clear_finished_task",
+                    path = %session_path.display(),
+                    error = %err,
+                    "refusing to clear the session file through an unsafe path"
+                );
+                continue;
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    operation = "clear_finished_task",
+                    path = %session_path.display(),
+                    error = %err,
+                    "could not lock the session file to read its claim; leaving it as it is"
+                );
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    operation = "clear_finished_task",
+                    path = %session_path.display(),
+                    error = %err,
+                    "the blocking session-file read task failed"
+                );
+                continue;
+            }
+        };
+        let Some((named_top, named_sessions)) = named else {
             continue;
         };
         // Read the row once: the same session may have claimed this task
@@ -3388,10 +3559,19 @@ pub(crate) async fn clear_finished_task_from_session_file(
         if matches!(row.as_ref(), Some(Err(()))) {
             return;
         }
-        let keep_claim = match row.as_ref() {
-            Some(Ok(Some(task))) => file_names_current_claim(named_session.as_deref(), task),
+        let still_held = |session: Option<&str>| match row.as_ref() {
+            Some(Ok(Some(task))) => file_names_current_claim(session, task),
             _ => false,
         };
+        // The top-level fields to clear, as the session id they name; `None`
+        // leaves them.
+        let clear_top = named_top.filter(|session| !still_held(session.as_deref()));
+        // Each session's own entry goes unless that session holds the task
+        // again.
+        let drop_sessions: Vec<String> = named_sessions
+            .into_iter()
+            .filter(|session| !still_held(Some(session.as_str())))
+            .collect();
         // Tests swap the state between the two phases here; production builds
         // have no seam.
         #[cfg(test)]
@@ -3402,7 +3582,6 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let write_path = session_path.clone();
         let write_ns_dir = ns_dir.clone();
         let write_task = task_id.to_string();
-        let write_named = named_session.clone();
         match tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             // The file may have been removed or replaced since the read
             // phase: nothing to clear, and never recreate state to look. A
@@ -3427,26 +3606,38 @@ pub(crate) async fn clear_finished_task_from_session_file(
             let Some(mut active) = read_session_object(&write_path) else {
                 return Ok(());
             };
-            if active.get("task_id").and_then(|v| v.as_str()) != Some(write_task.as_str())
-                || active
-                    .get("session_id")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    != write_named
-            {
-                return Ok(());
+            let mut changed = false;
+            // Only the claim that was recorded at the read may be cleared.
+            if let Some(named) = clear_top {
+                if active.get("task_id").and_then(|v| v.as_str()) == Some(write_task.as_str())
+                    && active
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        == named
+                {
+                    for key in [
+                        "task_id",
+                        "active_task_id",
+                        "status",
+                        "session_id",
+                        "subagent_prompt_injection",
+                    ] {
+                        active.remove(key);
+                    }
+                    changed = true;
+                }
             }
-            if keep_claim {
-                return Ok(());
+            let mut claims = take_session_claims(&mut active);
+            for session in &drop_sessions {
+                if session_claim_task(&claims, session) == Some(write_task.as_str()) {
+                    claims.remove(session);
+                    changed = true;
+                }
             }
-            for key in [
-                "task_id",
-                "active_task_id",
-                "status",
-                "session_id",
-                "subagent_prompt_injection",
-            ] {
-                active.remove(key);
+            put_session_claims(&mut active, claims);
+            if !changed {
+                return Ok(());
             }
             active.insert("updated_at".to_string(), json!(machine::timestamp()));
             if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
@@ -15642,6 +15833,351 @@ exit 0
         // In its own worktree the same candidate is still written.
         refresh_active_session_file(&store, new.path(), "MyProj", &[], None, Some(&id)).await;
         assert_eq!(session(&new)["task_id"], json!(id), "{}", session(&new));
+        // The per-session map moves with the claim: the new holder has the
+        // entry, the old worktree has none.
+        assert_eq!(
+            session(&new)["sessions"],
+            json!({ "ses_b": { "task_id": id, "status": "in_progress" } }),
+            "{}",
+            session(&new)
+        );
+        assert!(session(&old).get("sessions").is_none(), "{}", session(&old));
+    }
+
+    /// Store a fact extracted from `task_id`, so the task may complete.
+    async fn extract_a_lesson(store: &Arc<dyn VectorStore>, namespace: &str, task_id: &str) {
+        let vector = StubEmbedder.embed("the lesson").await.unwrap();
+        store
+            .upsert(
+                namespace,
+                &uuid::Uuid::new_v4().to_string(),
+                vector,
+                MemoryPayload {
+                    content: "the lesson".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "extracted_from": [task_id] }),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Claim `id` as `session` from `root`.
+    async fn claim_from(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        session: &str,
+        root: &std::path::Path,
+    ) -> String {
+        let args = json!({
+            "namespace": "MyProj", "id": id, "assignee": session,
+            "session_id": session, "cwd": root.to_string_lossy()
+        });
+        let reply = handle_task_claim(args, store.clone()).await;
+        assert!(reply.contains("in_progress"), "claim failed: {reply}");
+        reply
+    }
+
+    /// Two sessions in one project folder each keep their own claim in the
+    /// session file's `sessions` map, while the top-level fields still name
+    /// the latest claim. Ending one task removes only its session's entry.
+    #[tokio::test]
+    async fn two_sessions_in_one_folder_each_keep_their_own_claim() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
+        let t2 = create_task(&store, "MyProj", "second session's work", 2).await;
+        claim_from(&store, &t1, "s1", root.path()).await;
+        claim_from(&store, &t2, "s2", root.path()).await;
+
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["sessions"],
+            json!({
+                "s1": { "task_id": t1, "status": "in_progress" },
+                "s2": { "task_id": t2, "status": "in_progress" }
+            }),
+            "{file}"
+        );
+        // The top-level fields are unchanged: the latest claim.
+        assert_eq!(file["task_id"], json!(t2), "{file}");
+        assert_eq!(file["session_id"], json!("s2"), "{file}");
+
+        // Completing s1's task removes only s1's entry, though the top-level
+        // fields name s2's task.
+        extract_a_lesson(&store, "MyProj", &t1).await;
+        let completed = handle_task_complete(
+            json!({
+                "namespace": "MyProj", "id": t1, "session_id": "s1",
+                "reason": "done", "cwd": root.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(completed.is_ok(), "{completed:?}");
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["sessions"],
+            json!({ "s2": { "task_id": t2, "status": "in_progress" } }),
+            "{file}"
+        );
+        assert_eq!(file["task_id"], json!(t2), "{file}");
+
+        // Releasing s2's task removes its entry and the top-level fields.
+        let released = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": t2, "status": "open", "session_id": "s2",
+                "cwd": root.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(released.contains("\"open\""), "{released}");
+        let file = stored_session(root.path());
+        assert!(file.get("sessions").is_none(), "{file}");
+        assert!(file.get("task_id").is_none(), "{file}");
+    }
+
+    /// Blocking a task removes its session's entry, as it clears the
+    /// top-level fields.
+    #[tokio::test]
+    async fn blocking_a_task_removes_its_sessions_entry() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
+        let t2 = create_task(&store, "MyProj", "second session's work", 2).await;
+        claim_from(&store, &t1, "s1", root.path()).await;
+        claim_from(&store, &t2, "s2", root.path()).await;
+        let blocked = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": t1, "status": "blocked", "session_id": "s1",
+                "note": "waiting on a review", "cwd": root.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(blocked.contains("\"blocked\""), "{blocked}");
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["sessions"],
+            json!({ "s2": { "task_id": t2, "status": "in_progress" } }),
+            "{file}"
+        );
+    }
+
+    /// A claimed row that carries no session id names nobody, so writing it
+    /// adds no entry and leaves the others as they are. (task_claim itself
+    /// requires a session id; this covers any other write of such a row.)
+    #[test]
+    fn a_task_without_a_session_id_leaves_the_sessions_map_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".NeuroStrata")).unwrap();
+        let sessions = json!({ "s1": { "task_id": "task-1", "status": "in_progress" } });
+        std::fs::write(
+            test_session_path(dir.path()),
+            json!({ "namespace": "MyProj", "sessions": sessions }).to_string(),
+        )
+        .unwrap();
+        for task in [
+            json!({ "status": "in_progress" }),
+            json!({ "status": "in_progress", "session_id": "  " }),
+        ] {
+            let payload = MemoryPayload {
+                content: "unattributed work".to_string(),
+                user_id: "kenton".to_string(),
+                memory_type: "task".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({ "task": task }),
+            };
+            persist_active_session_file_with_home(
+                dir.path(),
+                "MyProj",
+                &[],
+                Some(("task-2", &payload)),
+                &[],
+            );
+            let file = stored_session(dir.path());
+            assert_eq!(file["task_id"], json!("task-2"), "{file}");
+            assert_eq!(file["sessions"], sessions, "{file}");
+        }
+    }
+
+    /// A snapshot drops an entry whose task is no longer that session's claim
+    /// in progress (finished elsewhere, archived, never existed), and keeps
+    /// one that is.
+    #[tokio::test]
+    async fn a_snapshot_drops_entries_whose_task_is_no_longer_held() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let t1 = create_task(&store, "MyProj", "held work", 2).await;
+        let t2 = create_task(&store, "MyProj", "archived work", 2).await;
+        claim_from(&store, &t1, "s1", root.path()).await;
+        claim_from(&store, &t2, "s2", root.path()).await;
+        // Archive t2 behind the session file's back.
+        let (vector, mut payload) = store.get("MyProj", &t2).await.unwrap().unwrap();
+        payload.metadata["archived"] = json!(true);
+        store.upsert("MyProj", &t2, vector, payload).await.unwrap();
+        // And an entry for a task that does not exist.
+        let path = test_session_path(root.path());
+        let mut file = stored_session(root.path());
+        file["sessions"]["gone"] = json!({ "task_id": "MyProj-none", "status": "in_progress" });
+        std::fs::write(&path, file.to_string()).unwrap();
+
+        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["sessions"],
+            json!({ "s1": { "task_id": t1, "status": "in_progress" } }),
+            "{file}"
+        );
+    }
+
+    /// A snapshot checks the sessions' entries without holding the session-file
+    /// lock: one row read per entry must not hold up other session-file
+    /// writes. Only an entry already found stale is read again under the lock.
+    #[tokio::test]
+    async fn the_stale_entry_check_reads_rows_outside_the_session_file_lock() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let t1 = create_task(&store, "MyProj", "held work", 2).await;
+        let t2 = create_task(&store, "MyProj", "other held work", 2).await;
+        claim_from(&store, &t1, "s1", root.path()).await;
+        claim_from(&store, &t2, "s2", root.path()).await;
+        let path = test_session_path(root.path());
+        let mut file = stored_session(root.path());
+        file["sessions"]["gone"] = json!({ "task_id": "MyProj-none", "status": "in_progress" });
+        std::fs::write(&path, file.to_string()).unwrap();
+
+        // The hook is process-wide: count only this test's thread, and retry
+        // the lock briefly so another test holding it is not read as ours.
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let lock_free = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lock_free.clone();
+        let this_test = std::thread::current().id();
+        let _clear = ClearHook;
+        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+            if std::thread::current().id() != this_test {
+                return;
+            }
+            let free = (0..200).any(|_| {
+                SESSION_FILE_LOCK.try_lock().is_ok() || {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    false
+                }
+            });
+            seen.lock().unwrap().push(free);
+        }));
+        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
+        drop(_clear);
+
+        let reads = lock_free.lock().unwrap().clone();
+        // Three entries read before the lock, then the one stale entry again.
+        assert_eq!(reads, vec![true, true, true, false], "lock free per row read");
+        assert_eq!(
+            stored_session(root.path())["sessions"],
+            json!({
+                "s1": { "task_id": t1, "status": "in_progress" },
+                "s2": { "task_id": t2, "status": "in_progress" }
+            })
+        );
+    }
+
+    /// Every daemon write of the session file keeps the other sessions'
+    /// entries: a snapshot refresh (with and without a candidate) and the
+    /// cleanup of a finished task that is not theirs.
+    #[tokio::test]
+    async fn snapshot_and_cleanup_keep_other_sessions_entries() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
+        let t2 = create_task(&store, "MyProj", "second session's work", 2).await;
+        let t3 = create_task(&store, "MyProj", "third session's work", 2).await;
+        claim_from(&store, &t1, "s1", root.path()).await;
+        claim_from(&store, &t2, "s2", root.path()).await;
+        let both = json!({
+            "s1": { "task_id": t1, "status": "in_progress" },
+            "s2": { "task_id": t2, "status": "in_progress" }
+        });
+        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
+        assert_eq!(stored_session(root.path())["sessions"], both);
+        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, Some(&t1)).await;
+        assert_eq!(stored_session(root.path())["sessions"], both);
+
+        // A third session claims and finishes its task elsewhere in the
+        // folder's history: its cleanup leaves s1 and s2 alone.
+        claim_from(&store, &t3, "s3", root.path()).await;
+        extract_a_lesson(&store, "MyProj", &t3).await;
+        let completed = handle_task_complete(
+            json!({
+                "namespace": "MyProj", "id": t3, "session_id": "s3",
+                "reason": "done", "cwd": root.path().to_string_lossy()
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(completed.is_ok(), "{completed:?}");
+        assert_eq!(stored_session(root.path())["sessions"], both);
+        clear_finished_task_from_session_file(&store, "MyProj", &t3, &[root.path().to_path_buf()])
+            .await;
+        assert_eq!(stored_session(root.path())["sessions"], both);
+    }
+
+    /// Claims from two sessions landing at once both keep their entry: every
+    /// write is a read-modify-write under the session-file locks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_claims_from_two_sessions_both_keep_their_entry() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        for iteration in 0..6 {
+            let root = git_checkout();
+            let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
+            let t2 = create_task(&store, "MyProj", "second session's work", 2).await;
+            let spawn_claim = |id: String, session: &'static str| {
+                let store = store.clone();
+                let root = root.path().to_path_buf();
+                tokio::spawn(async move { claim_from(&store, &id, session, &root).await })
+            };
+            let (a, b) = (spawn_claim(t1.clone(), "s1"), spawn_claim(t2.clone(), "s2"));
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                a.await.unwrap();
+                b.await.unwrap();
+            })
+            .await
+            .expect("no claim deadlocked");
+            let file = stored_session(root.path());
+            assert_eq!(
+                file["sessions"],
+                json!({
+                    "s1": { "task_id": t1, "status": "in_progress" },
+                    "s2": { "task_id": t2, "status": "in_progress" }
+                }),
+                "iteration {iteration}: {file}"
+            );
+        }
     }
 
     /// Write a valid root marker for `namespace` at `root`.

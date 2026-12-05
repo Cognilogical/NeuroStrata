@@ -1650,6 +1650,27 @@ export function addSessionWorktree(toolName, args, projectDir) {
     return true;
 }
 /**
+ * A claim records the harness's own session id. The agent cannot see that id
+ * and often passes a label, so the daemon's per-session entry in
+ * `.NeuroStrata/active_session.json` (keyed by the claim's session_id) would
+ * not be found by the session that reads it. task_claim always gets the id;
+ * task_update only when it carries a session_id, since adding one to a
+ * holderless update turns it into a claim. Changes `args` in place; true when
+ * it did.
+ */
+export function stampHarnessSessionId(toolName, args, sessionId) {
+    if (!sessionId || args === null || typeof args !== 'object')
+        return false;
+    const tool = canonicalToolName(toolName);
+    const stamp = tool === 'neurostrata_task_claim' ||
+        (tool === 'neurostrata_task_update' &&
+            asString(args.session_id) !== undefined);
+    if (!stamp || args.session_id === sessionId)
+        return false;
+    args.session_id = sessionId;
+    return true;
+}
+/**
  * 1. Walk up to findProjectRoot(startDir) checking <dir>/.NeuroStrata/session_queries.json;
  *    if it parses as JSON with a non-empty string .namespace, return it trimmed.
  * 2. Otherwise return basename(findProjectRoot(startDir)) || "default".
@@ -4315,7 +4336,45 @@ export function upsertWorkingSetFrame(sink, frame) {
 }
 function wsActiveParent(scope) {
     const loaded = wsReadParent(scope);
-    return loaded.status === 'valid' && loaded.parent ? loaded.parent : {};
+    return loaded.status === 'valid' && loaded.parent
+        ? sessionOwnParent(loaded.parent, scope.sessionId)
+        : {};
+}
+/**
+ * active_session.json is one file per project folder, and its top-level task
+ * fields name the latest claim there, whichever session made it. The daemon
+ * also keeps each session's own claim under `sessions` (keyed by the claim's
+ * session id). A session with its own entry sees that task; a session without
+ * one sees the top-level fields, as before the map existed, because claims
+ * made before the harness's id was stamped, from OpenCode Code Mode, or by
+ * OpenCode subagents carry other ids and must not lose their task.
+ */
+export function sessionOwnParent(parent, sessionId) {
+    const own = sessionOwnClaim(parent, sessionId);
+    if (!own)
+        return parent;
+    const view = {
+        ...parent,
+        task_id: own.taskId,
+        status: own.status ?? 'in_progress',
+        session_id: sessionId
+    };
+    delete view.active_task_id;
+    // The saved task block belongs to the top-level task.
+    if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+        delete view.subagent_prompt_injection;
+    return view;
+}
+/** This session's own entry in the session file's `sessions` map, if any. */
+function sessionOwnClaim(parent, sessionId) {
+    if (!sessionId)
+        return undefined;
+    const sessions = asRecord(parent?.sessions);
+    if (Array.isArray(sessions) || !Object.hasOwn(sessions, sessionId))
+        return undefined;
+    const entry = asRecord(sessions[sessionId]);
+    const taskId = asString(entry.task_id);
+    return taskId ? { taskId, status: asString(entry.status) } : undefined;
 }
 function wsRememberEvent(state, eventId) {
     if (!eventId || !wsText(eventId, 256))
@@ -6145,7 +6204,7 @@ export async function sessionContextHandler(event, config) {
     const loaded = wsReadParent(scope);
     if (loaded.status !== 'valid' || !loaded.parent)
         return;
-    const active = loaded.parent;
+    const active = sessionOwnParent(loaded.parent, scope.sessionId);
     const taskId = asString(active.task_id ?? active.active_task_id);
     const goldenRules = Array.isArray(active.golden_rules)
         ? active.golden_rules.filter((g) => typeof g === 'string' && g.trim() !== '')
@@ -6371,16 +6430,25 @@ const NEUROSTRATA_NATIVE_TOOLS = new Set([
     'neurostrata_task_get'
 ]);
 /**
- * Read the active task_id from `.NeuroStrata/active_session.json` so the
- * plugin can forward it as parent_task_id on candidate submission, reaching
- * the server-side auto-commit gate (task_id.is_some()) from the live hook.
+ * Read this session's active task_id from `.NeuroStrata/active_session.json`
+ * so the plugin can forward it as parent_task_id on candidate submission,
+ * reaching the server-side auto-commit gate (task_id.is_some()) from the live
+ * hook. When the file carries the daemon's per-session `sessions` map, only
+ * this session's own entry counts: crediting a candidate to the top-level
+ * task would credit another session's work. A file without the map (an older
+ * daemon) keeps the top-level task.
  */
-function readActiveTaskId(projectRoot) {
+export function readActiveTaskId(projectRoot, sessionId) {
     const sessionPath = join(projectRoot, '.NeuroStrata', 'active_session.json');
     if (!existsSync(sessionPath))
         return null;
     try {
         const active = asRecord(JSON.parse(readFileSync(sessionPath, 'utf8')));
+        const sessions = active.sessions;
+        if (typeof sessions === 'object' &&
+            sessions !== null &&
+            !Array.isArray(sessions))
+            return sessionOwnClaim(active, sessionId ?? undefined)?.taskId ?? null;
         return asString(active?.task_id ?? active?.active_task_id) || null;
     }
     catch {
@@ -6601,7 +6669,7 @@ const executeAfterHandler = async (output, secondArg) => {
     if (config.intentDetection.enabled &&
         rawText &&
         !isReadOnlyInspectionTool(toolName)) {
-        const activeTaskId = readActiveTaskId(effectiveProjectRoot(config));
+        const activeTaskId = readActiveTaskId(effectiveProjectRoot(config), sessionId);
         const candidates = extractTurnCandidates({
             role: 'assistant',
             content: rawText,
@@ -6625,6 +6693,9 @@ const executeBeforeHandler = async (input) => {
     const args = firstRecord(input?.input, input?.args, input);
     const altArgs = asRecord(input?.args);
     addSessionWorktree(toolName, args, effectiveProjectRoot(config));
+    const hostSessionId = asString(input?.sessionID) ?? asString(input?.session_id);
+    for (const target of new Set([args, altArgs]))
+        stampHarnessSessionId(toolName, target, hostSessionId);
     // Bug 3: OpenCode V2 Code Mode execution inspection.
     if (isCodeExecTool(toolName)) {
         const code = String(input?.input?.code ?? input?.args?.code ?? input?.code ?? '');
@@ -6938,6 +7009,7 @@ export async function handleHookEvent(event) {
         // task_claim / get_snapshot get the session's project folder as
         // `worktree`; the allow below carries the changed input.
         addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config));
+        stampHarnessSessionId(toolNameRaw, toolInput, asString(event.session_id) ?? asString(event.sessionID));
         // Track native task mutation tools (claim/update/complete) for state bookkeeping.
         trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event));
         // Code execution: inspect OpenCode V2 Code Mode to update task/session state.

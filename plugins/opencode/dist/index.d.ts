@@ -188,6 +188,16 @@ export declare function isSessionScopedTool(toolName: string): boolean;
  */
 export declare function addSessionWorktree(toolName: string, args: Record<string, unknown>, projectDir: string | undefined): boolean;
 /**
+ * A claim records the harness's own session id. The agent cannot see that id
+ * and often passes a label, so the daemon's per-session entry in
+ * `.NeuroStrata/active_session.json` (keyed by the claim's session_id) would
+ * not be found by the session that reads it. task_claim always gets the id;
+ * task_update only when it carries a session_id, since adding one to a
+ * holderless update turns it into a claim. Changes `args` in place; true when
+ * it did.
+ */
+export declare function stampHarnessSessionId(toolName: string, args: Record<string, unknown>, sessionId: string | undefined): boolean;
+/**
  * 1. Walk up to findProjectRoot(startDir) checking <dir>/.NeuroStrata/session_queries.json;
  *    if it parses as JSON with a non-empty string .namespace, return it trimmed.
  * 2. Otherwise return basename(findProjectRoot(startDir)) || "default".
@@ -586,6 +596,16 @@ export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Tex
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
 export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boolean;
+/**
+ * active_session.json is one file per project folder, and its top-level task
+ * fields name the latest claim there, whichever session made it. The daemon
+ * also keeps each session's own claim under `sessions` (keyed by the claim's
+ * session id). A session with its own entry sees that task; a session without
+ * one sees the top-level fields, as before the map existed, because claims
+ * made before the harness's id was stamped, from OpenCode Code Mode, or by
+ * OpenCode subagents carry other ids and must not lose their task.
+ */
+export declare function sessionOwnParent(parent: Record<string, unknown>, sessionId: string | undefined): Record<string, unknown>;
 export declare function wsSyncBridges(state: WorkingSetState, parent: Record<string, unknown>): void;
 /** Observe or advance one native turn, deduplicating native event/turn identity. */
 export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string): Promise<{
@@ -804,6 +824,16 @@ export declare const pendingRecallByCall: Map<string, string>;
  * `event.toolName` is checked first.
  */
 export declare function extractToolName(event: any): string;
+/**
+ * Read this session's active task_id from `.NeuroStrata/active_session.json`
+ * so the plugin can forward it as parent_task_id on candidate submission,
+ * reaching the server-side auto-commit gate (task_id.is_some()) from the live
+ * hook. When the file carries the daemon's per-session `sessions` map, only
+ * this session's own entry counts: crediting a candidate to the top-level
+ * task would credit another session's work. A file without the map (an older
+ * daemon) keeps the top-level task.
+ */
+export declare function readActiveTaskId(projectRoot: string, sessionId?: string | null): string | null;
 export declare function initialize(ctx: any): Promise<void>;
 export declare function handleHookEvent(event: Record<string, unknown>): Promise<Record<string, unknown>>;
 export declare const handleClaudeHookEvent: typeof handleHookEvent;
