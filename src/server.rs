@@ -7016,13 +7016,15 @@ async fn get_snapshot_reading(
                     Some(_) => resolvable += 1,
                     None => {
                         missing += 1;
-                        if missing_samples.len() < 3 {
-                            missing_samples.push(edge.target_id.clone());
-                        }
+                        missing_samples.push(edge.target_id.clone());
                     }
                 }
             }
         }
+        // The three smallest, so the sample does not depend on which read
+        // the doctor used or the order the store returned its rows.
+        missing_samples.sort();
+        missing_samples.truncate(3);
         let mut findings: Vec<String> = Vec::new();
         // If version changed, auto-upgrade namespace hygiene.
         if !last_run_version.is_empty() && last_run_version != current_version {
@@ -23689,6 +23691,76 @@ mod tests {
             }
         }
         assert_eq!(texts[0], texts[1]);
+    }
+
+    /// The doctor names the same three missing targets whichever read it used
+    /// and whatever order the store returned the rows in.
+    #[tokio::test]
+    async fn doctor_samples_are_the_same_whatever_read_or_order() {
+        fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
+            let mut p = payload(&format!("row {id}"));
+            p.memory_type = memory_type.to_string();
+            p.metadata = metadata;
+            (id.to_string(), p)
+        }
+        // Enough counted and dated rows for the narrow read to settle the
+        // top five and the strap, so the doctor reads the namespace itself.
+        let mut rows: Vec<(String, MemoryPayload)> = (0..5)
+            .map(|i| {
+                row(
+                    &format!("k{i}"),
+                    "rule",
+                    serde_json::json!({ "access_count": 50 + i }),
+                )
+            })
+            .collect();
+        for (i, domain) in ["da", "db", "dc"].iter().enumerate() {
+            rows.push(row(
+                &format!("s{i}"),
+                "fact",
+                serde_json::json!({ "domain": domain, "valid_from": 1_000 + i }),
+            ));
+        }
+        // Read order and access order both put miss-d first.
+        for (id, count, target) in [
+            ("g1", 4, "miss-d"),
+            ("g2", 3, "miss-c"),
+            ("g3", 2, "miss-a"),
+            ("g4", 1, "miss-b"),
+        ] {
+            rows.push(row(
+                id,
+                "fact",
+                serde_json::json!({ "access_count": count, "governs": [target] }),
+            ));
+        }
+        for read in [SnapshotRead::Narrow, SnapshotRead::Full] {
+            for reversed in [false, true] {
+                let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+                let ordered: Vec<&(String, MemoryPayload)> = if reversed {
+                    rows.iter().rev().collect()
+                } else {
+                    rows.iter().collect()
+                };
+                for (id, p) in ordered {
+                    store
+                        .upsert("probe", id, vec![0.1, 0.2, 0.3, 0.4], p.clone())
+                        .await
+                        .expect("seed a row");
+                }
+                let text = get_snapshot_reading(
+                    serde_json::json!({ "namespace": "probe" }),
+                    store,
+                    read,
+                )
+                .await
+                .expect("snapshot");
+                assert!(
+                    text.contains("declared targets matching nothing: 4 (e.g. miss-a, miss-b, miss-c)"),
+                    "{read:?} reversed={reversed}: {text}"
+                );
+            }
+        }
     }
 
     // ── Search evidence rendering tests ───────────────────────────────
