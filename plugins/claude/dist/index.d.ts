@@ -659,7 +659,14 @@ export interface CodeModeInspection {
  */
 export declare function inspectCodeModeExecution(code: string): CodeModeInspection;
 export declare const PREFETCH_LRU_CAP = 128;
-export declare const PREFETCH_MAX_CHARS = 2048;
+/**
+ * The max_chars sent with a file-touch lookup: the daemon returns memories
+ * whole, and pointers for the rest, within this size; nothing is cut. Claude
+ * Code replaces a hook string over 10,000 characters with a 2,000-character
+ * preview. 6,500 leaves room for the heading and the AST line, which reached
+ * 2,770 characters in the recall baseline.
+ */
+export declare const PREFETCH_MAX_CHARS = 6500;
 export declare const prefetchedPaths: Map<string, number>;
 export declare const injectedMemoryIds: Set<string>;
 export interface FileMemoryHit {
@@ -811,6 +818,8 @@ export declare function fetchContextPlan(opts: {
     max_items?: number;
     max_bytes?: number;
     format?: 'json' | 'text';
+    include_code_ast?: boolean;
+    project_root?: string;
 }): Promise<string>;
 export declare function createHarnessPlugin(pluginId?: string, harnessName?: string): {
     id: string;

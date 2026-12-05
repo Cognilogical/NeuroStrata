@@ -4551,12 +4551,10 @@ function wsRecallStub(
   const duplicateText =
     ids.length === 0 &&
     state.evicted_stubs.some((stub) => stub.id === `text:${wsSha(normalized)}`)
-  if (
-    Buffer.byteLength(normalized) <= TOOL_GC_INLINE_THRESHOLD_BYTES &&
-    !allResident &&
-    !duplicateText
-  )
-    return { text: block, changed: false }
+  // A recall block is never cut for size: prefetchMemoriesForFile already
+  // sends each memory whole or as a pointer. It turns into pointers only when
+  // it repeats what the working set already holds.
+  if (!allResident && !duplicateText) return { text: block, changed: false }
   const pointers: string[] = []
   const additions: WorkingSetStub[] = []
   if (ids.length > 0) {
@@ -4597,18 +4595,7 @@ function wsRecallStub(
       ...state.evicted_stubs.filter((entry) => entry.id !== stub.id),
       stub
     ]
-  const { head, tail } = wsOutputSummary(block)
-  return {
-    text: [
-      '[NeuroStrata GC Summary — head]',
-      head,
-      '[NeuroStrata GC Summary — tail]',
-      tail,
-      ...pointers,
-      ''
-    ].join('\n'),
-    changed: true
-  }
+  return { text: [...pointers, ''].join('\n'), changed: true }
 }
 
 function wsHeaderValue(value: unknown, maxBytes: number): string {
@@ -6194,7 +6181,14 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
 // ──────────────────────────────────────────────────────────────────────
 
 export const PREFETCH_LRU_CAP = 128
-export const PREFETCH_MAX_CHARS = 2048
+/**
+ * The max_chars sent with a file-touch lookup: the daemon returns memories
+ * whole, and pointers for the rest, within this size; nothing is cut. Claude
+ * Code replaces a hook string over 10,000 characters with a 2,000-character
+ * preview. 6,500 leaves room for the heading and the AST line, which reached
+ * 2,770 characters in the recall baseline.
+ */
+export const PREFETCH_MAX_CHARS = 6500
 export const prefetchedPaths = new Map<string, number>()
 export const injectedMemoryIds = new Set<string>()
 
@@ -6272,14 +6266,26 @@ function formatFileMemorySnippet(hit: FileMemoryHit): string {
   return `[NeuroStrata ${hit.memory_type} ${hit.id}${where}] ${hit.content}`
 }
 
-function capSnippets(snippets: string[]): string[] {
-  let total = 0
-  const out: string[] = []
-  for (const snippet of snippets) {
-    if (total >= PREFETCH_MAX_CHARS) break
-    const room = PREFETCH_MAX_CHARS - total
-    out.push(snippet.length > room ? snippet.slice(0, room) : snippet)
-    total += Math.min(snippet.length, room) + 1
+/**
+ * The pointers the daemon sends for memories it left out to stay within
+ * max_chars. A pointer carries no text of the memory.
+ */
+function parseNotShownEntries(body: Record<string, unknown>): RawFileRecallEntry[] {
+  if (!Array.isArray(body.not_shown)) return []
+  const out: RawFileRecallEntry[] = []
+  for (const item of body.not_shown) {
+    const rec = asRecord(item)
+    const id = asString(rec.id)
+    if (!id) continue
+    const type = asString(rec.memory_type) ?? 'memory'
+    const note =
+      asString(rec.note) ??
+      'Not shown. Fetch it with neurostrata_get_memory before relying on it.'
+    out.push({
+      dedupKey: `${id}:`,
+      snippet: `[NeuroStrata ${type} ${id}] ${note}`,
+      pointer: true
+    })
   }
   return out
 }
@@ -6349,6 +6355,8 @@ function recordLocalSessionQuery(
 interface RawFileRecallEntry {
   dedupKey?: string
   snippet: string
+  /** A pointer to a memory the daemon left out; it is not marked delivered. */
+  pointer?: boolean
 }
 
 const subagentFileRecallCache = new Map<string, RawFileRecallEntry[]>()
@@ -6402,6 +6410,7 @@ function parseRawFileRecallEntries(
       snippet: formatFileMemorySnippet(hit)
     })
   }
+  entries.push(...parseNotShownEntries(body))
   let astDetail = ''
   if (
     Array.isArray(body.related_memories) &&
@@ -6472,7 +6481,8 @@ export async function prefetchMemoriesForFile(
     const text = await mcpClient.callTool('neurostrata_memories_for_file', {
       namespace,
       path: normalized,
-      limit: 5
+      limit: 5,
+      max_chars: PREFETCH_MAX_CHARS
     })
     recordPrefetchedPath(key)
     // Persist conceptual bridges from the hits into active_session.json so
@@ -6521,13 +6531,16 @@ export async function prefetchMemoriesForFile(
     for (const entry of entries) {
       if (entry.dedupKey) {
         if (injectedMemoryIds.has(entry.dedupKey)) continue
-        injectedMemoryIds.add(entry.dedupKey)
-        added.push(entry.dedupKey)
+        // A pointer is not the memory: a later touch may still send it whole.
+        if (!entry.pointer) {
+          injectedMemoryIds.add(entry.dedupKey)
+          added.push(entry.dedupKey)
+        }
       }
       out.push(entry.snippet)
     }
     pendingPrefetchDeliveries.set(key, added)
-    return capSnippets(out)
+    return out
   } catch {
     return []
   }
@@ -6584,7 +6597,8 @@ async function recallMemoriesForSubagentFile(
       const text = await mcpClient.callTool('neurostrata_memories_for_file', {
         namespace,
         path: normalized,
-        limit: 5
+        limit: 5,
+        max_chars: PREFETCH_MAX_CHARS
       })
       try {
         recordLocalSessionQuery(
@@ -6607,11 +6621,11 @@ async function recallMemoriesForSubagentFile(
   for (const entry of entries) {
     if (entry.dedupKey) {
       if (seenInPrompt.has(entry.dedupKey)) continue
-      seenInPrompt.add(entry.dedupKey)
+      if (!entry.pointer) seenInPrompt.add(entry.dedupKey)
     }
     out.push(entry.snippet)
   }
-  return capSnippets(out)
+  return out
 }
 
 export function formatFileTouchRecallBlock(
@@ -7874,7 +7888,7 @@ const executeAfterHandler = async (
         }
         if (snippets.length > 0) {
           confirmPrefetchDelivery(config.namespace, fp)
-          let block = `[NeuroStrata File Context — ${normalizedPath}]\n${snippets.slice(0, 2).join('\n')}`
+          let block = `[NeuroStrata File Context — ${normalizedPath}]\n${snippets.join('\n')}`
           if (scope) block = await dehydrateWorkingSetRecall(scope, block)
           suffixParts.push(block)
         }
@@ -8571,6 +8585,8 @@ export async function fetchContextPlan(opts: {
   max_items?: number
   max_bytes?: number
   format?: 'json' | 'text'
+  include_code_ast?: boolean
+  project_root?: string
 }): Promise<string> {
   if (!mcpClient) throw new Error('NeuroStrata MCP client not initialized')
   return await mcpClient.callTool('neurostrata_context_plan', opts)

@@ -235,20 +235,7 @@ async fn search_inner(
     let outcome = store
         .with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            let vec_str = format!(
-                "[{}]",
-                // R16: defense-in-depth (no native bind in lbug 0.20.4).
-                // Always emit decimal (e.g. 0 → 0.0) so ARRAY_DISTANCE
-                // binder never sees pure-integer arrays.
-                vector.iter().map(|f| {
-                    let s = format!("{}", f);
-                    if s.contains('.') || s.contains('e') || s.contains('E') {
-                        s
-                    } else {
-                        format!("{}.0", s)
-                    }
-                }).collect::<Vec<_>>().join(",")
-            );
+            let vec_str = cypher_float_array(&vector);
             let now = chrono::Utc::now().timestamp();
 
             // Active generations for this namespace, resolved per source so a
@@ -8833,6 +8820,25 @@ fn norm_path(
         .collect()
 }
 
+/// A Cypher float-array literal for `vector`. There is no native bind in
+/// lbug 0.20.4, so vectors are spelled into the query; every element is
+/// written with a decimal point (0 as 0.0) because the ARRAY_DISTANCE binder
+/// refuses a pure-integer array.
+fn cypher_float_array(vector: &[f32]) -> String {
+    let elements: Vec<String> = vector
+        .iter()
+        .map(|f| {
+            let s = format!("{}", f);
+            if s.contains('.') || s.contains('e') || s.contains('E') {
+                s
+            } else {
+                format!("{}.0", s)
+            }
+        })
+        .collect();
+    format!("[{}]", elements.join(","))
+}
+
 pub(crate) fn escape_ladybug_string(s: &str) -> String {
     s.replace("\\", "\\\\").replace("'", "\\'")
 }
@@ -10338,6 +10344,34 @@ impl LadybugStore {
             .write()
             .expect("lexical index lock")
             .remove_where(namespace, predicate);
+    }
+
+    /// `VectorStore::search` with explicit `include_code_ast` gating: when it
+    /// is false, ingested code and document rows (`code_ast`, `doc_section`)
+    /// are left out before the candidate budget is spent, so they never take
+    /// a slot another memory could have filled.
+    pub async fn search_with_code_ast(
+        &self,
+        namespace: &str,
+        vector: Vec<f32>,
+        limit: usize,
+        include_code_ast: bool,
+    ) -> Result<Vec<SearchResult>> {
+        let outcome = search_inner(
+            self,
+            namespace,
+            vector,
+            limit,
+            false,
+            false,
+            include_code_ast,
+            HashSet::new(),
+            None,
+            true,
+            crate::traits::SearchMode::Default,
+        )
+        .await?;
+        Ok(outcome.results)
     }
 
     /// Search with domain expansion, explicit `include_code_ast` gating, and
@@ -15949,20 +15983,7 @@ impl VectorStore for LadybugStore {
             let safe_location_lines = escape_ladybug_string(&payload.location_lines);
             let safe_metadata = escape_ladybug_string(&serde_json::to_string(&payload.metadata)?);
 
-            let vec_str = format!(
-                "[{}]",
-                // R16: defense-in-depth (no native bind in lbug 0.20.4).
-                // Always emit decimal (e.g. 0 → 0.0) so ARRAY_DISTANCE
-                // binder never sees pure-integer arrays.
-                vector.iter().map(|f| {
-                    let s = format!("{}", f);
-                    if s.contains('.') || s.contains('e') || s.contains('E') {
-                        s
-                    } else {
-                        format!("{}.0", s)
-                    }
-                }).collect::<Vec<_>>().join(",")
-            );
+            let vec_str = cypher_float_array(&vector);
 
             if row_exists {
                 // Update only the row this namespace owns. A foreign row with
@@ -16534,20 +16555,7 @@ impl VectorStore for LadybugStore {
 
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            let vec_str = format!(
-                "[{}]",
-                // R16: defense-in-depth (no native bind in lbug 0.20.4).
-                // Always emit decimal (e.g. 0 → 0.0) so ARRAY_DISTANCE
-                // binder never sees pure-integer arrays.
-                vector.iter().map(|f| {
-                    let s = format!("{}", f);
-                    if s.contains('.') || s.contains('e') || s.contains('E') {
-                        s
-                    } else {
-                        format!("{}.0", s)
-                    }
-                }).collect::<Vec<_>>().join(",")
-            );
+            let vec_str = cypher_float_array(&vector);
             let now = chrono::Utc::now().timestamp();
 
             const FETCH_MULTIPLIER: usize = 10;
@@ -19106,14 +19114,48 @@ fn is_symbol_of(logical_path: &str, path: &str, symbol: &str) -> bool {
     name == symbol
 }
 
+/// The extractor the mention detector stamps on the `RELATES_TO` edges it
+/// writes from a memory's text.
+const MENTION_EXTRACTOR: &str = "mention-detector";
+
+/// Whether a memory that governs a file inside the folder `folder_id` is
+/// about that file rather than the whole folder. Then naming the folder in
+/// its text (an automatic mention link) must not serve it on every file the
+/// folder holds. Declared links are not judged here: the caller asks only
+/// for mention edges.
+fn governs_a_file_inside(folder_id: &str, metadata: &Value) -> bool {
+    let path = |id: &str| -> String {
+        let logical = crate::parser::generation::logical_path_of(id);
+        // `./a`, `a\b` and a trailing `/` are the same path to the store.
+        crate::parser::ingest::normalize_node_path(logical.split('#').next().unwrap_or(""))
+    };
+    let folder = path(folder_id);
+    if folder.is_empty() {
+        return false;
+    }
+    let inside = format!("{folder}/");
+    metadata
+        .get("governs")
+        .and_then(Value::as_array)
+        .is_some_and(|governs| {
+            governs
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|g| path(g).starts_with(&inside))
+        })
+}
+
 /// Runs one edge query and turns its rows into hits. `kind_of` maps a returned
-/// target id to the match kind it represents; `edge_name` names the relation in
-/// the explanation (`governs` vs `relates to`).
+/// target id, the hit's metadata and the edge's extractor (the optional 11th
+/// column, empty when the query returns none) to the match kind it
+/// represents, or to `None` when that edge does not make the memory a match;
+/// `edge_name` names the relation in the explanation (`governs` vs
+/// `relates to`).
 fn edge_hits_from_rows(
     conn: &Connection,
     query: &str,
     memory_types: &[String],
-    kind_of: impl Fn(&str) -> GraphMatchKind,
+    kind_of: impl Fn(&str, &Value, &str) -> Option<GraphMatchKind>,
     edge_name: &str,
     census: &mut LinkedFilesCensus,
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
@@ -19173,6 +19215,13 @@ fn edge_hits_from_rows(
         {
             continue;
         }
+        let extractor = match row.get(10) {
+            Some(lbug::Value::String(s)) => s.as_str(),
+            _ => "",
+        };
+        let Some(match_kind) = kind_of(&target_id, &metadata, extractor) else {
+            continue;
+        };
         let access_count = metadata
             .get("access_count")
             .and_then(|v| v.as_i64())
@@ -19181,7 +19230,7 @@ fn edge_hits_from_rows(
             id,
             memory_type,
             content,
-            match_kind: kind_of(&target_id),
+            match_kind,
             access_count,
             explanation: format!("{} {}", edge_name, target_id),
             metadata,
@@ -19233,11 +19282,13 @@ fn graph_hits_from_edges(
             conn,
             &governs_query,
             memory_types,
-            |target| {
-                kind_by_id
-                    .get(target)
-                    .copied()
-                    .unwrap_or(GraphMatchKind::MetadataFallback)
+            |target, _, _| {
+                Some(
+                    kind_by_id
+                        .get(target)
+                        .copied()
+                        .unwrap_or(GraphMatchKind::MetadataFallback),
+                )
             },
             "governs",
             census,
@@ -19247,14 +19298,28 @@ fn graph_hits_from_edges(
         // RELATES_TO is undirected, so both orientations are queried explicitly
         // (the stored edge is still a directed row).
         let relates_out_query = format!(
-            "MATCH (m:Memory)-[:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
+            "MATCH (m:Memory)-[r:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata, r.extractor",
             id_list, safe_ns
         );
+        // Only this orientation carries automatic mention links (the mention
+        // detector writes `memory -RELATES_TO-> target`). A mention link to a
+        // folder does not count when the memory governs a file inside it; a
+        // declared link to the same folder is its own row and still counts.
         hits.extend(edge_hits_from_rows(
             conn,
             &relates_out_query,
             memory_types,
-            |_| GraphMatchKind::Related,
+            |target, metadata, extractor| {
+                let folder = kind_by_id.get(target) == Some(&GraphMatchKind::AncestorDirectory);
+                if folder
+                    && extractor == MENTION_EXTRACTOR
+                    && governs_a_file_inside(target, metadata)
+                {
+                    None
+                } else {
+                    Some(GraphMatchKind::Related)
+                }
+            },
             "relates to",
             census,
             active_by_ns,
@@ -19267,7 +19332,7 @@ fn graph_hits_from_edges(
             conn,
             &relates_in_query,
             memory_types,
-            |_| GraphMatchKind::Related,
+            |_, _, _| Some(GraphMatchKind::Related),
             "relates to",
             census,
             active_by_ns,
@@ -19288,7 +19353,7 @@ fn graph_hits_from_edges(
             conn,
             &query,
             memory_types,
-            |_| GraphMatchKind::SymbolTwoHop,
+            |_, _, _| Some(GraphMatchKind::SymbolTwoHop),
             "governs",
             census,
             active_by_ns,
@@ -19430,15 +19495,35 @@ struct MetadataFallbackRow {
     memory_type: String,
     metadata: Value,
     declared_paths: Vec<String>,
+    /// What the row cites without governing: `refs[].file`,
+    /// `locations[].path` and its own `location`, as written.
+    cited_paths: Vec<String>,
     access_count: i64,
 }
 
-/// Read the metadata declarations once. Their retirement is evaluated in each
-/// form's fallback stage, after that form's edge reads.
+/// The files a row cites: `refs[].file`, `locations[].path` and its
+/// `location` column.
+fn cited_paths_of(metadata: &Value, location: &str) -> Vec<String> {
+    let mut cited: Vec<String> = ["refs", "locations"]
+        .iter()
+        .zip(["file", "path"])
+        .filter_map(|(list, key)| Some((metadata.get(*list)?.as_array()?, key)))
+        .flat_map(|(entries, key)| entries.iter().filter_map(move |e| e.get(key)?.as_str()))
+        .map(str::to_string)
+        .collect();
+    if !location.is_empty() {
+        cited.push(location.to_string());
+    }
+    cited
+}
+
+/// Read the rows the fallback stages match against once. Their retirement is
+/// evaluated in each form's fallback stage, after that form's edge reads.
 ///
 /// The query is scoped to the memory types asked for (rules/facts/procedures
-/// by default), so the ingested AST bulk -- file/symbol/directory rows, which
-/// never carry a `governs` declaration -- is never scanned.
+/// by default), so the ingested AST bulk -- file/symbol/directory rows -- is
+/// never scanned. A row is kept when it declares `governs` or, as a rule,
+/// fact or procedure, cites a file (`GraphMatchKind::CitesFile`).
 fn read_metadata_fallback_rows(
     conn: &Connection,
     safe_ns: &str,
@@ -19455,7 +19540,7 @@ fn read_metadata_fallback_rows(
         None => format!("m.namespace = '{}'", safe_ns),
     };
     let query = format!(
-        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.memory_type, m.metadata",
+        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.memory_type, m.metadata, m.location",
         where_clause
     );
     #[cfg(test)]
@@ -19492,14 +19577,35 @@ fn read_metadata_fallback_rows(
         if is_archived(&metadata) || is_mesh_conflicting(&metadata) {
             continue;
         }
-        let Some(Value::Array(governs)) = metadata.get("governs") else {
-            continue;
+        let declared_paths: Vec<String> = match metadata.get("governs") {
+            Some(Value::Array(governs)) => governs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(crate::parser::ingest::normalize_node_path)
+                .collect(),
+            _ => Vec::new(),
         };
-        let declared_paths = governs
-            .iter()
-            .filter_map(Value::as_str)
-            .map(crate::parser::ingest::normalize_node_path)
-            .collect();
+        let memory_type = format!("{}", row[2]);
+        // Only written memories cite a file: with no type filter the query
+        // also returns the ingested bulk, and a file node "cites" its own
+        // path. The namespace's registry row cites nothing.
+        let cited_paths = if crate::graph_read::memories_for_file::DEFAULT_MEMORY_TYPES
+            .contains(&memory_type.as_str())
+            && !is_registry_row(&metadata)
+        {
+            let location = match &row[4] {
+                lbug::Value::String(location) => location.as_str(),
+                _ => "",
+            };
+            cited_paths_of(&metadata, location)
+        } else {
+            Vec::new()
+        };
+        // Keep only what a fallback stage can match, so the rest is not held
+        // in memory.
+        if declared_paths.is_empty() && cited_paths.is_empty() {
+            continue;
+        }
         let access_count = metadata
             .get("access_count")
             .and_then(Value::as_i64)
@@ -19507,9 +19613,10 @@ fn read_metadata_fallback_rows(
         declarations.push(MetadataFallbackRow {
             id,
             content: format!("{}", row[1]),
-            memory_type: format!("{}", row[2]),
+            memory_type,
             metadata,
             declared_paths,
+            cited_paths,
             access_count,
         });
     }
@@ -19527,19 +19634,33 @@ fn add_metadata_fallback_hits(
         if is_retired_at(&row.metadata, now) {
             continue;
         }
-        let Some(declared) = row.declared_paths.iter().find(|declared| {
+        let declared = row.declared_paths.iter().find(|declared| {
             *declared == path || (include_ancestors && is_ancestor_of(declared, path))
-        }) else {
+        });
+        // A governs declaration wins over a citation of the file. Each has
+        // its own match kind so a caller can tell a link from a citation.
+        let (match_kind, explanation) = if let Some(declared) = declared {
+            form.fallback_ids.insert(row.id.clone());
+            (
+                GraphMatchKind::MetadataFallback,
+                format!("declares governs {declared}"),
+            )
+        } else if let Some(cited) = row
+            .cited_paths
+            .iter()
+            .find(|cited| crate::graph_read::memories_for_file::cites_path(cited, path))
+        {
+            (GraphMatchKind::CitesFile, format!("cites {cited}"))
+        } else {
             continue;
         };
-        form.fallback_ids.insert(row.id.clone());
         form.hits.push(MemoryHit {
             id: row.id.clone(),
             memory_type: row.memory_type.clone(),
             content: row.content.clone(),
-            match_kind: GraphMatchKind::MetadataFallback,
+            match_kind,
             access_count: row.access_count,
-            explanation: format!("declares governs {declared}"),
+            explanation,
             metadata: row.metadata.clone(),
             conceptual_bridges: Vec::new(),
             linked_files: 0,
@@ -19969,6 +20090,10 @@ struct FileFormHits {
 
 type RawFileFormHits = (Vec<MemoryHit>, bool);
 
+/// Bridge enrichment's per-pass read cache: node id to its 1-hop neighbors
+/// as (id, memory_type).
+type BridgeNeighborCache = HashMap<String, Vec<(String, String)>>;
+
 fn rank_and_cap_file_form(mut form: FileFormHits, exclude_ids: &[String]) -> RawFileFormHits {
     // Drop exclusions before they can crowd out a live hit at either cap.
     if !exclude_ids.is_empty() {
@@ -20007,145 +20132,149 @@ impl LadybugStore {
         // Populate conceptual_bridges: for each seed hit, find up to 2
         // 2-hop cross-domain bridges via 1-hop via nodes whose domain
         // is disjoint from the seed's domain. Target must be normative.
+        //
+        // Hits that govern the same file share their via node and its
+        // targets, so one pass reads each neighborhood and each target row
+        // once, not once per hit.
+        let relations_vec: Vec<String> = [
+            "GOVERNS",
+            "CONTAINS",
+            "RELATES_TO",
+            "EXTRACTED_FROM",
+            "DEPENDS_ON",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let is_normative =
+            |memory_type: &str| matches!(memory_type, "rule" | "fact" | "decision" | "procedure");
+        let mut neighbors: BridgeNeighborCache = HashMap::new();
+        let mut payloads: HashMap<String, Option<MemoryPayload>> = HashMap::new();
         for hit in hits.iter_mut() {
             let mut bridges: Vec<crate::graph_read::memories_for_file::ConceptualBridge> =
                 Vec::with_capacity(2);
             let mut seen_targets: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
-            let relations_vec: Vec<String> = [
-                "GOVERNS",
-                "CONTAINS",
-                "RELATES_TO",
-                "EXTRACTED_FROM",
-                "DEPENDS_ON",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-            if let Ok(related) = self
-                .related(
-                    namespace,
-                    &hit.id,
-                    &relations_vec,
-                    crate::graph_read::related::Direction::Both,
-                    1,
-                    &[],
-                    50,
-                    None,
-                    &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-                )
+            let Some(via_nodes) = self
+                .bridge_neighbors(namespace, &hit.id, &relations_vec, &mut neighbors)
                 .await
-            {
-                let via_ids: Vec<&str> = related
-                    .nodes
-                    .iter()
-                    .filter(|n| n.id != hit.id)
-                    .map(|n| n.id.as_str())
-                    .collect();
-                for via_id in &via_ids {
+            else {
+                hit.conceptual_bridges = bridges;
+                continue;
+            };
+            let mut seed_tokens: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
+            for (via_id, _) in via_nodes.iter().filter(|(id, _)| *id != hit.id) {
+                if bridges.len() >= 2 {
+                    break;
+                }
+                let Some(targets) = self
+                    .bridge_neighbors(namespace, via_id, &relations_vec, &mut neighbors)
+                    .await
+                else {
+                    continue;
+                };
+                for (target_id, target_type) in targets.iter() {
                     if bridges.len() >= 2 {
                         break;
                     }
-                    let relations_vec: Vec<String> = [
-                        "GOVERNS",
-                        "CONTAINS",
-                        "RELATES_TO",
-                        "EXTRACTED_FROM",
-                        "DEPENDS_ON",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-                    if let Ok(related2) = self
-                        .related(
-                            namespace,
-                            via_id,
-                            &relations_vec,
-                            crate::graph_read::related::Direction::Both,
-                            1,
-                            &[],
-                            50,
-                            None,
-                            &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-                        )
-                        .await
-                    {
-                        for target_node in &related2.nodes {
-                            if bridges.len() >= 2 {
-                                break;
-                            }
-                            if target_node.id == hit.id || target_node.id == *via_id {
-                                continue;
-                            }
-                            if seen_targets.contains(&target_node.id) {
-                                continue;
-                            }
-                            if let Ok(Some((_, target_payload))) =
-                                self.get(namespace, &target_node.id).await
-                            {
-                                let is_normative = matches!(
-                                    target_payload.memory_type.as_str(),
-                                    "rule" | "fact" | "decision" | "procedure"
-                                );
-                                if !is_normative {
-                                    continue;
-                                }
-                                // Cross-domain token sets for the jaccard < 0.35 filter.
-                                let target_domain =
-                                    crate::domain::domain_keys(&target_payload.metadata);
-                                let mut target_tokens: std::collections::HashSet<String> =
-                                    std::collections::HashSet::new();
-                                for d in &target_domain {
-                                    target_tokens.insert(d.clone());
-                                }
-                                target_tokens.extend(crate::task::feature_tokens(
-                                    &target_payload.metadata,
-                                    &target_payload.location,
-                                ));
-                                let mut seed_tokens: std::collections::HashSet<String> =
-                                    std::collections::HashSet::new();
-                                seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
-                                if !target_tokens.is_empty() {
-                                    let sim = crate::task::jaccard_similarity(
-                                        &seed_tokens,
-                                        &target_tokens,
-                                    );
-                                    if sim >= 0.35 {
-                                        continue;
-                                    }
-                                }
-                                seen_targets.insert(target_node.id.clone());
-                                let target_type = target_payload.memory_type.clone();
-                                let target_summary = if target_payload.content.chars().count() > 160
-                                {
-                                    target_payload.content.chars().take(160).collect::<String>()
-                                } else {
-                                    target_payload.content.clone()
-                                };
-                                bridges.push(
-                                    crate::graph_read::memories_for_file::ConceptualBridge {
-                                        source_id: hit.id.clone(),
-                                        via_id: via_id.to_string(),
-                                        target_id: target_node.id.clone(),
-                                        target_domain: target_domain
-                                            .first()
-                                            .cloned()
-                                            .unwrap_or_default(),
-                                        target_type,
-                                        target_summary,
-                                        path: format!(
-                                            "{} -> {} -> {}",
-                                            hit.id, via_id, target_node.id
-                                        ),
-                                    },
-                                );
-                            }
+                    if *target_id == hit.id || target_id == via_id {
+                        continue;
+                    }
+                    if seen_targets.contains(target_id) {
+                        continue;
+                    }
+                    // The traversal node carries the row's memory_type, so a
+                    // code or file node is ruled out without reading its row.
+                    if !is_normative(target_type) {
+                        continue;
+                    }
+                    if !payloads.contains_key(target_id) {
+                        // A failed read is retried by the next hit, as before.
+                        let Ok(row) = self.get(namespace, target_id).await else {
+                            continue;
+                        };
+                        payloads.insert(target_id.clone(), row.map(|(_, payload)| payload));
+                    }
+                    let Some(target_payload) = payloads.get(target_id).and_then(Option::as_ref)
+                    else {
+                        continue;
+                    };
+                    if !is_normative(&target_payload.memory_type) {
+                        continue;
+                    }
+                    // Cross-domain token sets for the jaccard < 0.35 filter.
+                    let target_domain = crate::domain::domain_keys(&target_payload.metadata);
+                    let mut target_tokens: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for d in &target_domain {
+                        target_tokens.insert(d.clone());
+                    }
+                    target_tokens.extend(crate::task::feature_tokens(
+                        &target_payload.metadata,
+                        &target_payload.location,
+                    ));
+                    if !target_tokens.is_empty() {
+                        let sim = crate::task::jaccard_similarity(&seed_tokens, &target_tokens);
+                        if sim >= 0.35 {
+                            continue;
                         }
                     }
+                    seen_targets.insert(target_id.clone());
+                    let target_summary = if target_payload.content.chars().count() > 160 {
+                        target_payload.content.chars().take(160).collect::<String>()
+                    } else {
+                        target_payload.content.clone()
+                    };
+                    bridges.push(crate::graph_read::memories_for_file::ConceptualBridge {
+                        source_id: hit.id.clone(),
+                        via_id: via_id.clone(),
+                        target_id: target_id.clone(),
+                        target_domain: target_domain.first().cloned().unwrap_or_default(),
+                        target_type: target_payload.memory_type.clone(),
+                        target_summary,
+                        path: format!("{} -> {} -> {}", hit.id, via_id, target_id),
+                    });
                 }
             }
             hit.conceptual_bridges = bridges;
         }
+    }
+
+    /// The 1-hop neighbors (id, memory_type) of `id` that bridge enrichment
+    /// walks, read once per enrichment pass. `None` when the read failed; a
+    /// failed read is not cached, so the next hit retries it.
+    async fn bridge_neighbors(
+        &self,
+        namespace: &str,
+        id: &str,
+        relations: &[String],
+        cache: &mut BridgeNeighborCache,
+    ) -> Option<Vec<(String, String)>> {
+        if let Some(cached) = cache.get(id) {
+            return Some(cached.clone());
+        }
+        let nodes = self
+            .related(
+                namespace,
+                id,
+                relations,
+                crate::graph_read::related::Direction::Both,
+                1,
+                &[],
+                50,
+                None,
+                &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+            )
+            .await
+            .ok()?
+            .nodes
+            .into_iter()
+            .map(|n| (n.id, n.memory_type))
+            .collect::<Vec<_>>();
+        cache.insert(id.to_string(), nodes.clone());
+        Some(nodes)
     }
 
     /// Collect raw candidate hits for one normalized spelling, without applying
@@ -20305,11 +20434,86 @@ impl LadybugStore {
             .collect())
     }
 
+    /// The distance from `vector` to the stored embedding of each listed
+    /// memory, measured by the engine's `array_distance` as `search` measures
+    /// it (before search's boosts): lower is closer. Only the listed ids are
+    /// read, so the cost is bounded by the list, not the namespace. A memory
+    /// without a usable embedding is absent from the answer.
+    pub async fn embedding_distances(
+        &self,
+        namespace: &str,
+        ids: &[String],
+        vector: &[f32],
+    ) -> Result<HashMap<String, f32>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // A distance to a vector embedded under another model means nothing,
+        // so this read refuses the same way vector search does.
+        self.check_data_bearing_identity()?;
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id IN [{}] RETURN m.id, array_distance(m.embedding, {})",
+            escape_ladybug_string(namespace),
+            ids.iter()
+                .map(|id| format!("'{}'", escape_ladybug_string(id)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            cypher_float_array(vector)
+        );
+        self.with_conn(move |conn| {
+            let mut distances: HashMap<String, f32> = HashMap::new();
+            for row in conn.query(&query)? {
+                let distance = match &row[1] {
+                    lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
+                    lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => *d as f32,
+                    _ => continue,
+                };
+                let id = format!("{}", row[0]);
+                let best = distances.entry(id).or_insert(distance);
+                *best = best.min(distance);
+            }
+            Ok(distances)
+        })
+        .await
+    }
+
     /// Retrieve memories for every distinct logical form of one file as a
     /// single logical query: collect raw candidates per form, merge/rank/dedup
     /// globally, cap to the caller's limit, then enrich bridges exactly once.
     #[allow(clippy::too_many_arguments)]
     pub async fn memories_for_file_forms(
+        &self,
+        namespace: &str,
+        source: Option<&str>,
+        forms: &[String],
+        symbol: Option<&str>,
+        include_ancestors: bool,
+        memory_types: &[String],
+        exclude_ids: &[String],
+        limit: usize,
+    ) -> Result<MultiFormMemoryRetrieval> {
+        let mut retrieval = self
+            .memories_for_file_forms_without_bridges(
+                namespace,
+                source,
+                forms,
+                symbol,
+                include_ancestors,
+                memory_types,
+                exclude_ids,
+                limit,
+            )
+            .await?;
+        // One enrichment pass over the final per-logical-file hit set.
+        self.enrich_conceptual_bridges(namespace, &mut retrieval.hits)
+            .await;
+        Ok(retrieval)
+    }
+
+    /// `memories_for_file_forms` without conceptual bridges, for callers that
+    /// never read them. Bridge enrichment is most of a lookup's time.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn memories_for_file_forms_without_bridges(
         &self,
         namespace: &str,
         source: Option<&str>,
@@ -20411,9 +20615,6 @@ impl LadybugStore {
         hits.retain(|h| seen.insert(h.id.clone()));
         let effective_limit = limit.min(crate::graph_read::memories_for_file::MAX_LIMIT);
         hits.truncate(effective_limit);
-
-        // One enrichment pass over the final per-logical-file hit set.
-        self.enrich_conceptual_bridges(namespace, &mut hits).await;
 
         Ok(MultiFormMemoryRetrieval {
             hits,
@@ -23819,6 +24020,267 @@ eurostrata\src\daemon.rs",
         crate::store::ladybug::set_bridge_enrichment_test_active(false);
     }
 
+    /// The bridge loop before it cached reads per pass, kept as the oracle
+    /// for `enrich_conceptual_bridges`.
+    async fn bridges_without_cache(
+        store: &LadybugStore,
+        namespace: &str,
+        hits: &mut [crate::graph_read::memories_for_file::MemoryHit],
+    ) {
+        for hit in hits.iter_mut() {
+            let mut bridges: Vec<crate::graph_read::memories_for_file::ConceptualBridge> =
+                Vec::with_capacity(2);
+            let mut seen_targets: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let relations_vec: Vec<String> = [
+                "GOVERNS",
+                "CONTAINS",
+                "RELATES_TO",
+                "EXTRACTED_FROM",
+                "DEPENDS_ON",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            if let Ok(related) = store
+                .related(
+                    namespace,
+                    &hit.id,
+                    &relations_vec,
+                    crate::graph_read::related::Direction::Both,
+                    1,
+                    &[],
+                    50,
+                    None,
+                    &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                )
+                .await
+            {
+                let via_ids: Vec<&str> = related
+                    .nodes
+                    .iter()
+                    .filter(|n| n.id != hit.id)
+                    .map(|n| n.id.as_str())
+                    .collect();
+                for via_id in &via_ids {
+                    if bridges.len() >= 2 {
+                        break;
+                    }
+                    let relations_vec: Vec<String> = [
+                        "GOVERNS",
+                        "CONTAINS",
+                        "RELATES_TO",
+                        "EXTRACTED_FROM",
+                        "DEPENDS_ON",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                    if let Ok(related2) = store
+                        .related(
+                            namespace,
+                            via_id,
+                            &relations_vec,
+                            crate::graph_read::related::Direction::Both,
+                            1,
+                            &[],
+                            50,
+                            None,
+                            &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                        )
+                        .await
+                    {
+                        for target_node in &related2.nodes {
+                            if bridges.len() >= 2 {
+                                break;
+                            }
+                            if target_node.id == hit.id || target_node.id == *via_id {
+                                continue;
+                            }
+                            if seen_targets.contains(&target_node.id) {
+                                continue;
+                            }
+                            if let Ok(Some((_, target_payload))) =
+                                store.get(namespace, &target_node.id).await
+                            {
+                                let is_normative = matches!(
+                                    target_payload.memory_type.as_str(),
+                                    "rule" | "fact" | "decision" | "procedure"
+                                );
+                                if !is_normative {
+                                    continue;
+                                }
+                                // Cross-domain token sets for the jaccard < 0.35 filter.
+                                let target_domain =
+                                    crate::domain::domain_keys(&target_payload.metadata);
+                                let mut target_tokens: std::collections::HashSet<String> =
+                                    std::collections::HashSet::new();
+                                for d in &target_domain {
+                                    target_tokens.insert(d.clone());
+                                }
+                                target_tokens.extend(crate::task::feature_tokens(
+                                    &target_payload.metadata,
+                                    &target_payload.location,
+                                ));
+                                let mut seed_tokens: std::collections::HashSet<String> =
+                                    std::collections::HashSet::new();
+                                seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
+                                if !target_tokens.is_empty() {
+                                    let sim = crate::task::jaccard_similarity(
+                                        &seed_tokens,
+                                        &target_tokens,
+                                    );
+                                    if sim >= 0.35 {
+                                        continue;
+                                    }
+                                }
+                                seen_targets.insert(target_node.id.clone());
+                                let target_type = target_payload.memory_type.clone();
+                                let target_summary = if target_payload.content.chars().count() > 160
+                                {
+                                    target_payload.content.chars().take(160).collect::<String>()
+                                } else {
+                                    target_payload.content.clone()
+                                };
+                                bridges.push(
+                                    crate::graph_read::memories_for_file::ConceptualBridge {
+                                        source_id: hit.id.clone(),
+                                        via_id: via_id.to_string(),
+                                        target_id: target_node.id.clone(),
+                                        target_domain: target_domain
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                        target_type,
+                                        target_summary,
+                                        path: format!(
+                                            "{} -> {} -> {}",
+                                            hit.id, via_id, target_node.id
+                                        ),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            hit.conceptual_bridges = bridges;
+        }
+    }
+
+    /// Hits that share a file node share its neighborhood. Reading each
+    /// neighborhood and target row once per pass must find the same bridges
+    /// as reading them per hit: non-normative and same-domain targets are
+    /// skipped, cross-domain rules and procedures are kept, two per hit.
+    #[tokio::test]
+    async fn cached_bridge_enrichment_matches_per_hit_reads() {
+        let store = retired_test_store().await;
+        store
+            .with_conn(|conn| {
+                let file = "probe::src/shared.rs";
+                create_form_scan_row(conn, file, "file", "src/shared.rs", json!({}))?;
+                create_form_scan_row(
+                    conn,
+                    "probe::src/shared.rs#function:entry@1",
+                    "symbol",
+                    "src/shared.rs",
+                    json!({}),
+                )?;
+                create_form_scan_edge(
+                    conn,
+                    file,
+                    "probe::src/shared.rs#function:entry@1",
+                    "CONTAINS",
+                )?;
+                for i in 0..8 {
+                    let id = format!("rule-{i}");
+                    create_form_scan_row(
+                        conn,
+                        &id,
+                        "rule",
+                        "",
+                        json!({"domain": ["store"], "governs": ["src/shared.rs"]}),
+                    )?;
+                    create_form_scan_edge(conn, &id, file, "GOVERNS")?;
+                }
+                for (id, kind, metadata) in [
+                    ("ui-fact", "fact", json!({"domain": ["ui"]})),
+                    (
+                        "runtime-procedure",
+                        "procedure",
+                        json!({"domain": ["runtime"]}),
+                    ),
+                    ("plain-context", "context", json!({"domain": ["ui"]})),
+                    ("via-note", "fact", json!({"domain": ["docs"]})),
+                    ("deploy-rule", "rule", json!({"domain": ["deploy"]})),
+                ] {
+                    create_form_scan_row(conn, id, kind, "", metadata)?;
+                }
+                for (from, to, edge) in [
+                    ("ui-fact", file, "GOVERNS"),
+                    ("runtime-procedure", file, "RELATES_TO"),
+                    ("plain-context", file, "RELATES_TO"),
+                    ("rule-0", "via-note", "RELATES_TO"),
+                    ("rule-3", "via-note", "RELATES_TO"),
+                    ("via-note", "deploy-rule", "RELATES_TO"),
+                ] {
+                    create_form_scan_edge(conn, from, to, edge)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let types = [
+            "rule".to_string(),
+            "fact".to_string(),
+            "procedure".to_string(),
+        ];
+        let cached = store
+            .memories_for_file_forms(
+                "probe",
+                None,
+                &["src/shared.rs".to_string()],
+                None,
+                true,
+                &types,
+                &[],
+                20,
+            )
+            .await
+            .unwrap()
+            .hits;
+        let mut reference = cached.clone();
+        for hit in &mut reference {
+            hit.conceptual_bridges.clear();
+        }
+        bridges_without_cache(&store, "probe", &mut reference).await;
+
+        let bridges = |hits: &[MemoryHit]| {
+            serde_json::to_string(
+                &hits
+                    .iter()
+                    .map(|hit| (&hit.id, &hit.conceptual_bridges))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert!(
+            cached.len() >= 9,
+            "rules and the fact are hits: {}",
+            bridges(&cached)
+        );
+        assert!(
+            cached
+                .iter()
+                .filter(|hit| !hit.conceptual_bridges.is_empty())
+                .count()
+                >= 2,
+            "the fixture must produce bridges: {}",
+            bridges(&cached)
+        );
+        assert_eq!(bridges(&cached), bridges(&reference));
+    }
     /// Composite Recommendation #11: the first embedding descriptor recorded
     /// per namespace is authoritative; an incompatible descriptor (different
     /// dimensions or model) follows with an Err, a compatible one with Ok.
@@ -29137,6 +29599,102 @@ eurostrata\src\daemon.rs",
         assert_eq!(hits[0].linked_files, 0, "no edge means no linked file");
     }
 
+    /// A memory that cites a file (refs, locations or its own location) but
+    /// has no governs link to it is still found for that file, below a
+    /// governs declaration and with its own match kind. Naming the file only
+    /// in the text is not a citation.
+    #[tokio::test]
+    async fn memories_that_cite_the_file_without_a_link_are_found_below_governs() {
+        let store = retired_test_store().await;
+        let rule = |metadata| retired_test_payload("rule", "agent", metadata);
+        let mut rows = vec![
+            (
+                "governs-it",
+                retired_test_payload("fact", "agent", json!({ "governs": ["src/a.rs"] })),
+            ),
+            (
+                "refs-it",
+                rule(json!({ "refs": [{ "file": "src/a.rs", "lines": "3-9" }] })),
+            ),
+            (
+                "locations-it",
+                rule(json!({ "locations": [{ "path": "./src/a.rs" }] })),
+            ),
+            ("located-at-it", rule(json!({}))),
+            (
+                "refs-another-a",
+                rule(json!({ "refs": [{ "file": "lib/src/a.rs" }] })),
+            ),
+            ("only-names-it", rule(json!({}))),
+            (
+                "governs-and-cites-it",
+                rule(json!({ "governs": ["src/a.rs"], "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "governs-other-cites-it",
+                rule(json!({ "governs": ["src/b.rs"], "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "retired-refs-it",
+                rule(json!({ "valid_to": 1, "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "archived-refs-it",
+                rule(json!({ "archived": true, "refs": [{ "file": "src/a.rs" }] })),
+            ),
+            (
+                "registry-refs-it",
+                retired_test_payload(
+                    "fact",
+                    "agent",
+                    json!({ "domain_registry": { "domains": [] }, "refs": [{ "file": "src/a.rs" }] }),
+                ),
+            ),
+        ];
+        rows[3].1.location = "src/a.rs".to_string();
+        rows[5].1.content = "Never block in src/a.rs while holding the lock.".to_string();
+        for (id, payload) in rows {
+            store
+                .upsert("probe", id, vec![0.0; 4], payload)
+                .await
+                .unwrap();
+        }
+
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "src/a.rs",
+                None,
+                true,
+                &["rule".to_string(), "fact".to_string()],
+                &[],
+                20,
+            )
+            .await
+            .expect("graph read succeeds");
+        let found: Vec<(&str, GraphMatchKind)> =
+            hits.iter().map(|h| (h.id.as_str(), h.match_kind)).collect();
+        assert_eq!(
+            found,
+            vec![
+                // Its governs declaration formed an edge: linked, so reported once as linked.
+                ("governs-and-cites-it", GraphMatchKind::ExactFile),
+                ("governs-it", GraphMatchKind::MetadataFallback),
+                ("governs-other-cites-it", GraphMatchKind::CitesFile),
+                ("located-at-it", GraphMatchKind::CitesFile),
+                ("locations-it", GraphMatchKind::CitesFile),
+                ("refs-it", GraphMatchKind::CitesFile),
+            ],
+            "every hit: {hits:#?}"
+        );
+        assert_eq!(hits[2].explanation, "cites src/a.rs");
+        assert_eq!(hits[4].explanation, "cites ./src/a.rs");
+        assert!(
+            hits.iter().all(|h| !h.content.is_empty()),
+            "cited memories arrive whole"
+        );
+    }
     /// The fallback's counts are the oracle's counts.
     ///
     /// The fallback's fan-out is read in one query now, but the count it
@@ -29502,6 +30060,141 @@ eurostrata\src\daemon.rs",
             "the registry row is not a file memory: {:?}",
             hits.iter().map(|h| &h.id).collect::<Vec<_>>()
         );
+    }
+
+    /// A memory that governs one file in a folder is about that file. When its
+    /// text also names the folder, the automatic mention link to the folder
+    /// must not serve it on every other file there. A memory that names the
+    /// folder and governs nothing inside it still reaches the folder's files.
+    #[tokio::test]
+    async fn a_folder_mention_does_not_spread_a_memory_past_the_file_it_governs() {
+        let store = retired_test_store().await;
+        let nodes = [
+            ("tests/cd", "directory"),
+            ("tests/cd/a.py", "file"),
+            ("tests/cd/b.py", "file"),
+        ];
+        for (path, kind) in nodes {
+            let mut payload = retired_test_payload(kind, "auto-ingestor", json!({}));
+            payload.location = path.to_string();
+            store
+                .upsert(
+                    "probe",
+                    &crate::parser::ingest::generation_scoped_id("probe", 1, path),
+                    vec![0.0; 4],
+                    payload,
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .publish_generation("probe", PROBE_SOURCE, 1)
+            .await
+            .unwrap();
+
+        let dir_id = crate::parser::ingest::generation_scoped_id("probe", 1, "tests/cd");
+        let mut governing = retired_test_payload(
+            "rule",
+            "agent",
+            json!({ "governs": ["probe::tests/cd/a.py"] }),
+        );
+        governing.content = "The fixture in a.py is shared by every test in tests/cd".into();
+        store
+            .upsert("probe", "governs-one-file", vec![0.0; 4], governing)
+            .await
+            .unwrap();
+        let mut folder_only = retired_test_payload("rule", "agent", json!({}));
+        folder_only.content = "Every test in tests/cd runs without network".into();
+        store
+            .upsert("probe", "names-the-folder", vec![0.0; 4], folder_only)
+            .await
+            .unwrap();
+        let mut declared = retired_test_payload(
+            "rule",
+            "agent",
+            json!({ "governs": ["probe::tests/cd/a.py"], "related_to": [dir_id.clone()] }),
+        );
+        declared.content = "Tests in tests/cd load the fixture from a.py".into();
+        store
+            .upsert("probe", "declares-the-folder", vec![0.0; 4], declared)
+            .await
+            .unwrap();
+        for id in ["governs-one-file", "names-the-folder"] {
+            let (_, payload) = store.get("probe", id).await.unwrap().unwrap();
+            assert!(
+                payload.metadata["mentions"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|v| v.as_str() == Some(dir_id.as_str()))),
+                "precondition: {id} mentions the folder: {:?}",
+                payload.metadata.get("mentions")
+            );
+        }
+
+        let hits = store
+            .memories_for_file(
+                "probe",
+                None,
+                "tests/cd/b.py",
+                None,
+                true,
+                &["rule".to_string()],
+                &[],
+                5,
+            )
+            .await
+            .expect("graph read succeeds");
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"governs-one-file"),
+            "a memory governing a.py is not served on b.py through its folder mention: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"names-the-folder"),
+            "a memory that only names the folder still reaches its files: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"declares-the-folder"),
+            "a declared link to the folder still counts: {ids:?}"
+        );
+
+        let on_governed_file = store
+            .memories_for_file(
+                "probe",
+                None,
+                "tests/cd/a.py",
+                None,
+                true,
+                &["rule".to_string()],
+                &[],
+                5,
+            )
+            .await
+            .expect("graph read succeeds");
+        assert!(
+            on_governed_file.iter().any(|h| h.id == "governs-one-file"),
+            "the memory is still served on the file it governs: {:?}",
+            on_governed_file.iter().map(|h| &h.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn governs_a_file_inside_checks_the_folder_path_only() {
+        let folder = "probe::3::tests/cd";
+        let inside = |metadata: Value| governs_a_file_inside(folder, &metadata);
+        // A file inside the folder, in any spelling the store keeps.
+        assert!(inside(json!({ "governs": ["probe::3::tests/cd/a.py"] })));
+        assert!(inside(json!({ "governs": ["probe::tests/cd/a.py"] })));
+        assert!(inside(
+            json!({ "governs": ["tests/cd/sub/a.py#functions:f"] })
+        ));
+        assert!(inside(json!({ "governs": ["./tests/cd/a.py"] })));
+        assert!(inside(json!({ "governs": [r"tests\cd\a.py"] })));
+        // Files elsewhere, a sibling folder sharing the prefix, the folder
+        // itself, or nothing governed.
+        assert!(!inside(json!({ "governs": ["probe::src/a.py"] })));
+        assert!(!inside(json!({ "governs": ["probe::tests/cdx/a.py"] })));
+        assert!(!inside(json!({ "governs": ["probe::tests/cd"] })));
+        assert!(!inside(json!({})));
     }
 
     /// The `related` traversal reaches a depth-2 neighbour through a real
@@ -48799,21 +49492,7 @@ fn conn_upsert_action_row(
     let safe_location_lines = escape_ladybug_string(&payload.location_lines);
     let safe_metadata = escape_ladybug_string(&serde_json::to_string(&payload.metadata)?);
 
-    let vec_str = format!(
-        "[{}]",
-        vector
-            .iter()
-            .map(|f| {
-                let s = format!("{}", f);
-                if s.contains('.') || s.contains('e') || s.contains('E') {
-                    s
-                } else {
-                    format!("{}.0", s)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",")
-    );
+    let vec_str = cypher_float_array(vector);
 
     if row_exists {
         // Update only the row this namespace owns. A foreign row with the same

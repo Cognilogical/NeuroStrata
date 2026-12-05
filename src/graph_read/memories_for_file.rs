@@ -29,8 +29,9 @@ pub const MAX_LIMIT: usize = 20;
 /// symbol outranks the file it lives in, which outranks a symbol reached
 /// through the file, which outranks an ancestor directory, which outranks a
 /// `RELATES_TO` edge, which outranks a metadata declaration that never
-/// materialised an edge. `priority()` spells that order out so the sort key
-/// does not depend on `Ord`'s declaration order alone.
+/// materialised an edge, which outranks a memory that only cites the file.
+/// `priority()` spells that order out so the sort key does not depend on
+/// `Ord`'s declaration order alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphMatchKind {
@@ -46,6 +47,9 @@ pub enum GraphMatchKind {
     Related,
     /// The memory declares the path in `metadata.governs` but no edge formed.
     MetadataFallback,
+    /// The memory cites the file (`refs`, `locations` or its own `location`)
+    /// but neither governs it nor has an edge to it.
+    CitesFile,
 }
 
 impl GraphMatchKind {
@@ -58,8 +62,52 @@ impl GraphMatchKind {
             GraphMatchKind::AncestorDirectory => 3,
             GraphMatchKind::Related => 4,
             GraphMatchKind::MetadataFallback => 5,
+            GraphMatchKind::CitesFile => 6,
         }
     }
+
+    /// Whether the memory is linked to the target (an edge or a `governs`
+    /// declaration) rather than only citing it. Callers that report a hit as
+    /// governing a file (`locate`, `diff_tour`) skip hits that are not links.
+    pub fn is_link(self) -> bool {
+        self != GraphMatchKind::CitesFile
+    }
+}
+
+/// The file a `refs`/`locations` entry or a `location` column names, in the
+/// form the lookup compares: `\` as `/`, no leading `./`, no trailing `/`, no
+/// `namespace::` qualifier or `::symbol` suffix, and no `:lines` suffix.
+fn cited_path(raw: &str) -> String {
+    let forward = raw.replace('\\', "/");
+    // `proj::src/a.rs`, `proj::3::src/a.rs` and `src/a.rs::Foo::bar` all name
+    // src/a.rs: the path is the first `::` segment that looks like one.
+    let segments: Vec<&str> = forward.split("::").collect();
+    let unqualified = segments
+        .iter()
+        .find(|s| s.contains('/'))
+        .or_else(|| segments.iter().find(|s| s.contains('.')))
+        .or(segments.last())
+        .copied()
+        .unwrap_or_default();
+    let trimmed = unqualified.strip_prefix("./").unwrap_or(unqualified);
+    let trimmed = trimmed.trim_end_matches('/');
+    // `src/a.rs:12-20` names src/a.rs; a drive letter (`C:/...`) is kept.
+    match trimmed.rsplit_once(':') {
+        Some((head, tail))
+            if !head.is_empty()
+                && !tail.is_empty()
+                && tail.chars().all(|c| c.is_ascii_digit() || c == '-') =>
+        {
+            head.to_string()
+        }
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Whether a cited path (see `cited_path`) is the queried file.
+pub fn cites_path(raw: &str, path: &str) -> bool {
+    let cited = cited_path(raw);
+    !cited.is_empty() && cited == path
 }
 
 /// One memory surfaced by `memories_for_file`, with enough context to rank it
@@ -206,6 +254,65 @@ pub fn rank_hits(hits: &mut [MemoryHit]) {
             })
             .then_with(|| a.id.cmp(&b.id))
     });
+}
+
+/// What a `not_shown` entry says in place of the memory's text.
+pub const NOT_SHOWN_NOTE: &str =
+    "Not shown: it does not fit in this reply. Fetch it with neurostrata_get_memory before relying on it.";
+
+/// Characters a harness counts for the line a plugin prints for one memory,
+/// `[NeuroStrata <type> <id>] <text>` plus its newline. Counted in UTF-16
+/// code units, the unit of a JavaScript string's length.
+pub fn recall_line_chars(memory_type: &str, id: &str, text: &str) -> usize {
+    let units = |s: &str| s.encode_utf16().count();
+    "[NeuroStrata ".len() + units(memory_type) + 1 + units(id) + 2 + units(text) + 1
+}
+
+fn row_str<'a>(row: &'a Value, key: &str) -> &'a str {
+    row.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Split ranked memory rows (as sent, after any banner was added to their
+/// `content`) into the ones sent whole within `max_chars` and the ones sent
+/// as pointers. A memory is never cut: in rank order, each one goes whole if
+/// it fits in what is left after keeping room for a pointer line for every
+/// memory after it; otherwise it becomes a pointer, whose line is counted
+/// too, and a smaller memory after it can still fit. So the lines sent stay
+/// within `max_chars` whenever the pointers alone fit. Both lists keep the
+/// rank order.
+pub fn split_whole_within(rows: Vec<Value>, max_chars: usize) -> (Vec<Value>, Vec<Value>) {
+    let pointer_cost = |row: &Value| {
+        recall_line_chars(row_str(row, "memory_type"), row_str(row, "id"), NOT_SHOWN_NOTE)
+    };
+    let mut reserved_after: usize = rows.iter().map(pointer_cost).sum();
+    let mut used = 0usize;
+    let mut whole = Vec::new();
+    let mut not_shown = Vec::new();
+    for row in rows {
+        let as_pointer = pointer_cost(&row);
+        reserved_after -= as_pointer;
+        let (memory_type, id) = (row_str(&row, "memory_type"), row_str(&row, "id"));
+        let cost = recall_line_chars(memory_type, id, row_str(&row, "content"));
+        if used + cost + reserved_after <= max_chars {
+            used += cost;
+            whole.push(row);
+        } else {
+            used += as_pointer;
+            not_shown.push(row);
+        }
+    }
+    (whole, not_shown)
+}
+
+/// The pointer for a memory left out by `split_whole_within`: its id, type,
+/// the file it was served for and how to fetch it. Never any of its text.
+pub fn not_shown_entry(row: &Value, path: &str) -> Value {
+    json!({
+        "id": row_str(row, "id"),
+        "memory_type": row_str(row, "memory_type"),
+        "path": path,
+        "note": NOT_SHOWN_NOTE,
+    })
 }
 
 // --- Conditional escalation (Task 4) ---------------------------------------

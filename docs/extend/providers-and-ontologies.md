@@ -31,6 +31,8 @@ The `VectorStore` trait is the pluggable interface for vector persistence and si
 
 Two more reads have a default built on `list` that filters in memory: `list_excluding_types(namespace, exclude, unless_metadata_mentions)` (every row except the given memory types, keeping a row of those types whose metadata mentions one of the given keys, in `list` order) and `list_unqualified_ingested` (ingested rows whose id does not carry the namespace). A backend that can filter in its query engine should override them, as `LadybugStore` does. `get_snapshot` uses the first to skip the ingested code graph and event log, and the second for the migration notice.
 
+`GraphRead::memories_for_file` returns the active `rule`, `fact` and `procedure` memories that govern a file, a symbol or its ancestors and, ranked below them, the memories that cite the file in `refs`, `locations` or `location` without a link to it (`GraphMatchKind::CitesFile`). A backend that implements `GraphRead` returns both kinds.
+
 Stores that project edges into a graph additionally implement the optional seam
 
 - `async fn reconcile_declared_edges(&self, namespace: &str, id: &str, rel_type: &str, keep: &[String]) -> Result<usize>` — retire the edges this store materialised from a previous declaration of `rel_type` whose target is not in `keep`

@@ -167,6 +167,7 @@ import {
   cachedTaskInjection,
   cachedSubagentPromptByTask,
   PREFETCH_LRU_CAP,
+  PREFETCH_MAX_CHARS,
   sessionContextHandler,
   sessionCompactionHandler,
   extractToolName,
@@ -1644,6 +1645,190 @@ describe('prefetchMemoriesForFile LRU + dedup', () => {
     resetClientForTesting()
     const out = await prefetchMemoriesForFile('ns', 'src/foo.ts')
     assert.deepEqual(out, [])
+  })
+})
+
+describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
+  // A daemon that answers memories_for_file with the body the test gives for
+  // each path and records the arguments it was called with.
+  async function fileRecallDaemon(bodies) {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => {
+        raw += c
+      })
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const params = payload.params ?? {}
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        if (params.name === 'neurostrata_memories_for_file') {
+          calls.push(params.arguments)
+          const body = bodies[params.arguments.path] ?? { memories: [] }
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: { content: [{ type: 'text', text: JSON.stringify(body) }] }
+            })
+          )
+          return
+        }
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            error: { code: -32601, message: 'Unknown tool' }
+          })
+        )
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${server.address().port}/mcp`
+    resetClientForTesting()
+    await initialize({
+      config: {
+        namespace: 'whole-ns',
+        endpoint: url,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    server.url = url
+    return { server, calls }
+  }
+
+  const longRule = `LONG RULE START ${'z'.repeat(5000)} LONG RULE END`
+  const pointer = {
+    id: 'mem-long',
+    memory_type: 'rule',
+    path: 'src/a.ts',
+    note: 'Not shown: it does not fit in this reply. Fetch it with neurostrata_get_memory before relying on it.'
+  }
+
+  it('sends max_chars and delivers a memory longer than the old 2,048 cap whole', async () => {
+    const { server, calls } = await fileRecallDaemon({
+      'src/a.ts': {
+        memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
+      }
+    })
+    try {
+      const out = await prefetchMemoriesForFile('whole-ns', 'src/a.ts')
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].max_chars, PREFETCH_MAX_CHARS)
+      assert.equal(calls[0].limit, 5)
+      assert.deepEqual(out, [`[NeuroStrata rule mem-long] ${longRule}`])
+      assert.ok(injectedMemoryIds.has('mem-long:'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('renders not_shown as a pointer, never marks it delivered, and sends it whole later', async () => {
+    const { server } = await fileRecallDaemon({
+      'src/a.ts': {
+        memories: [{ id: 'mem-short', memory_type: 'rule', content: 'Short rule.' }],
+        not_shown: [pointer]
+      },
+      'src/b.ts': {
+        memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
+      }
+    })
+    try {
+      const first = await prefetchMemoriesForFile('whole-ns', 'src/a.ts')
+      assert.deepEqual(first, [
+        '[NeuroStrata rule mem-short] Short rule.',
+        `[NeuroStrata rule mem-long] ${pointer.note}`
+      ])
+      assert.ok(!first.join('\n').includes('LONG RULE'))
+      assert.ok(injectedMemoryIds.has('mem-short:'))
+      assert.ok(!injectedMemoryIds.has('mem-long:'))
+
+      const second = await prefetchMemoriesForFile('whole-ns', 'src/b.ts')
+      assert.deepEqual(second, [`[NeuroStrata rule mem-long] ${longRule}`])
+      assert.ok(injectedMemoryIds.has('mem-long:'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('OpenCode execute.after forwards every recalled memory and pointer, in order', async () => {
+    const lines = [
+      ['mem-a', 'First rule.'],
+      ['mem-b', 'Second rule.'],
+      ['mem-c', `Third rule ${'q'.repeat(2500)} end of third.`]
+    ]
+    const { server } = await fileRecallDaemon({
+      'src/server.rs': {
+        memories: lines.map(([id, content]) => ({ id, memory_type: 'rule', content })),
+        not_shown: [{ ...pointer, path: 'src/server.rs' }]
+      }
+    })
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-whole-after-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    try {
+      let afterHandler = null
+      resetClientForTesting()
+      await initialize({
+        location: { directory: tmpDir, project: { root: tmpDir, canonical: tmpDir } },
+        session: { hook: () => {} },
+        tool: {
+          hook: (name, cb) => {
+            if (name === 'execute.after') afterHandler = cb
+          }
+        },
+        hooks: {},
+        config: {
+          namespace: 'whole-ns',
+          endpoint: server.url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000,
+          intentDetection: { enabled: false, injectReminder: false }
+        }
+      })
+      const evt = {
+        name: 'read',
+        callID: 'call-whole-after',
+        sessionID: 'ses-whole-after',
+        args: { path: 'src/server.rs' },
+        status: 'completed',
+        result: { content: 'file text', output: 'file text' }
+      }
+      await afterHandler(evt)
+      const expected = [
+        '[NeuroStrata File Context — src/server.rs]',
+        ...lines.map(([id, content]) => `[NeuroStrata rule ${id}] ${content}`),
+        `[NeuroStrata rule mem-long] ${pointer.note}`
+      ].join('\n')
+      assert.ok(evt.result.content.includes(expected), evt.result.content)
+      assert.ok(!evt.result.content.includes('GC Summary'))
+    } finally {
+      server.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('drops a pointer to a memory already delivered whole', async () => {
+    const { server } = await fileRecallDaemon({
+      'src/b.ts': {
+        memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
+      },
+      'src/a.ts': { memories: [], not_shown: [pointer] }
+    })
+    try {
+      await prefetchMemoriesForFile('whole-ns', 'src/b.ts')
+      assert.deepEqual(await prefetchMemoriesForFile('whole-ns', 'src/a.ts'), [])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
   })
 })
 
@@ -8556,7 +8741,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
-  it('dehydrates text-only and resident structured recall without persisting bodies', async () => {
+  it('keeps a first recall block whole and stubs resident structured recall without persisting bodies', async () => {
     const root = canonicalTempDir('ns-core-ws-recall-hook-')
     try {
       const scope = wsScope(root)
@@ -8573,9 +8758,11 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         result: { content: 'tool output' }
       }
       await after(textEvent)
-      assert.ok(textEvent.result.content.includes('[GCStub text:'))
-      assert.ok(!textEvent.result.content.includes(textOnly))
-      assert.ok(textEvent.result.content.length < textOnly.length)
+      // A recall block is never cut for size: a first, long block arrives
+      // whole, with no head/tail summary.
+      assert.ok(textEvent.result.content.includes(textOnly))
+      assert.ok(!textEvent.result.content.includes('[GCStub text:'))
+      assert.ok(!textEvent.result.content.includes('GC Summary'))
 
       await markWorkingSetTouches(scope, [
         {
@@ -8598,6 +8785,11 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       await after(structuredEvent)
       assert.ok(
         structuredEvent.result.content.includes('[GCStub mem:mem-rule-1')
+      )
+      // A repeat becomes pointers only: no head or tail of the rule text.
+      assert.ok(!structuredEvent.result.content.includes('GC Summary'))
+      assert.ok(
+        !structuredEvent.result.content.includes('short restricted body')
       )
       const persisted = readFileSync(
         join(root, '.NeuroStrata/active_session.json'),
