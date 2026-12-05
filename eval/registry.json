@@ -64,6 +64,33 @@
         "ignored": 0
       }
     },
+    "ingest-hardening": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests::reserved_ingest_destinations_are_rejected_before_staging_or_embedding -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp ingest_jobs::tests::reserved_destination_is_rejected_before_directory_or_job_registry_work -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests::a_failed_relink_rolls_back_to_the_previous_generation -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests::a_failed_relink_on_the_first_ingest_leaves_no_generation_active -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests::a_failed_relink_on_an_unchanged_ingest_leaves_it_active_and_no_staging -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp parser::ingest::tests::a_failed_relink_reports_the_rollback_failures_too -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp traits::tests::reserved_ingest_destination_normalizes_whitespace_and_case -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp tests::cli_ingest_dry_run_refuses_reserved_destination_before_reading_the_tree -- --exact --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::process_crash_during_publication_recovers_old_or_committed_generation -- --exact --test-threads=1"
+      ],
+      "tests": [
+        "parser::ingest::tests::reserved_ingest_destinations_are_rejected_before_staging_or_embedding",
+        "ingest_jobs::tests::reserved_destination_is_rejected_before_directory_or_job_registry_work",
+        "parser::ingest::tests::a_failed_relink_rolls_back_to_the_previous_generation",
+        "parser::ingest::tests::a_failed_relink_on_the_first_ingest_leaves_no_generation_active",
+        "parser::ingest::tests::a_failed_relink_on_an_unchanged_ingest_leaves_it_active_and_no_staging",
+        "parser::ingest::tests::a_failed_relink_reports_the_rollback_failures_too",
+        "traits::tests::reserved_ingest_destination_normalizes_whitespace_and_case",
+        "tests::cli_ingest_dry_run_refuses_reserved_destination_before_reading_the_tree",
+        "store::ladybug::tests::process_crash_during_publication_recovers_old_or_committed_generation"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
     "lexical-generation": {
       "commands": [
         "cargo test --locked --bin neurostrata-mcp lexical::tests -- --test-threads=1",
@@ -897,6 +924,23 @@
         "graphql::tests::t4_o6_cursor_provenance_edge_resumes_root_restarts",
         "graphql::tests::f2_domain_registry_row_absent_from_memories_search_and_memory_by_id",
         "graphql::tests::f2_domain_registry_row_consumes_no_page_slot_and_no_null_edge"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "model-bundle-honesty": {
+      "commands": [
+        "cargo test --locked --bin neurostrata-mcp learning::model_bundle::tests -- --test-threads=1",
+        "cargo test --locked --bin neurostrata-mcp learning::trainer::tests::default_evaluation_report_names_its_placeholder -- --test-threads=1"
+      ],
+      "tests": [
+        "learning::model_bundle::tests::bundle_load_fails_without_a_manifest",
+        "learning::model_bundle::tests::bundle_load_fails_when_manifest_declares_no_version",
+        "learning::model_bundle::tests::bundle_load_rejects_empty_or_whitespace_version",
+        "learning::model_bundle::tests::bundle_version_falls_back_to_model_version",
+        "learning::model_bundle::tests::bundle_version_is_not_fabricated",
+        "learning::trainer::tests::default_evaluation_report_names_its_placeholder"
       ],
       "thresholds": {
         "ignored": 0

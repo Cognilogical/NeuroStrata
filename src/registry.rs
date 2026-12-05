@@ -2166,6 +2166,20 @@ pub async fn enrichment_fail(
     stage: &str,
     error: &str,
 ) -> Result<(), String> {
+    enrichment_fail_owned(store, emb, namespace, stage, error, None).await
+}
+
+/// Fail an enrichment only while the holder still owns the registry run. A
+/// publication loser reporting afterwards must not overwrite a different
+/// source's successful commit on the namespace-wide registry row.
+pub async fn enrichment_fail_owned(
+    store: &Arc<dyn VectorStore>,
+    emb: Option<&Arc<dyn Embedder>>,
+    namespace: &str,
+    stage: &str,
+    error: &str,
+    holder: Option<&str>,
+) -> Result<(), String> {
     let _guard = ENRICHMENT_MUTEX.lock().await;
     // Lock order: enrichment first, then the row lock; never the reverse.
     let _row_guard = REGISTRY_ROW_LOCK.lock().await;
@@ -2194,6 +2208,11 @@ pub async fn enrichment_fail(
         Err(e) => return Err(e.to_string()),
     };
     let mut state = enrichment_state(&payload.metadata);
+    if let Some(holder) = holder {
+        if state.get("lock_holder").and_then(|v| v.as_str()) != Some(holder) {
+            return Ok(());
+        }
+    }
     let mut telemetry = state
         .get("telemetry")
         .cloned()

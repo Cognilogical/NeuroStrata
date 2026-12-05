@@ -34,4 +34,7 @@ v1.19.0 wires deterministic trajectory mining and outcome-verified reflection in
 
 No online training, no autonomous self-modification, and no unimplemented triggers: mined procedure and action-type candidates stay inert until defined and applied through the existing gated mechanisms.
 
+## Row ID Generation Changes
+`stage_action`, `revert_action`, and `define_action` no longer wrap IDs with `crate::domain::generated_id`. Twin rows now use the plain `twin-{id}-v{version}-{hash}` form; action-type rows use `action-type-{slug}-{uuid}`. Legacy pre-facet `delta.after_payload` metadata is normalized via `materialize_facets_bitemporal` before comparing `expected_after_fp`.
+
 Source of truth: `src/rdf/action.rs`.
