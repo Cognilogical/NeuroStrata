@@ -2563,6 +2563,15 @@ pub(crate) async fn refresh_active_session_file(
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
     let registry_root = registry_project_root(store, namespace).await;
+    // The per-session entries are checked before the lock for the same reason:
+    // one row read per entry. Only the few found stale are read again under
+    // the lock (`still_stale`), so a claim that lands in between keeps its
+    // entry.
+    let stale = if claimed.is_none() {
+        stale_session_claims(store, namespace, project_root).await
+    } else {
+        Vec::new()
+    };
     let _session_guard = SESSION_FILE_LOCK.lock().await;
     // The file is only ever this namespace's: a root that carries another
     // project's marker or session state -- including a different git checkout
@@ -2679,7 +2688,7 @@ pub(crate) async fn refresh_active_session_file(
         (RefreshWrite::Clear, _) => None,
         (RefreshWrite::Leave, _) => return,
     };
-    let stale = stale_session_claims(store, namespace, project_root).await;
+    let stale = still_stale(store, namespace, stale).await;
     persist_active_session_file_async(project_root, namespace, golden_rules, fresh, stale).await;
 }
 
@@ -2701,23 +2710,57 @@ async fn stale_session_claims(
         return Vec::new();
     };
     let claims = take_session_claims(&mut active);
+    let entries = claims
+        .keys()
+        .map(|session| {
+            let task = session_claim_task(&claims, session).unwrap_or("");
+            (session.clone(), task.to_string())
+        })
+        .collect();
+    still_stale(store, namespace, entries).await
+}
+
+/// The `(session, task)` entries whose task is no longer that session's
+/// claim in progress. An entry whose row cannot be read is kept out.
+async fn still_stale(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    entries: Vec<(String, String)>,
+) -> Vec<(String, String)> {
     let mut stale = Vec::new();
-    for session in claims.keys() {
-        let task_id = session_claim_task(&claims, session).unwrap_or("");
+    for (session, task_id) in entries {
+        #[cfg(test)]
+        run_stale_read_hook();
         let held = if task_id.is_empty() {
             Ok(false)
         } else {
-            in_progress_task(store, namespace, task_id)
+            in_progress_task(store, namespace, &task_id)
                 .await
                 .map(|row| {
                     row.is_some_and(|task| file_names_current_claim(Some(session.as_str()), &task))
                 })
         };
         if held == Ok(false) {
-            stale.push((session.clone(), task_id.to_string()));
+            stale.push((session, task_id));
         }
     }
     stale
+}
+
+/// Test seam: runs before each row read of the stale-entry check.
+#[cfg(test)]
+static STALE_READ_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn run_stale_read_hook() {
+    if let Some(hook) = STALE_READ_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        hook();
+    }
 }
 
 /// Deterministic seam for the two-phase cleanup test: it runs between the
@@ -14223,6 +14266,62 @@ exit 0
             file["sessions"],
             json!({ "s1": { "task_id": t1, "status": "in_progress" } }),
             "{file}"
+        );
+    }
+
+    /// A snapshot checks the sessions' entries without holding the session-file
+    /// lock: one row read per entry must not hold up other session-file
+    /// writes. Only an entry already found stale is read again under the lock.
+    #[tokio::test]
+    async fn the_stale_entry_check_reads_rows_outside_the_session_file_lock() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let t1 = create_task(&store, "MyProj", "held work", 2).await;
+        let t2 = create_task(&store, "MyProj", "other held work", 2).await;
+        claim_from(&store, &t1, "s1", root.path()).await;
+        claim_from(&store, &t2, "s2", root.path()).await;
+        let path = test_session_path(root.path());
+        let mut file = stored_session(root.path());
+        file["sessions"]["gone"] = json!({ "task_id": "MyProj-none", "status": "in_progress" });
+        std::fs::write(&path, file.to_string()).unwrap();
+
+        // The hook is process-wide: count only this test's thread, and retry
+        // the lock briefly so another test holding it is not read as ours.
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let lock_free = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lock_free.clone();
+        let this_test = std::thread::current().id();
+        let _clear = ClearHook;
+        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
+            if std::thread::current().id() != this_test {
+                return;
+            }
+            let free = (0..200).any(|_| {
+                SESSION_FILE_LOCK.try_lock().is_ok() || {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    false
+                }
+            });
+            seen.lock().unwrap().push(free);
+        }));
+        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
+        drop(_clear);
+
+        let reads = lock_free.lock().unwrap().clone();
+        // Three entries read before the lock, then the one stale entry again.
+        assert_eq!(reads, vec![true, true, true, false], "lock free per row read");
+        assert_eq!(
+            stored_session(root.path())["sessions"],
+            json!({
+                "s1": { "task_id": t1, "status": "in_progress" },
+                "s2": { "task_id": t2, "status": "in_progress" }
+            })
         );
     }
 
