@@ -17158,7 +17158,9 @@ exit 0
         let watched = break_path.clone();
         set_session_lock_test_hook(Some(Box::new(move |path, phase| {
             if path == watched.as_path() && phase == "break:before_recheck" {
-                std::fs::write(&watched, b"").unwrap();
+                // Set the new mtime explicitly: on NTFS, rewriting an empty
+                // file with no bytes leaves its modified time unchanged.
+                write_raw_stale_entry(&watched, b"", std::time::Duration::ZERO);
             }
         })));
         let _guard = SessionLockTestHookGuard;
