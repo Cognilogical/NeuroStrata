@@ -7607,6 +7607,85 @@ fn bare_id_of(id: &str) -> Option<String> {
     split_scoped_id(id).map(|(_, _, bare)| bare)
 }
 
+/// The bare ids in `kept` (bare id -> (generation, index), as a filtered
+/// `list_rows_where` scan kept them) that a newer reachable generation of the
+/// namespace also holds. The unfiltered list keeps that newer row instead, so
+/// the filtered list must not return the older one.
+///
+/// With generation pointers a reachable row's generation is one of the active
+/// ones, so the twins are keyed lookups of `kept x newer active generations`,
+/// not a second scan. Without pointers every scoped row is reachable, so the
+/// scoped ids are read (ids only).
+fn bare_ids_with_a_newer_active_twin(
+    conn: &Connection,
+    namespace: &str,
+    kept: &HashMap<String, (u64, usize)>,
+    by_source: &HashMap<String, i64>,
+    active_set: &HashSet<i64>,
+    max_code_gen: Option<i64>,
+) -> Result<HashSet<String>> {
+    let safe_ns = escape_ladybug_string(namespace);
+    let mut shadowed = HashSet::new();
+    if by_source.is_empty() && active_set.is_empty() {
+        let prefix = escape_ladybug_string(&crate::parser::ingest::qualified_id(namespace, ""));
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id STARTS WITH '{prefix}' RETURN m.id"
+        );
+        for row in conn.query(&query)? {
+            let id = format!("{}", row[0]);
+            if let Some((ns, generation, bare)) = split_scoped_id(&id) {
+                if ns == namespace && kept.get(&bare).is_some_and(|&(g, _)| generation > g) {
+                    shadowed.insert(bare);
+                }
+            }
+        }
+        return Ok(shadowed);
+    }
+    let candidates: Vec<String> = kept
+        .iter()
+        .flat_map(|(bare, &(generation, _))| {
+            active_set
+                .iter()
+                .filter(move |&&g| g > 0 && g as u64 > generation)
+                .map(move |&g| {
+                    crate::parser::ingest::generation_scoped_id(namespace, g as u64, bare)
+                })
+        })
+        .collect();
+    for chunk in candidates.chunks(500) {
+        let ids = chunk
+            .iter()
+            .map(|id| format!("'{}'", escape_ladybug_string(id)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id IN [{ids}] RETURN m.id, m.memory_type, m.metadata"
+        );
+        for row in conn.query(&query)? {
+            let id = format!("{}", row[0]);
+            let memory_type = format!("{}", row[1]);
+            let metadata: Value =
+                serde_json::from_str(&format!("{}", row[2])).unwrap_or(Value::Null);
+            if is_active_scoped_row(
+                &id,
+                namespace,
+                &memory_type,
+                &metadata,
+                by_source,
+                active_set,
+                max_code_gen,
+            )
+            .is_some()
+            {
+                if let Some(bare) = bare_id_of(&id) {
+                    shadowed.insert(bare);
+                }
+            }
+        }
+    }
+    Ok(shadowed)
+}
+
 /// The active `(namespace, generation)` pairs across every namespace, for the
 /// whole-graph read surface (`export_graph`). A generation-scoped node whose
 /// pair is absent was superseded by a later publish and is dropped.
@@ -8809,10 +8888,33 @@ impl LadybugStore {
         memory_type: Option<&str>,
         metadata_contains: Option<&str>,
     ) -> Result<Vec<SearchResult>> {
+        // Optional filters pushed into Cypher (R15).
+        let mut conditions = Vec::new();
+        if let Some(uid) = user_id {
+            conditions.push(format!("m.user_id = '{}'", escape_ladybug_string(uid)));
+        }
+        if let Some(mt) = memory_type {
+            conditions.push(format!("m.memory_type = '{}'", escape_ladybug_string(mt)));
+        }
+        if let Some(needle) = metadata_contains {
+            conditions.push(format!(
+                "m.metadata CONTAINS '{}'",
+                escape_ladybug_string(needle)
+            ));
+        }
+        self.list_rows_where(namespace, conditions).await
+    }
+
+    /// The body of `list_rows`: the rows of `namespace` that match every one
+    /// of `conditions` (Cypher predicates over `m`, values already escaped),
+    /// through the same generation and dedup rules as `list`. One scan with a
+    /// filter returns rows in the same relative order as the unfiltered scan.
+    async fn list_rows_where(
+        &self,
+        namespace: &str,
+        conditions: Vec<String>,
+    ) -> Result<Vec<SearchResult>> {
         let namespace = namespace.to_string();
-        let user_id = user_id.map(|v| v.to_string());
-        let memory_type = memory_type.map(|v| v.to_string());
-        let metadata_contains = metadata_contains.map(|v| v.to_string());
         // `_quarantine` is reachable only through the explicit recovery path.
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(Vec::new());
@@ -8828,18 +8930,10 @@ impl LadybugStore {
 
             let mut best_by_bare: HashMap<String, (u64, usize)> = HashMap::new();
 
-            // Build WHERE clause with optional filters (R15: push into Cypher).
-            let mut conditions = vec![format!("m.namespace = '{}'", safe_ns)];
-            if let Some(ref uid) = user_id {
-                conditions.push(format!("m.user_id = '{}'", escape_ladybug_string(uid)));
-            }
-            if let Some(ref mt) = memory_type {
-                conditions.push(format!("m.memory_type = '{}'", escape_ladybug_string(mt)));
-            }
-            if let Some(ref needle) = metadata_contains {
-                conditions.push(format!("m.metadata CONTAINS '{}'", escape_ladybug_string(needle)));
-            }
-            let where_clause = conditions.join(" AND ");
+            let filtered = !conditions.is_empty();
+            let mut where_parts = vec![format!("m.namespace = '{}'", safe_ns)];
+            where_parts.extend(conditions);
+            let where_clause = where_parts.join(" AND ");
 
             let query = format!("MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", where_clause);
 
@@ -8919,6 +9013,33 @@ impl LadybugStore {
                     }
                 } else {
                     results.push(sr);
+                }
+            }
+
+            // The filter ran before the dedup above, so a row can survive it
+            // while a newer active generation of the same bare id, the row the
+            // unfiltered list keeps, did not. Drop those rows: a filtered list
+            // is the unfiltered list's rows that match, never a shadowed one.
+            if filtered && !best_by_bare.is_empty() {
+                let shadowed = bare_ids_with_a_newer_active_twin(
+                    conn,
+                    &namespace,
+                    &best_by_bare,
+                    &by_source,
+                    &active_set,
+                    max_code_gen,
+                )?;
+                if !shadowed.is_empty() {
+                    let drop: HashSet<usize> = shadowed
+                        .iter()
+                        .filter_map(|bare| best_by_bare.get(bare).map(|&(_, idx)| idx))
+                        .collect();
+                    results = results
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(idx, _)| !drop.contains(idx))
+                        .map(|(_, row)| row)
+                        .collect();
                 }
             }
 
@@ -17469,6 +17590,53 @@ impl VectorStore for LadybugStore {
         .await
     }
 
+    async fn list_excluding_types(
+        &self,
+        namespace: &str,
+        exclude: &[&str],
+        unless_metadata_mentions: &[&str],
+    ) -> Result<Vec<SearchResult>> {
+        if exclude.is_empty() {
+            return self.list_rows_where(namespace, Vec::new()).await;
+        }
+        let types = exclude
+            .iter()
+            .map(|t| format!("'{}'", escape_ladybug_string(t)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // A NULL type would make the NOT itself NULL and drop the row, where
+        // the in-memory default keeps it.
+        let mut keep = vec![format!(
+            "m.memory_type IS NULL OR NOT (m.memory_type IN [{}])",
+            types
+        )];
+        for needle in unless_metadata_mentions {
+            keep.push(format!(
+                "m.metadata CONTAINS '{}'",
+                escape_ladybug_string(needle)
+            ));
+        }
+        // One scan with one predicate, so the rows keep the relative order the
+        // unfiltered list would give them.
+        self.list_rows_where(namespace, vec![format!("({})", keep.join(" OR "))])
+            .await
+    }
+
+    async fn list_unqualified_ingested(&self, namespace: &str) -> Result<Vec<SearchResult>> {
+        let prefix = crate::parser::ingest::qualified_id(namespace, "");
+        self.list_rows_where(
+            namespace,
+            vec![
+                "m.user_id = 'auto-ingestor'".to_string(),
+                format!(
+                    "NOT (m.id STARTS WITH '{}')",
+                    escape_ladybug_string(&prefix)
+                ),
+            ],
+        )
+        .await
+    }
+
     async fn get(&self, namespace: &str, id: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
         self.get_row(namespace, id, false).await
     }
@@ -22662,6 +22830,173 @@ eurostrata\src\daemon.rs",
             location: String::new(),
             location_lines: String::new(),
             metadata,
+        }
+    }
+
+    /// The snapshot's two narrow reads return exactly what a full listing
+    /// filtered in memory returns, in the same order: the exclusion drops only
+    /// the named types, keeps a row of those types that mentions one of the
+    /// keys, and the unqualified-ingested read keeps only ingested rows whose
+    /// id does not name the namespace.
+    #[tokio::test]
+    async fn list_excluding_types_and_list_unqualified_ingested_match_a_full_listing() {
+        let store = retired_test_store().await;
+        for (id, memory_type, user_id, metadata) in [
+            ("a-rule", "rule", "agent", json!({})),
+            ("probe::src/a.rs", "file", "auto-ingestor", json!({})),
+            (
+                "probe::src/b.rs",
+                "file",
+                "auto-ingestor",
+                json!({ "pinned": true }),
+            ),
+            ("probe::src/a.rs::f", "code_ast", "auto-ingestor", json!({})),
+            (
+                "probe::src/a.rs::g",
+                "code_ast",
+                "auto-ingestor",
+                json!({ "access_count": 2 }),
+            ),
+            ("legacy.rs", "file", "auto-ingestor", json!({})),
+            ("legacy-dir", "directory", "auto-ingestor", json!({})),
+            ("a-guard-event", "guard_event", "agent", json!({})),
+            ("b-fact", "fact", "agent", json!({ "access_count": 1 })),
+        ] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1; 4],
+                    retired_test_payload(memory_type, user_id, metadata),
+                )
+                .await
+                .unwrap();
+        }
+        let ids =
+            |rows: &[SearchResult]| -> Vec<String> { rows.iter().map(|r| r.id.clone()).collect() };
+        let all = store.list("probe", None, None).await.unwrap();
+
+        let exclude = ["code_ast", "file", "guard_event"];
+        let keys = ["pinned", "access_count"];
+        let narrowed = store
+            .list_excluding_types("probe", &exclude, &keys)
+            .await
+            .unwrap();
+        let expected: Vec<SearchResult> = all
+            .iter()
+            .filter(|r| {
+                !exclude.contains(&r.payload.memory_type.as_str())
+                    || keys
+                        .iter()
+                        .any(|k| r.payload.metadata.to_string().contains(k))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            ids(&narrowed),
+            ids(&expected),
+            "same rows in the same order"
+        );
+        let mut sorted = ids(&narrowed);
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            vec![
+                "a-rule".to_string(),
+                "b-fact".to_string(),
+                "legacy-dir".to_string(),
+                "probe::src/a.rs::g".to_string(),
+                "probe::src/b.rs".to_string(),
+            ]
+        );
+        assert_eq!(
+            ids(&store.list_excluding_types("probe", &[], &[]).await.unwrap()),
+            ids(&all),
+            "excluding nothing is the same as list"
+        );
+        assert_eq!(
+            ids(&store
+                .list_excluding_types("probe", &["it's"], &["o'k"])
+                .await
+                .unwrap()),
+            ids(&all),
+            "a quote in a type name or key is escaped, not an error"
+        );
+
+        let stale = store.list_unqualified_ingested("probe").await.unwrap();
+        let mut stale_ids = ids(&stale);
+        stale_ids.sort();
+        assert_eq!(
+            stale_ids,
+            vec!["legacy-dir".to_string(), "legacy.rs".to_string()]
+        );
+    }
+
+    /// A filtered list never returns a row the unfiltered list shadows. Two
+    /// worktrees (sources) keep one active generation each in one namespace
+    /// and share a bare id; only the older generation's row was read (it has
+    /// an access count, or a pin). The whole list keeps the newer row, which
+    /// carries neither key, so the narrow read and `list_pinned` must return
+    /// neither row. Covers both the pointer case and a store with no
+    /// generation pointers, where every scoped row is reachable.
+    #[tokio::test]
+    async fn a_filtered_list_drops_a_row_whose_newer_generation_twin_it_filtered_out() {
+        for with_pointers in [true, false] {
+            let store = retired_test_store().await;
+            let old_id = crate::parser::ingest::generation_scoped_id("probe", 1, "src/x.rs::f");
+            let new_id = crate::parser::ingest::generation_scoped_id("probe", 2, "src/x.rs::f");
+            let lone_id = crate::parser::ingest::generation_scoped_id("probe", 1, "src/y.rs::g");
+            for (id, metadata) in [
+                (
+                    &old_id,
+                    json!({ "source_key": "source-a", "access_count": 3, "pinned": true }),
+                ),
+                (&new_id, json!({ "source_key": "source-b" })),
+                (
+                    &lone_id,
+                    json!({ "source_key": "source-a", "access_count": 1, "pinned": true }),
+                ),
+            ] {
+                store
+                    .upsert(
+                        "probe",
+                        id,
+                        vec![0.1; 4],
+                        retired_test_payload("code_ast", "auto-ingestor", metadata),
+                    )
+                    .await
+                    .unwrap();
+            }
+            if with_pointers {
+                store
+                    .publish_generation("probe", "source-a", 1)
+                    .await
+                    .unwrap();
+                store
+                    .publish_generation("probe", "source-b", 2)
+                    .await
+                    .unwrap();
+            }
+            let ids = |rows: Vec<SearchResult>| -> Vec<String> {
+                let mut ids: Vec<String> = rows.into_iter().map(|r| r.id).collect();
+                ids.sort();
+                ids
+            };
+            let all = ids(store.list("probe", None, None).await.unwrap());
+            assert!(all.contains(&new_id) && !all.contains(&old_id), "{all:?}");
+            assert_eq!(
+                ids(store
+                    .list_excluding_types("probe", &["code_ast"], &["access_count"])
+                    .await
+                    .unwrap()),
+                vec![lone_id.clone()],
+                "with_pointers={with_pointers}"
+            );
+            assert_eq!(
+                ids(store.list_pinned("probe").await.unwrap()),
+                vec![lone_id.clone()],
+                "with_pointers={with_pointers}"
+            );
         }
     }
 
