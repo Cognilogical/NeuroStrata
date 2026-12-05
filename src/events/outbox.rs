@@ -804,12 +804,30 @@ impl EventOutbox {
         self.dir.join(OUTBOX_FILE_NAME)
     }
 
+    fn poison_marker_path(&self) -> PathBuf {
+        self.dir.join("event-outbox.poison")
+    }
+
+    fn mark_poisoned_on_disk(&self) {
+        let path = self.poison_marker_path();
+        let _ = std::fs::write(&path, b"poisoned\n");
+        let _ = sync_parent_dir(&path);
+    }
+
     /// Serialise one cross-handle / cross-process critical section. The lock
     /// is per operation, never per instance: a restart can open a second
     /// handle while the previous bus's dispatcher is still alive.
-    fn with_instance_lock<T>(&self, f: impl FnOnce() -> T) -> T {
+    fn with_instance_lock<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, EventOutboxError>,
+    ) -> Result<T, EventOutboxError> {
         use fs2::FileExt;
-        let _ = self.instance_lock.lock_exclusive();
+        self.instance_lock.lock_exclusive().map_err(|e| {
+            EventOutboxError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("outbox advisory lock: {e}"),
+            ))
+        })?;
         let out = f();
         let _ = FileExt::unlock(&self.instance_lock);
         out
@@ -886,14 +904,30 @@ impl EventOutbox {
         pulse: &ThalamicPulse,
         capture: Option<MeshCapture>,
     ) -> Result<u64, EventOutboxError> {
+        if !class.interested_in(pulse) {
+            return Err(EventOutboxError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "outbox class {} does not match pulse kind {}",
+                    class.as_str(),
+                    pulse.kind()
+                ),
+            )));
+        }
         self.with_instance_lock(|| {
             let mut inner = self.lock()?;
+            // Refresh disk state first so poison/offsets from another handle
+            // are visible before we accept more work.
+            self.merge_disk_state(&mut inner);
             if inner.poisoned {
                 return Err(EventOutboxError::Poisoned);
             }
-            // Refresh the cross-handle state first: a second opener's pending
-            // backlog must be counted before this one claims a sequence (#8).
-            self.merge_disk_state(&mut inner);
+            // A torn append that could not be rolled back poisons the shared
+            // outbox on disk so other handles cannot append after the fragment.
+            if self.poison_marker_path().exists() {
+                inner.poisoned = true;
+                return Err(EventOutboxError::Poisoned);
+            }
             // The pending ceiling: compaction cannot reclaim a backlog whose
             // subscriber never acknowledges, so refuse at the bound -- before
             // any write, so the refusal is clean (no sequence consumed, no
@@ -939,6 +973,7 @@ impl EventOutbox {
         if let Err(failure) = write_line_durably(target, &line) {
             if !failure.rolled_back {
                 inner.poisoned = true;
+                self.mark_poisoned_on_disk();
                 tracing::error!(
                     class = class.as_str(),
                     "event outbox: a failed append could not be rolled back; outbox poisoned: {}",

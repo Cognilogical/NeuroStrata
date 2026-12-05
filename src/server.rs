@@ -23,11 +23,11 @@
 )]
 
 use crate::synaptic_mesh::record::{
-    Lifecycle, LifecycleState, RdfBlock, MESH_RECORD_SCHEMA_VERSION,
+    Lifecycle, LifecycleState, MESH_RECORD_SCHEMA_VERSION, RdfBlock,
 };
 use crate::traits::{Embedder, GraphRead, MemoryPayload, SearchResult, VectorStore};
 use serde::{Deserialize, Serialize};
-use serde_json::{self, json, Value};
+use serde_json::{self, Value, json};
 use std::cmp::Ordering;
 use std::sync::Arc;
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -36,8 +36,8 @@ use uuid::Uuid;
 use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
 use crate::guard::{BehavioralRule, GuardValidator, ValidateResponse};
 use crate::task::intake::{
-    undisposed_high_confidence_obligations, CreateReceiptRequest, Disposition,
-    ListCandidatesRequest, ProvenanceSpan, ResolveCandidateRequest, ReviewState, SourceKind,
+    CreateReceiptRequest, Disposition, ListCandidatesRequest, ProvenanceSpan,
+    ResolveCandidateRequest, ReviewState, SourceKind, undisposed_high_confidence_obligations,
 };
 
 /// Deserializes a JSON-RPC request's `id` member while keeping an explicit
@@ -1730,21 +1730,22 @@ async fn _with_watch(
                                         ns
                                     );
                                 } else {
-                                match crate::parser::scip::ingest_scip_index(
-                                    store.clone(),
-                                    &ns,
-                                    std::path::Path::new(scip_path),
-                                )
-                                .await
-                                {
-                                    Ok(report) => {
-                                        result_text = serde_json::to_string_pretty(&report)
-                                            .unwrap_or_else(|_| format!("{:?}", report));
+                                    match crate::parser::scip::ingest_scip_index(
+                                        store.clone(),
+                                        &ns,
+                                        std::path::Path::new(scip_path),
+                                    )
+                                    .await
+                                    {
+                                        Ok(report) => {
+                                            result_text = serde_json::to_string_pretty(&report)
+                                                .unwrap_or_else(|_| format!("{:?}", report));
+                                        }
+                                        Err(e) => {
+                                            result_text =
+                                                format!("Error ingesting SCIP index: {e}");
+                                        }
                                     }
-                                    Err(e) => {
-                                        result_text = format!("Error ingesting SCIP index: {e}");
-                                    }
-                                }
                                 }
                             }
                         }
@@ -2542,7 +2543,7 @@ async fn handle_context_plan(
 ) -> String {
     use crate::context::model::{ContextRequest, EgressPolicy};
     use crate::context::{
-        render_plan_text, Budget, ContextItem, ContextService, CONTEXT_PLAN_SCHEMA_VERSION,
+        Budget, CONTEXT_PLAN_SCHEMA_VERSION, ContextItem, ContextService, render_plan_text,
     };
     let namespace = arguments
         .get("namespace")
@@ -7591,12 +7592,21 @@ async fn handle_ingest_directory(
                 // The synthetic `ingest:<ns>` id has no backing memory, so a
                 // lookup-based capture would strand it; per-row pulses carry a
                 // row the subscriber can actually read back.
-                for (row_id, kind) in
-                    crate::events::subscribers::mesh_outbox::shareable_rows_for_mesh(
+                let shareable_rows =
+                    match crate::events::subscribers::mesh_outbox::shareable_rows_for_mesh(
                         &*store, namespace,
                     )
                     .await
-                {
+                    {
+                        Ok(rows) => rows,
+                        Err(err) => {
+                            return format!(
+                                "Failed to ingest directory {}: rows were stored but the shareable row list could not be read for mesh sync: {err}",
+                                dir_path
+                            );
+                        }
+                    };
+                for (row_id, kind) in shareable_rows {
                     if let Err(err) = bus
                         .emit_checked(
                             ThalamicPulse::Created {
@@ -7765,8 +7775,8 @@ async fn handle_ingest_bounded(
     store: Arc<dyn VectorStore>,
 ) -> String {
     use crate::rdf::ingest::{
-        ingest_bounded_classification, BoundedClassificationRequest, CandidateLiteral,
-        CandidateObject, ClassificationCandidate,
+        BoundedClassificationRequest, CandidateLiteral, CandidateObject, ClassificationCandidate,
+        ingest_bounded_classification,
     };
     #[allow(unused_imports)]
     use crate::traits::VectorStore as _;
@@ -11854,8 +11864,8 @@ async fn handle_rebuild_communities(
     store: Arc<dyn VectorStore>,
 ) -> String {
     use crate::community::{
-        detect_communities_with_resolution_async, filter_structural_with_access_counts,
-        COMMUNITY_STRUCTURAL_TYPES,
+        COMMUNITY_STRUCTURAL_TYPES, detect_communities_with_resolution_async,
+        filter_structural_with_access_counts,
     };
     use crate::store::ladybug::edge_specs;
 
@@ -12541,7 +12551,7 @@ async fn handle_search_memory(
                 "Missing 'query' parameter.".to_string(),
                 &arguments,
                 &[],
-            )
+            );
         }
     };
     let namespace = match arguments.get("namespace").and_then(|n| n.as_str()) {
@@ -12719,7 +12729,7 @@ async fn handle_search_memory(
                     format!("ERROR [PATH_PREFIX]: {e}"),
                     &arguments,
                     vec![],
-                )
+                );
             }
         };
         search_filters.path_prefix_forms = prefix_forms;
@@ -13932,8 +13942,7 @@ fn render_path(ev: &crate::traits::SearchEvidence, orig: &str) -> String {
         };
         // The vocabulary declares the direction: an undirected relation has no
         // arrow, so the connector marks it instead.
-        let connector = if crate::traits::memory_vocabulary()["relations"][edge.relation.as_str()]
-            ["direction"]
+        let connector = if crate::traits::memory_vocabulary()["relations"][edge.relation.as_str()]["direction"]
             == "undirected"
         {
             format!(" --{}-- ", edge.relation)
@@ -14359,7 +14368,7 @@ async fn handle_get_memory(arguments: Value, store: Arc<dyn VectorStore>) -> Str
 
 #[cfg(test)]
 mod startup_tests {
-    use super::{should_wait_for_startup, DaemonOrigin};
+    use super::{DaemonOrigin, should_wait_for_startup};
     use std::time::Duration;
 
     const BUDGET: Duration = Duration::from_secs(600);
@@ -15056,8 +15065,8 @@ mod tests {
     /// hint-less related call mints nothing.
     #[test]
     fn c32_related_proof_mint_dealiases_and_abstains_without_hint() {
-        use crate::task::graph_advisories::{compute_advisories, AdvisoryInput, HIGH_BLAST_TOOL};
-        use crate::task::routing::{next_action, RouteTrigger};
+        use crate::task::graph_advisories::{AdvisoryInput, HIGH_BLAST_TOOL, compute_advisories};
+        use crate::task::routing::{RouteTrigger, next_action};
         use serde_json::json;
         use std::collections::BTreeSet;
 
@@ -16842,7 +16851,7 @@ mod tests {
     /// back and the merged aggregate carries a mean.
     #[tokio::test]
     async fn metrics_query_by_stage_name_only_sweeps_all_kinds() {
-        use crate::time_series::{MetricKind, ALL_METRIC_KINDS};
+        use crate::time_series::{ALL_METRIC_KINDS, MetricKind};
         let dir = std::env::temp_dir().join(format!(
             "ns-metrics-sweep-{}-{}",
             std::process::id(),
@@ -16901,8 +16910,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prefix_filters_match_relative_and_absolute_stored_spellings_across_search_locate_and_insights(
-    ) {
+    async fn prefix_filters_match_relative_and_absolute_stored_spellings_across_search_locate_and_insights()
+     {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store: Arc<dyn VectorStore> = Arc::new(
             crate::store::LadybugStore::for_testing(tmp.path().join("db"), 384).expect("store"),
@@ -17311,7 +17320,7 @@ mod tests {
     /// would keep citing the deleted relationship to `include_references`.
     #[tokio::test]
     async fn removed_wikilink_retires_edge_source_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -17442,7 +17451,7 @@ mod tests {
     /// edge; the replacement edge carries its own declaration provenance.
     #[tokio::test]
     async fn rebound_declaration_keeps_edge_source_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -17608,7 +17617,7 @@ mod tests {
     /// replacement set must add `ns::z` and leave `c`'s provenance in place.
     #[tokio::test]
     async fn rebound_declaration_preserves_retained_edge_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -17759,7 +17768,7 @@ mod tests {
     /// leaves only the last target cited.
     #[tokio::test]
     async fn multiple_rebound_declarations_accumulate_edge_provenance() {
-        use crate::vault_ld::vault_sync::{import_vault, VaultSyncConfig};
+        use crate::vault_ld::vault_sync::{VaultSyncConfig, import_vault};
         use crate::vault_ld::{VaultNote, YAML_LD_CONTEXT};
 
         let root = tempfile::tempdir().expect("tempdir");
@@ -20249,10 +20258,12 @@ mod tests {
         // context_plan and related read the marker the same way.
         let marker = lookup_marker(&store, "probe", &file).await;
         assert!(marker.found.is_none());
-        assert!(marker
-            .note
-            .as_deref()
-            .is_some_and(|n| n.contains("belongs to namespace Probe")));
+        assert!(
+            marker
+                .note
+                .as_deref()
+                .is_some_and(|n| n.contains("belongs to namespace Probe"))
+        );
     }
 
     #[tokio::test]
@@ -20493,10 +20504,12 @@ mod tests {
         let parsed = lookup(in_worktree.clone()).await;
         assert_eq!(parsed["resolved_path"], serde_json::json!("src/lib.rs"));
         assert_eq!(parsed["resolved_from"], serde_json::json!("marker"));
-        assert!(lookup("src/lib.rs".into())
-            .await
-            .get("resolved_path")
-            .is_none());
+        assert!(
+            lookup("src/lib.rs".into())
+                .await
+                .get("resolved_path")
+                .is_none()
+        );
         // The rule stored with the absolute path still answers for it.
         let parsed = lookup(in_checkout.clone()).await;
         assert!(ids(&parsed).contains(&"abs-rule".to_string()), "{parsed}");
@@ -21443,8 +21456,7 @@ mod tests {
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
         store.init("probe").await.unwrap();
-        let old_text =
-            "build every container image with podman and never call another container engine in this repository";
+        let old_text = "build every container image with podman and never call another container engine in this repository";
         let new_text = "build and test every container image with podman and never call another container engine in this repository";
         let old_id = seed_rule(&store, "probe", old_text, serde_json::json!({})).await;
         // A copy of the claim being corrected, and a copy of the corrected wording.
@@ -21600,8 +21612,7 @@ mod tests {
             crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
         );
         store.init("probe").await.unwrap();
-        let old_text =
-            "build every container image with podman and never call another container engine in this repository";
+        let old_text = "build every container image with podman and never call another container engine in this repository";
         let new_text = "container images in this repository are built and tested only with podman and no other container engine is ever invoked by any script";
         let (copied, crowded) = match which {
             RewriteCopy::OfOld => (old_text, new_text),
@@ -21880,7 +21891,7 @@ mod tests {
     async fn shareable_rule_source_is_portable_ac1_matrix() {
         use crate::events::subscribers::mesh_outbox::MeshOutbox;
         use crate::events::{MemorySubscriber, SubscriberContext};
-        use crate::synaptic_mesh::outbox::{outbox_dir_for, Outbox};
+        use crate::synaptic_mesh::outbox::{Outbox, outbox_dir_for};
         use crate::synaptic_mesh::record::MeshRecord;
         use crate::synaptic_mesh::storage::MeshStorage;
 
@@ -26759,10 +26770,12 @@ mod tests {
         } else {
             let parsed: serde_json::Value =
                 serde_json::from_str(text).expect("handler returns JSON");
-            assert!(parsed
-                .get("appended")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false));
+            assert!(
+                parsed
+                    .get("appended")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            );
             assert!(
                 parsed.get("recalled").is_some(),
                 "recalled must be present: {}",
@@ -27892,14 +27905,14 @@ mod tests {
         let before_total = crate::recall_metrics::domain_filter_snapshot()["domain_queries_total"]
             .as_u64()
             .unwrap();
-        let before_bypass = crate::recall_metrics::domain_filter_snapshot()
-            ["single_domain_bypasses"]
-            .as_u64()
-            .unwrap();
-        let before_narrowed = crate::recall_metrics::domain_filter_snapshot()
-            ["domain_narrowed_hits"]
-            .as_u64()
-            .unwrap();
+        let before_bypass =
+            crate::recall_metrics::domain_filter_snapshot()["single_domain_bypasses"]
+                .as_u64()
+                .unwrap();
+        let before_narrowed =
+            crate::recall_metrics::domain_filter_snapshot()["domain_narrowed_hits"]
+                .as_u64()
+                .unwrap();
 
         // filter that does not match -> Vector mode, no narrowing hit
         let _ = handle_search_memory(
@@ -27911,14 +27924,14 @@ mod tests {
         let after_total = crate::recall_metrics::domain_filter_snapshot()["domain_queries_total"]
             .as_u64()
             .unwrap();
-        let after_bypass = crate::recall_metrics::domain_filter_snapshot()
-            ["single_domain_bypasses"]
-            .as_u64()
-            .unwrap();
-        let after_narrowed = crate::recall_metrics::domain_filter_snapshot()
-            ["domain_narrowed_hits"]
-            .as_u64()
-            .unwrap();
+        let after_bypass =
+            crate::recall_metrics::domain_filter_snapshot()["single_domain_bypasses"]
+                .as_u64()
+                .unwrap();
+        let after_narrowed =
+            crate::recall_metrics::domain_filter_snapshot()["domain_narrowed_hits"]
+                .as_u64()
+                .unwrap();
         assert_eq!(after_total, before_total + 1);
         assert_eq!(after_bypass, before_bypass + 1);
         assert_eq!(after_narrowed, before_narrowed);
@@ -29128,8 +29141,8 @@ mod context_plan_tests {
     }
 
     #[tokio::test]
-    async fn context_plan_hoists_registry_root_dedupes_equivalent_files_and_enriches_once_per_logical_file(
-    ) {
+    async fn context_plan_hoists_registry_root_dedupes_equivalent_files_and_enriches_once_per_logical_file()
+     {
         use crate::traits::{MemoryPayload, VectorStore};
         use std::sync::Arc;
 
@@ -29501,15 +29514,21 @@ mod context_plan_tests {
                 counts["logical_files_enriched_per_request"], 100,
                 "counts={counts}; missing={missing:?}"
             );
-            assert!(counts["registry_root_reads_per_request"]
-                .as_u64()
-                .is_some_and(|count| count > 0));
-            assert!(counts["store_memory_multiform_ops_per_request"]
-                .as_u64()
-                .is_some_and(|count| count > 0));
-            assert!(counts["bridge_enrichment_passes_per_request"]
-                .as_u64()
-                .is_some_and(|count| count > 0));
+            assert!(
+                counts["registry_root_reads_per_request"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            );
+            assert!(
+                counts["store_memory_multiform_ops_per_request"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            );
+            assert!(
+                counts["bridge_enrichment_passes_per_request"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+            );
             if let Some(expected) = &expected_counts {
                 assert_eq!(&counts, expected, "invocation counts must be deterministic");
             } else {
@@ -29555,7 +29574,7 @@ mod context_plan_tests {
 
     #[tokio::test]
     async fn test_handle_context_plan_returns_budgeted_plan() {
-        use crate::context::model::{ContextPlan, Degradation, CONTEXT_PLAN_SCHEMA_VERSION};
+        use crate::context::model::{CONTEXT_PLAN_SCHEMA_VERSION, ContextPlan, Degradation};
         let args_json =
             serde_json::json!({"namespace":"test","max_items":2,"format":"json","query":"test"});
         let embedder = Arc::new(LocalStubEmbedder);
@@ -29673,8 +29692,8 @@ mod context_plan_tests {
     }
 
     #[tokio::test]
-    async fn snapshot_surfaces_global_and_pinned_golden_rules_above_top5_and_persists_active_session(
-    ) {
+    async fn snapshot_surfaces_global_and_pinned_golden_rules_above_top5_and_persists_active_session()
+     {
         use crate::traits::MemoryPayload;
         let tmp_dir = std::env::temp_dir().join(format!("ns-golden-snap-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -30378,7 +30397,10 @@ mod snapshot_narrow_read_tests {
                 } else {
                     narrow_full_lists
                 };
-                assert_eq!(lists, expected, "{read:?} whole-namespace lists, args {args}");
+                assert_eq!(
+                    lists, expected,
+                    "{read:?} whole-namespace lists, args {args}"
+                );
                 if !fresh_registry {
                     assert!(
                         reply.contains("DOCTOR REPORT:"),
@@ -30555,23 +30577,41 @@ mod snapshot_narrow_read_tests {
         let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
             .await
             .expect("the snapshot answers although the doctor read failed");
-        assert_eq!(store.full_lists.load(Ordering::SeqCst), 1, "the doctor tried");
+        assert_eq!(
+            store.full_lists.load(Ordering::SeqCst),
+            1,
+            "the doctor tried"
+        );
         assert!(!reply.contains("DOCTOR REPORT:"), "{reply}");
-        assert!(reply.contains("probe::src/hot.rs#functions:hot@cc"), "{reply}");
+        assert!(
+            reply.contains("probe::src/hot.rs#functions:hot@cc"),
+            "{reply}"
+        );
         let (_, registry) = dyn_store
             .get(NS, &crate::registry::registry_row_id(NS))
             .await
             .unwrap()
             .expect("the registry row");
         let state = &registry.metadata["doctor_state"];
-        assert_eq!(state["session_counter"], json!(19), "the stored state is unchanged");
-        assert_eq!(state["last_run_ts"], json!(last_run_ts), "not recorded as run");
+        assert_eq!(
+            state["session_counter"],
+            json!(19),
+            "the stored state is unchanged"
+        );
+        assert_eq!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "not recorded as run"
+        );
 
         store.fail_full_lists.store(false, Ordering::SeqCst);
         let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
             .await
             .expect("the next snapshot answers");
-        assert!(reply.contains("probe::src/hot.rs#functions:hot@cc"), "{reply}");
+        assert!(
+            reply.contains("probe::src/hot.rs#functions:hot@cc"),
+            "{reply}"
+        );
         assert_eq!(
             store.full_lists.load(Ordering::SeqCst),
             2,
@@ -30650,9 +30690,13 @@ mod snapshot_narrow_read_tests {
 
         let reference = counting_store(6).await;
         let dyn_reference: Arc<dyn VectorStore> = reference.clone();
-        let full = get_snapshot_reading(json!({ "namespace": NS }), dyn_reference, SnapshotRead::Full)
-            .await
-            .expect("full-read snapshot");
+        let full = get_snapshot_reading(
+            json!({ "namespace": NS }),
+            dyn_reference,
+            SnapshotRead::Full,
+        )
+        .await
+        .expect("full-read snapshot");
         assert_eq!(reply, full);
     }
 

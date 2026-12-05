@@ -18,7 +18,7 @@ use crate::events::{
     MemorySubscriber, RecursionToken, SubscriberContext, SubscriberError, ThalamicPulse,
 };
 use crate::synaptic_mesh::outbox::{
-    is_shareable_memory_type, Outbox, OutboxEntry, OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED,
+    OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED, Outbox, OutboxEntry, is_shareable_memory_type,
 };
 use crate::traits::MemoryPayload;
 use async_trait::async_trait;
@@ -412,15 +412,15 @@ impl MeshOutbox {
 /// Whether a captured payload already records a retired/archived lifecycle.
 /// A replayed creation must not export an `Active` lifecycle over it.
 fn payload_is_retired(payload: &MemoryPayload) -> bool {
-    // A supersession outranks a lapsed `valid_to`: the row's lifecycle is
-    // Superseded and its successor link must survive, not Archived.
+    // A superseded row is not active; replay must not export it as OP_CREATED.
+    // (Successor-link preservation needs a dedicated OP_SUPERSEDED replay path.)
     if payload
         .metadata
         .get("superseded_by")
         .and_then(|v| v.as_str())
         .is_some_and(|successor| !successor.is_empty())
     {
-        return false;
+        return true;
     }
     let metadata = &payload.metadata;
     let memory_type = &payload.memory_type;
@@ -459,27 +459,31 @@ fn payload_is_retired(payload: &MemoryPayload) -> bool {
 /// helper returns, so a genuinely shareable memory written by an ingest gets
 /// its own self-contained capture. Structural/AST rows and derived artifacts
 /// are filtered by the exact same predicates the subscriber applies, so they
-/// stay strictly local.
+/// stay strictly local. Only rows explicitly marked shareable are returned.
 pub async fn shareable_rows_for_mesh(
     store: &dyn crate::traits::VectorStore,
     namespace: &str,
-) -> Vec<(String, String)> {
-    match store.list(namespace, None, None).await {
-        Ok(rows) => rows
-            .into_iter()
-            .filter(|row| {
-                row.payload.user_id != "auto-ingestor"
-                    && !row.id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                    && is_shareable_memory_type(&row.payload.memory_type)
-                    && !is_derived_metadata(&row.payload.metadata)
-            })
-            .map(|row| (row.id, row.payload.memory_type))
-            .collect(),
-        Err(err) => {
-            tracing::warn!("could not enumerate ingest rows for mesh sync: {err}");
-            Vec::new()
-        }
-    }
+) -> anyhow::Result<Vec<(String, String)>> {
+    let rows = store
+        .list(namespace, None, None)
+        .await
+        .map_err(|err| anyhow::anyhow!("could not enumerate ingest rows for mesh sync: {err}"))?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            row.payload.user_id != "auto-ingestor"
+                && !row.id.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+                && is_shareable_memory_type(&row.payload.memory_type)
+                && row
+                    .payload
+                    .metadata
+                    .get("eligibility")
+                    .and_then(|v| v.as_str())
+                    == Some("shareable")
+                && !is_derived_metadata(&row.payload.metadata)
+        })
+        .map(|row| (row.id, row.payload.memory_type))
+        .collect())
 }
 
 #[cfg(test)]
@@ -1105,11 +1109,13 @@ mod tests {
             .await
             .expect_err("a missing row must not be acknowledged");
         assert!(err.to_string().contains("missing"));
-        assert!(Outbox::open(&outbox_dir)
-            .unwrap()
-            .pending()
-            .unwrap()
-            .is_empty());
+        assert!(
+            Outbox::open(&outbox_dir)
+                .unwrap()
+                .pending()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
