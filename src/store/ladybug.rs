@@ -23878,7 +23878,10 @@ eurostrata\src\daemon.rs",
     async fn the_cap_guard_outlives_a_timed_out_write() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("guard-life.db");
-        let store = capped_test_store(&path, 0).await;
+        // A nonzero cap: an uncapped store takes no cap guard at all, and
+        // the guard's lifetime is a property of capped admission. The cap
+        // is far above the fixture's bytes so admission itself passes.
+        let store = capped_test_store(&path, 1 << 40).await;
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
