@@ -890,6 +890,9 @@ mod tests {
 
     #[test]
     fn parse_reads_from_the_right_and_rejects_malformed_lines() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let refs =
             parse_pre_push_stdin(&format!("refs/heads/a {SHA} refs/heads/b {ZERO}\n\n")).unwrap();
         assert_eq!(refs.len(), 1);
@@ -924,6 +927,9 @@ mod tests {
 
     #[test]
     fn folder_name_always_included() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "plain-proj");
         write(&dir, "src/a.rs", "a");
@@ -955,6 +961,9 @@ mod tests {
     /// gate runs turns that off, on all three routes of `changed_paths`.
     #[test]
     fn every_path_listing_turns_off_signature_output() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         struct LogArgsGit(std::cell::RefCell<Vec<Vec<String>>>);
         impl GitRunner for LogArgsGit {
             fn git(&self, dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -992,6 +1001,9 @@ mod tests {
 
     #[test]
     fn every_distinct_config_and_ledger_namespace_is_gated() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "", "marker-ns");
@@ -1021,6 +1033,9 @@ mod tests {
 
     #[test]
     fn invalid_folder_name_does_not_fail_gate_resolution() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "My Project");
         write(&dir, "src/a.rs", "a");
@@ -1034,6 +1049,9 @@ mod tests {
 
     #[test]
     fn unreadable_harness_config_still_blocks_gate_resolution() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         write(&dir, ".codex/plugins/neurostrata.json", "{not json");
@@ -1115,6 +1133,9 @@ mod tests {
 
     #[test]
     fn split_marker_committed_only_on_pushed_branch() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         git(&dir, &["checkout", "-q", "-b", "feature"]);
@@ -1129,6 +1150,9 @@ mod tests {
 
     #[test]
     fn deleted_folder_resolves_from_parent() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "pkg", "pkg-ns");
@@ -1148,6 +1172,9 @@ mod tests {
 
     #[test]
     fn missing_remote_tip_uses_unpushed_commits() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "old", "old-ns");
@@ -1187,6 +1214,9 @@ mod tests {
 
     #[test]
     fn nested_split_and_hand_added_marker_gated() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "a", "a-ns");
@@ -1203,6 +1233,9 @@ mod tests {
 
     #[test]
     fn linked_worktree_push() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let main = repo(tmp.path(), "proj");
         write(&main, "pkg/keep", "k");
@@ -1225,6 +1258,9 @@ mod tests {
 
     #[test]
     fn committed_and_untracked_markers_disagree_errors() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         write(&dir, "pkg/keep", "k");
@@ -1254,6 +1290,9 @@ mod tests {
 
     #[test]
     fn pushed_paths_with_spaces() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "my dir", "sp-ns");
@@ -1267,6 +1306,9 @@ mod tests {
 
     #[test]
     fn pushed_reads_each_folder_once() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         write(&dir, "a/x.rs", "x");
@@ -1321,6 +1363,9 @@ mod tests {
 
     #[test]
     fn failed_tree_listing_errors() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "pkg", "pkg-ns");
@@ -1333,6 +1378,9 @@ mod tests {
 
     #[test]
     fn failed_show_of_a_listed_marker_errors() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "pkg", "pkg-ns");
@@ -1345,6 +1393,9 @@ mod tests {
 
     #[test]
     fn merge_conflict_fix_in_split_is_gated() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "sub", "sub-ns");
@@ -1377,6 +1428,9 @@ mod tests {
 
     #[test]
     fn tracked_worktree_marker_missing_on_pushed_branch_is_ignored() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "pkg", "pkg-ns");
@@ -1396,6 +1450,9 @@ mod tests {
 
     #[test]
     fn marker_folder_in_pushed_commit_is_unreadable() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         write(&dir, &format!("pkg/{ROOT_CONFIG_REL}/placeholder"), "x");
@@ -1410,6 +1467,9 @@ mod tests {
 
     #[test]
     fn untracked_marker_in_nested_checkout_is_not_used() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         git(&dir, &["checkout", "-q", "-b", "feature"]);
@@ -1427,6 +1487,9 @@ mod tests {
 
     #[test]
     fn staged_marker_not_in_head_is_gated() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         write(&dir, "h/f.rs", "f");
@@ -1439,6 +1502,9 @@ mod tests {
 
     #[test]
     fn broken_tracked_marker_of_checked_out_branch_is_skipped() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         git(&dir, &["checkout", "-q", "-b", "feature"]);
@@ -1454,6 +1520,9 @@ mod tests {
 
     #[test]
     fn marker_changed_or_deleted_by_push_gates_its_old_namespace() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "pkg", "old-ns");
@@ -1507,6 +1576,9 @@ mod tests {
 
     #[test]
     fn tracked_worktree_marker_does_not_hide_main_checkout_marker() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let (wt, sha) = tracked_worktree_marker_over_main_marker(tmp.path());
         let got = namespaces_for_push(&wt, &new_branch(&sha, "feature")).unwrap();
@@ -1521,6 +1593,9 @@ mod tests {
     /// top as the current folder.
     #[test]
     fn linked_worktree_push_under_hook_environment() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let (wt, sha) = tracked_worktree_marker_over_main_marker(tmp.path());
         let git_dir = git(&wt, &["rev-parse", "--absolute-git-dir"]);
@@ -1549,6 +1624,9 @@ mod tests {
     /// at once when run on its own.
     #[test]
     fn hook_env_child() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let Ok(sha) = std::env::var(HOOK_CHILD_ENV) else {
             return;
         };
@@ -1562,6 +1640,9 @@ mod tests {
     /// and let a split namespace escape the gate.
     #[test]
     fn nul_paths_preserve_raw_bytes_and_newlines() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let raw = b"dir/a.rs\0dir/\nodd.rs\0dir/\xffbad.rs\0".to_vec();
         assert_eq!(
             nul_paths(raw),
@@ -1576,6 +1657,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_path_with_a_leading_newline_gates_its_marker() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         use std::os::unix::ffi::OsStringExt;
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
@@ -1597,6 +1681,9 @@ mod tests {
     /// history pushed, not just the diff between the two tips.
     #[test]
     fn reverted_split_path_still_gates_its_namespace() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "split", "split-ns");
@@ -1623,6 +1710,9 @@ mod tests {
     /// folder the marker configures.
     #[test]
     fn a_marker_only_push_gates_and_validates_the_new_marker() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "", "top-ns");
@@ -1661,6 +1751,9 @@ mod tests {
 
     #[test]
     fn failed_head_listing_fails_closed() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "proj");
         marker(&dir, "", "top-ns");
@@ -1679,6 +1772,9 @@ mod tests {
     /// the marker namespace still gates the push.
     #[test]
     fn option_like_checkout_basename_is_not_emitted() {
+        // Hold the env lock with NEUROSTRATA_NAMESPACE unset: sibling tests
+        // set it, and this test must not see their value.
+        let _env = namespace_env(None);
         let tmp = tempfile::tempdir().unwrap();
         let dir = repo(tmp.path(), "-worktree");
         marker(&dir, "", "good-ns");
