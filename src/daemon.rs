@@ -575,13 +575,24 @@ pub(crate) fn build_thalamic_bus(
                 let pulses =
                     crate::task::replay_pending_completion_events(&replay_store, &replay_bus).await;
                 let children = crate::task::activate_committed_follow_ups(&replay_store).await;
-                if pulses.is_empty() && children.is_empty() {
+                // Exit only when both passes are genuinely finished: no
+                // work done this pass AND nothing left pending. A pass whose
+                // scan failed reports pending with empty lists -- reading
+                // that as "done" would strand the retained work until the
+                // next restart, which is what this loop exists to prevent.
+                if pulses.emitted.is_empty()
+                    && children.failed.is_empty()
+                    && !pulses.pending
+                    && !children.pending
+                {
                     break;
                 }
                 tracing::warn!(
-                    "startup recovery pending: {} completion pulse(s), {} follow-up(s); retrying",
-                    pulses.len(),
-                    children.len()
+                    "startup recovery pending: {} completion pulse(s), {} follow-up failure(s), replay pending: {}, activation pending: {}; retrying",
+                    pulses.emitted.len(),
+                    children.failed.len(),
+                    pulses.pending,
+                    children.pending
                 );
             }
         });

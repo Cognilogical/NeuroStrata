@@ -586,17 +586,32 @@ async fn commit_staged_follow_up(
     Ok(())
 }
 
+/// Outcome of one [`activate_committed_follow_ups`] pass. `pending` is the
+/// half the failed-id list alone cannot express: a scan that failed (the
+/// namespace list, or one namespace's rows) may have left staged children
+/// it never saw, so "no failures" is not "no work remains". The daemon's
+/// recovery loop exits only when a pass reports neither failures nor
+/// pending work.
+pub struct ActivationPass {
+    pub failed: Vec<String>,
+    pub pending: bool,
+}
+
 /// Opens children a committed completion left parked. A stop between the
 /// parent save and the child activation, or a transient write failure, leaves
 /// the staged flag in place; the commit list on the done parent is the durable
 /// authority for reopening them on the next start.
-pub async fn activate_committed_follow_ups(store: &Arc<dyn VectorStore>) -> Vec<String> {
+pub async fn activate_committed_follow_ups(store: &Arc<dyn VectorStore>) -> ActivationPass {
     let mut failed = Vec::new();
+    let mut pending = false;
     let namespaces = match store.list_namespaces().await {
         Ok(namespaces) => namespaces,
         Err(e) => {
             tracing::warn!("follow-up activation could not list namespaces: {}", e);
-            return failed;
+            return ActivationPass {
+                failed,
+                pending: true,
+            };
         }
     };
     for namespace in namespaces {
@@ -604,6 +619,7 @@ pub async fn activate_committed_follow_ups(store: &Arc<dyn VectorStore>) -> Vec<
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!("follow-up activation could not list '{}': {}", namespace, e);
+                pending = true;
                 continue;
             }
         };
@@ -618,7 +634,7 @@ pub async fn activate_committed_follow_ups(store: &Arc<dyn VectorStore>) -> Vec<
             }
         }
     }
-    failed
+    ActivationPass { failed, pending }
 }
 
 /// `ready` (section 3.2): open AND every blocker done. A blocker that is
@@ -4933,19 +4949,34 @@ async fn clear_completion_event(store: &Arc<dyn VectorStore>, namespace: &str, t
         .await;
 }
 
+/// Outcome of one [`replay_pending_completion_events`] pass. `pending` is
+/// the half the emitted-id list alone cannot express: a scan that failed
+/// (the namespace list, one namespace's rows, or a parent read whose outbox
+/// row was retained for retry) may still hold undelivered pulses, so "no
+/// pulses emitted" is not "no work remains". The daemon's recovery loop
+/// exits only when a pass reports neither emissions nor pending work.
+pub struct ReplayPass {
+    pub emitted: Vec<String>,
+    pub pending: bool,
+}
+
 /// Dispatches pulses whose parent committed but whose emit was lost to a
 /// process stop, and discards pulses whose parent never committed. At-least-
 /// once delivery is intentional: the mesh outbox already deduplicates by id.
 pub async fn replay_pending_completion_events(
     store: &Arc<dyn VectorStore>,
     bus: &Arc<crate::events::ThalamicBus>,
-) -> Vec<String> {
+) -> ReplayPass {
     let mut emitted = Vec::<String>::new();
+    let mut pending = false;
     let namespaces = match store.list_namespaces().await {
         Ok(namespaces) => namespaces,
         Err(e) => {
             tracing::warn!("completion outbox replay could not list namespaces: {}", e);
-            return emitted;
+            return ReplayPass {
+                emitted,
+                pending: true,
+            };
         }
     };
     for namespace in namespaces {
@@ -4957,6 +4988,7 @@ pub async fn replay_pending_completion_events(
                     namespace,
                     e
                 );
+                pending = true;
                 continue;
             }
         };
@@ -4998,6 +5030,7 @@ pub async fn replay_pending_completion_events(
                         "completion outbox replay: parent read failed for task {} in {}, retaining outbox row: {}",
                         task_id, namespace, e
                     );
+                    pending = true;
                     continue;
                 }
             };
@@ -5019,7 +5052,7 @@ pub async fn replay_pending_completion_events(
             let _ = store.delete(&namespace, &row.id).await;
         }
     }
-    emitted
+    ReplayPass { emitted, pending }
 }
 
 async fn resolve_task_scope(
@@ -7247,7 +7280,7 @@ pub async fn handle_task_complete(
     if !activation_failed.is_empty() {
         // The commit list on the done parent is durable authority: a restart
         // (or this best-effort pass) opens whatever a transient write missed.
-        activation_failed = activate_committed_follow_ups(&store).await;
+        activation_failed = activate_committed_follow_ups(&store).await.failed;
         if !activation_failed.is_empty() {
             tracing::warn!(
                 "follow-up activation pending after restart: {}",
@@ -22598,11 +22631,463 @@ exit 0
             .unwrap();
         assert_eq!(status_of(&store, "MyProj", &child).await, Status::Done);
 
-        let failed = activate_committed_follow_ups(&store).await;
+        let failed = activate_committed_follow_ups(&store).await.failed;
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(status_of(&store, "MyProj", &child).await, Status::Open);
         let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
         assert!(!follow_up_is_staged(&after));
         claim(&store, &child).await;
+    }
+
+    /// A store wrapper with switchable faults for the recovery/rollback
+    /// regression tests: `list` starts failing once the row named by
+    /// `arm_list_failure_on_upsert` is upserted, `get` always fails for
+    /// `fail_get_id`, and `list_namespaces` fails outright when
+    /// `fail_namespaces` is set. Everything else delegates.
+    struct FaultStore {
+        inner: Arc<dyn VectorStore>,
+        arm_list_failure_on_upsert: Option<String>,
+        list_armed: std::sync::atomic::AtomicBool,
+        fail_get_id: Option<String>,
+        fail_namespaces: bool,
+    }
+
+    impl FaultStore {
+        fn new(inner: Arc<dyn VectorStore>) -> Self {
+            FaultStore {
+                inner,
+                arm_list_failure_on_upsert: None,
+                list_armed: std::sync::atomic::AtomicBool::new(false),
+                fail_get_id: None,
+                fail_namespaces: false,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for FaultStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            let report = self.inner.upsert(namespace, id, vector, payload).await?;
+            if self.arm_list_failure_on_upsert.as_deref() == Some(id) {
+                self.list_armed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(report)
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            if self.list_armed.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("injected list failure");
+            }
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            if self.fail_get_id.as_deref() == Some(id) {
+                anyhow::bail!("injected get failure");
+            }
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            if self.fail_namespaces {
+                anyhow::bail!("injected namespace list failure");
+            }
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for FaultStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Regression (pass-2 finding a): the Path-2 link guard must not be held
+    /// across the post-link `list_now` re-read. When that read fails, the
+    /// error path rolls the edge back through `rollback_extraction_edges`,
+    /// which takes the same per-row lock -- holding the guard there
+    /// deadlocked the completion against itself. The completion must return
+    /// the list error promptly, with the edge rolled back.
+    #[tokio::test]
+    async fn path_2_list_failure_after_link_rolls_back_without_deadlock() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+
+        let mem_id = "MyProj::lesson-1";
+        let vector = StubEmbedder.embed("an existing memory").await.unwrap();
+        inner
+            .upsert(
+                "MyProj",
+                mem_id,
+                vector,
+                MemoryPayload {
+                    content: "an existing memory".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({ "access_count": 3 }),
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut fault = FaultStore::new(inner.clone());
+        fault.arm_list_failure_on_upsert = Some(mem_id.to_string());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let completion = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": id, "link_memory_id": mem_id }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), completion)
+            .await
+            .expect("the completion deadlocked: the link guard was held across the rollback");
+        let err = result.expect_err("the injected list failure must refuse the completion");
+        assert!(
+            err.contains("Failed to list memories"),
+            "the list error surfaces, not a rollback failure: {err}"
+        );
+        let (_, kept) = inner.get("MyProj", mem_id).await.unwrap().unwrap();
+        let edges = kept
+            .metadata
+            .get("extracted_from")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !edges.iter().any(|v| v.as_str() == Some(id.as_str())),
+            "the rolled-back edge is gone: {edges:?}"
+        );
+    }
+
+    /// Regression (pass-2 finding b): a completion addressed by a
+    /// case-variant spelling of the task id must contend on the canonical
+    /// row's claim lock, exactly as claim and update do. Locking the raw
+    /// spelling let a variant completion run concurrently with a claim or
+    /// update holding the canonical lock.
+    #[tokio::test]
+    async fn completion_with_case_variant_id_contends_on_the_canonical_lock() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        let mem_id = "MyProj::lesson-1";
+        let vector = StubEmbedder.embed("an existing memory").await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                mem_id,
+                vector,
+                MemoryPayload {
+                    content: "an existing memory".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+
+        let (prefix, path) = id.split_once("::").expect("task ids are qualified");
+        assert_eq!(prefix, "MyProj");
+        let variant = format!("myproj::{path}");
+
+        let canonical_lock = claim_lock(&id);
+        let held = canonical_lock.lock().await;
+        let mut completion = Box::pin(handle_task_complete(
+            json!({ "namespace": "MyProj", "id": variant, "link_memory_id": mem_id }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        ));
+        match tokio::time::timeout(std::time::Duration::from_secs(10), &mut completion).await {
+            Ok(result) => panic!(
+                "the variant completion finished while the canonical lock was held: {result:?}"
+            ),
+            Err(_) => {} // still blocked on the canonical lock, as required
+        }
+        drop(held);
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), completion)
+            .await
+            .expect("the completion must proceed once the lock is released")
+            .expect("the variant completion succeeds after release");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["task"]["status"], json!("done"));
+    }
+
+    /// Regression (pass-2 finding c): a registry rollback must not erase a
+    /// registration that landed after the failed completion's own write.
+    /// The blind before-image restore did exactly that (and deleted the row
+    /// outright when the completion had created it).
+    #[tokio::test]
+    async fn registry_delta_rollback_preserves_concurrent_domains() {
+        let store = store_with_namespace("MyProj").await;
+        let rid = crate::registry::registry_row_id("MyProj");
+        let vector = emb().embed("registry").await.unwrap();
+        let payload_with = |domains: &[&str]| MemoryPayload {
+            content: "registry".to_string(),
+            user_id: "system".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: crate::registry::registry_metadata(
+                &domains.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            ),
+        };
+        let domains_of =
+            |payload: &MemoryPayload| crate::registry::registry_domains(&payload.metadata);
+
+        store
+            .upsert("MyProj", &rid, vector.clone(), payload_with(&["alpha"]))
+            .await
+            .unwrap();
+        let before = store.get("MyProj", &rid).await.unwrap();
+        // The completion's write adds "beta"; that is its after-image.
+        store
+            .upsert(
+                "MyProj",
+                &rid,
+                vector.clone(),
+                payload_with(&["alpha", "beta"]),
+            )
+            .await
+            .unwrap();
+        let after = store.get("MyProj", &rid).await.unwrap();
+        // A concurrent registration lands after the completion's write.
+        store
+            .upsert(
+                "MyProj",
+                &rid,
+                vector.clone(),
+                payload_with(&["alpha", "beta", "gamma"]),
+            )
+            .await
+            .unwrap();
+
+        let err = crate::registry::rollback_registry_delta(
+            &store,
+            "MyProj",
+            before.clone(),
+            after.clone(),
+            &["beta".to_string()],
+        )
+        .await;
+        assert!(err.is_none(), "{err:?}");
+        let (_, kept) = store.get("MyProj", &rid).await.unwrap().unwrap();
+        assert_eq!(
+            domains_of(&kept),
+            vec!["alpha".to_string(), "gamma".to_string()],
+            "only the failed completion's domain is removed; the concurrent one survives"
+        );
+
+        // Untouched row: the exact before-image is restored, byte for byte.
+        store
+            .upsert(
+                "MyProj",
+                &rid,
+                vector.clone(),
+                payload_with(&["alpha", "beta"]),
+            )
+            .await
+            .unwrap();
+        let err = crate::registry::rollback_registry_delta(
+            &store,
+            "MyProj",
+            before.clone(),
+            after.clone(),
+            &["beta".to_string()],
+        )
+        .await;
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(
+            serde_json::to_string(&store.get("MyProj", &rid).await.unwrap()).unwrap(),
+            serde_json::to_string(&before).unwrap(),
+            "an untouched row restores the exact before-image"
+        );
+
+        // Created-row case: the completion created the row (before = None)
+        // and a concurrent writer has since added its own domain -- the row
+        // must survive with only the concurrent domain left.
+        store
+            .upsert("MyProj", &rid, vector.clone(), payload_with(&["beta"]))
+            .await
+            .unwrap();
+        let created_after = store.get("MyProj", &rid).await.unwrap();
+        store
+            .upsert(
+                "MyProj",
+                &rid,
+                vector.clone(),
+                payload_with(&["beta", "gamma"]),
+            )
+            .await
+            .unwrap();
+        let err = crate::registry::rollback_registry_delta(
+            &store,
+            "MyProj",
+            None,
+            created_after,
+            &["beta".to_string()],
+        )
+        .await;
+        assert!(err.is_none(), "{err:?}");
+        let (_, kept) = store.get("MyProj", &rid).await.unwrap().unwrap();
+        assert_eq!(domains_of(&kept), vec!["gamma".to_string()]);
+    }
+
+    /// Regression (pass-2 finding d): a recovery pass whose scan fails must
+    /// report pending work, not an empty result the daemon loop reads as
+    /// "recovery complete". A retained outbox row (parent read failed) is
+    /// pending too, even though nothing was emitted.
+    #[tokio::test]
+    async fn recovery_passes_report_pending_when_a_scan_fails() {
+        let inner = store_with_namespace("MyProj").await;
+        let parent = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &parent).await;
+        handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": parent,
+                "memory": { "content": "a lesson worth keeping" },
+            }),
+            emb(),
+            inner.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("the parent completion commits");
+        let lesson_id = inner
+            .list("MyProj", None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.payload.metadata.get("extracted_from").is_some())
+            .expect("the inline lesson was committed")
+            .id;
+        stage_completion_event(&inner, &emb(), "MyProj", &parent, &lesson_id)
+            .await
+            .unwrap();
+
+        // Parent read fails: the row is retained and the pass is pending,
+        // with nothing emitted -- the exact shape the old loop mistook for
+        // "done".
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_get_id = Some(parent.clone());
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let pass = replay_pending_completion_events(&store, &quiet_bus()).await;
+        assert!(pass.emitted.is_empty(), "{:?}", pass.emitted);
+        assert!(pass.pending, "a retained outbox row is pending work");
+        assert!(
+            inner
+                .get("MyProj", &completion_event_outbox_id(&parent))
+                .await
+                .unwrap()
+                .is_some(),
+            "the outbox row is retained for the retry"
+        );
+
+        // Namespace scan fails: both passes report pending.
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_namespaces = true;
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+        let pass = replay_pending_completion_events(&store, &quiet_bus()).await;
+        assert!(pass.pending, "a failed namespace scan is pending work");
+        let pass = activate_committed_follow_ups(&store).await;
+        assert!(pass.pending, "a failed namespace scan is pending work");
+        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+
+        // Healthy store: the same work replays and the pass is complete.
+        let pass = replay_pending_completion_events(&inner, &quiet_bus()).await;
+        assert_eq!(pass.emitted, vec![parent.clone()]);
+        assert!(!pass.pending);
+        let pass = activate_committed_follow_ups(&inner).await;
+        assert!(!pass.pending);
+        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
     }
 }
