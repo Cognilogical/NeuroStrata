@@ -6405,10 +6405,14 @@ fn snapshot_valid_from(r: &SearchResult) -> i64 {
         .unwrap_or(0)
 }
 
-/// The snapshot's top-five order: access_count descending, ties kept in read
-/// order (a stable sort).
+/// The snapshot's top-five order: access_count descending, ties by id so the
+/// order does not depend on the store's read order.
 fn sort_snapshot_by_access_count(rows: &mut [SearchResult]) {
-    rows.sort_by_key(|r| std::cmp::Reverse(snapshot_access_count(r)));
+    rows.sort_by(|a, b| {
+        snapshot_access_count(b)
+            .cmp(&snapshot_access_count(a))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// The domain strap's picks from `rows` (already in top-five order): at most
@@ -6480,8 +6484,8 @@ fn select_domain_strap<'a>(
 ///
 /// A left-out row has no access_count and no valid_from, so it counts as 0
 /// for both. The top five cannot reach one when at least five rows outside
-/// community summaries have access_count above 0 (every such row was read,
-/// in read order). The strap cannot reach one when it fills all three places
+/// community summaries have access_count above 0 (every such row was read).
+/// The strap cannot reach one when it fills all three places
 /// from rows with valid_from above 0, which sort before any left-out row.
 fn snapshot_rows_suffice(
     rows: &[SearchResult],
@@ -6731,6 +6735,7 @@ async fn get_snapshot_reading(
     if !full_read && !snapshot_rows_suffice(&all_memories, now, mode, &requested_slugs) {
         (all_memories, registered_domains) =
             snapshot_full_rows(&store, namespace, include_archived).await?;
+        all_memories.sort_by(|a, b| a.id.cmp(&b.id));
         full_read = true;
     }
 
@@ -30145,7 +30150,7 @@ mod snapshot_narrow_read_tests {
             .await;
         }
         // Tie at access_count 3 between a knowledge row and a code row: the
-        // order between them comes from the read order.
+        // order between them is by id, whichever read found them.
         put(
             store,
             "rule-tied",
@@ -30919,8 +30924,7 @@ mod snapshot_narrow_read_tests {
                 failures.push(ns.to_string());
             }
         }
-        // Not asserted: with ties at the top-five cut the whole-namespace
-        // read itself picks by engine order, which varies between calls.
+        // Not asserted: this probe only reports the differences it finds.
         println!("DIFFER_BEYOND_LINE_ORDER {failures:?}");
     }
 }
