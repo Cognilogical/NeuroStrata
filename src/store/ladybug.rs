@@ -5603,11 +5603,22 @@ struct VectorIdentityGate {
 
 impl VectorIdentityGate {
     fn check(&self, conn: &Connection) -> Result<()> {
-        let cached = self
-            .store_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let cached = {
+            let mut cache = self.store_state.lock().unwrap_or_else(|e| e.into_inner());
+            if cache.is_none() {
+                let state = match crate::model_choice::read_store_state(&self.local_path) {
+                    crate::model_choice::StoreStateRead::Recorded(recorded) => {
+                        CachedStoreState::Recorded(recorded)
+                    }
+                    crate::model_choice::StoreStateRead::Unparseable(reason) => {
+                        CachedStoreState::Unparseable(reason)
+                    }
+                    crate::model_choice::StoreStateRead::Absent => CachedStoreState::LockedUnknown,
+                };
+                *cache = Some(state);
+            }
+            cache.clone()
+        };
         if let Some(CachedStoreState::Unparseable(reason)) = &cached {
             return Err(crate::model_choice::store_state_unparseable_error(
                 &self.local_path,
@@ -5670,10 +5681,12 @@ impl VectorIdentityGate {
                     );
                 }
             }
-            (None, Some(recorded), None) if recorded.has_data => {
-                anyhow::bail!(
-                    "refusing to search vectors in a data-bearing store: no current descriptor is available to compare with its recorded identity"
-                );
+            (None, Some(_recorded), None) => {
+                if store_has_real_vector(conn)? {
+                    anyhow::bail!(
+                        "refusing to search vectors in a data-bearing store: no current descriptor is available to compare with its recorded identity"
+                    );
+                }
             }
             (None, None, _) => {
                 // No marker and no sidecar: only a store with no real vectors
@@ -5747,14 +5760,20 @@ impl FirstWriteMarker {
                 );
             }
             let persisted = existing.descriptor();
-            // Only a bound serving descriptor can establish that this write's
-            // vectors belong to the persisted space. An unbound process can
-            // recycle a store-read vector (which is already in the recorded
-            // space) without embedding anything, so comparing it against the
-            // *configured* model would refuse a write that mixes no spaces.
+            // A bound serving descriptor proves the vectors belong to the
+            // persisted space. An unbound writer must still not mix spaces:
+            // if a configured descriptor is resolvable, compare against it.
             if let Some(descriptor) = &self.serving {
                 if !persisted.compatible(descriptor) {
                     return Err(persisted_marker_refusal(&persisted, descriptor));
+                }
+            } else if self.embed_config_dir.join("embedders.json").is_file() {
+                let configured = configured_embedding_descriptor_in(
+                    &self.embed_config_dir,
+                    self.dimensions,
+                )?;
+                if !persisted.compatible(&configured) {
+                    return Err(persisted_marker_refusal(&persisted, &configured));
                 }
             }
             return Ok(());
@@ -7028,11 +7047,20 @@ impl LadybugStore {
         // Keyset pagination has no snapshot. A row count before and after the
         // walk is a cheap witness: if it changed, an insert or delete landed
         // mid-survey and the result cannot be an all-clear (#457 re-review).
-        let start_count = self
-            .with_conn(|conn| memory_row_count(conn))
+        let start_remaining = ROW_IDENTITY_AUDIT_BUDGET.saturating_sub(started.elapsed());
+        let start_count = if start_remaining.is_zero() {
+            None
+        } else {
+            bounded(
+                "a row identity audit start count",
+                start_remaining,
+                true,
+                self.with_conn(|conn| memory_row_count(conn)),
+            )
             .await
             .ok()
-            .flatten();
+            .flatten()
+        };
         let mut after_id: Option<String> = None;
         let mut retained: std::collections::BTreeMap<RowIdentityMismatchKind, usize> =
             std::collections::BTreeMap::new();
@@ -7100,11 +7128,20 @@ impl LadybugStore {
                 None => break,
             }
         }
-        let end_count = self
-            .with_conn(|conn| memory_row_count(conn))
+        let end_remaining = ROW_IDENTITY_AUDIT_BUDGET.saturating_sub(started.elapsed());
+        let end_count = if end_remaining.is_zero() {
+            None
+        } else {
+            bounded(
+                "a row identity audit end count",
+                end_remaining,
+                true,
+                self.with_conn(|conn| memory_row_count(conn)),
+            )
             .await
             .ok()
-            .flatten();
+            .flatten()
+        };
         audit.concurrent_writes = match (start_count, end_count) {
             (Some(before), Some(after)) => before != after,
             // Without a witness, conservatively report the walk as

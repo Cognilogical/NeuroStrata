@@ -37,16 +37,16 @@ adopted and when.
 - **Legacy adoption is recorded, not assumed.** On a verified open of a
   data-bearing store that has no marker yet, the store adopts the identity from
   the parseable store-state sidecar and records `adopted_from_provider`,
-  `adopted_from_model`, `adopted_from_dims`, and `adopted_at`. With no parseable
-  sidecar the provenance columns stay `NULL`, which says the identity was
-  inferred rather than declared. An adoption failure is logged and retried on the
-  next open.
+  `adopted_from_model`, `adopted_from_dims`, and `adopted_at`. Adoption requires
+  a parseable sidecar; without one no marker is recorded and vector work fails
+  closed until the identity is repaired or another trustworthy record is
+  available. An adoption failure is logged and retried on the next open.
 - **The marker survives losing the sidecar.** A store copied without its
   `ladybug.db.store-state.json` sidecar still knows which embedding space built
   its vectors, so a copy opened under a different model refuses vector work
   instead of silently mixing embedding spaces.
-- **Row-identity audit at open.** The first `init` in a process pages through
-  `Memory` (500-row pages, two-second budget) and reports rows whose id
+- **Row-identity audit at open.** The first `init` of a store instance pages
+  through `Memory` (500-row pages, two-second budget) and reports rows whose id
   contradicts the namespace they claim: a generation-scoped id under another
   namespace, an id qualified by another namespace, or an unqualified ingested
   id. The audit logs a capped sample and never blocks or repairs the open.
