@@ -2376,6 +2376,9 @@ fn estimate_action_write_bytes(
             .saturating_add(edge.target.len() as u64)
             .saturating_add(namespace.len() as u64)
             .saturating_add(EDGE_ROW_OVERHEAD_BYTES)
+            // A materialized edge row costs a full page like every other
+            // edge estimate in this module, not only the edge allowance.
+            .saturating_add(ROW_OVERHEAD_BYTES)
     });
     // Every payload-declared edge whose target already exists is materialized
     // by `conn_upsert_action_row`. At admission we cannot yet know which
@@ -2736,6 +2739,36 @@ mod store_limits_tests {
         let (limits, notes) = resolve_store_limits(Some(512 * MIB), None, Some("805306368"), None);
         assert_eq!(limits.buffer_pool_bytes, 768 * MIB);
         assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// The env-reading wrapper itself is under test here, not only the pure
+    /// `_at` helper: if `reject_legacy_pool_env` stopped reading
+    /// `NEUROSTRATA_BUFFER_POOL_MB` or stopped forwarding its value, the
+    /// assertions below fail. Serialized and scoped: the variable is
+    /// process-wide, so the previous value is restored before the lock is
+    /// released.
+    #[test]
+    fn the_legacy_env_lookup_itself_rejects_a_set_megabyte_value() {
+        static LEGACY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _serial = LEGACY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var("NEUROSTRATA_BUFFER_POOL_MB").ok();
+        std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB");
+        assert!(
+            crate::config::reject_legacy_pool_env().is_ok(),
+            "an unset legacy variable is not an error"
+        );
+        std::env::set_var("NEUROSTRATA_BUFFER_POOL_MB", "768");
+        let err = crate::config::reject_legacy_pool_env()
+            .expect_err("the real env lookup must reject a set megabyte value");
+        assert!(
+            err.to_string()
+                .contains("NEUROSTRATA_BUFFER_POOL_BYTES=805306368"),
+            "{err}"
+        );
+        match previous {
+            Some(value) => std::env::set_var("NEUROSTRATA_BUFFER_POOL_MB", value),
+            None => std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB"),
+        }
     }
 
     /// PR #453 review: assert the value that reaches the engine, not just the
@@ -6485,6 +6518,14 @@ impl LadybugStore {
         let max_db_bytes = self.max_db_bytes;
         let cap_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let refused_flag = Arc::clone(&cap_refused);
+        // A zero cap is "no bound": admission, its measurement, and the
+        // cross-process cap sidecar must not gate (or fail) an uncapped
+        // write, e.g. in a directory where the sidecar cannot be created.
+        let incoming_bytes = if max_db_bytes == 0 {
+            None
+        } else {
+            incoming_bytes
+        };
         let cap_lock_path = incoming_bytes.map(|_| cap_lock_path_for(&local_path));
         let dirty = Arc::clone(&self.dirty);
 
@@ -9130,7 +9171,29 @@ impl LadybugStore {
         // unprunable forever; the live set below then excludes generations
         // whose ingest is genuinely still running.
         let ns_cleanup = namespace.to_string();
-        let incoming = estimate_maintenance_wal_bytes(&[&namespace], 1);
+        // The cleanup deletes every marker past the TTL, not one nominal
+        // row: count them with the same predicate the delete uses and pay
+        // for each at admission.
+        let cutoff = chrono::Utc::now()
+            .timestamp()
+            .saturating_sub(STAGING_TTL_SECS);
+        let stale_markers = self
+            .with_conn({
+                let namespace = namespace.to_string();
+                move |conn| {
+                    let query = format!(
+                        "MATCH (s:StagingGeneration) WHERE s.namespace = '{}' AND s.created_at < {cutoff} RETURN count(*)",
+                        escape_ladybug_string(&namespace)
+                    );
+                    let mut rows = conn.query(&query)?;
+                    Ok(rows
+                        .next()
+                        .map(|row| format!("{}", row[0]).parse::<u64>().unwrap_or(0))
+                        .unwrap_or(0))
+                }
+            })
+            .await?;
+        let incoming = estimate_maintenance_wal_bytes(&[&namespace], stale_markers.max(1) as usize);
         self.write_with_deadline_recovery(
             "clearing abandoned staging markers",
             incoming,
@@ -16430,7 +16493,7 @@ impl VectorStore for LadybugStore {
         let safe_ns_for_estimate = escape_ladybug_string(&namespace);
         let safe_id_for_estimate = escape_ladybug_string(&id);
         let predicate =
-            format!("m.namespace = {safe_ns_for_estimate} AND m.id = {safe_id_for_estimate}");
+            format!("m.namespace = '{safe_ns_for_estimate}' AND m.id = '{safe_id_for_estimate}'");
         let (rows, edges) = self.count_delete_targets(&predicate).await?;
         let incoming = estimate_bulk_delete_bytes(&[&namespace, &id], rows, edges);
         let outcome =
@@ -20930,8 +20993,20 @@ impl crate::traits::IntakeStore for LadybugStore {
         let candidates_clone = candidates.clone();
         // #453: the receipt and every candidate are real inserted rows; pay
         // for all of them at admission instead of bypassing the cap.
-        let mut incoming =
-            estimate_field_row_bytes(&[&receipt_id, &namespace, &intents_json, &text, &now]);
+        // Every persisted receipt column pays: the source kind, revision,
+        // and digest strings are stored verbatim and can be arbitrarily
+        // large, so they belong in the estimate alongside the text.
+        let source_kind_stored = format!("{:?}", source_kind).to_lowercase();
+        let mut incoming = estimate_field_row_bytes(&[
+            &receipt_id,
+            &namespace,
+            &source_kind_stored,
+            &source_revision,
+            &source_digest,
+            &intents_json,
+            &text,
+            &now,
+        ]);
         for cand in &candidates {
             incoming = incoming.saturating_add(estimate_field_row_bytes(&[
                 &cand.id,
@@ -23338,6 +23413,10 @@ eurostrata\src\daemon.rs",
         use crate::traits::VectorStore;
 
         let _env_guard = WAL_ENV_LOCK.lock().await;
+        // This test also sets NEUROSTRATA_MAX_DB_BYTES below; hold the cap
+        // lock for the whole run so the temporary cap cannot leak into a
+        // concurrent store open.
+        let _cap_env_guard = CAP_ENV_LOCK.lock().await;
         let root = tempfile::tempdir().unwrap();
         let db = root.path().join("over-cap-recovery.lbug");
 
@@ -23739,6 +23818,13 @@ eurostrata\src\daemon.rs",
             !text.to_lowercase().contains("prune"),
             "generic pruning advice is not a supported remedy: {text}"
         );
+        // Pin the explicit disallowance itself, not only the absence of one
+        // keyword: a rewrite that recommends bulk deletion in other words
+        // while dropping this sentence fails here.
+        assert!(
+            text.contains("bulk deletion and removing the store are not supported"),
+            "the error must explicitly disallow bulk deletion and store removal: {text}"
+        );
     }
 
     /// PR #453 follow-up: generation publishing is a persistent write. It
@@ -23797,8 +23883,10 @@ eurostrata\src\daemon.rs",
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
 
-        let previous = std::env::var("NEUROSTRATA_WRITE_TIMEOUT_SECS").ok();
-        std::env::set_var("NEUROSTRATA_WRITE_TIMEOUT_SECS", "1");
+        // The shared guard serializes against every other test that sets
+        // this process-wide variable and restores the previous value on
+        // drop; setting it bare here raced the guarded tests.
+        let _timeout_guard = WriteTimeoutEnvGuard::set("1");
         let write = tokio::spawn(async move {
             store
                 .write_with_deadline_within_cap("holding the cap guard", Some(1), move |_| {
@@ -23813,10 +23901,6 @@ eurostrata\src\daemon.rs",
             .unwrap()
             .expect("the blocking write started");
         let err = write.await.unwrap().expect_err("the caller times out");
-        match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_WRITE_TIMEOUT_SECS", value),
-            None => std::env::remove_var("NEUROSTRATA_WRITE_TIMEOUT_SECS"),
-        }
         assert!(
             err.to_string().contains("database is busy"),
             "the caller must see the deadline: {err}"
@@ -24021,6 +24105,20 @@ eurostrata\src\daemon.rs",
             with_mentions >= base + 1000,
             "two mention edges must be counted: {base} -> {with_mentions}"
         );
+        // Each mention must pay for itself: a single edge's page allowance
+        // alone clears the +1000 threshold above, so pin the incremental
+        // cost of the second mention as well as the first.
+        let one_mention =
+            estimate_upsert_write_bytes(4, "rule-id", "probe", &plain, 4, &mentions[..1]);
+        let per_edge_floor = ROW_OVERHEAD_BYTES + EDGE_ROW_OVERHEAD_BYTES;
+        assert!(
+            one_mention >= base + per_edge_floor,
+            "the first mention edge must be counted in full: {base} -> {one_mention}"
+        );
+        assert!(
+            with_mentions >= one_mention + per_edge_floor,
+            "the second mention edge must be counted in full: {one_mention} -> {with_mentions}"
+        );
 
         let short = retired_test_payload("rule", "agent", json!({"related_to": ["probe::x"]}));
         let long = retired_test_payload(
@@ -24101,6 +24199,44 @@ eurostrata\src\daemon.rs",
         assert!(
             long_bytes >= declared + 390,
             "declared edge strings must count: {declared} -> {long_bytes}"
+        );
+        // Isolate the materialized edge's own string costs: metadata and
+        // provenance growth alone clear +390, so pin the target-string
+        // delta on top of both, exactly as the upsert estimate test does.
+        let short_target = "probe::a";
+        let long_target = format!("probe::{}", "t".repeat(200));
+        let short_prov = EdgeProvenanceSource::from_row(
+            &short.payload.metadata,
+            &short.payload.location,
+            &short.payload.location_lines,
+            &short.payload.content,
+        );
+        let (_, short_entry) = edge_provenance_entry(
+            "action-row",
+            "RELATES_TO",
+            0,
+            short_target,
+            short_target,
+            "self_to_target",
+            &short_prov,
+        );
+        let (_, long_entry) = edge_provenance_entry(
+            "action-row",
+            "RELATES_TO",
+            0,
+            &long_target,
+            &long_target,
+            "self_to_target",
+            &short_prov,
+        );
+        let prov_delta = serde_json::to_vec(&long_entry).unwrap().len() as u64
+            - serde_json::to_vec(&short_entry).unwrap().len() as u64;
+        let meta_delta = estimate_memory_write_bytes(4, "action-row", "probe", &long.payload)
+            - estimate_memory_write_bytes(4, "action-row", "probe", &short.payload);
+        assert!(
+            long_bytes - declared
+                >= meta_delta + prov_delta + (long_target.len() - short_target.len()) as u64,
+            "a long declared target must pay its edge string costs, not only metadata and provenance: {declared} -> {long_bytes}"
         );
     }
 
@@ -36955,6 +37091,13 @@ eurostrata\src\daemon.rs",
     /// just set. tokio's mutex so the guard may be held across the
     /// engine calls inside the guarded section.
     pub(super) static WAL_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Serializes tests that set `NEUROSTRATA_MAX_DB_BYTES`: the variable
+    /// is process-wide and every store open resolves limits from it, so an
+    /// unguarded temporary cap leaks into concurrent store tests. Same
+    /// pattern as [`WAL_ENV_LOCK`]; tokio's mutex so the guard may be held
+    /// across engine calls.
+    pub(super) static CAP_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     pub(super) fn allow_unverified_wal_recovery() -> (Option<String>, Option<String>) {
         let previous = (
