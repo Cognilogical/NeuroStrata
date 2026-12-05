@@ -167,7 +167,10 @@ import {
   cachedTaskInjection,
   cachedSubagentPromptByTask,
   PREFETCH_LRU_CAP,
+  PREFETCH_MAX_CHARS,
   sessionContextHandler,
+  sessionOwnParent,
+  readActiveTaskId,
   sessionCompactionHandler,
   extractToolName,
   currentSessionEpoch,
@@ -202,6 +205,7 @@ import {
   WORKING_SET_SUMMARY_MAX_BYTES,
   WORKING_SET_FRAME_OPEN,
   WORKING_SET_FRAME_CLOSE,
+  WORKING_SET_STRIDE_MARKER,
   loadWorkingSet,
   persistWorkingSet,
   advanceWorkingSetTurn,
@@ -211,6 +215,7 @@ import {
   dehydrateRepeatedReadOutput,
   renderWorkingSetFrame,
   upsertWorkingSetFrame,
+  projectWorkingSetMessages,
   runWorkingSetToolCycle,
   runWorkingSetContextCycle,
   runWorkingSetTurnBoundary,
@@ -1642,6 +1647,190 @@ describe('prefetchMemoriesForFile LRU + dedup', () => {
     resetClientForTesting()
     const out = await prefetchMemoriesForFile('ns', 'src/foo.ts')
     assert.deepEqual(out, [])
+  })
+})
+
+describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
+  // A daemon that answers memories_for_file with the body the test gives for
+  // each path and records the arguments it was called with.
+  async function fileRecallDaemon(bodies) {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => {
+        raw += c
+      })
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const params = payload.params ?? {}
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        if (params.name === 'neurostrata_memories_for_file') {
+          calls.push(params.arguments)
+          const body = bodies[params.arguments.path] ?? { memories: [] }
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: { content: [{ type: 'text', text: JSON.stringify(body) }] }
+            })
+          )
+          return
+        }
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            error: { code: -32601, message: 'Unknown tool' }
+          })
+        )
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${server.address().port}/mcp`
+    resetClientForTesting()
+    await initialize({
+      config: {
+        namespace: 'whole-ns',
+        endpoint: url,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    server.url = url
+    return { server, calls }
+  }
+
+  const longRule = `LONG RULE START ${'z'.repeat(5000)} LONG RULE END`
+  const pointer = {
+    id: 'mem-long',
+    memory_type: 'rule',
+    path: 'src/a.ts',
+    note: 'Not shown: it does not fit in this reply. Fetch it with neurostrata_get_memory before relying on it.'
+  }
+
+  it('sends max_chars and delivers a memory longer than the old 2,048 cap whole', async () => {
+    const { server, calls } = await fileRecallDaemon({
+      'src/a.ts': {
+        memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
+      }
+    })
+    try {
+      const out = await prefetchMemoriesForFile('whole-ns', 'src/a.ts')
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].max_chars, PREFETCH_MAX_CHARS)
+      assert.equal(calls[0].limit, 5)
+      assert.deepEqual(out, [`[NeuroStrata rule mem-long] ${longRule}`])
+      assert.ok(injectedMemoryIds.has('mem-long:'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('renders not_shown as a pointer, never marks it delivered, and sends it whole later', async () => {
+    const { server } = await fileRecallDaemon({
+      'src/a.ts': {
+        memories: [{ id: 'mem-short', memory_type: 'rule', content: 'Short rule.' }],
+        not_shown: [pointer]
+      },
+      'src/b.ts': {
+        memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
+      }
+    })
+    try {
+      const first = await prefetchMemoriesForFile('whole-ns', 'src/a.ts')
+      assert.deepEqual(first, [
+        '[NeuroStrata rule mem-short] Short rule.',
+        `[NeuroStrata rule mem-long] ${pointer.note}`
+      ])
+      assert.ok(!first.join('\n').includes('LONG RULE'))
+      assert.ok(injectedMemoryIds.has('mem-short:'))
+      assert.ok(!injectedMemoryIds.has('mem-long:'))
+
+      const second = await prefetchMemoriesForFile('whole-ns', 'src/b.ts')
+      assert.deepEqual(second, [`[NeuroStrata rule mem-long] ${longRule}`])
+      assert.ok(injectedMemoryIds.has('mem-long:'))
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('OpenCode execute.after forwards every recalled memory and pointer, in order', async () => {
+    const lines = [
+      ['mem-a', 'First rule.'],
+      ['mem-b', 'Second rule.'],
+      ['mem-c', `Third rule ${'q'.repeat(2500)} end of third.`]
+    ]
+    const { server } = await fileRecallDaemon({
+      'src/server.rs': {
+        memories: lines.map(([id, content]) => ({ id, memory_type: 'rule', content })),
+        not_shown: [{ ...pointer, path: 'src/server.rs' }]
+      }
+    })
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-whole-after-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    try {
+      let afterHandler = null
+      resetClientForTesting()
+      await initialize({
+        location: { directory: tmpDir, project: { root: tmpDir, canonical: tmpDir } },
+        session: { hook: () => {} },
+        tool: {
+          hook: (name, cb) => {
+            if (name === 'execute.after') afterHandler = cb
+          }
+        },
+        hooks: {},
+        config: {
+          namespace: 'whole-ns',
+          endpoint: server.url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000,
+          intentDetection: { enabled: false, injectReminder: false }
+        }
+      })
+      const evt = {
+        name: 'read',
+        callID: 'call-whole-after',
+        sessionID: 'ses-whole-after',
+        args: { path: 'src/server.rs' },
+        status: 'completed',
+        result: { content: 'file text', output: 'file text' }
+      }
+      await afterHandler(evt)
+      const expected = [
+        '[NeuroStrata File Context — src/server.rs]',
+        ...lines.map(([id, content]) => `[NeuroStrata rule ${id}] ${content}`),
+        `[NeuroStrata rule mem-long] ${pointer.note}`
+      ].join('\n')
+      assert.ok(evt.result.content.includes(expected), evt.result.content)
+      assert.ok(!evt.result.content.includes('GC Summary'))
+    } finally {
+      server.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('drops a pointer to a memory already delivered whole', async () => {
+    const { server } = await fileRecallDaemon({
+      'src/b.ts': {
+        memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
+      },
+      'src/a.ts': { memories: [], not_shown: [pointer] }
+    })
+    try {
+      await prefetchMemoriesForFile('whole-ns', 'src/b.ts')
+      assert.deepEqual(await prefetchMemoriesForFile('whole-ns', 'src/a.ts'), [])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
   })
 })
 
@@ -5573,7 +5762,8 @@ describe('daemon memory advisory (#140)', () => {
     const first = extractDaemonMemoryAdvisory(text, showAt)
     assert.notEqual(first, null, 'a marked error channel yields the advisory')
     assert.match(first, /DAEMON MEMORY ADVISORY/)
-    assert.match(first, /NEUROSTRATA_BUFFER_POOL_MB/)
+    assert.match(first, /NEUROSTRATA_BUFFER_POOL_BYTES/)
+    assert.match(first, /store\.buffer_pool_bytes/)
 
     const withinWindow = extractDaemonMemoryAdvisory(
       text,
@@ -8299,6 +8489,160 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
+  // OpenCode 2.0.32 hands the context hook message objects of a class with a
+  // static user(text) factory and part-list content, and maps over that list.
+  class OpenCodeMessage {
+    constructor(fields) {
+      Object.assign(this, fields)
+    }
+    static user(text) {
+      return new OpenCodeMessage({
+        role: 'user',
+        content: [{ type: 'text', text }]
+      })
+    }
+  }
+  const assertOpenCodeMessages = (messages) => {
+    for (const message of messages) {
+      assert.ok(message instanceof OpenCodeMessage)
+      assert.ok(Array.isArray(message.content))
+      for (const part of message.content) assert.equal(typeof part.text, 'string')
+    }
+  }
+
+  it('keeps OpenCode v2 messages as part lists when the context hook adds the frame', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-messages-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const frameCount = (messages) =>
+        messages.filter((message) =>
+          message.content.some((part) =>
+            part.text.includes(WORKING_SET_FRAME_OPEN)
+          )
+        ).length
+      const first = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('read src/context/model.rs')]
+      }
+      await sessionContextHandler(first, config)
+      assert.equal(first.messages.length, 2)
+      assertOpenCodeMessages(first.messages)
+      assert.equal(frameCount(first.messages), 1)
+      assert.ok(
+        first.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
+      )
+      // The host's prompt stays first and unchanged.
+      assert.equal(first.messages[0].content[0].text, 'read src/context/model.rs')
+
+      // A changed frame replaces the earlier one in place, in the same shape.
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.task_id = 'task-changed'
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+      const changed = {
+        sessionID: scope.sessionId,
+        system: [...first.system],
+        messages: [...first.messages]
+      }
+      await sessionContextHandler(changed, config)
+      assert.equal(changed.messages.length, 2)
+      assertOpenCodeMessages(changed.messages)
+      assert.equal(frameCount(changed.messages), 1)
+      assert.equal(changed.messages[0], first.messages[0])
+      assert.notEqual(changed.messages[1], first.messages[1])
+      assert.ok(
+        changed.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
+      )
+      // The replacement carries the changed task, not the earlier frame text.
+      assert.ok(changed.messages[1].content[0].text.includes('task-changed'))
+      assert.notEqual(
+        changed.messages[1].content[0].text,
+        first.messages[1].content[0].text
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('folds old OpenCode v2 messages into messages of the same shape', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-fold-')
+    try {
+      const messages = Array.from({ length: 20 }, (_, i) =>
+        OpenCodeMessage.user(`message ${i}`)
+      )
+      const projected = projectWorkingSetMessages(
+        messages,
+        wsState(wsScope(root))
+      )
+      assert.equal(projected.quantizedFrontier, 8)
+      assertOpenCodeMessages(projected.messages)
+      // The first eight messages become one marker; the tail stays in order.
+      assert.equal(projected.messages.length, 13)
+      assert.ok(
+        projected.messages[0].content[0].text.startsWith(
+          WORKING_SET_STRIDE_MARKER
+        )
+      )
+      assert.deepEqual(projected.messages.slice(1), messages.slice(8))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the OpenCode v2 execute.after content a part list', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-after-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const after = await registerAfter(root)
+      const raw = `HEAD${'x'.repeat(4000)}TAIL`
+      // Shape captured from OpenCode 2.0.32 for a read.
+      const read = {
+        tool: 'read',
+        sessionID: scope.sessionId,
+        agent: 'build',
+        messageID: 'msg-read',
+        id: 'call-read',
+        input: { path: join(root, 'src/a.ts'), limit: 20 },
+        status: 'completed',
+        result: {
+          output: { type: 'text-page', content: raw, offset: 1, next: 21 },
+          content: [{ type: 'text', text: raw }],
+          metadata: { truncated: true }
+        }
+      }
+      await after(read)
+      assert.ok(Array.isArray(read.result.content))
+      assert.ok(read.result.content.at(-1).text.includes('[NeuroStrata GC'))
+      assert.equal(typeof read.result.output, 'object')
+
+      // A result with text only in output still gets a part list, not a string.
+      const outputOnly = {
+        tool: 'read',
+        sessionID: scope.sessionId,
+        id: 'call-output-only',
+        input: { path: join(root, 'src/b.ts') },
+        status: 'completed',
+        result: { output: `B${raw}` }
+      }
+      await after(outputOnly)
+      assert.ok(Array.isArray(outputOnly.result.content))
+      assert.equal(outputOnly.result.content.length, 1)
+      assert.equal(outputOnly.result.content[0].type, 'text')
+      assert.equal(outputOnly.result.output, outputOnly.result.content[0].text)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('dehydrates execute.after text once per read and preserves non-text parts', async () => {
     const root = canonicalTempDir('ns-core-ws-after-hook-')
     try {
@@ -8399,7 +8743,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
-  it('dehydrates text-only and resident structured recall without persisting bodies', async () => {
+  it('keeps a first recall block whole and stubs resident structured recall without persisting bodies', async () => {
     const root = canonicalTempDir('ns-core-ws-recall-hook-')
     try {
       const scope = wsScope(root)
@@ -8416,9 +8760,11 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         result: { content: 'tool output' }
       }
       await after(textEvent)
-      assert.ok(textEvent.result.content.includes('[GCStub text:'))
-      assert.ok(!textEvent.result.content.includes(textOnly))
-      assert.ok(textEvent.result.content.length < textOnly.length)
+      // A recall block is never cut for size: a first, long block arrives
+      // whole, with no head/tail summary.
+      assert.ok(textEvent.result.content.includes(textOnly))
+      assert.ok(!textEvent.result.content.includes('[GCStub text:'))
+      assert.ok(!textEvent.result.content.includes('GC Summary'))
 
       await markWorkingSetTouches(scope, [
         {
@@ -8441,6 +8787,11 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       await after(structuredEvent)
       assert.ok(
         structuredEvent.result.content.includes('[GCStub mem:mem-rule-1')
+      )
+      // A repeat becomes pointers only: no head or tail of the rule text.
+      assert.ok(!structuredEvent.result.content.includes('GC Summary'))
+      assert.ok(
+        !structuredEvent.result.content.includes('short restricted body')
       )
       const persisted = readFileSync(
         join(root, '.NeuroStrata/active_session.json'),
@@ -9721,5 +10072,255 @@ describe('Task 5: pre-turn prompt activation', () => {
     assert.equal(typeof hooks.get('prompt'), 'function')
     assert.equal(typeof hooks.get('context'), 'function')
     assert.equal(typeof hooks.get('compaction'), 'function')
+  })
+})
+
+describe("two sessions in one project folder: each frame shows its session's own task", () => {
+  // active_session.json is one file per project folder. Session B claimed
+  // last, so the top-level fields name B's task; the daemon's `sessions` map
+  // keeps each session's own claim.
+  const claimedByAThenB = (root) =>
+    wsParent(root, wsState(wsScope(root, { sessionId: 'session-b' })), {
+      task_id: 'task-b',
+      session_id: 'session-b',
+      golden_rules: ['always claim first'],
+      sessions: {
+        'session-a': { task_id: 'task-a', status: 'in_progress' },
+        'session-b': { task_id: 'task-b', status: 'in_progress' }
+      }
+    })
+
+  it("session A's frame shows A's task while the top-level field names B's", async () => {
+    const root = canonicalTempDir('ns-core-own-task-')
+    try {
+      claimedByAThenB(root)
+      const a = wsScope(root, { sessionId: 'session-a' })
+      const frameA = (await runWorkingSetContextCycle(a)).frame
+      assert.ok(
+        frameA.includes('Active Task: task-a [in_progress]'),
+        `got: ${frameA}`
+      )
+      assert.ok(!frameA.includes('task-b'), `got: ${frameA}`)
+      assert.ok(frameA.includes('always claim first'), `got: ${frameA}`)
+      const rootsA = (await loadWorkingSet(a)).roots
+      assert.ok(
+        rootsA.some((n) => n.id === 'task:task-a'),
+        "A's own task is rooted"
+      )
+      assert.ok(
+        !rootsA.some((n) => n.id === 'task:task-b'),
+        "B's task is not rooted for A"
+      )
+
+      const b = wsScope(root, { sessionId: 'session-b' })
+      const frameB = (await runWorkingSetContextCycle(b)).frame
+      assert.ok(
+        frameB.includes('Active Task: task-b [in_progress]'),
+        `got: ${frameB}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a session with no entry of its own sees the top-level task, as before', async () => {
+    const root = canonicalTempDir('ns-core-own-task-none-')
+    try {
+      claimedByAThenB(root)
+      // A claim made under a label (before stamping, OpenCode Code Mode, a
+      // subagent) has no entry under the harness's session id.
+      const c = wsScope(root, { sessionId: 'session-c' })
+      const frameC = (await runWorkingSetContextCycle(c)).frame
+      assert.ok(
+        frameC.includes('Active Task: task-b [in_progress]'),
+        `got: ${frameC}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("the OpenCode context hook shows each session its own task", async () => {
+    const root = canonicalTempDir('ns-core-own-task-ctx-')
+    try {
+      claimedByAThenB(root)
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const evA = { sessionID: 'session-a' }
+      await sessionContextHandler(evA, config)
+      assert.ok(
+        evA.additionalContext.includes('Active Task: task-a [in_progress]'),
+        `got: ${evA.additionalContext}`
+      )
+      assert.ok(
+        !evA.additionalContext.includes('task-b'),
+        `got: ${evA.additionalContext}`
+      )
+      const evB = { sessionID: 'session-b' }
+      await sessionContextHandler(evB, config)
+      assert.ok(
+        evB.additionalContext.includes('Active Task: task-b [in_progress]'),
+        `got: ${evB.additionalContext}`
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetClientForTesting()
+    }
+  })
+
+  it("the saved task block is not shown with another session's task", () => {
+    const view = sessionOwnParent(
+      {
+        task_id: 'task-b',
+        session_id: 'session-b',
+        subagent_prompt_injection: "B's block",
+        sessions: { 'session-a': { task_id: 'task-a', status: 'blocked' } }
+      },
+      'session-a'
+    )
+    assert.equal(view.task_id, 'task-a')
+    assert.equal(view.status, 'blocked')
+    assert.equal(view.session_id, 'session-a')
+    assert.equal(view.subagent_prompt_injection, undefined)
+  })
+
+  it("intake candidates are credited only to this session's own task", () => {
+    const root = canonicalTempDir('ns-core-own-task-intake-')
+    try {
+      claimedByAThenB(root)
+      assert.equal(readActiveTaskId(root, 'session-a'), 'task-a')
+      assert.equal(readActiveTaskId(root, 'session-b'), 'task-b')
+      // The map is there and names no claim of session C: B's task is not C's.
+      assert.equal(readActiveTaskId(root, 'session-c'), null)
+      assert.equal(readActiveTaskId(root, undefined), null)
+      // A file an older daemon wrote, without the map, keeps the top-level task.
+      wsParent(root, wsState(wsScope(root, { sessionId: 'session-b' })), {
+        task_id: 'task-b'
+      })
+      assert.equal(readActiveTaskId(root, 'session-c'), 'task-b')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("task claims carry the harness's own session id", () => {
+  const claimArgs = () => ({
+    id: 'task-sid',
+    namespace: 'NeuroStrata',
+    assignee: 'agent',
+    session_id: 'made-up-label'
+  })
+  const preToolUse = (tool_name, tool_input, session_id) =>
+    handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name,
+      tool_input,
+      ...(session_id ? { session_id } : {})
+    })
+
+  it("PreToolUse (Claude, Codex) sets task_claim's session_id to the hook's", async () => {
+    try {
+      for (const tool of [
+        'mcp__neurostrata__neurostrata_task_claim',
+        'neurostrata_task_claim'
+      ]) {
+        const out = await preToolUse(tool, claimArgs(), 'claude-ses-1')
+        const input = out.hookSpecificOutput.updatedInput
+        assert.equal(out.hookSpecificOutput.permissionDecision, 'allow')
+        assert.equal(input.session_id, 'claude-ses-1', tool)
+        assert.equal(input.id, 'task-sid', tool)
+        const { session_id, ...rest } = claimArgs()
+        const added = await preToolUse(tool, rest, 'claude-ses-1')
+        assert.equal(
+          added.hookSpecificOutput.updatedInput.session_id,
+          'claude-ses-1',
+          `${tool}: missing session_id is added`
+        )
+      }
+    } finally {
+      resetClientForTesting()
+    }
+  })
+
+  it('task_update gets the id only when it names a holder; other tools and id-less events are left alone', async () => {
+    try {
+      const tool = 'mcp__neurostrata__neurostrata_task_update'
+      const named = await preToolUse(
+        tool,
+        { id: 'task-sid', status: 'in_progress', session_id: 'label' },
+        'claude-ses-1'
+      )
+      assert.equal(
+        named.hookSpecificOutput.updatedInput.session_id,
+        'claude-ses-1'
+      )
+      const holderless = await preToolUse(
+        tool,
+        { id: 'task-sid', status: 'in_progress' },
+        'claude-ses-1'
+      )
+      assert.equal(
+        holderless.hookSpecificOutput.updatedInput.session_id,
+        undefined
+      )
+      const create = await preToolUse(
+        'mcp__neurostrata__neurostrata_task_create',
+        { namespace: 'NeuroStrata', title: 't' },
+        'claude-ses-1'
+      )
+      assert.equal(create.hookSpecificOutput.updatedInput.session_id, undefined)
+      const noSession = await preToolUse(
+        'mcp__neurostrata__neurostrata_task_claim',
+        claimArgs()
+      )
+      assert.equal(
+        noSession.hookSpecificOutput.updatedInput.session_id,
+        'made-up-label'
+      )
+    } finally {
+      resetClientForTesting()
+    }
+  })
+
+  it("OpenCode execute.before sets task_claim's session_id to the event's sessionID", async () => {
+    const { server, url } = await createMockDaemonServer()
+    try {
+      resetClientForTesting()
+      let before
+      await initialize({
+        config: {
+          namespace: 'NeuroStrata',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 1000,
+          intentDetection: { enabled: false, injectReminder: false }
+        },
+        tool: {
+          hook: async (name, cb) => {
+            if (name === 'execute.before') before = cb
+          }
+        },
+        hooks: {}
+      })
+      for (const tool of [
+        'neurostrata_task_claim',
+        'neurostrata_neurostrata_task_claim'
+      ]) {
+        const args = claimArgs()
+        await before({ tool, args, sessionID: 'ses_oc_1' })
+        assert.equal(args.session_id, 'ses_oc_1', tool)
+        const input = claimArgs()
+        await before({ tool, input, sessionID: 'ses_oc_1' })
+        assert.equal(input.session_id, 'ses_oc_1', `${tool} input form`)
+      }
+    } finally {
+      server.close()
+      resetClientForTesting()
+    }
   })
 })

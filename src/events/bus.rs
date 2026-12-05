@@ -17,12 +17,12 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::FutureExt;
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 
 /// Identifies a registered subscriber: its index in the registry. Stable for
 /// the life of the bus (subscribers are never unregistered in v1).
@@ -171,8 +171,16 @@ impl crate::traits::AsAny for StoreNotAttached {
 /// `Notify` is the wakeup edge. `notify_one` stores a permit when the
 /// dispatcher is not parked, so a push that lands between the dispatcher's
 /// failed pop and its `notified().await` is never lost.
+struct QueuedPulse {
+    event: ThalamicPulse,
+    /// Present for callers that need to know dispatch completed (the durable
+    /// completion outbox). Dropping the sender without a send means eviction
+    /// or refusal -- the caller must replay rather than delete its record.
+    ack: Option<u64>,
+}
+
 struct Queue {
-    items: Mutex<VecDeque<ThalamicPulse>>,
+    items: Mutex<VecDeque<QueuedPulse>>,
     notify: Notify,
     /// Set on the first poisoned acquisition: poisoning is permanent for a
     /// mutex, so re-logging it on every push/pop/len would let sustained
@@ -191,23 +199,22 @@ impl Queue {
     }
 
     /// Push one pulse, trimming the oldest when the push puts the queue over
-    /// `capacity`. Returns whether a pulse was evicted: at capacity 0 the
-    /// pulse just pushed is also the oldest, and goes. The caller counts an
-    /// eviction as a drop.
-    fn push(&self, event: ThalamicPulse, capacity: usize) -> bool {
+    /// `capacity`. Returns the evicted pulse, if any: at capacity 0 the pulse
+    /// just pushed is also the oldest, and goes. The caller counts an
+    /// eviction as a drop and releases any acknowledgement it carried.
+    fn push(&self, event: QueuedPulse, capacity: usize) -> Option<QueuedPulse> {
         let mut items = match lock_or_err(&self.items) {
             Ok(items) => items,
             Err(error) => {
                 self.note_poison("events::bus::Queue::push: dropping pulse", error);
-                return true;
+                return None;
             }
         };
         items.push_back(event);
         let evicted = if items.len() > capacity {
-            items.pop_front();
-            true
+            items.pop_front()
         } else {
-            false
+            None
         };
         // Release before waking: the waker only needs the edge, and it takes
         // the lock itself to pop.
@@ -216,7 +223,7 @@ impl Queue {
         evicted
     }
 
-    fn pop(&self) -> Option<ThalamicPulse> {
+    fn pop(&self) -> Option<QueuedPulse> {
         match lock_or_err(&self.items) {
             Ok(mut items) => items.pop_front(),
             Err(error) => {
@@ -248,6 +255,11 @@ pub struct ThalamicBus {
     /// Stated capacity, kept so `emit` can trim without a second lookup.
     capacity: usize,
     store: Arc<OnceLock<Arc<dyn VectorStore>>>,
+    /// Pending dispatch acknowledgements, keyed by `next_ack`. A sender is
+    /// removed and fired only after every subscriber has seen the pulse; an
+    /// eviction removes it without firing, so the durable record survives.
+    next_ack: AtomicU64,
+    acks: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 }
 
 impl ThalamicBus {
@@ -269,6 +281,7 @@ impl ThalamicBus {
         let subs: Arc<Mutex<Vec<Arc<dyn MemorySubscriber>>>> = Arc::new(Mutex::new(Vec::new()));
         let metrics = Arc::new(AtomicMetrics::default());
         let store = Arc::new(OnceLock::<Arc<dyn VectorStore>>::new());
+        let acks = Arc::new(Mutex::new(HashMap::new()));
 
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
@@ -278,6 +291,7 @@ impl ThalamicBus {
                     metrics.clone(),
                     bp_tx.clone(),
                     store.clone(),
+                    acks.clone(),
                 ));
             }
             Err(_) => tracing::warn!(
@@ -292,6 +306,8 @@ impl ThalamicBus {
             bp_tx,
             capacity,
             store,
+            next_ack: AtomicU64::new(0),
+            acks,
         }
     }
 
@@ -329,6 +345,29 @@ impl ThalamicBus {
     /// the pulse that arrives is accepted, and whatever the push left behind
     /// capacity is what `drops_oldest` counts.
     pub fn emit(&self, event: ThalamicPulse, token: &RecursionToken) {
+        self.emit_inner(event, token, None);
+    }
+
+    /// Emit a pulse that must not be considered delivered until every
+    /// subscriber has handled it. The receiver resolves `Ok(())` on dispatch
+    /// and errors when the pulse was refused or evicted under backpressure —
+    /// in both cases a durable caller keeps its record and replays later.
+    pub fn emit_with_ack(
+        &self,
+        event: ThalamicPulse,
+        token: &RecursionToken,
+    ) -> oneshot::Receiver<()> {
+        let id = self.next_ack.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.acks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        self.emit_inner(event, token, Some(id));
+        rx
+    }
+
+    fn emit_inner(&self, event: ThalamicPulse, token: &RecursionToken, ack: Option<u64>) {
         if !token.allows_emit() {
             self.metrics
                 .recursion_blocks
@@ -337,11 +376,23 @@ impl ThalamicBus {
                 token_allows_emit: false,
             });
             tracing::debug!("pulse refused: caller holds a recursion token at depth >= 1");
+            if let Some(id) = ack {
+                self.acks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            }
             return;
         }
-        let evicted = self.queue.push(event, self.capacity);
+        let evicted = self.queue.push(QueuedPulse { event, ack }, self.capacity);
         self.metrics.events_emitted.fetch_add(1, Ordering::Relaxed);
-        if evicted {
+        if let Some(evicted) = evicted {
+            if let Some(id) = evicted.ack {
+                self.acks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            }
             self.note_drop();
         }
     }
@@ -455,10 +506,11 @@ async fn dispatch(
     metrics: Arc<AtomicMetrics>,
     bp_tx: watch::Sender<BackpressureEvent>,
     store: Arc<OnceLock<Arc<dyn VectorStore>>>,
+    acks: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
 ) {
     loop {
-        let event = match queue.pop() {
-            Some(event) => event,
+        let queued = match queue.pop() {
+            Some(queued) => queued,
             None => {
                 // Park until the next push. `notify_one`'s stored permit means
                 // a push between the failed pop and this await is not missed.
@@ -466,6 +518,8 @@ async fn dispatch(
                 continue;
             }
         };
+        let event = queued.event;
+        let ack = queued.ack;
 
         let namespace = namespace_of(&event);
         let ts = chrono::Utc::now().timestamp();
@@ -587,6 +641,14 @@ async fn dispatch(
         // was counted by the panic/timeout arms above. This is the
         // `dispatcher_handled` term of the metrics invariant.
         metrics.dispatcher_handled.fetch_add(1, Ordering::Relaxed);
+        // Acknowledge only now: a caller holding a durable record may delete
+        // it exactly when this fires. Evicted pulses lose their sender
+        // instead, so replay keeps the record and tries again.
+        if let Some(id) = ack {
+            if let Some(tx) = acks.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+                let _ = tx.send(());
+            }
+        }
     }
 }
 
@@ -1381,13 +1443,18 @@ mod tests {
         // discriminating if the deque provably held a pulse a
         // guard-recovering `pop`/`len` would expose.
         assert!(
-            !queue.push(
-                ThalamicPulse::Archived {
-                    id: "seeded".into(),
-                    namespace: "n".into(),
-                },
-                16
-            ),
+            queue
+                .push(
+                    QueuedPulse {
+                        event: ThalamicPulse::Archived {
+                            id: "seeded".into(),
+                            namespace: "n".into(),
+                        },
+                        ack: None,
+                    },
+                    16,
+                )
+                .is_none(),
             "seeding a healthy queue evicts nothing"
         );
         assert_eq!(queue.len(), 1, "the seeded pulse must be queued");
@@ -1404,7 +1471,15 @@ mod tests {
             namespace: "n".into(),
         };
         assert!(
-            queue.push(pulse, 16),
+            queue
+                .push(
+                    QueuedPulse {
+                        event: pulse,
+                        ack: None
+                    },
+                    16
+                )
+                .is_none(),
             "a poisoned push must count the incoming pulse as dropped"
         );
         assert!(

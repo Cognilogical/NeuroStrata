@@ -548,12 +548,48 @@ fn repair_installer_hook_command(
 const CLAUDE_FILE_TOOLS_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash|Task";
 
 /// The NeuroStrata MCP tools whose PreToolUse runs the runner so it can pass
-/// the session's project folder as `worktree` (and, with a plugin that does,
-/// record the harness's session id on a claim). Claude Code and Codex both
-/// name an MCP tool `mcp__<server>__<tool>` in hook payloads and matchers
-/// (Codex 0.170: `McpHandler::hook_tool_name_for`, which also accepts an
-/// `updatedInput` rewrite of MCP arguments).
-const SESSION_SCOPE_MATCHER: &str = "mcp__.*__neurostrata_(task_claim|get_snapshot)";
+/// the session's project folder as `worktree` and record the harness's
+/// session id on a claim (task_claim, and a task_update that names a
+/// session). Claude Code and Codex both name an MCP tool
+/// `mcp__<server>__<tool>` in hook payloads and matchers (Codex 0.170:
+/// `McpHandler::hook_tool_name_for`, which also accepts an `updatedInput`
+/// rewrite of MCP arguments).
+const SESSION_SCOPE_MATCHER: &str = "mcp__.*__neurostrata_(task_claim|task_update|get_snapshot)";
+/// The session-scope matcher older installers wrote, before task_update was
+/// in it.
+const LEGACY_SESSION_SCOPE_MATCHER: &str = "mcp__.*__neurostrata_(task_claim|get_snapshot)";
+
+/// Rewrite the installer's own PreToolUse entries that still carry
+/// [`LEGACY_SESSION_SCOPE_MATCHER`] to [`SESSION_SCOPE_MATCHER`], so an
+/// upgrade widens that entry instead of adding a second one that would run
+/// the runner twice. `owned` says whether a hook command runs the
+/// installer's runner; a user's own entry is left as it is.
+fn widen_legacy_session_scope(
+    hooks: &mut serde_json::Map<String, Value>,
+    owned: impl Fn(&str) -> bool,
+) {
+    let Some(entries) = hooks.get_mut("PreToolUse").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for entry in entries {
+        if entry.get("matcher").and_then(Value::as_str) != Some(LEGACY_SESSION_SCOPE_MATCHER) {
+            continue;
+        }
+        let ours = entry
+            .get("hooks")
+            .and_then(Value::as_array)
+            .is_some_and(|hooks| {
+                hooks.iter().any(|hook| {
+                    ["command", "commandWindows"]
+                        .iter()
+                        .any(|key| hook.get(key).and_then(Value::as_str).is_some_and(&owned))
+                })
+            });
+        if ours {
+            entry["matcher"] = json!(SESSION_SCOPE_MATCHER);
+        }
+    }
+}
 
 /// Adds an entry running `cmd` (with `matcher`, when given) to Claude's
 /// `event` hooks unless an entry whose matcher passes `matcher_counts`
@@ -1051,6 +1087,11 @@ fn wire_codex_hooks(
         ));
         return None;
     }
+    widen_legacy_session_scope(h_obj, |command| {
+        hook_command_runners(command)
+            .iter()
+            .any(|old_path| is_installer_runner(old_path, project_root, abs_runner))
+    });
     for (event, matcher) in CODEX_HOOK_EVENTS {
         let entries = h_obj.entry(event).or_insert_with(|| json!([]));
         let Some(arr) = entries.as_array_mut() else {
@@ -2956,6 +2997,7 @@ fn wire_harness_config(
                             let runs = |command: &str| {
                                 installer_hook_parts(command, abs_runner, project_root).is_some()
                             };
+                            widen_legacy_session_scope(h_obj, &runs);
                             if may_add {
                                 // Each event gets the runner unless an entry
                                 // already runs it, beside the user's own hooks.
@@ -6777,6 +6819,7 @@ export default {};
         let matcher = regex::Regex::new(SESSION_SCOPE_MATCHER).unwrap();
         for name in [
             "mcp__neurostrata__neurostrata_task_claim",
+            "mcp__neurostrata__neurostrata_task_update",
             "mcp__neurostrata__neurostrata_get_snapshot",
         ] {
             assert!(matcher.is_match(name), "{name}");
@@ -6805,6 +6848,77 @@ export default {};
             assert_eq!(pre[0]["matcher"], json!(user_matcher));
             assert_eq!(pre[1]["matcher"], json!(SESSION_SCOPE_MATCHER));
             assert_eq!(pre[1]["hooks"], json!([ours.clone()]));
+        }
+    }
+
+    /// An install made before task_update joined the session-scope matcher
+    /// is widened in place on the next run, for Claude and Codex: one entry,
+    /// never a second one running the runner again. A user's own entry with
+    /// the old matcher stays.
+    #[test]
+    fn an_older_session_scope_matcher_is_widened_in_place() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        for harness in ["claude", "codex"] {
+            let _ = auto_install_detected_plugins(
+                tmp.path(),
+                ConfigNamespace::Set("TestProj"),
+                Some(harness),
+            );
+        }
+        let rel = |harness: &str| match harness {
+            "claude" => ".claude/settings.local.json",
+            _ => ".codex/hooks.json",
+        };
+        for harness in ["claude", "codex"] {
+            let path = tmp.path().join(rel(harness));
+            let read = || -> Value {
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+            };
+            let mut doc = read();
+            let pre = doc["hooks"]["PreToolUse"].as_array_mut().unwrap();
+            let ours = pre
+                .iter()
+                .find(|e| e["matcher"] == json!(SESSION_SCOPE_MATCHER))
+                .expect("a session-scope entry")
+                .clone();
+            pre.retain(|e| e["matcher"] != json!(SESSION_SCOPE_MATCHER));
+            let mut older = ours.clone();
+            older["matcher"] = json!(LEGACY_SESSION_SCOPE_MATCHER);
+            pre.push(older);
+            pre.push(json!({
+                "matcher": LEGACY_SESSION_SCOPE_MATCHER,
+                "hooks": [{ "type": "command", "command": "echo user-hook" }]
+            }));
+            std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+            for _ in 0..2 {
+                let _ = auto_install_detected_plugins(
+                    tmp.path(),
+                    ConfigNamespace::Set("TestProj"),
+                    Some(harness),
+                );
+            }
+            let doc = read();
+            let matchers: Vec<&str> = doc["hooks"]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["matcher"].as_str())
+                .filter(|m| m.contains("mcp__"))
+                .collect();
+            assert_eq!(
+                matchers,
+                vec![SESSION_SCOPE_MATCHER, LEGACY_SESSION_SCOPE_MATCHER],
+                "{harness}: {doc}"
+            );
+            let widened = doc["hooks"]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["matcher"] == json!(SESSION_SCOPE_MATCHER))
+                .unwrap();
+            assert_eq!(widened["hooks"], ours["hooks"], "{harness}: {doc}");
         }
     }
 

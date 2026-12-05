@@ -499,6 +499,144 @@ pub fn build_merged_registry_payload(
 /// function that holds it must not call another function that takes it.
 pub(crate) static REGISTRY_ROW_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Restores the registry row to the state captured before a failed write.
+/// `None` means the row did not exist and must be removed. The same row lock
+/// `write_registry` takes is held, so the restore is serialized with
+/// registration writes rather than interleaving with one.
+pub async fn rollback_registry(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    before: Option<(Vec<f32>, MemoryPayload)>,
+) -> Option<String> {
+    let _guard = REGISTRY_ROW_LOCK.lock().await;
+    rollback_registry_locked(store, namespace, before).await
+}
+
+/// Restore without taking the row lock. Callers already holding
+/// `REGISTRY_ROW_LOCK` from before-image read through commit use this so the
+/// restore cannot interleave with a concurrent registration.
+pub(crate) async fn rollback_registry_locked(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    before: Option<(Vec<f32>, MemoryPayload)>,
+) -> Option<String> {
+    let registry_id = registry_row_id(namespace);
+    let result = match before {
+        Some((vector, payload)) => store
+            .upsert(namespace, &registry_id, vector, payload)
+            .await
+            .map(|_| ()),
+        None => store.delete(namespace, &registry_id).await,
+    };
+    result.err().map(|e| format!("{}", e))
+}
+
+/// Concurrency-safe variant of [`rollback_registry`] for a writer that can
+/// name exactly what its write added. Restoring the `before` snapshot
+/// unconditionally is only sound while the row is still exactly what the
+/// write left (`after`): the row lock the write held is dropped long before
+/// a later failure rolls back, and any registration that landed in between
+/// must survive. So: an untouched row gets the exact restore; a row another
+/// writer has since changed keeps that writer's state, with only this
+/// write's `added` domains removed; a row that no longer exists stays gone
+/// (restoring `before` would resurrect a row a concurrent writer deleted,
+/// domains and all).
+pub async fn rollback_registry_delta(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    before: Option<(Vec<f32>, MemoryPayload)>,
+    after: Option<(Vec<f32>, MemoryPayload)>,
+    added: &[String],
+) -> Option<String> {
+    let _guard = REGISTRY_ROW_LOCK.lock().await;
+    let registry_id = registry_row_id(namespace);
+    let current = match store.get(namespace, &registry_id).await {
+        Ok(row) => row,
+        Err(e) => return Some(format!("{}", e)),
+    };
+    let untouched = match (&current, &after) {
+        (Some(cur), Some(aft)) => {
+            cur.0 == aft.0
+                && serde_json::to_string(&cur.1).ok() == serde_json::to_string(&aft.1).ok()
+        }
+        (None, Some(_)) => false,
+        // No post-write image was captured (its re-read failed): the delta
+        // path below is the only sound option, never a blind restore.
+        (_, None) => false,
+    };
+    if untouched {
+        return rollback_registry_locked(store, namespace, before).await;
+    }
+    let Some((vector, mut payload)) = current else {
+        return None;
+    };
+    if added.is_empty() {
+        // This write added no domains, so there is nothing of ours to take
+        // back out of a row another writer has moved on.
+        return None;
+    }
+    let current_slugs = registry_domains(&payload.metadata);
+    let kept_slugs: Vec<String> = current_slugs
+        .iter()
+        .filter(|slug| !added.iter().any(|a| a == *slug))
+        .cloned()
+        .collect();
+    if kept_slugs == current_slugs {
+        return None;
+    }
+    if kept_slugs.is_empty() && before.is_none() {
+        // The row exists only because of this write: removing its last
+        // domain removes the row, exactly as the exact restore would.
+        return match store.delete(namespace, &registry_id).await {
+            Ok(()) => None,
+            Err(e) => Some(format!("{}", e)),
+        };
+    }
+    let is_v2 = payload
+        .metadata
+        .get("domain_registry")
+        .and_then(|r| r.get("version"))
+        .and_then(|v| v.as_u64())
+        == Some(2)
+        || payload
+            .metadata
+            .get("domain_registry")
+            .and_then(|r| r.get("domains"))
+            .and_then(|d| d.as_array())
+            .map(|a| a.iter().any(|v| v.is_object()))
+            .unwrap_or(false);
+    let mut meta = payload.metadata.clone();
+    if !meta.is_object() {
+        meta = serde_json::json!({});
+    }
+    if let Some(obj) = meta.as_object_mut() {
+        let rebuilt = if is_v2 {
+            let kept_entries: Vec<Value> = registry_domain_entries(&payload.metadata)
+                .into_iter()
+                .filter(|entry| {
+                    entry
+                        .get("slug")
+                        .and_then(|s| s.as_str())
+                        .map(|slug| !added.iter().any(|a| a.as_str() == slug))
+                        .unwrap_or(true)
+                })
+                .collect();
+            registry_metadata_v2(&kept_entries)
+        } else {
+            registry_metadata(&kept_slugs)
+        };
+        if let Some(dr) = rebuilt.get("domain_registry").cloned() {
+            obj.insert("domain_registry".to_string(), dr);
+        }
+        obj.insert("eligibility".to_string(), serde_json::json!("private"));
+    }
+    payload.metadata = meta;
+    match store.upsert(namespace, &registry_id, vector, payload).await {
+        Ok(_) => None,
+        Err(e) => Some(format!("{}", e)),
+    }
+}
+
 /// Read-merge-write the registry under a process-wide mutex (the guard is held
 /// across awaits, so this is a `tokio` mutex). `None` on success; `Some(warning)`
 /// when the cache did not stick -- the write it belongs to has already been
@@ -510,6 +648,18 @@ pub async fn write_registry(
     domains: &[String],
 ) -> Option<String> {
     let _guard = REGISTRY_ROW_LOCK.lock().await;
+    write_registry_locked(store, emb, namespace, domains).await
+}
+
+/// Read-merge-write assuming the caller already holds `REGISTRY_ROW_LOCK`.
+/// A completion holds it from before-image capture through commit so a
+/// rollback cannot restore a snapshot over another writer's domain.
+pub(crate) async fn write_registry_locked(
+    store: &Arc<dyn VectorStore>,
+    emb: &Arc<dyn Embedder>,
+    namespace: &str,
+    domains: &[String],
+) -> Option<String> {
     let registry_id = registry_row_id(namespace);
     // Read existing row (metadata + vector) for merge. Fail the write on a
     // read error: merging `wanted_slugs` into an empty "existing" would
@@ -2016,6 +2166,20 @@ pub async fn enrichment_fail(
     stage: &str,
     error: &str,
 ) -> Result<(), String> {
+    enrichment_fail_owned(store, emb, namespace, stage, error, None).await
+}
+
+/// Fail an enrichment only while the holder still owns the registry run. A
+/// publication loser reporting afterwards must not overwrite a different
+/// source's successful commit on the namespace-wide registry row.
+pub async fn enrichment_fail_owned(
+    store: &Arc<dyn VectorStore>,
+    emb: Option<&Arc<dyn Embedder>>,
+    namespace: &str,
+    stage: &str,
+    error: &str,
+    holder: Option<&str>,
+) -> Result<(), String> {
     let _guard = ENRICHMENT_MUTEX.lock().await;
     // Lock order: enrichment first, then the row lock; never the reverse.
     let _row_guard = REGISTRY_ROW_LOCK.lock().await;
@@ -2044,6 +2208,11 @@ pub async fn enrichment_fail(
         Err(e) => return Err(e.to_string()),
     };
     let mut state = enrichment_state(&payload.metadata);
+    if let Some(holder) = holder {
+        if state.get("lock_holder").and_then(|v| v.as_str()) != Some(holder) {
+            return Ok(());
+        }
+    }
     let mut telemetry = state
         .get("telemetry")
         .cloned()

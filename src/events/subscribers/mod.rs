@@ -10,6 +10,8 @@ mod episodic_pointer_echo;
 mod export_freshness_dirty;
 mod guard_event_log;
 pub mod mesh_outbox;
+#[cfg(test)]
+mod test_store;
 
 pub use self::episodic_pointer_echo::EpisodicPointerEcho;
 pub use self::export_freshness_dirty::{

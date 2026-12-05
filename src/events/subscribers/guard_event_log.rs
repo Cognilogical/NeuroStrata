@@ -93,8 +93,12 @@ impl MemorySubscriber for GuardEventLog {
         // from this same pulse -- so the row lands where the call was made, not
         // where the subscriber was constructed.
         let namespace = ctx.namespace;
+        // `append_record`, not `upsert`: the row is new and declares nothing
+        // to resolve, and the bus abandons this write at 250 ms. Measured on
+        // a large store, `upsert`'s pre-write reads ran it to 170-373 ms
+        // (median), and a write cancelled before its statement starts is lost.
         ctx.store
-            .upsert(
+            .append_record(
                 namespace,
                 &audit_id(namespace),
                 vec![0.0; self.dimensions],
@@ -109,7 +113,6 @@ impl MemorySubscriber for GuardEventLog {
                 ),
             )
             .await
-            .map(|_| ())
     }
 }
 
@@ -495,5 +498,26 @@ mod tests {
             serde_json::json!("guard-validate-1-1"),
             "and the one row that exists is still the guard call"
         );
+    }
+
+    /// The audit row must go through `append_record`, the one-statement
+    /// write. Through `upsert` it reads the store first, which on a large
+    /// store runs past the bus's 250 ms budget, and a write cancelled before
+    /// its statement starts is lost.
+    #[tokio::test]
+    async fn the_audit_row_is_written_with_append_record_not_upsert() {
+        let store = Arc::new(super::super::test_store::WriteRecordingStore::default());
+        let bus = ThalamicBus::new(16);
+        bus.attach_store(store.clone());
+        bus.register(Box::new(GuardEventLog::new(TEST_DIMENSIONS)));
+
+        bus.emit(
+            guarded("recorded", "guard-validate-3-3"),
+            &RecursionToken::root(),
+        );
+        await_handled(&bus, 1).await;
+
+        assert_eq!(store.writes(), (1, 0, 0), "one append, no put, no upsert");
+        assert_eq!(bus.metrics().subscriber_failures, 0);
     }
 }

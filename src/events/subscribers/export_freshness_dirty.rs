@@ -98,15 +98,17 @@ impl MemorySubscriber for ExportFreshnessDirty {
         // from this same pulse -- so the row lands where the mutation was, not
         // where the subscriber was constructed.
         let namespace = ctx.namespace;
+        // `put_record`, not `upsert`: the flag declares nothing to resolve, and
+        // the bus abandons this write at 250 ms. `upsert`'s pre-write reads ran
+        // the same kind of write to 170-373 ms on a large store.
         ctx.store
-            .upsert(
+            .put_record(
                 namespace,
                 &flag_id(namespace),
                 vec![0.0; self.dimensions],
                 dirty_payload(namespace, reason, ctx.ts),
             )
             .await
-            .map(|_| ())
     }
 }
 
@@ -672,6 +674,33 @@ mod tests {
             1,
             "the pulse reached the subscriber"
         );
+    }
+
+    /// The flag must go through `put_record`, the one-statement write.
+    /// Through `upsert` it reads the store first, which on a large store runs
+    /// past the bus's 250 ms budget.
+    #[tokio::test]
+    async fn the_flag_is_written_with_put_record_not_upsert() {
+        let store = Arc::new(super::super::test_store::WriteRecordingStore::default());
+        let bus = ThalamicBus::new(16);
+        bus.attach_store(store.clone());
+        bus.register(Box::new(ExportFreshnessDirty::new(4)));
+
+        bus.emit(
+            ThalamicPulse::Created {
+                id: "recorded::some-memory".to_string(),
+                namespace: "recorded".to_string(),
+                kind: "fact".to_string(),
+            },
+            &RecursionToken::root(),
+        );
+        let deadline = Instant::now() + FLAG_WAIT;
+        while bus.metrics().dispatcher_handled < 1 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(store.writes(), (0, 1, 0), "one put, no append, no upsert");
+        assert_eq!(bus.metrics().subscriber_failures, 0);
     }
 
     // ---- A4 gate consumer -----------------------------------------------
