@@ -457,6 +457,9 @@ Step ('cargo ' + ($cargoArgList -join ' '))
 Write-Host '    A cold build compiles lbug''s C++ engine from source. Expect several minutes.' -ForegroundColor DarkGray
 Write-Host ''
 
+# Removed for the build only; restored after so the caller's shell keeps them.
+$savedWrappers = 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER' |
+    ForEach-Object { @{ Name = $_; Value = [Environment]::GetEnvironmentVariable($_) } }
 Push-Location $repoRoot
 try {
     # .cargo/config.toml names a Bash rustc wrapper that cannot run on
@@ -468,6 +471,7 @@ try {
     & $cargo --config "build.rustc-wrapper=''" @cargoArgList
     $exitCode = $LASTEXITCODE
 } finally {
+    foreach ($w in $savedWrappers) { [Environment]::SetEnvironmentVariable($w.Name, $w.Value) }
     Pop-Location
 }
 
