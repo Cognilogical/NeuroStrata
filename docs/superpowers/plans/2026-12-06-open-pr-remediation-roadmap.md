@@ -98,7 +98,7 @@ Root causes, verified by ancestry checks:
   refuses mismatches on every vector path, including a stored-vector recycle
   that must not embed anything.
 - **#505:** all review threads resolved with dispositions; #516 filed for the
-  mesh-row migration follow-up; only `APPROVED` is missing.
+  mesh-row migration; only `APPROVED` is missing.
 
 ## Order and conflict surface
 
@@ -145,7 +145,7 @@ create or claim it and record the returned id here. Each step tracks `T2`.
    scan gate) and reconcile every caller in the branch; keep the tests'
    `"test_follow_up"` argument.
 3. `[T2]` RED (behavior, only after the compile blockers are resolved):
-   write/extend a test that a staged follow-up still gets a collision-free id
+   write/extend a test that a staged child task still gets a collision-free id
    and that `scan_task_row_payload` refuses a secret on the task surface; run
    it and record the failure before changing the behavior it exposes. If it
    passes on the restored build, strengthen it until it actually proves the
