@@ -74,6 +74,8 @@ Claude Code `NotebookEdit` is a file-mutating tool like `Write` and `Edit`: it i
 
 File-touch recall asks `memories_for_file` with `limit: 5` and `max_chars: 6500` (`PREFETCH_MAX_CHARS`). The daemon sends each memory whole and, for those that do not fit, a pointer in `not_shown`; the plugin never cuts a memory. A pointer is not marked delivered, so a later touch can still send that memory whole. The tool-output collector turns a recall block into pointers only when it repeats what the working set already holds, never for size.
 
+File-touch recall sends `neurostrata_memories_for_file` an absolute path. A relative tool path is joined onto the agent's folder first: the hook event's `cwd` for CLI hooks, the plugin context's folder for OpenCode. Absolute paths are sent as they are. The recall block names the file by the `resolved_path` the daemon returns; an older daemon without it shows the path as sent.
+
 `neurostrata-1e14`: subagent context headers sanitize namespace and task labels to `[A-Za-z0-9_.:-]` before interpolation. Code Mode's `execute`/`mcp_execute` tool output is also excluded from task-intent intake.
 
 `neurostrata-nb9q`: subagent graph-first injection is agent- and harness-aware: read-only subagents (`reviewer`, `checker`, `checker-free`, `explore`) receive a skip note instead of directives to call MCP tools they do not have, and Code Mode harnesses reference `execute` with `tools.neurostrata.*`. Intent extraction from `read`/`grep`/`glob`/shell tool output is suppressed, because `TODO:`/`defer` in stdout or source comments is not a task obligation; user and assistant turns still nudge.
