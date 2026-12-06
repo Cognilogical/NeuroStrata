@@ -94,7 +94,7 @@ Governed Cargo runs come from a fresh ungoverned shell via `~/.local/bin/agent-s
 - **PR:** #457, `feat/409-persisted-embedding-marker`.
 - **Eval contract:**
   - `cargo test --locked --bin neurostrata-mcp store::ladybug::tests::data_bearing_initless_vector_paths_refuse_and_unbound_recycle_passes -- --exact --test-threads=1` passes.
-  - A guard test named `mixed_model_data_bearing_store_still_refuses_recycle` passes and asserts a refusal.
+  - `cargo test --locked --bin neurostrata-mcp store::ladybug::tests::mixed_model_data_bearing_store_still_refuses_recycle -- --exact --test-threads=1` passes, and the test asserts a refusal.
   - `cargo test --locked --bin neurostrata-mcp store::ladybug::tests -- --test-threads=1` reports `0 failed`.
 - **RED:** panic at `src/store/ladybug.rs:39317` on head `28d9c7f9`, with `3704 passed; 1 failed; 9 ignored`.
 - **Order of work:** read the test intent and the #409 contract, then decide whether the assertion is stale against the new marker semantics or the recycle path refuses a case it should permit. Write the guard test first.
@@ -147,7 +147,7 @@ Governed Cargo runs come from a fresh ungoverned shell via `~/.local/bin/agent-s
 
 - **PR:** #485.
 - **Eval contract:**
-  - `git grep -c '#\[tokio::test\]' src/store/ladybug.rs` returns at least 478.
+  - `git grep -c '#\[tokio::test\]' src/store/ladybug.rs` returns at least 478, where 478 = 452 at `main` plus the 26 tests #408 adds. Both numbers are recorded in M4A before any edit.
   - `cargo test --offline --locked --bin neurostrata-mcp store::ladybug::tests -- --test-threads=1` reports `0 failed` and no newly ignored test.
   - `cargo test --offline --locked --bin neurostrata-mcp store::ladybug::tests::clean_foreign_wal_is_quarantined_and_the_store_opens -- --exact --test-threads=1` passes.
   - `cargo test --offline --locked --bin neurostrata-mcp store::ladybug::tests::a_foreign_frozen_wal_with_an_unknown_active_peer_is_refused_not_quarantined -- --exact --test-threads=1` passes.
@@ -197,7 +197,7 @@ Stop and hand back when: the reviewer returns HOLD or REJECT; RED or GREEN evide
 
 | Milestone | PR | State | RED | GREEN | Reviewer | Next |
 |---|---|---|---|---|---|---|
-| M0 | docs branch | eval contracts rewritten | n/a | scope and registry checks pass | REJECT, then HOLD at second pass, both fixed, re-dispatch pending | M1 |
+| M0 | docs branch | PASS at `c165b3fd` | n/a | scope, registry, and every checked literal verified | PASS on third dispatch | M1 |
 | M1 | #455 | ready | `E0061`, funnel loss, invalid registry | not captured | not dispatched | M2 |
 | M2 | #457 | ready | panic at 39317 | not captured | not dispatched | M3 |
 | M3 | #505 | gate-receipt green at `51d19fa2` | none current | partial | not dispatched | M4A |
