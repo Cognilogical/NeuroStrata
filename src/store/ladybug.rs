@@ -5652,16 +5652,11 @@ impl VectorIdentityGate {
             }
         }
 
-        // A current descriptor is trustworthy only when a serving embedder is
-        // bound or an explicit configuration resolves. With neither, a
-        // persisted identity cannot be compared, so vector work fails closed.
-        let current = match &self.serving {
-            Some(serving) => Some(serving.clone()),
-            None if self.embed_config_dir.join("embedders.json").is_file() => Some(
-                configured_embedding_descriptor_in(&self.embed_config_dir, self.dimensions)?,
-            ),
-            None => None,
-        };
+        // Only a bound serving descriptor proves this process will produce
+        // vectors in a known space. An unbound process may legitimately
+        // recycle a store-read vector (already in the persisted space) under
+        // a changed config, so do not refuse based on configured-model drift.
+        let current = self.serving.clone();
 
         match (persisted, recorded, current) {
             (Some(persisted), _, Some(current)) => {
@@ -5670,9 +5665,7 @@ impl VectorIdentityGate {
                 }
             }
             (Some(_), _, None) => {
-                anyhow::bail!(
-                    "refusing to use this store: its persisted embedding marker cannot be compared to a current descriptor (no serving embedder and no resolvable configuration)"
-                );
+                // Unbound: no serving descriptor to compare; allow recycle/read.
             }
             (None, Some(recorded), Some(current)) => {
                 if !recorded.descriptor.compatible(&current) {
