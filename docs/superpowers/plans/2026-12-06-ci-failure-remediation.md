@@ -23,7 +23,7 @@ Three failure classes are in play: test-code arity drift (#455), a behavioral te
 
 Two branches carry content that `main` has and they no longer do. Both look like merge conflicts resolved toward the branch side, which keeps the compiler quiet only until the dropped code is called.
 
-**#455.** At the merge base `4d372786` (equal to `main`), `src/task/mod.rs` has twelve `secrets::scan_entry_point` call sites, the helpers `scan_resolved_scope` and `scan_raw_task_args`, and `store_new_task` taking nine arguments with a trailing `surface: &str`. At head `049b8d25` it has one `scan_entry_point` call, neither helper, an eight-argument `store_new_task`, and twenty fewer `#[tokio::test]` functions (144 against 164). The tests that still pass `"test_follow_up"` as the ninth argument are the surviving evidence of the #449 secret-refusal funnel, not stale code. The same head also writes an `eval/registry.json` that does not parse: `jq empty` fails at line 864, column 26.
+**#455.** At the merge base `4d372786` (equal to `main`), `src/task/mod.rs` has twelve `secrets::scan_entry_point` call sites, the helpers `scan_resolved_scope` and `scan_raw_task_args`, and `store_new_task` taking nine arguments with a trailing `surface: &str`. At head `049b8d25` it has one `scan_entry_point` call, neither helper, an eight-argument `store_new_task`, and twenty fewer `#[tokio::test]` functions (144 against 164). The tests that still pass `"test_follow_up"` as the ninth argument are the surviving evidence of the #449 secret-refusal funnel, not stale code. The same head also writes an `eval/registry.json` that does not parse: `jq empty` fails at line 864, column 26. No single commit can be reverted to recover the funnel: every merge commit in the branch's history reports zero occurrences of `scan_resolved_scope`, and head differs from `main` in 172 hunks of that file. The three failing tests are byte-identical to `main`'s, so the tests are right and the production plumbing is what went missing. M1 is therefore a merge review of one file, not a revert.
 
 **#485.** At `4d372786`, `src/store/ladybug.rs` defines all three methods the build says are missing, and has no `buffer_pool_mb`. At head `9ebe75a9` the three definitions are gone and `buffer_pool_mb` matches 27 lines of that file, while the callers in `src/server.rs:2748,3810` and the config mapping still reference the newer shape. The branch is one day of `main` behind (`ff4420c4`, `b77307b2`, `505520d8`, all web-ui dependency bumps), so merging `main` again will not fix it: git already considers those paths merged.
 
@@ -83,7 +83,7 @@ Governed Cargo runs come from a fresh ungoverned shell via `~/.local/bin/agent-s
   - `cargo test --locked --bin neurostrata-mcp --no-run` exits 0.
   - `cargo test --locked --bin neurostrata-mcp task::tests::secret_ -- --test-threads=1` passes.
   - `cargo test --locked --bin neurostrata-mcp task::tests -- --test-threads=1` passes.
-- **RED:** `E0061` at three call sites, `jq empty eval/registry.json` failing at line 864, and the scan counts above on head `049b8d25`.
+- **RED:** captured locally on head `049b8d25` with `~/.local/bin/agent-safe cargo test --locked --bin neurostrata-mcp --no-run`: exit 101, three `E0061`, "could not compile `neurostrata-mcp` (bin \"neurostrata-mcp\" test) due to 3 previous errors". Also `jq empty eval/registry.json` failing at line 864 and the scan counts above.
 - **Change:** reconcile `src/task/mod.rs` against `git show cognilogical/main:src/task/mod.rs`, keeping #455's own task-side deltas where it has any. Restore the nine-argument `store_new_task` with `surface`, both scan helpers, and the twelve call sites. Do not delete the ninth argument from the three tests: they are correct against `main`. Repair the `event-outbox` registry entry so the suite closes its `commands`, `tests`, and `thresholds` keys.
 - **GREEN:** every eval line above holds on a fresh run.
 - **Review focus:** the funnel is back on all write surfaces, no #455 feature behavior lost in the reconciliation, tests kept rather than deleted, registry valid.
@@ -198,7 +198,7 @@ Stop and hand back when: the reviewer returns HOLD or REJECT; RED or GREEN evide
 | Milestone | PR | State | RED | GREEN | Reviewer | Next |
 |---|---|---|---|---|---|---|
 | M0 | docs branch | PASS at `c165b3fd` | n/a | scope, registry, and every checked literal verified | PASS on third dispatch | M1 |
-| M1 | #455 | ready | `E0061`, funnel loss, invalid registry | not captured | not dispatched | M2 |
+| M1 | #455 | RED captured locally, exit 101 | `E0061` x3, funnel loss, invalid registry | not captured | not dispatched (needs the reconciliation) | M2 |
 | M2 | #457 | ready | panic at 39317 | not captured | not dispatched | M3 |
 | M3 | #505 | gate-receipt green at `51d19fa2` | none current | partial | not dispatched | M4A |
 | M4A | #485 | evidence gathered, awaits user confirmation | head moved, file lost main content | n/a | not dispatched | M4B |
