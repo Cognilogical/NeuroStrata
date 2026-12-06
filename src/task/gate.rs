@@ -573,7 +573,8 @@ pub fn evaluate_scoped(
                     .and_then(|t| t.get("follow_up_staged"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if !grandfathered && !staged_follow_up && !extraction_exists(memories, &row.id, now) {
+                if !grandfathered && !staged_follow_up && !extraction_exists(memories, &row.id, now)
+                {
                     let violation = Violation {
                         id: row.id.clone(),
                         kind: "done_without_extraction",

@@ -282,7 +282,11 @@ fn row_str<'a>(row: &'a Value, key: &str) -> &'a str {
 /// rank order.
 pub fn split_whole_within(rows: Vec<Value>, max_chars: usize) -> (Vec<Value>, Vec<Value>) {
     let pointer_cost = |row: &Value| {
-        recall_line_chars(row_str(row, "memory_type"), row_str(row, "id"), NOT_SHOWN_NOTE)
+        recall_line_chars(
+            row_str(row, "memory_type"),
+            row_str(row, "id"),
+            NOT_SHOWN_NOTE,
+        )
     };
     let mut reserved_after: usize = rows.iter().map(pointer_cost).sum();
     let mut used = 0usize;

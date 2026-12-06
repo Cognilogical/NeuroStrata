@@ -18,7 +18,7 @@ use crate::events::{
     MemorySubscriber, RecursionToken, SubscriberContext, SubscriberError, ThalamicPulse,
 };
 use crate::synaptic_mesh::outbox::{
-    OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED, Outbox, OutboxEntry, is_shareable_memory_type,
+    is_shareable_memory_type, Outbox, OutboxEntry, OP_ARCHIVED, OP_CREATED, OP_SUPERSEDED,
 };
 use crate::traits::MemoryPayload;
 use async_trait::async_trait;
@@ -245,9 +245,15 @@ impl MemorySubscriber for MeshOutbox {
                 }
                 let new_payload = self.read(ctx, namespace, new_id).await?;
                 let (op, superseded_by) = recorded_lifecycle(&new_payload).replay_op();
-                if let Some(entry) =
-                    self.entry(op, new_id, namespace, new_payload, superseded_by, stamp, "replace")
-                {
+                if let Some(entry) = self.entry(
+                    op,
+                    new_id,
+                    namespace,
+                    new_payload,
+                    superseded_by,
+                    stamp,
+                    "replace",
+                ) {
                     entries.push(entry);
                 }
             }
@@ -1183,13 +1189,11 @@ mod tests {
             .await
             .expect_err("a missing row must not be acknowledged");
         assert!(err.to_string().contains("missing"));
-        assert!(
-            Outbox::open(&outbox_dir)
-                .unwrap()
-                .pending()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(Outbox::open(&outbox_dir)
+            .unwrap()
+            .pending()
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

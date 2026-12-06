@@ -5623,7 +5623,10 @@ mod tests {
         let waited = started.elapsed();
         closer.join().unwrap();
         // The publish could only land after the reader closed, so it retried.
-        assert!(waited >= held / 2, "published after {waited:?}, before the reader closed");
+        assert!(
+            waited >= held / 2,
+            "published after {waited:?}, before the reader closed"
+        );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"new\":true}");
     }
 
