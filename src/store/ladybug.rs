@@ -2040,26 +2040,11 @@ fn resolve_buffer_pool_mb(configured: u64, env: Option<&str>) -> (u64, Option<St
     (wanted, note)
 }
 
-/// Caps the engine's buffer pool per `storage_hygiene.buffer_pool_mb` and
-/// `NEUROSTRATA_BUFFER_POOL_MB`. Said once per process, so the log shows what
-/// the daemon is running with.
+/// Caps the engine's buffer pool per `NEUROSTRATA_BUFFER_POOL_MB` env only.
+/// (bytes-only config governs; mb config field removed per owner ruling 2026-11-27)
 fn with_buffer_pool(cfg: SystemConfig) -> SystemConfig {
     static SAID: std::sync::Once = std::sync::Once::new();
-    // `load`, not `from_default_path`: opening a store must not create a config
-    // file as a side effect. A missing file is the normal case and says nothing.
-    let default_mb = crate::storage::StorageHygieneConfig::default().buffer_pool_mb;
-    let configured = match crate::config::Config::default_path() {
-        Ok(path) if !path.exists() => default_mb,
-        _ => match crate::config::Config::load() {
-            Ok(c) => c.storage_hygiene.buffer_pool_mb,
-            Err(e) => {
-                tracing::warn!(
-                    "could not read the config for buffer_pool_mb, using {default_mb}: {e}"
-                );
-                default_mb
-            }
-        },
-    };
+    let configured = 0u64;
     let env = std::env::var("NEUROSTRATA_BUFFER_POOL_MB").ok();
     let (mb, note) = resolve_buffer_pool_mb(configured, env.as_deref());
     BUFFER_POOL_MB_IN_USE.store(mb, std::sync::atomic::Ordering::Relaxed);
@@ -2068,7 +2053,7 @@ fn with_buffer_pool(cfg: SystemConfig) -> SystemConfig {
             eprintln!("WARNING: {n}");
         }
         if mb == 0 {
-            eprintln!("Buffer pool: sized by the engine (storage_hygiene.buffer_pool_mb = 0)");
+            eprintln!("Buffer pool: sized by the engine");
         } else {
             eprintln!("Buffer pool: capped at {mb} MB");
         }
@@ -9639,6 +9624,33 @@ impl LadybugStore {
 
     /// Search with domain expansion, explicit `include_code_ast` gating, and
     /// configurable `SearchMode` (`Default` vs `Hybrid` RRF).
+    pub async fn search_with_code_ast(
+        &self,
+        namespace: &str,
+        vector: Vec<f32>,
+        limit: usize,
+        include_code_ast: bool,
+    ) -> Result<Vec<SearchResult>> {
+        let outcome = search_inner(
+            self,
+            namespace,
+            vector,
+            limit,
+            false,
+            false,
+            include_code_ast,
+            HashSet::new(),
+            None,
+            true,
+            crate::traits::SearchMode::Default,
+        )
+        .await?;
+        Ok(outcome.results)
+    }
+
+    /// Search with domain expansion, explicit `include_code_ast` gating, and
+    /// configurable `SearchMode` (`Default` vs `Hybrid` RRF).
+    pub async fn search_hybrid_with_domain(
     pub async fn search_hybrid_with_domain(
         &self,
         namespace: &str,
@@ -21364,6 +21376,268 @@ impl LadybugStore {
     /// single logical query: collect raw candidates per form, merge/rank/dedup
     /// globally, cap to the caller's limit, then enrich bridges exactly once.
     #[allow(clippy::too_many_arguments)]
+    pub async fn embedding_distances(
+        &self,
+        namespace: &str,
+        ids: &[String],
+        vector: &[f32],
+    ) -> Result<HashMap<String, f32>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // A distance to a vector embedded under another model means nothing,
+        // so this read refuses the same way vector search does.
+        self.check_data_bearing_identity()?;
+        let query = format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id IN [{}] RETURN m.id, array_distance(m.embedding, {})",
+            escape_ladybug_string(namespace),
+            ids.iter()
+                .map(|id| format!("'{}'", escape_ladybug_string(id)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            cypher_float_array(vector)
+        );
+        self.with_conn(move |conn| {
+            let mut distances: HashMap<String, f32> = HashMap::new();
+            for row in conn.query(&query)? {
+                let distance = match &row[1] {
+                    lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
+                    lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => *d as f32,
+                    _ => continue,
+                };
+                let id = format!("{}", row[0]);
+                let best = distances.entry(id).or_insert(distance);
+                *best = best.min(distance);
+            }
+            Ok(distances)
+        })
+        .await
+    }
+
+    /// Retrieve memories for every distinct logical form of one file as a
+    /// single logical query: collect raw candidates per form, merge/rank/dedup
+    /// globally, cap to the caller's limit, then enrich bridges exactly once.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn memories_for_file_forms_without_bridges(
+        &self,
+        namespace: &str,
+        source: Option<&str>,
+        forms: &[String],
+        symbol: Option<&str>,
+        include_ancestors: bool,
+        memory_types: &[String],
+        exclude_ids: &[String],
+        limit: usize,
+    ) -> Result<MultiFormMemoryRetrieval> {
+        // `_quarantine` rows are isolated for recovery; ordinary file reads
+        // must not surface them to a caller who merely names that namespace.
+        if namespace == QUARANTINE_NAMESPACE {
+            anyhow::bail!("namespace '{QUARANTINE_NAMESPACE}' is reserved for store migration");
+        }
+        let mut hits: Vec<crate::graph_read::memories_for_file::MemoryHit> = Vec::new();
+        let mut candidate_truncated = false;
+        let mut any_success = false;
+        let mut first_error: Option<anyhow::Error> = None;
+        let mut seen_paths = HashSet::new();
+        let (originals, paths): (Vec<_>, Vec<_>) = forms
+            .iter()
+            .filter_map(|form| {
+                let path = crate::parser::ingest::normalize_node_path(form);
+                if !seen_paths.insert(path.clone()) {
+                    return None;
+                }
+                // The context-plan benchmark counts distinct logical forms.
+                // Physical scans and retries are counted at their query sites.
+                #[cfg(test)]
+                crate::server::context_plan_benchmark_instrumentation::record_store_memory_multiform_op(
+                );
+                Some((form, path))
+            })
+            .unzip();
+
+        let mut batched = if paths.len() > 1 {
+            match self
+                .raw_memories_for_forms(
+                    namespace,
+                    source,
+                    paths.clone(),
+                    symbol,
+                    include_ancestors,
+                    memory_types,
+                    exclude_ids,
+                )
+                .await
+            {
+                Ok(results) => Some(results.into_iter()),
+                Err(error) => {
+                    tracing::warn!("shared memories_for_file query failed, retrying forms individually: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        for (form, path) in originals.into_iter().zip(paths) {
+            let result = match &mut batched {
+                Some(results) => results.next().expect("one result per form"),
+                None => {
+                    self.raw_memories_for_single_form(
+                        namespace,
+                        source,
+                        &path,
+                        symbol,
+                        include_ancestors,
+                        memory_types,
+                        exclude_ids,
+                    )
+                    .await
+                }
+            };
+            match result {
+                Ok((batch, truncated)) => {
+                    any_success = true;
+                    candidate_truncated |= truncated;
+                    hits.extend(batch);
+                }
+                Err(e) => {
+                    tracing::warn!("memories_for_file lookup of {form:?} failed: {e}");
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+
+        if !any_success {
+            if let Some(e) = first_error {
+                return Err(e);
+            }
+        }
+
+        // Global merge: rank the whole candidate pool, dedup by id keeping the
+        // best-ranked occurrence, then cap to the caller's limit.
+        crate::graph_read::memories_for_file::rank_hits(&mut hits);
+        let mut seen = std::collections::HashSet::new();
+        hits.retain(|h| seen.insert(h.id.clone()));
+        let effective_limit = limit.min(crate::graph_read::memories_for_file::MAX_LIMIT);
+        hits.truncate(effective_limit);
+
+        Ok(MultiFormMemoryRetrieval {
+            hits,
+            candidate_truncated,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl GraphRead for LadybugStore {
+    async fn memories_for_file(
+        &self,
+        namespace: &str,
+        source: Option<&str>,
+        path: &str,
+        symbol: Option<&str>,
+        include_ancestors: bool,
+        memory_types: &[String],
+        exclude_ids: &[String],
+        limit: usize,
+    ) -> Result<Vec<MemoryHit>> {
+        self.memories_for_file_forms(
+            namespace,
+            source,
+            &[path.to_string()],
+            symbol,
+            include_ancestors,
+            memory_types,
+            exclude_ids,
+            limit,
+        )
+        .await
+        .map(|r| r.hits)
+    }
+
+    async fn related(
+        &self,
+        namespace: &str,
+        seed: &str,
+        relations: &[String],
+        direction: crate::graph_read::related::Direction,
+        max_hops: usize,
+        memory_types: &[String],
+        limit: usize,
+        cursor: Option<&crate::graph_read::related::Cursor>,
+        cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy,
+    ) -> Result<crate::graph_read::related::RelatedResult> {
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(crate::graph_read::related::RelatedResult {
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                evidence: Vec::new(),
+                total: 0,
+                truncated: false,
+                next_cursor: None,
+            });
+        }
+        let namespace = namespace.to_string();
+        let seed = seed.to_string();
+        // Spec §6: `related` consumes the ontology's relation expansion — each
+        // caller-named relation is widened through the subPropertyOf* chain,
+        // direct subproperties, and inverses before the subgraph fetch, so
+        // variant relations (e.g. a strict-governs subproperty) are present in
+        // the fetched edges. No ontology loaded → caller relations pass
+        // through unchanged.
+        let mut expanded_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let relations: Vec<String> = if relations.is_empty() {
+            relations.to_vec()
+        } else {
+            match self.ontology.load().get(namespace.as_str()).cloned() {
+                Some(index) => {
+                    let adapter = crate::rdf::reasoning::ReasoningAdapter::new();
+                    let mut expanded: Vec<String> = Vec::new();
+                    for rel in relations {
+                        for r in adapter.expand_relations_for_search(&index, &rel) {
+                            expanded_set.insert(r.clone());
+                            expanded.push(r);
+                        }
+                    }
+                    expanded
+                }
+                None => relations.to_vec(),
+            }
+        };
+        let memory_types = memory_types.to_vec();
+        let max_hops = crate::graph_read::related::clamp_max_hops(max_hops);
+        let limit = crate::graph_read::related::clamp_limit(limit);
+        let policy = cross_namespace.clone();
+
+        let ns = namespace.clone();
+        let seed_c = seed.clone();
+        let rels = relations.clone();
+
+        let (nodes, edges, generation, resolved_seed_id) = self
+            .with_conn(move |conn| {
+                fetch_related_subgraph(conn, &ns, &seed_c, &rels, max_hops, &policy, &expanded_set)
+            })
+            .await?;
+
+        Ok(crate::graph_read::related::graph_read_related(
+            &resolved_seed_id,
+            &nodes,
+            &edges,
+            &relations,
+            direction,
+            max_hops,
+            &memory_types,
+            limit,
+            generation,
+            cursor,
+        ))
+    }
+}
+
+impl LadybugStore {
+    /// Resolve a caller-supplied file-path seed (expanded into every spelling
+    /// it may be stored under) to exactly one active node id in `namespace`.
+    /// Deterministic: form order first, then priority rank, then id lexical.
     pub async fn memories_for_file_forms(
         &self,
         namespace: &str,
