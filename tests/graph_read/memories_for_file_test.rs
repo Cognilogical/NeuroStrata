@@ -9,9 +9,10 @@
 mod memories_for_file;
 
 use memories_for_file::{
-    fan_out_bucket, freshness_priority, memory_type_priority, query_failure_response, rank_hits,
-    recommended_next_actions, GraphMatchKind, MemoryHit, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
-    MAX_LIMIT,
+    cites_path, fan_out_bucket, freshness_priority, memory_type_priority, not_shown_entry,
+    query_failure_response, rank_hits, recall_line_chars, recommended_next_actions,
+    split_whole_within, GraphMatchKind, MemoryHit, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES, MAX_LIMIT,
+    NOT_SHOWN_NOTE,
 };
 use serde_json::{json, Value};
 
@@ -139,6 +140,34 @@ fn match_kind_priority_orders_best_first() {
     assert!(GraphMatchKind::SymbolTwoHop.priority() < GraphMatchKind::AncestorDirectory.priority());
     assert!(GraphMatchKind::AncestorDirectory.priority() < GraphMatchKind::Related.priority());
     assert!(GraphMatchKind::Related.priority() < GraphMatchKind::MetadataFallback.priority());
+    assert!(GraphMatchKind::MetadataFallback.priority() < GraphMatchKind::CitesFile.priority());
+}
+
+#[test]
+fn the_citation_match_kind_serializes_by_name() {
+    assert_eq!(json!(GraphMatchKind::CitesFile), json!("cites_file"));
+    assert!(!GraphMatchKind::CitesFile.is_link());
+    assert!(GraphMatchKind::MetadataFallback.is_link());
+}
+
+#[test]
+fn a_citation_names_the_file_in_any_spelling_the_writer_used() {
+    for raw in [
+        "src/a.rs",
+        "./src/a.rs",
+        "src\\a.rs",
+        "src/a.rs:12-20",
+        "src/a.rs:7",
+        "proj::src/a.rs",
+        "proj::3::src/a.rs",
+        "src/a.rs::Foo::bar",
+    ] {
+        assert!(cites_path(raw, "src/a.rs"), "{raw} cites src/a.rs");
+    }
+    for raw in ["", "src/b.rs", "a.rs", "src/a.rs.bak", "lib/src/a.rs"] {
+        assert!(!cites_path(raw, "src/a.rs"), "{raw} does not cite src/a.rs");
+    }
+    assert!(cites_path("C:/repo/src/a.rs", "C:/repo/src/a.rs"));
 }
 
 #[test]
@@ -399,4 +428,97 @@ fn query_failure_response_keeps_legacy_fields_and_adds_receipt_fields() {
             "field claims absence: {forbidden}"
         );
     }
+}
+
+fn row(id: &str, content: &str) -> Value {
+    json!({ "id": id, "memory_type": "rule", "content": content })
+}
+
+#[test]
+fn recall_line_chars_counts_the_printed_line_in_utf16_units() {
+    // "[NeuroStrata rule r1] abc" is 25 units, plus the newline.
+    assert_eq!(recall_line_chars("rule", "r1", "abc"), 26);
+    // A character outside the BMP is two UTF-16 units, as a JS length counts it.
+    assert_eq!(recall_line_chars("rule", "r1", "\u{1F600}"), 25);
+}
+
+#[test]
+fn split_whole_within_never_cuts_and_keeps_rank_order() {
+    let long = "x".repeat(300);
+    let rows = vec![
+        row("first", "short"),
+        row("too-long", &long),
+        row("third", "also short"),
+    ];
+    // Room for both short memories and the long one's pointer. While the
+    // first is placed, room is kept for a pointer line for each later memory,
+    // and a pointer line is longer than "also short".
+    let budget = recall_line_chars("rule", "first", "short")
+        + recall_line_chars("rule", "too-long", NOT_SHOWN_NOTE)
+        + recall_line_chars("rule", "third", NOT_SHOWN_NOTE);
+    let (whole, not_shown) = split_whole_within(rows, budget);
+    let ids = |v: &[Value]| v.iter().map(|r| r["id"].clone()).collect::<Vec<_>>();
+    // A later, smaller memory still fits after a long one is left out.
+    assert_eq!(ids(&whole), [json!("first"), json!("third")]);
+    assert_eq!(ids(&not_shown), [json!("too-long")]);
+    // Whatever is sent is sent whole.
+    assert_eq!(whole[0]["content"], json!("short"));
+    assert_eq!(whole[1]["content"], json!("also short"));
+}
+
+#[test]
+fn split_whole_within_counts_the_pointer_line_it_sends() {
+    let long = "x".repeat(300);
+    let rows = vec![row("too-long", &long), row("small", "fits")];
+    // Room for the small memory alone, but not for it plus the pointer line.
+    let budget = recall_line_chars("rule", "small", "fits")
+        + recall_line_chars("rule", "too-long", NOT_SHOWN_NOTE)
+        - 1;
+    let (whole, not_shown) = split_whole_within(rows, budget);
+    assert!(whole.is_empty());
+    assert_eq!(not_shown.len(), 2);
+}
+
+/// A memory that fills the whole budget would leave the pointer after it
+/// over `max_chars`, so it becomes a pointer too.
+#[test]
+fn split_whole_within_keeps_room_for_the_pointers_after_it() {
+    // Long enough that the two pointer lines alone fit in its budget.
+    let filler = "y".repeat(400);
+    let rows = vec![row("fills", &filler), row("too-long", &"x".repeat(5000))];
+    let budget = recall_line_chars("rule", "fills", &filler);
+    let (whole, not_shown) = split_whole_within(rows, budget);
+    let sent: usize = whole
+        .iter()
+        .map(|r| recall_line_chars("rule", r["id"].as_str().unwrap(), r["content"].as_str().unwrap()))
+        .chain(
+            not_shown
+                .iter()
+                .map(|r| recall_line_chars("rule", r["id"].as_str().unwrap(), NOT_SHOWN_NOTE)),
+        )
+        .sum();
+    assert!(sent <= budget, "sent {sent} > {budget}");
+    assert_eq!(not_shown.len(), 2);
+}
+
+#[test]
+fn split_whole_within_sends_everything_when_it_fits_and_nothing_when_zero() {
+    let rows = vec![row("a", "one"), row("b", "two")];
+    let (whole, not_shown) = split_whole_within(rows.clone(), usize::MAX);
+    assert_eq!(whole.len(), 2);
+    assert!(not_shown.is_empty());
+    let (whole, not_shown) = split_whole_within(rows, 0);
+    assert!(whole.is_empty());
+    assert_eq!(not_shown.len(), 2);
+}
+
+#[test]
+fn not_shown_entry_is_a_pointer_without_any_text_of_the_memory() {
+    let entry = not_shown_entry(&row("rule-9", "SECRET BODY TEXT"), "src/lib.rs");
+    assert_eq!(
+        entry,
+        json!({"id": "rule-9", "memory_type": "rule", "path": "src/lib.rs", "note": NOT_SHOWN_NOTE})
+    );
+    assert!(!entry.to_string().contains("SECRET"));
+    assert!(NOT_SHOWN_NOTE.contains("neurostrata_get_memory"));
 }

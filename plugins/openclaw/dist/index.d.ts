@@ -188,6 +188,16 @@ export declare function isSessionScopedTool(toolName: string): boolean;
  */
 export declare function addSessionWorktree(toolName: string, args: Record<string, unknown>, projectDir: string | undefined): boolean;
 /**
+ * A claim records the harness's own session id. The agent cannot see that id
+ * and often passes a label, so the daemon's per-session entry in
+ * `.NeuroStrata/active_session.json` (keyed by the claim's session_id) would
+ * not be found by the session that reads it. task_claim always gets the id;
+ * task_update only when it carries a session_id, since adding one to a
+ * holderless update turns it into a claim. Changes `args` in place; true when
+ * it did.
+ */
+export declare function stampHarnessSessionId(toolName: string, args: Record<string, unknown>, sessionId: string | undefined): boolean;
+/**
  * 1. Walk up to findProjectRoot(startDir) checking <dir>/.NeuroStrata/session_queries.json;
  *    if it parses as JSON with a non-empty string .namespace, return it trimmed.
  * 2. Otherwise return basename(findProjectRoot(startDir)) || "default".
@@ -586,6 +596,16 @@ export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Tex
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
 export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boolean;
+/**
+ * active_session.json is one file per project folder, and its top-level task
+ * fields name the latest claim there, whichever session made it. The daemon
+ * also keeps each session's own claim under `sessions` (keyed by the claim's
+ * session id). A session with its own entry sees that task; a session without
+ * one sees the top-level fields, as before the map existed, because claims
+ * made before the harness's id was stamped, from OpenCode Code Mode, or by
+ * OpenCode subagents carry other ids and must not lose their task.
+ */
+export declare function sessionOwnParent(parent: Record<string, unknown>, sessionId: string | undefined): Record<string, unknown>;
 export declare function wsSyncBridges(state: WorkingSetState, parent: Record<string, unknown>): void;
 /** Observe or advance one native turn, deduplicating native event/turn identity. */
 export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string): Promise<{
@@ -659,7 +679,14 @@ export interface CodeModeInspection {
  */
 export declare function inspectCodeModeExecution(code: string): CodeModeInspection;
 export declare const PREFETCH_LRU_CAP = 128;
-export declare const PREFETCH_MAX_CHARS = 2048;
+/**
+ * The max_chars sent with a file-touch lookup: the daemon returns memories
+ * whole, and pointers for the rest, within this size; nothing is cut. Claude
+ * Code replaces a hook string over 10,000 characters with a 2,000-character
+ * preview. 6,500 leaves room for the heading and the AST line, which reached
+ * 2,770 characters in the recall baseline.
+ */
+export declare const PREFETCH_MAX_CHARS = 6500;
 export declare const prefetchedPaths: Map<string, number>;
 export declare const injectedMemoryIds: Set<string>;
 export interface FileMemoryHit {
@@ -672,10 +699,14 @@ export declare function parseFileMemoryHits(text: string): FileMemoryHit[];
 /**
  * Recall governing memories for a touched file. LRU path dedup (no re-query within the
  * window) and injectedMemoryIds dedup (each memory injected once per session).
+ * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
  */
 export declare function prefetchMemoriesForFile(namespace: string, filePath: string, opts?: {
     recordLedgerDir?: string;
     projectRoot?: string;
+    resolved?: {
+        path?: string;
+    };
 }): Promise<string[]>;
 /**
  * Mark a prefetch as delivered: its memories were handed to the caller, so the
@@ -754,7 +785,7 @@ export declare function flushPendingDaemonAdvisory(): string | null;
 /** Pull the daemon memory advisory out of the error/diagnostic channel.
  * Only text carrying the marker is inspected — memory payloads and result
  * rows are never matched, so a memory that merely discusses
- * `NEUROSTRATA_BUFFER_POOL_MB` cannot synthesize an advisory. Returns the
+ * `NEUROSTRATA_BUFFER_POOL_BYTES` cannot synthesize an advisory. Returns the
  * guidance string once per 10-minute window, or `null` when already shown
  * or absent. */
 export declare function extractDaemonMemoryAdvisory(errorChannelText: string | null | undefined, nowMs?: number): string | null;
@@ -797,6 +828,16 @@ export declare const pendingRecallByCall: Map<string, string>;
  * `event.toolName` is checked first.
  */
 export declare function extractToolName(event: any): string;
+/**
+ * Read this session's active task_id from `.NeuroStrata/active_session.json`
+ * so the plugin can forward it as parent_task_id on candidate submission,
+ * reaching the server-side auto-commit gate (task_id.is_some()) from the live
+ * hook. When the file carries the daemon's per-session `sessions` map, only
+ * this session's own entry counts: crediting a candidate to the top-level
+ * task would credit another session's work. A file without the map (an older
+ * daemon) keeps the top-level task.
+ */
+export declare function readActiveTaskId(projectRoot: string, sessionId?: string | null): string | null;
 export declare function initialize(ctx: any): Promise<void>;
 export declare function handleHookEvent(event: Record<string, unknown>): Promise<Record<string, unknown>>;
 export declare const handleClaudeHookEvent: typeof handleHookEvent;
@@ -811,6 +852,8 @@ export declare function fetchContextPlan(opts: {
     max_items?: number;
     max_bytes?: number;
     format?: 'json' | 'text';
+    include_code_ast?: boolean;
+    project_root?: string;
 }): Promise<string>;
 export declare function createHarnessPlugin(pluginId?: string, harnessName?: string): {
     id: string;

@@ -40,7 +40,14 @@ import {
 } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import {
+  basename,
+  dirname,
+  join,
+  relative,
+  resolve,
+  sep
+} from 'node:path'
 
 // ──────────────────────────────────────────────────────────────────────
 // Configuration
@@ -285,6 +292,16 @@ function isHostAbsolute(p: string): boolean {
 /** Absolute on any host, for paths git wrote into `.git` and `commondir`. */
 function isAbsoluteAny(p: string): boolean {
   return p.startsWith('/') || p.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(p)
+}
+
+/**
+ * A tool call's file path made absolute against the folder the agent works
+ * in. The daemon resolves a relative path against the project root, which is
+ * the wrong file when the agent works in a subfolder. The path is prefixed,
+ * not normalized: `..` after a symlink is left for the daemon to resolve.
+ */
+function absoluteToolPath(p: string, baseDir: string): string {
+  return isAbsoluteAny(p) ? p : `${baseDir}${sep}${p}`
 }
 
 /** The canonical spelling of an existing path, as Rust's `dunce` gives it. */
@@ -1873,6 +1890,31 @@ export function addSessionWorktree(
 }
 
 /**
+ * A claim records the harness's own session id. The agent cannot see that id
+ * and often passes a label, so the daemon's per-session entry in
+ * `.NeuroStrata/active_session.json` (keyed by the claim's session_id) would
+ * not be found by the session that reads it. task_claim always gets the id;
+ * task_update only when it carries a session_id, since adding one to a
+ * holderless update turns it into a claim. Changes `args` in place; true when
+ * it did.
+ */
+export function stampHarnessSessionId(
+  toolName: string,
+  args: Record<string, unknown>,
+  sessionId: string | undefined
+): boolean {
+  if (!sessionId || args === null || typeof args !== 'object') return false
+  const tool = canonicalToolName(toolName)
+  const stamp =
+    tool === 'neurostrata_task_claim' ||
+    (tool === 'neurostrata_task_update' &&
+      asString(args.session_id) !== undefined)
+  if (!stamp || args.session_id === sessionId) return false
+  args.session_id = sessionId
+  return true
+}
+
+/**
  * 1. Walk up to findProjectRoot(startDir) checking <dir>/.NeuroStrata/session_queries.json;
  *    if it parses as JSON with a non-empty string .namespace, return it trimmed.
  * 2. Otherwise return basename(findProjectRoot(startDir)) || "default".
@@ -1959,33 +2001,19 @@ function loadPluginConfigFromDisk(
   return {}
 }
 
+/** The folder an in-process host's agent works in; tool paths start there. */
+function agentDirFromCtx(ctx?: any): string {
+  return (
+    asString(ctx?.location?.directory) ??
+    asString(ctx?.directory) ??
+    asString(ctx?.cwd) ??
+    process.cwd()
+  )
+}
+
 /** Effective project root for reading .NeuroStrata state files. */
 function effectiveProjectRoot(config: ResolvedConfig): string {
   return config.projectRoot ?? resolveProjectRoot()
-}
-
-/**
- * Make a touched-file path relative to the project root when it lives under
- * it, so the injected `[NeuroStrata File Context — <relPath>]` block is
- * stable and short. Falls back to the raw path otherwise.
- */
-function pathRelativeToProjectRoot(
-  filePath: string,
-  config: ResolvedConfig
-): string {
-  const root = effectiveProjectRoot(config)
-  try {
-    // Resolve a relative filePath against the project root (not process.cwd())
-    // so the startsWith check below is meaningful when cwd != projectRoot.
-    const resolved = resolve(root, filePath)
-    const rootWithSep = root.endsWith('/') ? root : root + '/'
-    if (resolved === root || resolved.startsWith(rootWithSep)) {
-      return resolved.slice(root.length).replace(/^\/+/, '')
-    }
-  } catch {
-    // fall through to the raw path
-  }
-  return filePath
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -4551,12 +4579,10 @@ function wsRecallStub(
   const duplicateText =
     ids.length === 0 &&
     state.evicted_stubs.some((stub) => stub.id === `text:${wsSha(normalized)}`)
-  if (
-    Buffer.byteLength(normalized) <= TOOL_GC_INLINE_THRESHOLD_BYTES &&
-    !allResident &&
-    !duplicateText
-  )
-    return { text: block, changed: false }
+  // A recall block is never cut for size: prefetchMemoriesForFile already
+  // sends each memory whole or as a pointer. It turns into pointers only when
+  // it repeats what the working set already holds.
+  if (!allResident && !duplicateText) return { text: block, changed: false }
   const pointers: string[] = []
   const additions: WorkingSetStub[] = []
   if (ids.length > 0) {
@@ -4597,18 +4623,7 @@ function wsRecallStub(
       ...state.evicted_stubs.filter((entry) => entry.id !== stub.id),
       stub
     ]
-  const { head, tail } = wsOutputSummary(block)
-  return {
-    text: [
-      '[NeuroStrata GC Summary — head]',
-      head,
-      '[NeuroStrata GC Summary — tail]',
-      tail,
-      ...pointers,
-      ''
-    ].join('\n'),
-    changed: true
-  }
+  return { text: [...pointers, ''].join('\n'), changed: true }
 }
 
 function wsHeaderValue(value: unknown, maxBytes: number): string {
@@ -4993,6 +5008,25 @@ function wsMessageText(value: unknown): string {
     return content.map((part) => wsPartText(part)).join('\n')
   return ''
 }
+/**
+ * A user message in the host's own shape. OpenCode v2 hands the context hook
+ * message objects whose class has a static `user(text)` factory and whose
+ * content is a list of parts; it maps over that list, so a bare string or a
+ * `{ role, content: string }` record crashes the session. Hosts whose
+ * messages carry string content get a string-content message.
+ */
+function wsUserMessage(messages: unknown[], text: string): unknown {
+  for (const message of messages) {
+    const ctor = (message as { constructor?: unknown } | null)?.constructor as
+      | { user?: unknown }
+      | undefined
+    if (ctor && ctor !== Object && typeof ctor.user === 'function')
+      return (ctor.user as (text: string) => unknown)(text)
+  }
+  return typeof wsRecord(messages[0])?.content === 'string'
+    ? { role: 'user', content: text }
+    : { role: 'user', content: [{ type: 'text', text }] }
+}
 function wsMessageIsProtected(value: unknown): boolean {
   const rec = wsRecord(value)
   if (rec?.role === 'system' || rec?.role === 'developer') return true
@@ -5042,7 +5076,10 @@ export function projectWorkingSetMessages(
     }
     if (folded > 0)
       projected.push(
-        `${WORKING_SET_STRIDE_MARKER}${start}..${end}] folded_messages=${folded} | heap=LadybugDB | working_set_roots=${roots} | stubs=${stubs}`
+        wsUserMessage(
+          messages,
+          `${WORKING_SET_STRIDE_MARKER}${start}..${end}] folded_messages=${folded} | heap=LadybugDB | working_set_roots=${roots} | stubs=${stubs}`
+        )
       )
     projected.push(...retained)
   }
@@ -5094,16 +5131,10 @@ export function upsertWorkingSetMessageTailDelta(
   }
   if (index !== -1) {
     if (wsMessageText(messages[index]) === deltaText) return false
-    const record = wsRecord(messages[index])
-    messages[index] =
-      record && typeof record.content === 'string'
-        ? { ...record, content: deltaText }
-        : typeof messages[index] === 'string'
-          ? deltaText
-          : { role: 'user', content: deltaText }
+    messages[index] = wsUserMessage(messages, deltaText)
     return true
   }
-  messages.push({ role: 'user', content: deltaText })
+  messages.push(wsUserMessage(messages, deltaText))
   return true
 }
 
@@ -5255,7 +5286,49 @@ export function upsertWorkingSetFrame(sink: unknown, frame: string): boolean {
 
 function wsActiveParent(scope: WorkingSetScope): Record<string, unknown> {
   const loaded = wsReadParent(scope)
-  return loaded.status === 'valid' && loaded.parent ? loaded.parent : {}
+  return loaded.status === 'valid' && loaded.parent
+    ? sessionOwnParent(loaded.parent, scope.sessionId)
+    : {}
+}
+/**
+ * active_session.json is one file per project folder, and its top-level task
+ * fields name the latest claim there, whichever session made it. The daemon
+ * also keeps each session's own claim under `sessions` (keyed by the claim's
+ * session id). A session with its own entry sees that task; a session without
+ * one sees the top-level fields, as before the map existed, because claims
+ * made before the harness's id was stamped, from OpenCode Code Mode, or by
+ * OpenCode subagents carry other ids and must not lose their task.
+ */
+export function sessionOwnParent(
+  parent: Record<string, unknown>,
+  sessionId: string | undefined
+): Record<string, unknown> {
+  const own = sessionOwnClaim(parent, sessionId)
+  if (!own) return parent
+  const view: Record<string, unknown> = {
+    ...parent,
+    task_id: own.taskId,
+    status: own.status ?? 'in_progress',
+    session_id: sessionId
+  }
+  delete view.active_task_id
+  // The saved task block belongs to the top-level task.
+  if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+    delete view.subagent_prompt_injection
+  return view
+}
+/** This session's own entry in the session file's `sessions` map, if any. */
+function sessionOwnClaim(
+  parent: Record<string, unknown> | null | undefined,
+  sessionId: string | undefined
+): { taskId: string; status?: string } | undefined {
+  if (!sessionId) return undefined
+  const sessions = asRecord(parent?.sessions)
+  if (Array.isArray(sessions) || !Object.hasOwn(sessions, sessionId))
+    return undefined
+  const entry = asRecord(sessions[sessionId])
+  const taskId = asString(entry.task_id)
+  return taskId ? { taskId, status: asString(entry.status) } : undefined
 }
 function wsRememberEvent(state: WorkingSetState, eventId?: string): boolean {
   if (!eventId || !wsText(eventId, 256)) return true
@@ -6178,7 +6251,14 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
 // ──────────────────────────────────────────────────────────────────────
 
 export const PREFETCH_LRU_CAP = 128
-export const PREFETCH_MAX_CHARS = 2048
+/**
+ * The max_chars sent with a file-touch lookup: the daemon returns memories
+ * whole, and pointers for the rest, within this size; nothing is cut. Claude
+ * Code replaces a hook string over 10,000 characters with a 2,000-character
+ * preview. 6,500 leaves room for the heading and the AST line, which reached
+ * 2,770 characters in the recall baseline.
+ */
+export const PREFETCH_MAX_CHARS = 6500
 export const prefetchedPaths = new Map<string, number>()
 export const injectedMemoryIds = new Set<string>()
 
@@ -6256,14 +6336,26 @@ function formatFileMemorySnippet(hit: FileMemoryHit): string {
   return `[NeuroStrata ${hit.memory_type} ${hit.id}${where}] ${hit.content}`
 }
 
-function capSnippets(snippets: string[]): string[] {
-  let total = 0
-  const out: string[] = []
-  for (const snippet of snippets) {
-    if (total >= PREFETCH_MAX_CHARS) break
-    const room = PREFETCH_MAX_CHARS - total
-    out.push(snippet.length > room ? snippet.slice(0, room) : snippet)
-    total += Math.min(snippet.length, room) + 1
+/**
+ * The pointers the daemon sends for memories it left out to stay within
+ * max_chars. A pointer carries no text of the memory.
+ */
+function parseNotShownEntries(body: Record<string, unknown>): RawFileRecallEntry[] {
+  if (!Array.isArray(body.not_shown)) return []
+  const out: RawFileRecallEntry[] = []
+  for (const item of body.not_shown) {
+    const rec = asRecord(item)
+    const id = asString(rec.id)
+    if (!id) continue
+    const type = asString(rec.memory_type) ?? 'memory'
+    const note =
+      asString(rec.note) ??
+      'Not shown. Fetch it with neurostrata_get_memory before relying on it.'
+    out.push({
+      dedupKey: `${id}:`,
+      snippet: `[NeuroStrata ${type} ${id}] ${note}`,
+      pointer: true
+    })
   }
   return out
 }
@@ -6333,6 +6425,8 @@ function recordLocalSessionQuery(
 interface RawFileRecallEntry {
   dedupKey?: string
   snippet: string
+  /** A pointer to a memory the daemon left out; it is not marked delivered. */
+  pointer?: boolean
 }
 
 const subagentFileRecallCache = new Map<string, RawFileRecallEntry[]>()
@@ -6386,6 +6480,7 @@ function parseRawFileRecallEntries(
       snippet: formatFileMemorySnippet(hit)
     })
   }
+  entries.push(...parseNotShownEntries(body))
   let astDetail = ''
   if (
     Array.isArray(body.related_memories) &&
@@ -6438,11 +6533,16 @@ function parseRawFileRecallEntries(
 /**
  * Recall governing memories for a touched file. LRU path dedup (no re-query within the
  * window) and injectedMemoryIds dedup (each memory injected once per session).
+ * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
  */
 export async function prefetchMemoriesForFile(
   namespace: string,
   filePath: string,
-  opts?: { recordLedgerDir?: string; projectRoot?: string }
+  opts?: {
+    recordLedgerDir?: string
+    projectRoot?: string
+    resolved?: { path?: string }
+  }
 ): Promise<string[]> {
   const normalized = filePath.trim()
   if (normalized === '') return []
@@ -6456,9 +6556,19 @@ export async function prefetchMemoriesForFile(
     const text = await mcpClient.callTool('neurostrata_memories_for_file', {
       namespace,
       path: normalized,
-      limit: 5
+      limit: 5,
+      max_chars: PREFETCH_MAX_CHARS
     })
     recordPrefetchedPath(key)
+    if (opts?.resolved) {
+      try {
+        const resolved = JSON.parse(text).resolved_path
+        if (typeof resolved === 'string' && resolved !== '')
+          opts.resolved.path = resolved
+      } catch {
+        // a reply that is not JSON has no resolved_path
+      }
+    }
     // Persist conceptual bridges from the hits into active_session.json so
     // sessionContextHandler can inject them as [NeuroStrata Conceptual Bridges].
     const projectRoot = opts?.projectRoot ?? opts?.recordLedgerDir
@@ -6505,13 +6615,16 @@ export async function prefetchMemoriesForFile(
     for (const entry of entries) {
       if (entry.dedupKey) {
         if (injectedMemoryIds.has(entry.dedupKey)) continue
-        injectedMemoryIds.add(entry.dedupKey)
-        added.push(entry.dedupKey)
+        // A pointer is not the memory: a later touch may still send it whole.
+        if (!entry.pointer) {
+          injectedMemoryIds.add(entry.dedupKey)
+          added.push(entry.dedupKey)
+        }
       }
       out.push(entry.snippet)
     }
     pendingPrefetchDeliveries.set(key, added)
-    return capSnippets(out)
+    return out
   } catch {
     return []
   }
@@ -6568,7 +6681,8 @@ async function recallMemoriesForSubagentFile(
       const text = await mcpClient.callTool('neurostrata_memories_for_file', {
         namespace,
         path: normalized,
-        limit: 5
+        limit: 5,
+        max_chars: PREFETCH_MAX_CHARS
       })
       try {
         recordLocalSessionQuery(
@@ -6591,11 +6705,11 @@ async function recallMemoriesForSubagentFile(
   for (const entry of entries) {
     if (entry.dedupKey) {
       if (seenInPrompt.has(entry.dedupKey)) continue
-      seenInPrompt.add(entry.dedupKey)
+      if (!entry.pointer) seenInPrompt.add(entry.dedupKey)
     }
     out.push(entry.snippet)
   }
-  return capSnippets(out)
+  return out
 }
 
 export function formatFileTouchRecallBlock(
@@ -7132,7 +7246,7 @@ export function flushPendingDaemonAdvisory(): string | null {
 /** Pull the daemon memory advisory out of the error/diagnostic channel.
  * Only text carrying the marker is inspected — memory payloads and result
  * rows are never matched, so a memory that merely discusses
- * `NEUROSTRATA_BUFFER_POOL_MB` cannot synthesize an advisory. Returns the
+ * `NEUROSTRATA_BUFFER_POOL_BYTES` cannot synthesize an advisory. Returns the
  * guidance string once per 10-minute window, or `null` when already shown
  * or absent. */
 export function extractDaemonMemoryAdvisory(
@@ -7155,7 +7269,7 @@ export function extractDaemonMemoryAdvisory(
   return [
     '[NeuroStrata — DAEMON MEMORY ADVISORY]',
     'The daemon reports buffer-pool or RSS pressure.',
-    "Raise NEUROSTRATA_BUFFER_POOL_MB (or the daemon's configured buffer pool) and restart the daemon; repeated advisories are suppressed for 10 minutes."
+    "Raise NEUROSTRATA_BUFFER_POOL_BYTES (or the daemon's configured store.buffer_pool_bytes) and restart the daemon; repeated advisories are suppressed for 10 minutes."
   ].join(' ')
 }
 
@@ -7389,7 +7503,7 @@ export async function sessionContextHandler(
   if (!scope || !event || typeof event !== 'object') return
   const loaded = wsReadParent(scope)
   if (loaded.status !== 'valid' || !loaded.parent) return
-  const active = loaded.parent
+  const active = sessionOwnParent(loaded.parent, scope.sessionId)
   const taskId = asString(active.task_id ?? active.active_task_id)
   const goldenRules = Array.isArray(active.golden_rules)
     ? active.golden_rules.filter(
@@ -7661,15 +7775,29 @@ const NEUROSTRATA_NATIVE_TOOLS = new Set([
 ])
 
 /**
- * Read the active task_id from `.NeuroStrata/active_session.json` so the
- * plugin can forward it as parent_task_id on candidate submission, reaching
- * the server-side auto-commit gate (task_id.is_some()) from the live hook.
+ * Read this session's active task_id from `.NeuroStrata/active_session.json`
+ * so the plugin can forward it as parent_task_id on candidate submission,
+ * reaching the server-side auto-commit gate (task_id.is_some()) from the live
+ * hook. When the file carries the daemon's per-session `sessions` map, only
+ * this session's own entry counts: crediting a candidate to the top-level
+ * task would credit another session's work. A file without the map (an older
+ * daemon) keeps the top-level task.
  */
-function readActiveTaskId(projectRoot: string): string | null {
+export function readActiveTaskId(
+  projectRoot: string,
+  sessionId?: string | null
+): string | null {
   const sessionPath = join(projectRoot, '.NeuroStrata', 'active_session.json')
   if (!existsSync(sessionPath)) return null
   try {
     const active = asRecord(JSON.parse(readFileSync(sessionPath, 'utf8')))
+    const sessions = active.sessions
+    if (
+      typeof sessions === 'object' &&
+      sessions !== null &&
+      !Array.isArray(sessions)
+    )
+      return sessionOwnClaim(active, sessionId ?? undefined)?.taskId ?? null
     return asString(active?.task_id ?? active?.active_task_id) || null
   } catch {
     return null
@@ -7831,7 +7959,7 @@ const executeAfterHandler = async (
     }
   }
 
-  // 3. JIT file-touch recall (deduplicated per sessionId:epoch:normalizedPath).
+  // 3. JIT file-touch recall (deduplicated per sessionId:epoch:absolutePath).
   if (toolName !== '' && isFileTouchTool(toolName)) {
     const filePath =
       event?.args?.path ??
@@ -7839,15 +7967,16 @@ const executeAfterHandler = async (
       event?.input?.path ??
       event?.toolInput?.path
     if (filePath) {
-      const fp = String(filePath)
-      const normalizedPath = pathRelativeToProjectRoot(fp, config)
-      const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${normalizedPath}`
+      const fp = absoluteToolPath(String(filePath), agentDirFromCtx(pluginCtx))
+      const resolved: { path?: string } = {}
+      const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${fp}`
       const seen = sessionSeenFiles(sessionId)
       if (!seen.has(dedupKey)) {
         let snippets: string[] = []
         try {
           snippets = await prefetchMemoriesForFile(config.namespace, fp, {
-            recordLedgerDir: config.projectRoot
+            recordLedgerDir: config.projectRoot,
+            resolved
           })
           // Only mark the path as seen once the prefetch has actually run;
           // a failed/empty prefetch leaves the path unmarked so a retry
@@ -7858,7 +7987,7 @@ const executeAfterHandler = async (
         }
         if (snippets.length > 0) {
           confirmPrefetchDelivery(config.namespace, fp)
-          let block = `[NeuroStrata File Context — ${normalizedPath}]\n${snippets.slice(0, 2).join('\n')}`
+          let block = `[NeuroStrata File Context — ${resolved.path ?? fp}]\n${snippets.join('\n')}`
           if (scope) block = await dehydrateWorkingSetRecall(scope, block)
           suffixParts.push(block)
         }
@@ -7880,14 +8009,18 @@ const executeAfterHandler = async (
     !!pendingBlock || newSuffix !== '' || replacementText !== null
   if (hasAnything && event && typeof event === 'object') {
     // OpenCode V2: mutate event.result.content in-place (and result.output).
+    // Content stays a list of parts unless the host sent a string: OpenCode
+    // maps over it, so writing a string there crashes the session.
     if (event.result && typeof event.result === 'object') {
-      if (Array.isArray(event.result.content)) {
-        const nonText = (event.result.content as any[]).filter(
-          (p: any) => p && p.type !== 'text'
-        )
-        event.result.content = [...nonText, { type: 'text', text: combined }]
-      } else {
+      if (typeof event.result.content === 'string') {
         event.result.content = combined
+      } else {
+        const nonText = Array.isArray(event.result.content)
+          ? (event.result.content as any[]).filter(
+              (p: any) => p && p.type !== 'text'
+            )
+          : []
+        event.result.content = [...nonText, { type: 'text', text: combined }]
       }
       if (typeof event.result.output === 'string')
         event.result.output = combined
@@ -7919,7 +8052,10 @@ const executeAfterHandler = async (
     rawText &&
     !isReadOnlyInspectionTool(toolName)
   ) {
-    const activeTaskId = readActiveTaskId(effectiveProjectRoot(config))
+    const activeTaskId = readActiveTaskId(
+      effectiveProjectRoot(config),
+      sessionId
+    )
     const candidates = extractTurnCandidates({
       role: 'assistant',
       content: rawText,
@@ -7947,6 +8083,10 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   const args = firstRecord(input?.input, input?.args, input)
   const altArgs = asRecord(input?.args)
   addSessionWorktree(toolName, args, effectiveProjectRoot(config))
+  const hostSessionId =
+    asString(input?.sessionID) ?? asString(input?.session_id)
+  for (const target of new Set([args, altArgs]))
+    stampHarnessSessionId(toolName, target, hostSessionId)
 
   // Bug 3: OpenCode V2 Code Mode execution inspection.
   if (isCodeExecTool(toolName)) {
@@ -8054,13 +8194,17 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Bug 5: file-touch recall.
   let snippets: string[] = []
   let filePath: string | undefined
+  let recallPath: string | undefined
+  const resolved: { path?: string } = {}
   if (isFileTouchTool(toolName)) {
     filePath = extractFilePath(args, altArgs, input?.input)
     if (filePath) {
+      recallPath = absoluteToolPath(filePath, agentDirFromCtx(pluginCtx))
       try {
-        snippets = await prefetchMemoriesForFile(config.namespace, filePath, {
+        snippets = await prefetchMemoriesForFile(config.namespace, recallPath, {
           recordLedgerDir: config.projectRoot,
-          projectRoot: config.projectRoot
+          projectRoot: config.projectRoot,
+          resolved
         })
       } catch {
         snippets = []
@@ -8068,8 +8212,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     }
   }
   let block: string | undefined
-  if (snippets.length > 0 && filePath) {
-    block = formatFileTouchRecallBlock(filePath, snippets)
+  if (snippets.length > 0 && recallPath) {
+    block = formatFileTouchRecallBlock(resolved.path ?? recallPath, snippets)
     input.additionalContext = block
     input.neurostrataContext = block
   }
@@ -8077,7 +8221,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Non-mutating file-touch with recalled snippets -> return the recall block.
   if (snippets.length > 0 && !isMutatingTool(toolName)) {
     if (block) enqueuePendingRecall(block, asRecord(input), args)
-    if (filePath) confirmPrefetchDelivery(config.namespace, filePath)
+    if (recallPath) confirmPrefetchDelivery(config.namespace, recallPath)
     return { additionalContext: block, neurostrataContext: block, snippets }
   }
 
@@ -8141,7 +8285,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         // The recall block never reaches the caller on a rejection, so the
         // prefetch dedup state is rolled back: an allowed retry must still
         // see the governing rules.
-        if (filePath) restorePrefetchDelivery(config.namespace, filePath)
+        if (recallPath) restorePrefetchDelivery(config.namespace, recallPath)
         if (
           message.includes('Zero-Action Start violation:') ||
           message.includes('Guard rejected')
@@ -8155,7 +8299,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     if (!shellExempt) mutationsSinceNote++
   }
 
-  if (filePath) confirmPrefetchDelivery(config.namespace, filePath)
+  if (recallPath) confirmPrefetchDelivery(config.namespace, recallPath)
   if (block) {
     enqueuePendingRecall(block, asRecord(input), args)
     return { additionalContext: block, neurostrataContext: block, snippets }
@@ -8322,6 +8466,11 @@ export async function handleHookEvent(
     // task_claim / get_snapshot get the session's project folder as
     // `worktree`; the allow below carries the changed input.
     addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config))
+    stampHarnessSessionId(
+      toolNameRaw,
+      toolInput,
+      asString(event.session_id) ?? asString(event.sessionID)
+    )
     // Track native task mutation tools (claim/update/complete) for state bookkeeping.
     trackNativeTaskToolCall(
       toolNameRaw,
@@ -8394,14 +8543,22 @@ export async function handleHookEvent(
     if (isFileTouchTool(toolNameRaw)) {
       const filePath = extractFilePath(toolInput, undefined, toolInputRaw)
       if (filePath) {
-        recalledFilePath = filePath
+        recalledFilePath = absoluteToolPath(
+          filePath,
+          asString(event.cwd) ?? process.cwd()
+        )
         try {
+          const resolved: { path?: string } = {}
           const snippets = await prefetchMemoriesForFile(
             config.namespace,
-            filePath
+            recalledFilePath,
+            { resolved }
           )
           if (snippets.length > 0)
-            recallBlock = formatFileTouchRecallBlock(filePath, snippets)
+            recallBlock = formatFileTouchRecallBlock(
+              resolved.path ?? recalledFilePath,
+              snippets
+            )
         } catch {
           // prefetch failures are fail-soft
         }
@@ -8551,6 +8708,8 @@ export async function fetchContextPlan(opts: {
   max_items?: number
   max_bytes?: number
   format?: 'json' | 'text'
+  include_code_ast?: boolean
+  project_root?: string
 }): Promise<string> {
   if (!mcpClient) throw new Error('NeuroStrata MCP client not initialized')
   return await mcpClient.callTool('neurostrata_context_plan', opts)
