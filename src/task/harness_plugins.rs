@@ -2775,6 +2775,17 @@ fn staged_path_is_open_file(staged: &Path, opened: &std::fs::Metadata) -> std::i
     }
 }
 
+/// Windows refuses to replace a file that another process has open, even
+/// briefly while it reads: access denied (OS error 5), or a sharing violation
+/// (32) for a reader that does not share delete access. That clears when the
+/// reader closes, so the publish is retried for up to
+/// [`PUBLISH_RETRY_WINDOW`]. The plugin's `renameReplacing` mirrors this.
+fn publish_is_blocked_by_a_reader(err: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(err.raw_os_error(), Some(5) | Some(32))
+}
+
+const PUBLISH_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
 fn write_staged_atomically(staged: &Path, path: &Path, contents: &str) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -2806,7 +2817,27 @@ fn write_staged_atomically(staged: &Path, path: &Path, contents: &str) -> std::i
             let mode = meta.permissions().mode();
             std::fs::set_permissions(staged, std::fs::Permissions::from_mode(mode))?;
         }
-        std::fs::rename(staged, path)
+        let deadline = std::time::Instant::now() + PUBLISH_RETRY_WINDOW;
+        let mut attempt = 0usize;
+        loop {
+            match std::fs::rename(staged, path) {
+                Err(err)
+                    if publish_is_blocked_by_a_reader(&err)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    super::sleep_lock_backoff(deadline, attempt);
+                    attempt += 1;
+                    // The wait must not widen the swap window checked above.
+                    if !staged_path_is_open_file(staged, &opened)? {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "staged config was replaced before publish",
+                        ));
+                    }
+                }
+                published => return published,
+            }
+        }
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(staged);
@@ -5564,6 +5595,36 @@ mod tests {
         assert!(CLI_HOOK_RUNNER_MJS.contains("\"neurostrata-plugin.json\", \"PluginConfig.json\""));
         // Other harnesses keep reading their own registration.
         assert!(CLI_HOOK_RUNNER_MJS.contains("readHarnessConfig(HARNESS, projectDir, RUNNER_DIR)"));
+    }
+
+    /// On Windows a reader that does not share delete access delays the
+    /// publish instead of failing it.
+    #[cfg(windows)]
+    #[test]
+    fn write_atomically_waits_for_a_reader_that_does_not_share_delete() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("active_session.json");
+        std::fs::write(&target, "{\"old\":true}").unwrap();
+        // Share read only: Windows refuses to replace the file until it
+        // closes, as an editor or scanner holding it would.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&target)
+            .unwrap();
+        let held = std::time::Duration::from_millis(150);
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(held);
+            drop(reader);
+        });
+        let started = std::time::Instant::now();
+        write_atomically(&target, "{\"new\":true}").expect("waits for the reader to close");
+        let waited = started.elapsed();
+        closer.join().unwrap();
+        // The publish could only land after the reader closed, so it retried.
+        assert!(waited >= held / 2, "published after {waited:?}, before the reader closed");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"new\":true}");
     }
 
     /// Concurrent config writes to the same path must not share a staged

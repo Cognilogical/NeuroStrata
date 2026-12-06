@@ -3220,6 +3220,105 @@ describe('session file lock protocol', () => {
     }
   })
 
+  // Windows reports EPERM both for a lock its holder is deleting while another
+  // handle is open and for a real refusal. The acquirer cannot tell them
+  // apart, so it waits and retries within its deadline: a passing delete is
+  // waited out, a lasting denial ends in the timeout, and neither is read as
+  // an absent lock.
+  const windowsOnly = {
+    skip: process.platform === 'win32' ? false : 'Windows reports these opens as EPERM'
+  }
+  const eperm = (path) =>
+    Object.assign(new Error(`EPERM: operation not permitted, open '${path}'`), {
+      code: 'EPERM'
+    })
+
+  it('waits out a lock that is being deleted instead of skipping the update', windowsOnly, () => {
+    const f = fixture()
+    try {
+      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+      writeLock(f.lockPath, {
+        pid: process.pid,
+        token: 'releasing-holder',
+        created_ms: Date.now()
+      })
+      let fired = false
+      __sessionFileLockTest.setHooks({
+        beforeLockOpen: ({ path }) => {
+          if (path === f.lockPath && !fired) {
+            fired = true
+            rmSync(f.lockPath, { force: true })
+            throw eperm(path)
+          }
+        }
+      })
+
+      const updated = mutateSessionFileLocked(f.root, f.sessionPath, (current) => ({
+        ...(current ?? {}),
+        task_id: 'task-2'
+      }))
+      assert.ok(fired, 'the delete-pending open was exercised')
+      assert.equal(updated, true, 'the update is applied, not skipped')
+      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+      assert.equal(active.task_id, 'task-2')
+      assert.ok(!existsSync(f.lockPath))
+      assert.deepEqual(lockLeftovers(f.nsDir), [])
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('times out on a lock whose open stays denied, without touching it', windowsOnly, () => {
+    const f = fixture()
+    try {
+      const holder = { pid: process.pid, token: 'denied-holder', created_ms: Date.now() }
+      writeLock(f.lockPath, holder)
+      let denied = 0
+      __sessionFileLockTest.setHooks({
+        beforeLockOpen: ({ path }) => {
+          if (path === f.lockPath) {
+            denied++
+            throw eperm(path)
+          }
+        }
+      })
+
+      const started = Date.now()
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
+      const elapsed = Date.now() - started
+      assert.equal(handle, null, 'a lasting denial never yields the lock')
+      // Busy backs off between attempts. Reading the denial as an absent lock
+      // would retry the create at once and spin through many more opens.
+      assert.ok(denied > 1 && denied < 40, `backed off between attempts: ${denied} opens`)
+      assert.ok(elapsed >= 250 && elapsed < 2000, `bounded by the deadline: ${elapsed}ms`)
+      assert.equal(JSON.parse(readFileSync(f.lockPath, 'utf8')).token, 'denied-holder')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
+  it('does not pass a break marker whose open is denied', windowsOnly, () => {
+    const f = fixture()
+    try {
+      writeLock(f.breakPath, { pid: process.pid, token: 'live-breaker', created_ms: Date.now() })
+      __sessionFileLockTest.setHooks({
+        beforeLockOpen: ({ path }) => {
+          if (path === f.breakPath) throw eperm(path)
+        }
+      })
+
+      const started = Date.now()
+      const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
+      const elapsed = Date.now() - started
+      assert.equal(handle, null, 'a denied break marker is waited on, not read as absent')
+      assert.ok(elapsed >= 250, `waited until the deadline, not refused at once: ${elapsed}ms`)
+      assert.ok(!existsSync(f.lockPath), 'no lock was taken past the breaker')
+      assert.ok(existsSync(f.breakPath), 'the break marker is untouched')
+    } finally {
+      rmSync(f.base, { recursive: true, force: true })
+    }
+  })
+
   // A FIFO planted between the lstat and the open must not block the hook:
   // `O_NONBLOCK` lets the open return so `fstat` can refuse the entry, and
   // acquisition skips instead of hanging inside `open` forever.
