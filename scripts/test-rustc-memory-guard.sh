@@ -264,7 +264,7 @@ check_workflow_steps() {
         if [[ "$line" =~ ^[[:space:]]*-[[:space:]]+name: ]]; then
             if (( in_block )); then
                 if [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
-                    if [[ "$block" != *"if: matrix.os != 'ubuntu-latest'"* ]]; then
+                    if [[ "$block" != *"if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')"* ]]; then
                         echo "ERROR: step with RUSTC_WRAPPER missing non-Linux condition" >&2
                         return 1
                     else
@@ -281,7 +281,7 @@ check_workflow_steps() {
 
     if (( in_block )); then
         if [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
-            if [[ "$block" != *"if: matrix.os != 'ubuntu-latest'"* ]]; then
+            if [[ "$block" != *"if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')"* ]]; then
                 echo "ERROR: step with RUSTC_WRAPPER missing non-Linux condition" >&2
                 return 1
             else
@@ -341,10 +341,54 @@ EOF
     return 0
 }
 
+# Test 9: terminating the wrapper also reaps the compiler's descendants, so a
+# linker or other child cannot outlive the slot and keep consuming memory.
+test_termination_reaps_descendants() {
+    local tmpdir lockdir fakec wrapper child_pid desc_pid i
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    mkdir -p "$lockdir"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+sleep 60 &
+echo "$!" > "$DESC_PID_FILE"
+echo "$$" > "$CHILD_PID_FILE"
+echo ready > "$READY_FIFO"
+wait
+EOF
+    chmod +x "$fakec"
+    mkfifo "$tmpdir/ready"
+
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" READY_FIFO="$tmpdir/ready" CHILD_PID_FILE="$tmpdir/child.pid" DESC_PID_FILE="$tmpdir/desc.pid" bash "$WRAPPER_PATH" "$fakec" &
+    wrapper=$!
+    timeout 10 cat "$tmpdir/ready" >/dev/null
+
+    kill -TERM "$wrapper" 2>/dev/null || true
+    wait "$wrapper" 2>/dev/null || true
+
+    child_pid=$(cat "$tmpdir/child.pid")
+    desc_pid=$(cat "$tmpdir/desc.pid")
+    if kill -0 "$child_pid" 2>/dev/null; then
+        echo "Compiler still running after wrapper termination"; rm -rf "$tmpdir"; return 1
+    fi
+    i=0
+    while kill -0 "$desc_pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 "$desc_pid" 2>/dev/null; then
+        echo "Compiler descendant still running after wrapper termination"; rm -rf "$tmpdir"; return 1
+    fi
+    rm -rf "$tmpdir"
+    return 0
+}
+
 run_test "Empty invocation fails" test_empty_invocation_fails
 run_test "Argument preservation and exit code" test_argument_preservation_and_exit_code
 run_test "Concurrent limit two" test_concurrent_limit_two
 run_test "Termination releases both slots" test_termination_releases_both_slots
+run_test "Termination reaps descendants" test_termination_reaps_descendants
 run_test "Missing flock fails closed" test_missing_flock_fails_closed
 run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
 run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper

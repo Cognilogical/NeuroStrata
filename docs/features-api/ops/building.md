@@ -335,6 +335,19 @@ created. Setting it to a disk-backed directory such as
 `/tmp` tmpfs. Existing worktrees remain registered at their current paths;
 changing this setting does not move or delete them.
 
+The setting lives in the per-user config `~/.config/opencode/opencode.json`,
+which is not tracked in the repository, so each host must apply it once by
+adding the key and restarting OpenCode:
+
+```json
+{
+  "worktree": { "directory": "/var/tmp/<agent>-worktrees" }
+}
+```
+
+A host that has not applied this keeps creating worktrees at OpenCode's
+default location and gets no disk-backed placement.
+
 Before reclaiming space in an existing worktree, confirm that its session and
 processes are idle, record the source checkout status, and remove only its
 generated `target` directory. Never remove the source checkout to reclaim
@@ -394,7 +407,7 @@ MemoryHigh=5G
 MemoryMax=6G
 ```
 
-`MemoryHigh` triggers kernel memory reclaim and throttling when the daemon's RSS approaches 5 GiB. `MemoryMax` is a hard ceiling at 6 GiB; if the process reaches it the OOM killer terminates it and systemd restarts it per the existing restart policy. These limits are a safety boundary for unexpected growth; they do not replace investigating the root cause.
+systemd applies these limits to the **service cgroup's** charged memory (`MemoryCurrent`), not the daemon process's RSS alone — the cgroup total also includes page cache the service has touched, so the two figures differ. `MemoryHigh` triggers kernel memory reclaim and throttling as the cgroup approaches 5 GiB. `MemoryMax` is a hard ceiling at 6 GiB; when the cgroup reaches it the OOM killer terminates the daemon and systemd restarts it per the existing restart policy. An OOM kill bypasses the daemon's graceful checkpoint, so writes made since the last successful checkpoint are lost on restart — treat it as crash recovery, not a data-safe restart. These limits are a safety boundary for unexpected growth; they do not replace investigating the root cause.
 
 ### Apply the drop-in
 

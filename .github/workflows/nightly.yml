@@ -136,7 +136,7 @@ jobs:
       # empty so config's rustc-wrapper is disabled off-Linux; build.jobs=2 still
       # applies.
       - name: Disable Rustc wrapper on Windows and macOS (Unix semaphore cannot execute)
-        if: matrix.os != 'ubuntu-latest'
+        if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')
         shell: bash
         run: |
           echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
