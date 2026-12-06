@@ -241,7 +241,7 @@ async fn search_inner(
         .with_conn(move |conn| {
             // Atomic with the query: no other writer can change the marker
             // between validation and scoring.
-            identity_gate.check(conn)?;
+            identity_gate.check(conn, true)?;
             let safe_ns = escape_ladybug_string(&namespace);
             let vec_str = cypher_float_array(&vector);
             let now = chrono::Utc::now().timestamp();
@@ -5602,7 +5602,7 @@ struct VectorIdentityGate {
 }
 
 impl VectorIdentityGate {
-    fn check(&self, conn: &Connection) -> Result<()> {
+    fn check(&self, conn: &Connection, embeds_query: bool) -> Result<()> {
         let cached = {
             let mut cache = self.store_state.lock().unwrap_or_else(|e| e.into_inner());
             if cache.is_none() {
@@ -5652,36 +5652,54 @@ impl VectorIdentityGate {
             }
         }
 
-        // Only a bound serving descriptor proves this process will produce
-        // vectors in a known space. An unbound process may legitimately
-        // recycle a store-read vector (already in the persisted space) under
-        // a changed config, so do not refuse based on configured-model drift.
-        let current = self.serving.clone();
+        // A current descriptor is trustworthy only when a serving embedder is
+        // bound, or — for an operation that embeds a fresh query under this
+        // process's model — when an explicit configuration resolves. A write
+        // that recycles a store-read vector embeds nothing, so an unbound
+        // write must not be refused on configured-model drift alone.
+        let current = match &self.serving {
+            Some(serving) => Some(serving.clone()),
+            None if embeds_query && self.embed_config_dir.join("embedders.json").is_file() => Some(
+                configured_embedding_descriptor_in(&self.embed_config_dir, self.dimensions)?,
+            ),
+            None => None,
+        };
 
-        match (persisted, recorded, current) {
-            (Some(persisted), _, Some(current)) => {
-                if !persisted.compatible(&current) {
-                    return Err(persisted_marker_refusal(&persisted, &current));
-                }
-            }
-            (Some(_), _, None) => {
-                // Unbound: no serving descriptor to compare; allow recycle/read.
-            }
-            (None, Some(recorded), Some(current)) => {
-                if !recorded.descriptor.compatible(&current) {
-                    return Err(
-                        EmbeddingIdentityRefusal::between(&recorded.descriptor, &current).into(),
+        match (persisted, recorded) {
+            (Some(persisted), _) => {
+                // The marker is authoritative. A bound serving descriptor, or
+                // a search under a drifted config, may contradict it; an
+                // unbound write recycling a store-read vector may not.
+                if let Some(current) = current.as_ref() {
+                    if !persisted.compatible(current) {
+                        return Err(persisted_marker_refusal(&persisted, current));
+                    }
+                } else if embeds_query {
+                    anyhow::bail!(
+                        "refusing to use this store: its persisted embedding marker cannot be compared to a current descriptor (no serving embedder and no resolvable configuration)"
                     );
                 }
             }
-            (None, Some(_recorded), None) => {
-                if store_has_real_vector(conn)? {
+            (None, Some(recorded)) => {
+                // No marker: the sidecar is the only recorded identity. A
+                // bound serving descriptor or a search under a drifted config
+                // may contradict it; an unbound write recycling a store-read
+                // vector may not.
+                if let Some(current) = current.as_ref() {
+                    if !recorded.descriptor.compatible(current) {
+                        return Err(EmbeddingIdentityRefusal::between(
+                            &recorded.descriptor,
+                            current,
+                        )
+                        .into());
+                    }
+                } else if embeds_query && store_has_real_vector(conn)? {
                     anyhow::bail!(
                         "refusing to search vectors in a data-bearing store: no current descriptor is available to compare with its recorded identity"
                     );
                 }
             }
-            (None, None, _) => {
+            (None, None) => {
                 // No marker and no sidecar: only a store with no real vectors
                 // may be used. Rows of unknown provenance must not be searched
                 // under this process's model (#457 re-review).
@@ -5691,7 +5709,6 @@ impl VectorIdentityGate {
                     );
                 }
             }
-            _ => {}
         }
         Ok(())
     }
@@ -6973,7 +6990,7 @@ impl LadybugStore {
             "checking the persisted embedding marker",
             write_timeout(),
             true,
-            self.with_conn(move |conn| gate.check(conn)),
+            self.with_conn(move |conn| gate.check(conn, false)),
         )
         .await
     }
@@ -18009,7 +18026,7 @@ impl VectorStore for LadybugStore {
         };
 
         self.with_conn(move |conn| {
-            identity_gate.check(conn)?;
+            identity_gate.check(conn, true)?;
             let safe_ns = escape_ladybug_string(&namespace);
             let vec_str = cypher_float_array(&vector);
             let now = chrono::Utc::now().timestamp();
