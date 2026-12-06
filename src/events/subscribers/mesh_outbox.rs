@@ -207,13 +207,28 @@ impl MemorySubscriber for MeshOutbox {
                 // archived or retired. Exporting it as a creation would
                 // make the mesh worker overwrite the newer lifecycle, so
                 // replay the state the payload actually records.
-                let op = if payload_is_retired(&payload) {
+                let superseded_by = payload
+                    .metadata
+                    .get("superseded_by")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let op = if superseded_by.is_some() {
+                    OP_SUPERSEDED
+                } else if payload_is_retired(&payload) {
                     OP_ARCHIVED
                 } else {
                     OP_CREATED
                 };
-                if let Some(entry) = self.entry(op, id, namespace, payload, None, stamp, "created")
-                {
+                if let Some(entry) = self.entry(
+                    op,
+                    id,
+                    namespace,
+                    payload,
+                    superseded_by,
+                    stamp,
+                    "created",
+                ) {
                     entries.push(entry);
                 }
             }
@@ -412,15 +427,15 @@ impl MeshOutbox {
 /// Whether a captured payload already records a retired/archived lifecycle.
 /// A replayed creation must not export an `Active` lifecycle over it.
 fn payload_is_retired(payload: &MemoryPayload) -> bool {
-    // A superseded row is not active; replay must not export it as OP_CREATED.
-    // (Successor-link preservation needs a dedicated OP_SUPERSEDED replay path.)
+    // A supersession outranks a lapsed `valid_to`: the row's lifecycle is
+    // Superseded and its successor link must survive, not Archived.
     if payload
         .metadata
         .get("superseded_by")
         .and_then(|v| v.as_str())
         .is_some_and(|successor| !successor.is_empty())
     {
-        return true;
+        return false;
     }
     let metadata = &payload.metadata;
     let memory_type = &payload.memory_type;
