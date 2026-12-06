@@ -158,27 +158,34 @@ fn check_title_redacted(title: &str, found: &mut Vec<&'static str>) -> Result<St
 /// (bootstrap, imports, staged actions, notes that quote an older title) is
 /// stored redacted. The tools redact first to name the categories in their
 /// replies; running it again here changes nothing.
-fn redact_task_payload(payload: &mut MemoryPayload) {
-    payload.content = crate::secrets::redact(&payload.content).0;
+fn redact_task_payload(payload: &mut MemoryPayload) -> usize {
+    let (scrubbed, found) = crate::secrets::redact(&payload.content);
+    payload.content = scrubbed;
+    let mut count = found.len();
     let Some(task) = payload
         .metadata
         .get_mut("task")
         .and_then(|t| t.as_object_mut())
     else {
-        return;
+        return count;
     };
     for key in ["description", "close_reason"] {
         if let Some(Value::String(text)) = task.get_mut(key) {
-            *text = crate::secrets::redact(text).0;
+            let (scrubbed, found) = crate::secrets::redact(text);
+            *text = scrubbed;
+            count += found.len();
         }
     }
     if let Some(history) = task.get_mut("history").and_then(|h| h.as_array_mut()) {
         for entry in history {
             if let Some(Value::String(note)) = entry.get_mut("note") {
-                *note = crate::secrets::redact(note).0;
+                let (scrubbed, found) = crate::secrets::redact(note);
+                *note = scrubbed;
+                count += found.len();
             }
         }
     }
+    count
 }
 
 /// The `redactions` reply field: one `{"category": ...}` per secret replaced,
@@ -904,7 +911,7 @@ async fn write_task_row(
     mut task_meta: Map<String, Value>,
     top_level: Map<String, Value>,
     surface: &str,
-) -> Result<MemoryPayload, String> {
+) -> Result<(MemoryPayload, usize), String> {
     if let Some(rejection) = scan_task_row_payload(
         content, user_id, agent_name, &task_meta, &top_level, surface,
     ) {
@@ -915,9 +922,9 @@ async fn write_task_row(
         .init(namespace)
         .await
         .map_err(|_| "Failed to initialize table.".to_string())?;
-    let content = &crate::secrets::redact(content).0;
+    let (scrubbed_content, title_found) = crate::secrets::redact(content);
     let vector = emb
-        .embed(content)
+        .embed(&scrubbed_content)
         .await
         .map_err(|e| format!("Failed to embed the task title: {}", e))?;
 
@@ -934,7 +941,7 @@ async fn write_task_row(
     }
 
     let mut payload = MemoryPayload {
-        content: content.to_string(),
+        content: scrubbed_content,
         user_id: user_id.to_string(),
         memory_type: "task".to_string(),
         agent_name: agent_name.map(|s| s.to_string()),
@@ -942,12 +949,13 @@ async fn write_task_row(
         location_lines: String::new(),
         metadata: Value::Object(metadata),
     };
-    redact_task_payload(&mut payload);
+    let mut redactions = title_found.len();
+    redactions += redact_task_payload(&mut payload);
     store
         .upsert(namespace, id, vector, payload.clone())
         .await
         .map_err(|e| format!("Failed to store task '{}': {}", id, e))?;
-    Ok(payload)
+    Ok((payload, redactions))
 }
 
 /// Allocates a collision-free id and writes the task.
@@ -983,7 +991,7 @@ async fn store_new_task(
             key, ID_ATTEMPTS
         )
     })?;
-    let payload = write_task_row(
+    let (payload, _redactions) = write_task_row(
         store, emb, namespace, &id, content, user_id, agent_name, task_meta, top_level, surface,
     )
     .await?;
@@ -9915,6 +9923,8 @@ pub struct ImportSummary {
     pub skipped_existing: usize,
     pub non_issue_lines: usize,
     pub malformed_lines: usize,
+    /// Secrets redacted while importing (free text), per batch.
+    pub redactions: usize,
 }
 
 pub async fn import_beads(
@@ -10155,22 +10165,20 @@ pub async fn import_beads(
         assembled.push(Some(task_meta));
     }
 
-    // Preflight: judge every assembled row before any write. The import
-    // judges strictly, unlike the interactive handlers: a beads file is a
-    // bulk machine surface with no redaction channel in ImportSummary, so
-    // a secret anywhere in a row -- title and free-text fields included --
-    // refuses the whole batch instead of being silently rewritten.
+    // Preflight: judge every assembled row before any write, under the same
+    // hybrid secret contract the interactive handlers use: free text (title,
+    // description) is redacted and stored, while structured or identity fields
+    // still refuse the whole batch before any write.
     for (p, task_meta) in pending.iter().zip(assembled.iter()) {
         let Some(task_meta) = task_meta else { continue };
-        let mut full_meta = task_meta.clone();
-        full_meta.insert(
-            "user_id".to_string(),
-            json!(p.created_by.as_deref().unwrap_or("unknown")),
-        );
-        full_meta.insert("agent_name".to_string(), json!("beads-import"));
-        if let Some(rejection) =
-            crate::secrets::scan_entry_point(&p.title, &Value::Object(full_meta), "task_import")
-        {
+        if let Some(rejection) = scan_task_row_payload(
+            &p.title,
+            p.created_by.as_deref().unwrap_or("unknown"),
+            Some("beads-import"),
+            task_meta,
+            &Map::new(),
+            "task_import",
+        ) {
             return Err(rejection.to_string());
         }
     }
@@ -10188,7 +10196,7 @@ pub async fn import_beads(
         let (Some(id), Some(task_meta)) = (allocation, task_meta) else {
             continue;
         };
-        write_task_row(
+        let (_, redactions) = write_task_row(
             &store,
             &emb,
             namespace,
@@ -10201,6 +10209,7 @@ pub async fn import_beads(
             "task_import",
         )
         .await?;
+        summary.redactions += redactions;
         seen_bead_ids.insert(p.bead_id.clone());
         summary.created += 1;
     }
@@ -22057,7 +22066,7 @@ exit 0
     }
 
     #[tokio::test]
-    async fn import_with_a_secret_in_a_later_row_writes_no_rows() {
+    async fn import_redacts_a_secret_in_a_later_row_title_and_stores_the_batch() {
         let store = store_with_namespace("proj").await;
         let token = scanner_fixture();
         let fixture = format!(
@@ -22065,9 +22074,49 @@ exit 0
         );
         let path = std::env::temp_dir().join(format!("beads-{}.jsonl", uuid::Uuid::new_v4()));
         std::fs::write(&path, fixture).unwrap();
+        let summary = import_beads(store.clone(), emb(), "proj", &path.to_string_lossy())
+            .await
+            .expect("a free-text secret is redacted, so the batch imports");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(summary.created, 2, "no partial batch: both rows persist");
+        assert_eq!(summary.redactions, 1, "the title secret was redacted once");
+
+        let rows = store.list("proj", None, None).await.unwrap();
+        let tasks: Vec<_> = rows
+            .iter()
+            .filter(|r| r.payload.memory_type == "task")
+            .collect();
+        assert_eq!(tasks.len(), 2, "both rows are stored");
+        let bad = tasks
+            .iter()
+            .find(|t| t.payload.metadata["task"]["bead_id"] == json!("bad-2"))
+            .expect("the row with the secret was stored redacted");
+        assert!(
+            !bad.payload.content.contains(token.as_str()),
+            "the raw secret never reaches the stored row: {}",
+            bad.payload.content
+        );
+        assert!(
+            bad.payload.content.contains("[REDACTED:github_pat]"),
+            "the stored row carries the redaction marker: {}",
+            bad.payload.content
+        );
+    }
+
+    /// Structured secrets (here a labels entry) are not free text: the whole
+    /// import batch still refuses and nothing is written.
+    #[tokio::test]
+    async fn import_with_a_structured_secret_refuses_whole_batch() {
+        let store = store_with_namespace("proj").await;
+        let token = scanner_fixture();
+        let fixture = format!(
+            "{{\"_type\":\"issue\",\"id\":\"clean-1\",\"title\":\"Clean first\",\"status\":\"open\",\"priority\":2,\"issue_type\":\"task\"}}\n{{\"_type\":\"issue\",\"id\":\"bad-2\",\"title\":\"Open thing\",\"labels\":[\"{token}\"],\"status\":\"open\",\"priority\":2,\"issue_type\":\"task\"}}\n"
+        );
+        let path = std::env::temp_dir().join(format!("beads-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(&path, fixture).unwrap();
         let result = import_beads(store.clone(), emb(), "proj", &path.to_string_lossy()).await;
         std::fs::remove_file(&path).ok();
-        let err = result.expect_err("a secret anywhere in the batch refuses the import");
+        let err = result.expect_err("a structured secret must refuse the import");
         assert_security_refusal(&err);
         let rows = store.list("proj", None, None).await.unwrap();
         assert!(

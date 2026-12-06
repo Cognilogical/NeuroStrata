@@ -924,7 +924,30 @@ pub fn redact(text: &str) -> (String, Vec<&'static str>) {
                 .rev()
                 .find(|&(_, c)| c.is_whitespace())
             {
-                end = ws + c.len_utf8();
+                // A cut right after the `=`/`:` of a `key = value` assignment
+                // would split the key from its value (the kv_re allows
+                // whitespace between them), leaking the value on the next
+                // block. Extend past the value instead: it is one unbroken run
+                // of non-whitespace ending at a structural terminator.
+                if rest[..ws]
+                    .trim_end()
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c == '=' || c == ':')
+                {
+                    let after_ws = ws + c.len_utf8();
+                    let value_start = rest[after_ws..]
+                        .char_indices()
+                        .find(|&(_, ch)| !ch.is_whitespace())
+                        .map_or(after_ws, |(i, _)| after_ws + i);
+                    let value_end = rest[value_start..]
+                        .char_indices()
+                        .find(|&(_, ch)| ch.is_whitespace() || matches!(ch, ',' | ';' | '}' | ']'))
+                        .map_or(rest.len(), |(i, _)| value_start + i);
+                    end = value_end;
+                } else {
+                    end = ws + c.len_utf8();
+                }
             }
         }
         let mut block = rest[..end].to_string();
@@ -1456,6 +1479,20 @@ mod tests {
         let (scrubbed, found) = redact(glued);
         assert_eq!(found, vec!["password"]);
         assert_eq!(scrubbed, "password=[REDACTED:password]");
+    }
+
+    /// A `key = value` assignment with a space after `=` must be seen whole
+    /// even when the block cut lands inside the separation: `hunter22` is
+    /// redacted to `[REDACTED:password]` and never leaked.
+    #[test]
+    fn redact_space_separated_key_value_split_across_block() {
+        let sep = "password= "; // 10 bytes incl. trailing space
+        let filler = "x".repeat(MAX_SCAN_BYTES - sep.len());
+        let text = format!("{filler}{sep}hunter22");
+        let (scrubbed, found) = redact(&text);
+        assert_eq!(found, vec!["password"]);
+        assert!(scrubbed.contains("[REDACTED:password]"));
+        assert!(!scrubbed.contains("hunter22"));
     }
 
     #[test]
