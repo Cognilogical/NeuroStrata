@@ -300,7 +300,7 @@ check_workflow_steps() {
 
 # Test 8: Windows override step present in all 3 matrix workflows, and build.ps1 overrides the wrapper
 test_windows_override_in_workflows_and_buildps1() {
-    local workflow file line_override line_build buildps1 line_clear line_cargo
+    local workflow file line_override line_build buildps1
     local workflows=(ci.yml nightly.yml release.yml)
     for file in "${workflows[@]}"; do
         workflow="$REPO_ROOT/.github/workflows/$file"
@@ -336,6 +336,8 @@ EOF
     # cargo call itself must override the config wrapper.
     grep -q "& \$cargo --config \"build.rustc-wrapper=''\" @cargoArgList" "$buildps1" \
         || { echo "build.ps1: cargo call does not override build.rustc-wrapper"; return 1; }
+    grep -q 'Remove-Item Env:RUSTC_WRAPPER' "$buildps1" \
+        || { echo "build.ps1: an inherited RUSTC_WRAPPER outranks --config"; return 1; }
     if grep -q "\$env:RUSTC_WRAPPER = ''" "$buildps1"; then
         echo "build.ps1: an empty \$env:RUSTC_WRAPPER does not survive in PowerShell 5.1"; return 1
     fi

@@ -462,7 +462,9 @@ try {
     # .cargo/config.toml names a Bash rustc wrapper that cannot run on
     # Windows. Override it in Cargo's config: assigning '' to
     # $env:RUSTC_WRAPPER deletes the variable in Windows PowerShell 5.1,
-    # so Cargo would fall back to the wrapper in the config file.
+    # so Cargo would fall back to the wrapper in the config file. An inherited
+    # RUSTC_WRAPPER still outranks --config, so remove it first.
+    Remove-Item Env:RUSTC_WRAPPER, Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction SilentlyContinue
     & $cargo --config "build.rustc-wrapper=''" @cargoArgList
     $exitCode = $LASTEXITCODE
 } finally {
