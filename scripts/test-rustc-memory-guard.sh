@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+# Tests for scripts/rustc-memory-guard.sh
+# Verifies the semaphore wrapper limits concurrent rustc processes to 2.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WRAPPER_PATH="$REPO_ROOT/scripts/rustc-memory-guard.sh"
+
+TESTS_RUN=0; TESTS_PASSED=0; TESTS_FAILED=0
+
+fail() { echo "FAIL: $1" >&2; TESTS_FAILED=$((TESTS_FAILED + 1)); }
+pass() { echo "PASS: $1"; TESTS_PASSED=$((TESTS_PASSED + 1)); }
+run_test() { local name="$1"; shift; TESTS_RUN=$((TESTS_RUN + 1)); echo "--- Test: $name ---"; if "$@"; then pass "$name"; else fail "$name"; fi; }
+
+# Test 1: empty invocation fails and creates no compiler marker
+test_empty_invocation_fails() {
+    local tmpdir lockdir fakec out exit_code
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    mkdir -p "$lockdir"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+echo "fake compiler invoked" >&2
+exit 0
+EOF
+    chmod +x "$fakec"
+    set +e
+    out=$(NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" 2>&1)
+    exit_code=$?
+    set -e
+    [ "$exit_code" -ne 0 ] || { echo "Expected nonzero exit for empty invocation, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
+    if [ -e "$lockdir/slot-1" ] || [ -e "$lockdir/slot-2" ]; then
+        echo "Lock file created on empty invocation"; rm -rf "$tmpdir"; return 1
+    fi
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test 2: one argument containing spaces arrives as one argument, and fake exit 42 becomes wrapper exit 42
+test_argument_preservation_and_exit_code() {
+    local tmpdir lockdir fakec log out exit_code args count
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    mkdir -p "$lockdir"
+    log="$tmpdir/invocations.log"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+echo "$1" >> "$FAKE_LOG"
+exit 42
+EOF
+    chmod +x "$fakec"
+    set +e
+    FAKE_LOG="$log" NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" "single argument with spaces" >/dev/null 2>&1
+    exit_code=$?
+    set -e
+    [ "$exit_code" -eq 42 ] || { echo "Expected exit 42, got $exit_code"; rm -rf "$tmpdir"; return 1; }
+    args=$(cat "$log")
+    [[ "$args" == *"single argument with spaces"* ]] || { echo "Argument with spaces not preserved: $args"; rm -rf "$tmpdir"; return 1; }
+    count=$(wc -l < "$log")
+    [ "$count" -eq 1 ] || { echo "Expected 1 invocation, got $count"; cat "$log"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test 3: three concurrent 2-second fake compilations report maximum active count 2
+test_concurrent_limit_two() {
+    local tmpdir lockdir fakec active_log max_active current line pid1 pid2 pid3 start_count end_count
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    mkdir -p "$lockdir"
+    active_log="$tmpdir/active.log"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<EOF
+#!/usr/bin/env bash
+echo "\$\$ START" >> "$active_log"
+sleep 2
+echo "\$\$ END" >> "$active_log"
+exit 0
+EOF
+    chmod +x "$fakec"
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" &
+    pid1=$!
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" &
+    pid2=$!
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" &
+    pid3=$!
+
+    wait "$pid1" "$pid2" "$pid3"
+
+    start_count=$(grep -c 'START' "$active_log")
+    end_count=$(grep -c 'END' "$active_log")
+    max_active=0
+    current=0
+    while IFS= read -r line; do
+        if [[ "$line" == *" START" ]]; then
+            current=$((current + 1))
+            [ "$current" -gt "$max_active" ] && max_active=$current
+        elif [[ "$line" == *" END" ]]; then
+            current=$((current - 1))
+        fi
+    done < "$active_log"
+
+    [ "$start_count" -eq 3 ] || { echo "Expected 3 START lines, got $start_count"; cat "$active_log"; rm -rf "$tmpdir"; return 1; }
+    [ "$end_count" -eq 3 ] || { echo "Expected 3 END lines, got $end_count"; cat "$active_log"; rm -rf "$tmpdir"; return 1; }
+    [ "$max_active" -eq 2 ] || { echo "Expected max active 2, got $max_active"; cat "$active_log"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test 4: terminate both wrappers holding slots; prove both slots reacquire cleanly
+test_termination_releases_both_slots() {
+    local tmpdir lockdir fifo1 fifo2 w1 w2 w3 w4
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    mkdir -p "$lockdir"
+    fifo1="$tmpdir/ready1"; fifo2="$tmpdir/ready2"
+    mkfifo "$fifo1" "$fifo2"
+    fakec="$tmpdir/fake-rustc"
+
+    # one generic fake compiler: readiness via READY_FIFO, child pid via CHILD_PID_FILE
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+echo "$$" > "$CHILD_PID_FILE"
+echo ready > "$READY_FIFO"
+sleep 60
+EOF
+    chmod +x "$fakec"
+
+    # holder 1
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" READY_FIFO="$fifo1" CHILD_PID_FILE="$tmpdir/child1.pid" bash "$WRAPPER_PATH" "$fakec" &
+    w1=$!
+
+    # holder 2
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" READY_FIFO="$fifo2" CHILD_PID_FILE="$tmpdir/child2.pid" bash "$WRAPPER_PATH" "$fakec" &
+    w2=$!
+
+    # wait for readiness
+    timeout 10 cat "$fifo1" >/dev/null
+    timeout 10 cat "$fifo2" >/dev/null
+
+    # kill both wrappers
+    kill -TERM "$w1" "$w2" 2>/dev/null || true
+    wait "$w1" "$w2" 2>/dev/null || true
+
+    # verify children stopped
+    if kill -0 "$(cat "$tmpdir/child1.pid")" 2>/dev/null; then
+        echo "Child 1 still running"
+        rm -rf "$tmpdir"
+        return 1
+    fi
+    if kill -0 "$(cat "$tmpdir/child2.pid")" 2>/dev/null; then
+        echo "Child 2 still running"
+        rm -rf "$tmpdir"
+        return 1
+    fi
+
+    # reacquire both slots with bounded timeout
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" READY_FIFO="$fifo1" CHILD_PID_FILE="$tmpdir/child3.pid" bash "$WRAPPER_PATH" "$fakec" &
+    w3=$!
+    timeout 5 cat "$fifo1" >/dev/null
+
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" READY_FIFO="$fifo2" CHILD_PID_FILE="$tmpdir/child4.pid" bash "$WRAPPER_PATH" "$fakec" &
+    w4=$!
+    timeout 5 cat "$fifo2" >/dev/null
+
+    # terminate temporary holders cleanly
+    kill -TERM "$w3" "$w4" 2>/dev/null || true
+    wait "$w3" 2>/dev/null || true
+    wait "$w4" 2>/dev/null || true
+
+    # clean up
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test 5: missing flock fails closed instead of looping or invoking the fake compiler
+test_missing_flock_fails_closed() {
+    local tmpdir lockdir fakec out exit_code timeout_bin
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    mkdir -p "$lockdir"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+echo "fake compiler invoked" >&2
+exit 0
+EOF
+    chmod +x "$fakec"
+    timeout_bin="$(command -v timeout)"
+    set +e
+    out=$(PATH="" "$timeout_bin" 10 /bin/bash "$WRAPPER_PATH" "$fakec" 2>&1)
+    exit_code=$?
+    set -e
+    [ "$exit_code" -ne 0 ] || { echo "Expected nonzero exit when flock is missing, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
+    [ "$exit_code" -ne 124 ] || { echo "Wrapper looped on missing flock until timeout (124)"; rm -rf "$tmpdir"; return 1; }
+    [[ "$out" == *"flock is required but unavailable"* ]] || { echo "Diagnostic did not name missing flock: $out"; rm -rf "$tmpdir"; return 1; }
+    [[ "$out" != *"fake compiler invoked"* ]] || { echo "Fake compiler was invoked despite missing flock"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test 6: an unusable lock directory fails closed rather than invoking the fake compiler
+test_unusable_lock_dir_fails_closed() {
+    local tmpdir lockdir fakec out exit_code
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    echo "not a dir" > "$lockdir"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+echo "fake compiler invoked" >&2
+exit 0
+EOF
+    chmod +x "$fakec"
+
+    set +e
+    out=$(NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" bash "$WRAPPER_PATH" "$fakec" 2>&1)
+    exit_code=$?
+    set -e
+    [ "$exit_code" -ne 0 ] || { echo "Expected nonzero exit for unusable lock dir, got $exit_code"; echo "$out"; rm -rf "$tmpdir"; return 1; }
+    [[ "$out" != *"fake compiler invoked"* ]] || { echo "Fake compiler was invoked despite bad lock dir"; rm -rf "$tmpdir"; return 1; }
+    rm -rf "$tmpdir"
+    return 0
+}
+
+# Test 7: the committed Cargo config enables the two-job bound and semaphore
+# wrapper for every checkout (stable Cargo has no `cargo config get`; assert the
+# committed text directly, plus the config-relative wrapper path).
+test_cargo_config_sets_two_jobs_and_wrapper() {
+    local config="$REPO_ROOT/.cargo/config.toml"
+    local build_section wrapper
+    [ -f "$config" ] || { echo "Missing $config"; return 1; }
+
+    # Extract the [build] table (lines up to the next [table] header).
+    build_section=$(awk '
+        /^[[:space:]]*\[build\][[:space:]]*$/ { in_build = 1; next }
+        /^[[:space:]]*\[/ { in_build = 0; next }
+        in_build { print }
+    ' "$config")
+    [ -n "$build_section" ] || { echo "No [build] table in $config"; return 1; }
+
+    printf '%s\n' "$build_section" | grep -Eq '^[[:space:]]*jobs[[:space:]]*=[[:space:]]*2[[:space:]]*(#.*)?$' \
+        || { echo "build.jobs is not 2 in $config"; return 1; }
+    printf '%s\n' "$build_section" | grep -Eq '^[[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*"scripts/rustc-memory-guard.sh"[[:space:]]*(#.*)?$' \
+        || { echo "build.rustc-wrapper is not scripts/rustc-memory-guard.sh in $config"; return 1; }
+
+    # Cargo resolves config-relative paths against the parent of .cargo/, which
+    # is the repository root, so the wrapper must exist and be executable there.
+    wrapper="$REPO_ROOT/scripts/rustc-memory-guard.sh"
+    [ -x "$wrapper" ] || { echo "Wrapper is not executable at $wrapper"; return 1; }
+
+    return 0
+}
+
+# Parse workflow step blocks (any indentation) and verify that every step containing
+# RUSTC_WRAPPER= also contains the exact non-Linux condition. Require at least one
+# such matching block per workflow.
+check_workflow_steps() {
+    local workflow="$1"
+    local block="" in_block=0 found=0 line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*-[[:space:]]+name: ]]; then
+            if (( in_block )); then
+                if [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
+                    if [[ "$block" != *"if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')"* ]]; then
+                        echo "ERROR: step with RUSTC_WRAPPER missing non-Linux condition" >&2
+                        return 1
+                    else
+                        found=1
+                    fi
+                fi
+            fi
+            in_block=1
+            block="$line"
+        elif (( in_block )); then
+            block+=$'\n'"$line"
+        fi
+    done < "$workflow"
+
+    if (( in_block )); then
+        if [[ "$block" == *"RUSTC_WRAPPER="* ]]; then
+            if [[ "$block" != *"if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')"* ]]; then
+                echo "ERROR: step with RUSTC_WRAPPER missing non-Linux condition" >&2
+                return 1
+            else
+                found=1
+            fi
+        fi
+    fi
+
+    if (( ! found )); then
+        echo "ERROR: no step with both RUSTC_WRAPPER= and non-Linux condition" >&2
+        return 1
+    fi
+
+    return 0
+}
+
+# Test 8: Windows override step present in all 3 matrix workflows, and build.ps1 clears RUSTC_WRAPPER
+test_windows_override_in_workflows_and_buildps1() {
+    local workflow file line_override line_build buildps1 line_clear line_cargo
+    local workflows=(ci.yml nightly.yml release.yml)
+    for file in "${workflows[@]}"; do
+        workflow="$REPO_ROOT/.github/workflows/$file"
+        [ -f "$workflow" ] || { echo "Missing $workflow"; return 1; }
+        check_workflow_steps "$workflow" || { echo "$file failed step check"; return 1; }
+
+        line_override=$(grep -n 'RUSTC_WRAPPER=' "$workflow" | head -1 | cut -d: -f1)
+        line_build=$(grep -n 'cargo build' "$workflow" | head -1 | cut -d: -f1)
+        [ -n "$line_override" ] && [ -n "$line_build" ] || { echo "$file missing override or build line"; return 1; }
+        [ "$line_override" -lt "$line_build" ] || { echo "$file: RUSTC_WRAPPER= not before cargo build"; return 1; }
+    done
+
+    # Negative proof: synthetic workflow with RUSTC_WRAPPER and non-Linux condition in
+    # different steps must be rejected by the parser.
+    local neg_workflow="$REPO_ROOT/.github/workflows/test_negative_override.yml"
+    cat > "$neg_workflow" <<'EOF'
+- name: Set wrapper
+  run: echo "RUSTC_WRAPPER=foo" >> $GITHUB_ENV
+- name: Windows only
+  if: startsWith(matrix.os, 'windows')
+  run: echo windows
+EOF
+    if check_workflow_steps "$neg_workflow"; then
+        rm -f "$neg_workflow"
+        echo "Negative proof failed: parser accepted separated steps" >&2
+        return 1
+    fi
+    rm -f "$neg_workflow"
+
+    buildps1="$REPO_ROOT/scripts/build.ps1"
+    [ -f "$buildps1" ] || { echo "Missing $buildps1"; return 1; }
+    grep -q "\$env:RUSTC_WRAPPER = " "$buildps1" || { echo "build.ps1 missing RUSTC_WRAPPER clear"; return 1; }
+    line_clear=$(grep -n "\$env:RUSTC_WRAPPER" "$buildps1" | head -1 | cut -d: -f1)
+    line_cargo=$(grep -n "& \$cargo @cargoArgList" "$buildps1" | head -1 | cut -d: -f1)
+    [ -n "$line_clear" ] && [ -n "$line_cargo" ] || { echo "build.ps1 missing clear or cargo line"; return 1; }
+    [ "$line_clear" -lt "$line_cargo" ] || { echo "build.ps1: RUSTC_WRAPPER clear not before cargo"; return 1; }
+
+    return 0
+}
+
+# Test 9: terminating the wrapper also reaps the compiler's descendants, so a
+# linker or other child cannot outlive the slot and keep consuming memory.
+test_termination_reaps_descendants() {
+    local tmpdir lockdir fakec wrapper child_pid desc_pid i
+    tmpdir=$(mktemp -d -p /var/tmp)
+    lockdir="$tmpdir/locks"
+    mkdir -p "$lockdir"
+    fakec="$tmpdir/fake-rustc"
+    cat > "$fakec" <<'EOF'
+#!/usr/bin/env bash
+sleep 60 &
+echo "$!" > "$DESC_PID_FILE"
+echo "$$" > "$CHILD_PID_FILE"
+echo ready > "$READY_FIFO"
+wait
+EOF
+    chmod +x "$fakec"
+    mkfifo "$tmpdir/ready"
+
+    NEUROSTRATA_RUSTC_LOCK_DIR="$lockdir" READY_FIFO="$tmpdir/ready" CHILD_PID_FILE="$tmpdir/child.pid" DESC_PID_FILE="$tmpdir/desc.pid" bash "$WRAPPER_PATH" "$fakec" &
+    wrapper=$!
+    timeout 10 cat "$tmpdir/ready" >/dev/null
+
+    kill -TERM "$wrapper" 2>/dev/null || true
+    wait "$wrapper" 2>/dev/null || true
+
+    child_pid=$(cat "$tmpdir/child.pid")
+    desc_pid=$(cat "$tmpdir/desc.pid")
+    if kill -0 "$child_pid" 2>/dev/null; then
+        echo "Compiler still running after wrapper termination"; rm -rf "$tmpdir"; return 1
+    fi
+    i=0
+    while kill -0 "$desc_pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 "$desc_pid" 2>/dev/null; then
+        echo "Compiler descendant still running after wrapper termination"; rm -rf "$tmpdir"; return 1
+    fi
+    rm -rf "$tmpdir"
+    return 0
+}
+
+run_test "Empty invocation fails" test_empty_invocation_fails
+run_test "Argument preservation and exit code" test_argument_preservation_and_exit_code
+run_test "Concurrent limit two" test_concurrent_limit_two
+run_test "Termination releases both slots" test_termination_releases_both_slots
+run_test "Termination reaps descendants" test_termination_reaps_descendants
+run_test "Missing flock fails closed" test_missing_flock_fails_closed
+run_test "Unusable lock dir fails closed" test_unusable_lock_dir_fails_closed
+run_test "Cargo config sets two jobs and semaphore wrapper" test_cargo_config_sets_two_jobs_and_wrapper
+run_test "Windows override in workflows and build.ps1" test_windows_override_in_workflows_and_buildps1
+
+echo ""
+echo "=== Summary ==="
+echo "Tests run: $TESTS_RUN"
+echo "Passed: $TESTS_PASSED"
+echo "Failed: $TESTS_FAILED"
+
+[ "$TESTS_FAILED" -eq 0 ] || exit 1

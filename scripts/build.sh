@@ -143,7 +143,7 @@ step "Checking CMake"
 
 command -v cmake >/dev/null 2>&1 || fail "CMake was not found." \
     "lbug (LadybugDB) compiles its C++ engine with CMake. Without it the build" \
-    'panics with "is `cmake` not installed?" several minutes in.' \
+    "panics with \"is \`cmake\` not installed?\" several minutes in." \
     "" \
     "  Debian/Ubuntu   sudo apt-get install cmake" \
     "  Fedora          sudo dnf install cmake" \
@@ -275,6 +275,13 @@ cargo_args=(build)
 if [ "$profile" = "release" ]; then cargo_args+=(--release); fi
 if [ -n "$locked" ]; then cargo_args+=("$locked"); fi
 if [ "${#cargo_passthrough[@]}" -gt 0 ]; then cargo_args+=("${cargo_passthrough[@]}"); fi
+
+# The repo's .cargo/config.toml points rustc at scripts/rustc-memory-guard.sh,
+# a flock semaphore macOS does not ship. Clear it off-Linux so the documented
+# macOS route builds; build.jobs=2 still applies.
+if [ "$os" != "Linux" ]; then
+    export RUSTC_WRAPPER=""
+fi
 
 step "cargo ${cargo_args[*]}"
 printf '%s    A cold build compiles lbug'"'"'s C++ engine from source. Expect several minutes.%s\n\n' \

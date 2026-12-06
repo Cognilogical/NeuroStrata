@@ -80,7 +80,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: "0.22.3"
+      LBUG_VERSION: '0.22.3'
     strategy:
       # One platform failing should not deny the other a build.
       fail-fast: false
@@ -130,6 +130,16 @@ jobs:
         run: |
           echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
           echo "C:/Program Files/NASM" >> "$GITHUB_PATH"
+
+      # Cargo on Windows and macOS cannot run the repo's Bash rustc-memory-guard.sh
+      # semaphore (macOS runner images ship no flock). Override RUSTC_WRAPPER to
+      # empty so config's rustc-wrapper is disabled off-Linux; build.jobs=2 still
+      # applies.
+      - name: Disable Rustc wrapper on Windows and macOS (Unix semaphore cannot execute)
+        if: startsWith(matrix.os, 'windows') || startsWith(matrix.os, 'macos')
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
 
       - name: Build
         shell: bash

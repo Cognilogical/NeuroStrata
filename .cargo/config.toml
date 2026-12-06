@@ -1,2 +1,6 @@
+[build]
+jobs = 2
+rustc-wrapper = "scripts/rustc-memory-guard.sh"
+
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "link-arg=-fuse-ld=lld"]
