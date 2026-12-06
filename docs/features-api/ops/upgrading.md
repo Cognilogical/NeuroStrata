@@ -85,7 +85,7 @@ current binary can open them; no #68 schema or lifecycle change is assumed.
   incident edge already pinned to the same tenant, or exactly one qualified
   sibling that owns the same logical path. An uncorroborated forged scoped id
   is **quarantined**, never assigned to the tenant it names.
-  Pass 2 then resolves the remaining bare rows from structural evidence: the
+  Pass 2 then resolves the other bare rows from structural evidence: the
   unique qualified row that shares the logical path in exactly one namespace, a
   known two-segment namespace prefix, and the tenant namespaces already
   incident on the row's edges. A `metadata.namespace` claim is honoured only
