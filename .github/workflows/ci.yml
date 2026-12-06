@@ -480,6 +480,44 @@ jobs:
   # rather than a report: cargo-audit fails the job on any vulnerability that
   # is not in the dated exception list in .cargo/audit.toml. The tool version
   # is pinned so a new release cannot change the verdict on an old commit.
+  # Formatting is deterministic and the tree is clean under the pinned
+  # toolchain, so this gate has no pre-existing failures to hide behind:
+  # any file it rewrites was left unformatted by the change under review.
+  # It is a hard gate (no continue-on-error), like audit below.
+  #
+  # The oracle is the write pass, not `cargo fmt --check`: cargo-fmt's
+  # exit status reflects only the last target it formats, and its check
+  # mode never surfaces part of the tree at all (both measured on this
+  # tree: 143 diffs printed with exit 0, and 17 of the 36 drifted files
+  # invisible to --check). Running the formatter and failing on any
+  # resulting diff checks exactly the surface the formatter owns.
+  fmt:
+    name: fmt (cargo fmt)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain versions
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          rustfmt --version
+
+      - name: Check formatting
+        shell: bash
+        run: |
+          cargo fmt --all
+          # src-tauri is excluded from the root workspace and is its own
+          # package, so the root pass never reaches it; run the same write
+          # pass against its manifest before the diff check.
+          cargo fmt --manifest-path src-tauri/Cargo.toml
+          if ! git diff --exit-code; then
+            echo "::error::Unformatted Rust files — run `cargo fmt --all` and `cargo fmt --manifest-path src-tauri/Cargo.toml`, then commit the result."
+            exit 1
+          fi
+
   audit:
     name: audit (cargo-audit)
     runs-on: ubuntu-latest
