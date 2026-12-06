@@ -165,7 +165,7 @@ Governed Cargo runs come from a fresh ungoverned shell via `~/.local/bin/agent-s
 ### M5: stabilization and handback
 
 - **Eval contract:** required checks green on #455, #457, #485, #505, verified by `gh pr checks <n> --repo Cognilogical/NeuroStrata` for each PR; `gate-receipt` at zero outstanding on each, verified by `GATE_RECEIPT_REPO=Cognilogical/NeuroStrata bash scripts/gate-receipt.sh --pr <n>`; zero unresolved review threads, verified by the review-thread GraphQL query from M3 for each PR; every milestone M0 through M4C has a PASS verdict in order (M5's own PASS is the result of this eval, not a prerequisite).
-- **Actions:** rerun only a failure with evidence tying it to a known unrelated flake, and record the run ID. File each open item as a tracked task with an assignee and next action. Hand back with residual risks named.
+- **Actions:** rerun only a failure with evidence tying it to a known unrelated flake, and record the run ID. File each unresolved item as a tracked task with an assignee and next action. Hand back with residual risks named.
 - **Exit:** handback.
 
 ## 7. Verification matrix
