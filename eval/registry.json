@@ -860,8 +860,13 @@
         "events::event::tests::every_variant_round_trips_through_its_tagged_wire_form",
         "events::subscribers::mesh_outbox::tests::a_replayed_durable_delivery_does_not_append_a_duplicate_entry",
         "events::subscribers::mesh_outbox::tests::a_replayed_delivery_is_deduped_after_its_entry_was_committed",
-        "daemon::tests::the_daemon_bus_attaches_a_durable_outbox_and_replays_it",
-"guard-sandbox-hardening": {
+        "daemon::tests::the_daemon_bus_attaches_a_durable_outbox_and_replays_it"
+      ],
+      "thresholds": {
+        "ignored": 0
+      }
+    },
+    "guard-sandbox-hardening": {
       "commands": [
         "cargo test --locked --bin neurostrata-mcp guard::sandbox::tests -- --test-threads=1"
       ],
