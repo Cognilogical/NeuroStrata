@@ -18511,7 +18511,6 @@ exit 0
             None,
             task_meta,
             top_level,
-            "test_follow_up",
         )
         .await
         .expect("a follow-up row can be staged");
@@ -18579,7 +18578,6 @@ exit 0
             None,
             task_meta,
             Map::new(),
-            "test_follow_up",
         )
         .await
         .expect("staged child");
@@ -18688,7 +18686,6 @@ exit 0
             None,
             task_meta,
             Map::new(),
-            "test_follow_up",
         )
         .await
         .expect("staged child from a crashed attempt");
