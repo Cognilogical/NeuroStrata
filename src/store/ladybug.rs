@@ -5760,20 +5760,14 @@ impl FirstWriteMarker {
                 );
             }
             let persisted = existing.descriptor();
-            // A bound serving descriptor proves the vectors belong to the
-            // persisted space. An unbound writer must still not mix spaces:
-            // if a configured descriptor is resolvable, compare against it.
+            // Only a bound serving descriptor can establish that this write's
+            // vectors belong to the persisted space. An unbound process can
+            // recycle a store-read vector (which is already in the recorded
+            // space) without embedding anything, so comparing it against the
+            // *configured* model would refuse a write that mixes no spaces.
             if let Some(descriptor) = &self.serving {
                 if !persisted.compatible(descriptor) {
                     return Err(persisted_marker_refusal(&persisted, descriptor));
-                }
-            } else if self.embed_config_dir.join("embedders.json").is_file() {
-                let configured = configured_embedding_descriptor_in(
-                    &self.embed_config_dir,
-                    self.dimensions,
-                )?;
-                if !persisted.compatible(&configured) {
-                    return Err(persisted_marker_refusal(&persisted, &configured));
                 }
             }
             return Ok(());
