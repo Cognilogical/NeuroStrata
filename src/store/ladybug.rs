@@ -21165,7 +21165,8 @@ fn read_metadata_fallback_rows(
         // rule never reaches this caller. When publication could not be read
         // (`None`), every pin outside the caller's generations is treated as
         // another worktree's. An exact-target row names other rows by id, so
-        // its targets are never read as `ns::path` aliases.
+        // its `governs` entries are never read as file paths, bare or
+        // `ns::path`.
         let exact = metadata
             .get("exact_edge_targets")
             .and_then(Value::as_bool)
@@ -21177,10 +21178,10 @@ fn read_metadata_fallback_rows(
             })
         };
         let declared_paths: Vec<String> = match metadata.get("governs") {
-            Some(Value::Array(governs)) => governs
+            Some(Value::Array(governs)) if !exact => governs
                 .iter()
                 .filter_map(Value::as_str)
-                .map(|declared| match exact || pinned_to_live(declared) {
+                .map(|declared| match pinned_to_live(declared) {
                     true => declared,
                     false => {
                         crate::parser::ingest::own_namespace_path(safe_ns, declared).unwrap_or(declared)
@@ -31695,12 +31696,18 @@ eurostrata\src\daemon.rs",
         assert_eq!(ids, ["pinned", "plain-ns"], "{hits:?}");
     }
 
-    /// An exact-target row names other rows by id: its `probe::3::src/a.rs`
-    /// is a note id, never read as the file `src/a.rs`.
+    /// An exact-target row names other rows by id: neither its
+    /// `probe::3::src/a.rs` nor a bare `src/a.rs` is read as the file
+    /// `src/a.rs`.
     #[tokio::test]
     async fn a_fallback_never_reads_an_exact_target_as_a_file_path() {
         let store = retired_test_store().await;
-        for (id, exact) in [("ordinary", false), ("exact", true)] {
+        for (id, exact, target) in [
+            ("ordinary", false, "probe::3::src/a.rs"),
+            ("exact", true, "probe::3::src/a.rs"),
+            ("ordinary-bare", false, "src/a.rs"),
+            ("exact-bare", true, "src/a.rs"),
+        ] {
             store
                 .upsert(
                     "probe",
@@ -31710,7 +31717,7 @@ eurostrata\src\daemon.rs",
                         "fact",
                         "agent",
                         json!({
-                            "governs": ["probe::3::src/a.rs"],
+                            "governs": [target],
                             "exact_edge_targets": exact,
                             "valid_from": 1_700_000_000,
                         }),
@@ -31733,8 +31740,9 @@ eurostrata\src\daemon.rs",
             )
             .await
             .expect("graph read succeeds");
-        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
-        assert_eq!(ids, ["ordinary"], "{hits:?}");
+        let mut ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["ordinary", "ordinary-bare"], "{hits:?}");
     }
 
     /// With no edge to lean on, the fallback reads a pin to the caller's own
