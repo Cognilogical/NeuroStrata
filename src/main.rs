@@ -61,6 +61,8 @@ mod streaming;
 mod synaptic_mesh;
 mod task;
 mod telemetry;
+#[cfg(test)]
+mod test_support;
 mod time_series;
 mod tools;
 mod traits;
