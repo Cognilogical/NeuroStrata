@@ -83,7 +83,7 @@ For high-risk operations or self-reinforced test checks, the guard subsystem int
 The sandbox invocation (`src/guard/sandbox.rs`) is:
 
 ```bash
-printf '%s\n' "<payload>" | podman run --name=neurostrata-sandbox-<uuid> --rm -i --cap-drop=ALL --pids-limit=256 --memory=512m --network=none -v=<cwd>:/workspace:ro --tmpfs=/tmp -w=/workspace alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab sh -s
+printf '%s\n' "<payload>" | podman run --name=neurostrata-sandbox-<uuid> --rm -i --cap-drop=ALL --pids-limit=256 --memory=512m --network=none --read-only -v=<cwd>:/workspace:ro --tmpfs=/tmp:size=64m -w=/workspace alpine@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab sh -s
 ```
 
 - `--rm` -- the container is ephemeral; nothing survives the run.
@@ -91,8 +91,8 @@ printf '%s\n' "<payload>" | podman run --name=neurostrata-sandbox-<uuid> --rm -i
 - `-i` / `sh -s` -- the script payload is piped over standard input rather than passed as a `-c <payload>` command-line argument, keeping untrusted payloads off the host process command line (`neurostrata-911e`).
 - The image is pinned by digest (`alpine@sha256:...`), never by tag, and the run passes `--cap-drop=ALL`, `--pids-limit=256`, and `--memory=512m`, so the payload gets no Linux capabilities and bounded pids and memory.
 - `--network=none` -- no network namespace, so the sandbox cannot phone home.
-- `-v=<cwd>:/workspace:ro` -- the project directory is mounted **read-only**; the sandbox cannot write to the host filesystem. (There is no `--read-only` container flag -- the read-only guarantee comes from the `:ro` mount.)
-- `--tmpfs=/tmp` -- scratch space in memory, so a sandbox that writes to `/tmp` cannot touch the host.
+- `--read-only` and `-v=<cwd>:/workspace:ro` -- the container root filesystem and the project mount are both **read-only**; the sandbox cannot write to the host filesystem.
+- `--tmpfs=/tmp:size=64m` -- bounded scratch space (64 MiB) in memory, so a sandbox that writes to `/tmp` cannot touch the host or grow without limit.
 - `-w=/workspace` -- the working directory inside the container.
 
 Three properties bound the sandbox:

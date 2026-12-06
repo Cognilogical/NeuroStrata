@@ -60,6 +60,65 @@ fn sandbox_concurrency() -> &'static tokio::sync::Semaphore {
     SANDBOX_CONCURRENCY.get_or_init(|| tokio::sync::Semaphore::new(effective_sandbox_runs()))
 }
 
+/// Process-global quarantine registry of container names whose cleanup
+/// failed and are suspected still live. The next launch drains it (bounded
+/// re-removal) and refuses to start beside a container that will not clear,
+/// instead of releasing the permit into an orphan window.
+static SANDBOX_QUARANTINE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::OnceLock::new();
+
+fn quarantine_registry() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    SANDBOX_QUARANTINE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn quarantine_record(name: &str) {
+    if let Ok(mut set) = quarantine_registry().lock() {
+        set.insert(name.to_string());
+    }
+}
+
+fn quarantine_forget(name: &str) {
+    if let Ok(mut set) = quarantine_registry().lock() {
+        set.remove(name);
+    }
+}
+
+#[cfg(test)]
+fn quarantine_contains(name: &str) -> bool {
+    match quarantine_registry().lock() {
+        Ok(set) => set.contains(name),
+        Err(_) => false,
+    }
+}
+
+/// Drain the quarantine registry before a new run acquires a permit: re-attempt
+/// the bounded removal of every parked container and drop the names that
+/// clear. Returns a refusal reason when a parked container will not clear, so
+/// the caller rejects the launch rather than starting beside the orphan.
+fn drain_sandbox_quarantine(engine: &str) -> Option<String> {
+    let names: Vec<String> = {
+        let Ok(set) = quarantine_registry().lock() else {
+            return Some(
+                "sandbox quarantine registry was unavailable; refusing to start beside any parked container"
+                    .to_string(),
+            );
+        };
+        set.iter().cloned().collect()
+    };
+    for name in names {
+        let result = remove_container_sync(engine, &name, Duration::from_secs(2));
+        if sync_cleanup_failure(result, &name).is_none() {
+            quarantine_forget(&name);
+        } else {
+            return Some(format!(
+                "Sandbox container cleanup for {name} failed; refusing to run beside a still-live container"
+            ));
+        }
+    }
+    None
+}
+
 /// Derive the live permit count from BOTH a configurable aggregate budget and
 /// the host's available memory, reserving 20% for the daemon and other
 /// processes. Eight 512 MiB containers can otherwise trigger a host-wide OOM
@@ -486,6 +545,25 @@ fn working_directory_refusal_with_home_and_case(
 /// require the same canonical target that passed validation. `Err` carries
 /// the reason the caller must reject rather than mount.
 fn revalidate_mount_cwd(original: &str, validated: &str) -> Result<String, String> {
+    revalidate_mount_cwd_with(
+        original,
+        validated,
+        &crate::daemon::resolve_project_root(),
+        &sandbox_allowed_external_dirs(),
+    )
+}
+
+/// Launch-time revalidation core: the canonical target must equal the
+/// validated one, stay off the forbidden host paths, and still resolve inside
+/// the caller's workspace (project root plus `allowed_external_dirs`) -- the
+/// allowlist may have been revoked in the queue window between validation and
+/// launch, so the blacklist alone is not enough at mount time.
+fn revalidate_mount_cwd_with(
+    original: &str,
+    validated: &str,
+    root: &Path,
+    allowlist: &[PathBuf],
+) -> Result<String, String> {
     let resolved = std::fs::canonicalize(original)
         .map_err(|e| format!("working directory disappeared before launch: {original} ({e})"))?
         .to_string_lossy()
@@ -495,12 +573,29 @@ fn revalidate_mount_cwd(original: &str, validated: &str) -> Result<String, Strin
             "working directory changed between validation and launch: {validated} -> {resolved}"
         ));
     }
+    if let Some(refused) = workspace_cwd_refusal_with(Path::new(&resolved), root, allowlist) {
+        return Err(format!(
+            "workspace mount refused at launch: {resolved} ({refused})"
+        ));
+    }
     if let Some(refused) = working_directory_refusal(&resolved) {
         return Err(format!(
             "mount target refused at launch: {resolved} ({refused})"
         ));
     }
     Ok(resolved)
+}
+
+/// Deterministic refusal for a sandbox launch whose prior cleanup left a
+/// container live; the caller must not start beside the orphan.
+fn sandbox_quarantine_reject(reason: String) -> ValidateVerdict {
+    ValidateVerdict::DeterministicReject {
+        reasons: vec![format!("Security violation: {reason}")],
+        constraints: vec![
+            "Never start a sandbox run beside a container that failed cleanup and may still be live."
+                .to_string(),
+        ],
+    }
 }
 
 /// Evaluate a payload in the sandbox, mapping a timeout to a rejection only
@@ -520,6 +615,13 @@ async fn evaluate_with_timeout(
     limit: Duration,
 ) -> anyhow::Result<ValidateVerdict> {
     let start = std::time::Instant::now();
+
+    // A prior run's cleanup may have failed and left its container alive; a
+    // new run must not stack beside the orphan, so drain the quarantine
+    // before acquiring a permit.
+    if let Some(reason) = drain_sandbox_quarantine(engine) {
+        return Ok(sandbox_quarantine_reject(reason));
+    }
 
     // One process-wide permit per live run, held across spawn/timeout/cleanup
     // so concurrent validations cannot collectively exhaust the host.
@@ -881,8 +983,10 @@ impl CleanupOutcome {
 /// its own cleanup path completes. The guard OWNS the run permit: when
 /// armed, the synchronous, bounded removal runs in `Drop` before the
 /// permit is released, so a successful removal finishes before any new
-/// run can start. A failed removal is logged and the permit is released
-/// anyway, so the container may still be running when a later run starts.
+/// run can start. When the removal fails the container name is parked in the
+/// process-wide quarantine registry; the next launch drains it and refuses to
+/// run beside a still-live container instead of releasing the permit into an
+/// orphan window.
 struct ContainerCleanupGuard {
     engine: String,
     name: String,
@@ -913,6 +1017,10 @@ impl Drop for ContainerCleanupGuard {
         let result = remove_container_sync(&self.engine, &self.name, Duration::from_secs(2));
         if let Some(reason) = sync_cleanup_failure(result, &self.name) {
             warn!("Sandbox cancellation: {reason}");
+            // The container may still be live; park its name so the next
+            // launch refuses to start beside the orphan instead of silently
+            // stacking a new container on top of it.
+            quarantine_record(&self.name);
         }
     }
 }
@@ -1539,7 +1647,7 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(
-            revalidate_mount_cwd(&original, &validated).as_deref(),
+            revalidate_mount_cwd_with(&original, &validated, dir.path(), &[]).as_deref(),
             Ok(validated.as_str())
         );
 
@@ -1547,10 +1655,45 @@ mod tests {
         // the directory the refusal check inspected.
         std::fs::remove_file(&link).expect("remove link");
         std::os::unix::fs::symlink(&real_b, &link).expect("symlink to b");
-        let err = revalidate_mount_cwd(&original, &validated).unwrap_err();
+        let err = revalidate_mount_cwd_with(&original, &validated, dir.path(), &[]).unwrap_err();
         assert!(
             err.contains("changed between validation and launch"),
             "symlink swap must be rejected: {err}"
+        );
+    }
+
+    #[test]
+    fn revalidate_mount_cwd_refuses_a_directory_revoked_after_validation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project_root = dir.path().join("project-root");
+        let allowed = dir.path().join("allowed-external");
+        std::fs::create_dir_all(&project_root).expect("create project root");
+        std::fs::create_dir_all(&allowed).expect("create allowed dir");
+        let allowed_str = allowed.to_string_lossy().into_owned();
+        let validated = std::fs::canonicalize(&allowed)
+            .expect("canonicalize allowed")
+            .to_string_lossy()
+            .into_owned();
+
+        // Validation-time state: the directory is allowlisted, so it passed.
+        assert!(
+            revalidate_mount_cwd_with(
+                &allowed_str,
+                &validated,
+                &project_root,
+                std::slice::from_ref(&allowed)
+            )
+            .is_ok(),
+            "an allowlisted directory stays mountable at launch"
+        );
+
+        // The allowlist entry is revoked in the queue window between
+        // validation and launch; the launch-time re-check must refuse it.
+        let err = revalidate_mount_cwd_with(&allowed_str, &validated, &project_root, &[])
+            .expect_err("a directory revoked after validation must be refused at launch");
+        assert!(
+            err.contains("workspace mount refused at launch"),
+            "the launch refusal must come from the workspace check: {err}"
         );
     }
 
@@ -1595,7 +1738,8 @@ mod tests {
     async fn a_full_sandbox_queue_rejects_within_its_deadline() {
         let _guard = lock_semaphore_async().await;
         let sem = sandbox_concurrency();
-        let held: Vec<_> = (0..effective_sandbox_runs())
+        let available = sem.available_permits();
+        let held: Vec<_> = (0..available)
             .map(|_| sem.try_acquire().expect("permit"))
             .collect();
         let started = std::time::Instant::now();
@@ -1657,6 +1801,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn cancellation_guard_removes_the_named_container() {
+        let _guard = lock_semaphore_async().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = dir.path().join("engine.sh");
         let log = dir.path().join("calls.log");
@@ -1822,6 +1967,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn permit_is_held_until_container_cleanup_finishes() {
+        let _guard = lock_semaphore_async().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = dir.path().join("slow-engine.sh");
         let log = dir.path().join("calls.log");
@@ -1846,6 +1992,47 @@ mod tests {
         assert!(
             calls.contains("rm -f hold-permit"),
             "guard drop must finish removal before the permit is released: {calls}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_failure_parks_container_and_next_launch_is_refused() {
+        let _guard = lock_semaphore_async().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = dir.path().join("failing-rm.sh");
+        std::fs::write(&engine, "#!/bin/sh\nexit 1\n").expect("write engine");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod engine");
+
+        let permit = acquire_sandbox_permit(Duration::from_millis(100))
+            .await
+            .expect("permit");
+        let guard = ContainerCleanupGuard::new(
+            &engine.to_string_lossy(),
+            "neurostrata-sandbox-quarantined",
+            permit,
+        );
+        drop(guard);
+
+        assert!(
+            quarantine_contains("neurostrata-sandbox-quarantined"),
+            "a failed cleanup must park the container for the next launch"
+        );
+
+        let reason = drain_sandbox_quarantine(&engine.to_string_lossy())
+            .expect("a subsequent run beside a still-live container must be refused");
+        assert!(
+            reason.contains("neurostrata-sandbox-quarantined"),
+            "the refusal must name the parked container: {reason}"
+        );
+
+        // Clear the stale entry so later tests in this binary start clean.
+        quarantine_forget("neurostrata-sandbox-quarantined");
+        assert!(
+            drain_sandbox_quarantine(&engine.to_string_lossy()).is_none(),
+            "an empty quarantine set must not refuse a launch"
         );
     }
 
