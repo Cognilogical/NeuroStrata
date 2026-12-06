@@ -298,7 +298,7 @@ check_workflow_steps() {
     return 0
 }
 
-# Test 8: Windows override step present in all 3 matrix workflows, and build.ps1 clears RUSTC_WRAPPER
+# Test 8: Windows override step present in all 3 matrix workflows, and build.ps1 overrides the wrapper
 test_windows_override_in_workflows_and_buildps1() {
     local workflow file line_override line_build buildps1 line_clear line_cargo
     local workflows=(ci.yml nightly.yml release.yml)
@@ -332,11 +332,13 @@ EOF
 
     buildps1="$REPO_ROOT/scripts/build.ps1"
     [ -f "$buildps1" ] || { echo "Missing $buildps1"; return 1; }
-    grep -q "\$env:RUSTC_WRAPPER = " "$buildps1" || { echo "build.ps1 missing RUSTC_WRAPPER clear"; return 1; }
-    line_clear=$(grep -n "\$env:RUSTC_WRAPPER" "$buildps1" | head -1 | cut -d: -f1)
-    line_cargo=$(grep -n "& \$cargo @cargoArgList" "$buildps1" | head -1 | cut -d: -f1)
-    [ -n "$line_clear" ] && [ -n "$line_cargo" ] || { echo "build.ps1 missing clear or cargo line"; return 1; }
-    [ "$line_clear" -lt "$line_cargo" ] || { echo "build.ps1: RUSTC_WRAPPER clear not before cargo"; return 1; }
+    # An empty $env:RUSTC_WRAPPER is deleted in Windows PowerShell 5.1, so the
+    # cargo call itself must override the config wrapper.
+    grep -q "& \$cargo --config \"build.rustc-wrapper=''\" @cargoArgList" "$buildps1" \
+        || { echo "build.ps1: cargo call does not override build.rustc-wrapper"; return 1; }
+    if grep -q "\$env:RUSTC_WRAPPER = ''" "$buildps1"; then
+        echo "build.ps1: an empty \$env:RUSTC_WRAPPER does not survive in PowerShell 5.1"; return 1
+    fi
 
     return 0
 }

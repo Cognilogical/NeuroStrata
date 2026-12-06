@@ -459,10 +459,11 @@ Write-Host ''
 
 Push-Location $repoRoot
 try {
-    # Repository Unix semaphore cannot execute on Windows; clear the wrapper
-    # env var so Cargo does not attempt to run the Bash script.
-    $env:RUSTC_WRAPPER = ''
-    & $cargo @cargoArgList
+    # .cargo/config.toml names a Bash rustc wrapper that cannot run on
+    # Windows. Override it in Cargo's config: assigning '' to
+    # $env:RUSTC_WRAPPER deletes the variable in Windows PowerShell 5.1,
+    # so Cargo would fall back to the wrapper in the config file.
+    & $cargo --config "build.rustc-wrapper=''" @cargoArgList
     $exitCode = $LASTEXITCODE
 } finally {
     Pop-Location
