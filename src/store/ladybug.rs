@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -68,8 +68,9 @@ async fn search_inner(
     exact: bool,
     search_mode: crate::traits::SearchMode,
 ) -> Result<DomainSearchOutcome> {
-    // `_quarantine` is a recovery-only namespace: no ordinary vector search
-    // path may scan or return rows whose owner could not be recovered.
+    // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
+    // namespace is recovery-only: no ordinary vector search path may scan or
+    // return rows whose owner could not be recovered.
     if namespace == QUARANTINE_NAMESPACE {
         return Ok(DomainSearchOutcome {
             results: Vec::new(),
@@ -235,7 +236,20 @@ async fn search_inner(
     let outcome = store
         .with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            let vec_str = cypher_float_array(&vector);
+            let vec_str = format!(
+                "[{}]",
+                // R16: defense-in-depth (no native bind in lbug 0.20.4).
+                // Always emit decimal (e.g. 0 → 0.0) so ARRAY_DISTANCE
+                // binder never sees pure-integer arrays.
+                vector.iter().map(|f| {
+                    let s = format!("{}", f);
+                    if s.contains('.') || s.contains('e') || s.contains('E') {
+                        s
+                    } else {
+                        format!("{}.0", s)
+                    }
+                }).collect::<Vec<_>>().join(",")
+            );
             let now = chrono::Utc::now().timestamp();
 
             // Active generations for this namespace, resolved per source so a
@@ -1493,8 +1507,6 @@ impl OpenProvenance {
 
 pub struct LadybugStore {
     local_path: PathBuf,
-    /// Resolved hard cap on the store's bytes (#414); 0 means no cap.
-    max_db_bytes: u64,
     dimensions: usize,
     db: Arc<Database>,
     dirty: Arc<Dirty>,
@@ -1622,6 +1634,10 @@ pub struct LadybugStore {
     /// The report of this process's store-open migration (`#408`), retained
     /// after `init` so callers and tests can inspect what the open did.
     migration_report: Arc<std::sync::Mutex<Option<MigrationReport>>>,
+    /// Set when the last store-open migration ended in a leg that must be
+    /// retried (`#17`): the alias recording pass failed partway, so the
+    /// durable alias table cannot be trusted until a later `init` reconciles it.
+    migration_recovery_pending: std::sync::atomic::AtomicBool,
     /// The number of `linked_files` census queries this store has run.
     ///
     /// The census used to cost one query per 128 hit ids, so the total work
@@ -1959,15 +1975,6 @@ impl Dirty {
     }
 }
 
-/// Byte-denominated limits resolved once from `store.*` in the config and the
-/// environment (#414). 0 means no cap for `max_db_bytes` and engine sizing for
-/// `buffer_pool_bytes`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StoreLimits {
-    pub buffer_pool_bytes: u64,
-    pub max_db_bytes: u64,
-}
-
 /// Marks the store dirty when a blocking write ends, whatever the outcome.
 ///
 /// Constructed inside the blocking task immediately before the statement runs,
@@ -1984,538 +1991,84 @@ impl Drop for MarkDirtyOnDrop {
     }
 }
 
-/// Default pool: measured on a copy of a 739 MB store, three passes over every
-/// namespace, 384 MB queries ran as fast as the engine default (within
-/// run-to-run noise) and cut peak memory by about 15%; 256 MB was 15 to 30%
-/// slower and 192 MB about 50% slower.
-pub(crate) const DEFAULT_BUFFER_POOL_BYTES: u64 = 384 * 1024 * 1024;
+/// Normal open: checksums on, and replay failures throw. The throw is the whole
+/// point -- with it off the engine swallows a failed verification, opens anyway
+/// and silently drops every record it could not authenticate, which is exactly
+/// the outcome this code exists to make visible.
+fn verifying_config() -> SystemConfig {
+    with_buffer_pool(SystemConfig::default().throw_on_wal_replay_failure(true))
+}
 
 /// Smallest buffer pool the daemon will run with. Measured on a copy of a
 /// 705 MB store: 96 MB and up completed every query, 64 MB failed 8 of 12
 /// with "Unable to allocate memory! The buffer pool is full". The floor sits
 /// above the last size that worked because the largest query depends on the
 /// data, which grows.
-pub(crate) const MIN_BUFFER_POOL_BYTES: u64 = 128 * 1024 * 1024;
+const MIN_BUFFER_POOL_MB: u64 = 128;
 
 /// The pool size in force, for the error message that tells a caller what to
 /// change. 0 means the engine sized it.
-static BUFFER_POOL_BYTES_IN_USE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static BUFFER_POOL_MB_IN_USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Resolve `store.buffer_pool_bytes` and `store.max_db_bytes` with the
-/// environment overrides applied (#414). `NEUROSTRATA_BUFFER_POOL_BYTES` and
-/// `NEUROSTRATA_MAX_DB_BYTES` win when they parse; an unparseable value warns
-/// and falls back to the config. Pool 0 and cap 0 both mean "no bound".
-/// The megabyte variable has no seat at this table: [`crate::config::reject_legacy_pool_env`]
-/// fails closed on it before any store is opened.
-fn resolve_store_limits(
-    configured_pool_bytes: Option<u64>,
-    configured_max_db_bytes: Option<u64>,
-    env_pool: Option<&str>,
-    env_cap: Option<&str>,
-) -> (StoreLimits, Vec<String>) {
-    let mut notes = Vec::new();
-
-    let configured_pool = configured_pool_bytes.unwrap_or(DEFAULT_BUFFER_POOL_BYTES);
-    let mut pool = match env_pool.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(value) => match value.parse::<u64>() {
-            Ok(bytes) => bytes,
+/// What size, in MB, to give the buffer pool, and what to say about it.
+/// `configured` is `storage_hygiene.buffer_pool_mb`; `env` is
+/// `NEUROSTRATA_BUFFER_POOL_MB`, which wins when it parses. 0 means "let the
+/// engine decide". Anything else below the floor is raised to it.
+fn resolve_buffer_pool_mb(configured: u64, env: Option<&str>) -> (u64, Option<String>) {
+    let mut note = None;
+    let wanted = match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
             Err(_) => {
-                notes.push(format!(
-                    "NEUROSTRATA_BUFFER_POOL_BYTES={value:?} is not a number of bytes; using {configured_pool} from the config"
+                note = Some(format!(
+                    "NEUROSTRATA_BUFFER_POOL_MB={v:?} is not a number of megabytes; using {configured} from the config"
                 ));
-                configured_pool
+                configured
             }
         },
-        None => configured_pool,
+        None => configured,
     };
-    if pool != 0 && pool < MIN_BUFFER_POOL_BYTES {
-        notes.push(format!(
-            "a buffer pool of {pool} bytes is below the {MIN_BUFFER_POOL_BYTES} byte floor \
-             (queries fail under it); using {MIN_BUFFER_POOL_BYTES} bytes"
+    if wanted == 0 {
+        return (0, note);
+    }
+    if wanted < MIN_BUFFER_POOL_MB {
+        note = Some(format!(
+            "a buffer pool of {wanted} MB is below the {MIN_BUFFER_POOL_MB} MB floor (queries fail under it); using {MIN_BUFFER_POOL_MB} MB"
         ));
-        pool = MIN_BUFFER_POOL_BYTES;
+        return (MIN_BUFFER_POOL_MB, note);
     }
-
-    let configured_cap = configured_max_db_bytes.unwrap_or(0);
-    let cap = match env_cap.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(value) => match value.parse::<u64>() {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                notes.push(format!(
-                    "NEUROSTRATA_MAX_DB_BYTES={value:?} is not a number of bytes; using {configured_cap} from the config"
-                ));
-                configured_cap
-            }
-        },
-        None => configured_cap,
-    };
-
-    (
-        StoreLimits {
-            buffer_pool_bytes: pool,
-            max_db_bytes: cap,
-        },
-        notes,
-    )
+    (wanted, note)
 }
 
-/// The configured byte limits. A missing config file is the normal case and
-/// says nothing; an unreadable one warns and leaves the defaults in force.
-fn configured_store_limits() -> (Option<u64>, Option<u64>) {
-    match crate::config::Config::default_path() {
-        Ok(path) if !path.exists() => (None, None),
-        Ok(path) => {
-            let config = crate::config::Config::load().unwrap_or_else(|e| {
-                panic!(
-                    "could not read {} for store limits, refusing to open without the configured                      cap: {e}. Fix the config, or remove it to use the built-in defaults.",
-                    path.display()
-                )
-            });
-            (config.store.buffer_pool_bytes, config.store.max_db_bytes)
-        }
-        Err(e) => panic!(
-            "could not determine the config path for store limits, refusing to open uncapped: {e}"
-        ),
-    }
-}
-
-/// Resolve the limits from config plus environment, recording the pool in use
-/// for error messages and saying the effective settings once per process.
-fn resolved_store_limits() -> StoreLimits {
+/// Caps the engine's buffer pool per `NEUROSTRATA_BUFFER_POOL_MB` env only.
+/// (bytes-only config governs; mb config field removed per owner ruling 2026-11-27)
+fn with_buffer_pool(cfg: SystemConfig) -> SystemConfig {
     static SAID: std::sync::Once = std::sync::Once::new();
-    // Fail closed even when a caller bypasses config loading: the legacy
-    // variable must never reach an engine config.
-    crate::config::reject_legacy_pool_env()
-        .expect("the buffer pool is byte-denominated only (#414)");
-    let (configured_pool, configured_cap) = configured_store_limits();
-    let env_pool = std::env::var("NEUROSTRATA_BUFFER_POOL_BYTES").ok();
-    let env_cap = std::env::var("NEUROSTRATA_MAX_DB_BYTES").ok();
-    let (limits, notes) = resolve_store_limits(
-        configured_pool,
-        configured_cap,
-        env_pool.as_deref(),
-        env_cap.as_deref(),
-    );
-    BUFFER_POOL_BYTES_IN_USE.store(
-        limits.buffer_pool_bytes,
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    let configured = 0u64;
+    let env = std::env::var("NEUROSTRATA_BUFFER_POOL_MB").ok();
+    let (mb, note) = resolve_buffer_pool_mb(configured, env.as_deref());
+    BUFFER_POOL_MB_IN_USE.store(mb, std::sync::atomic::Ordering::Relaxed);
     SAID.call_once(|| {
-        for note in &notes {
-            eprintln!("WARNING: {note}");
+        if let Some(n) = &note {
+            eprintln!("WARNING: {n}");
         }
-        if limits.buffer_pool_bytes == 0 {
-            eprintln!("Buffer pool: sized by the engine (store.buffer_pool_bytes = 0)");
+        if mb == 0 {
+            eprintln!("Buffer pool: sized by the engine");
         } else {
-            eprintln!("Buffer pool: capped at {} bytes", limits.buffer_pool_bytes);
-        }
-        if limits.max_db_bytes == 0 {
-            eprintln!("Store size cap: none (store.max_db_bytes = 0)");
-        } else {
-            eprintln!("Store size cap: {} bytes", limits.max_db_bytes);
+            eprintln!("Buffer pool: capped at {mb} MB");
         }
     });
-    limits
-}
-
-/// The engine refuses a `max_db_size` below 8 MiB, so the backstop never goes
-/// under this even when the cap does.
-const ENGINE_MIN_DB_BYTES: u64 = 8 * 1024 * 1024;
-
-/// The largest power of two a `u64` can hold. `u64::next_power_of_two` panics
-/// above `1 << 63`, so the backstop's round-up saturates here.
-const MAX_POWER_OF_TWO_U64: u64 = 1 << 63;
-
-/// The engine's `max_db_size` backstop: a store that is already above a newly
-/// lowered cap must still open so it can be read, archived, and pruned. A cap
-/// of 0 leaves the engine's own default alone. The engine rejects a
-/// `max_db_size` that is not a power of two, so the chosen size is rounded up.
-/// `next_power_of_two` panics above `1 << 63`, so the round-up saturates at
-/// that largest power-of-two `u64` instead of overflowing on a wild byte count.
-fn size_cap_backstop(cap: u64, current_store_bytes: u64) -> Option<u64> {
-    (cap != 0).then(|| {
-        cap.max(current_store_bytes)
-            .max(ENGINE_MIN_DB_BYTES)
-            .checked_next_power_of_two()
-            .unwrap_or(MAX_POWER_OF_TWO_U64)
-    })
-}
-
-/// Apply the resolved limits to a `SystemConfig`. Separation from
-/// [`resolved_store_limits`] keeps the policy testable without touching the
-/// process environment.
-fn with_limits_on(
-    mut cfg: SystemConfig,
-    limits: StoreLimits,
-    current_store_bytes: u64,
-) -> SystemConfig {
-    if limits.buffer_pool_bytes > 0 {
-        cfg = cfg.buffer_pool_size(limits.buffer_pool_bytes);
+    if mb == 0 {
+        cfg
+    } else {
+        cfg.buffer_pool_size(buffer_pool_bytes(mb))
     }
-    if let Some(backstop) = size_cap_backstop(limits.max_db_bytes, current_store_bytes) {
-        cfg = cfg.max_db_size(backstop);
-    }
-    cfg
 }
 
-/// Normal open: checksums on, and replay failures throw. The throw is the whole
-/// point -- with it off the engine swallows a failed verification, opens anyway
-/// and silently drops every record it could not authenticate, which is exactly
-/// the outcome this code exists to make visible.
-fn verifying_config() -> SystemConfig {
-    engine_config_for(resolved_store_limits(), 0)
-}
-
-/// The production open's config: like [`verifying_config`], but the size-cap
-/// backstop knows the store's current bytes so an over-cap store still opens.
-fn verifying_config_for(local_path: &std::path::Path) -> SystemConfig {
-    engine_config_for(resolved_store_limits(), current_store_bytes_at(local_path))
-}
-
-fn with_store_limits_at(cfg: SystemConfig, current_store_bytes: u64) -> SystemConfig {
-    with_limits_on(cfg, resolved_store_limits(), current_store_bytes)
-}
-
-/// The engine config a store is opened with for explicit [`StoreLimits`].
-/// Production passes the resolved limits; tests pass explicit ones so the two
-/// enforcement layers can be exercised without process-global config or
-/// environment.
-fn engine_config_for(limits: StoreLimits, current_store_bytes: u64) -> SystemConfig {
-    with_limits_on(
-        SystemConfig::default().throw_on_wal_replay_failure(true),
-        limits,
-        current_store_bytes,
-    )
-}
-
-/// The store's current on-disk footprint: the database plus both write-ahead
-/// log sides, measured from the filesystem so an uncheckpointed write counts.
-/// Errors are returned, never read as zero: on the admission path a failed
-/// measurement must refuse a capped write, not admit it (#453 review).
-fn measure_store_bytes_at(local_path: &std::path::Path) -> std::io::Result<u64> {
-    let db_bytes = match std::fs::metadata(local_path) {
-        Ok(metadata) => metadata.len(),
-        // A fresh store has no database file yet; that is a real zero.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => return Err(e),
-    };
-    let (active, frozen) = try_wal_pair_sizes(local_path)?;
-    Ok(db_bytes.saturating_add(active).saturating_add(frozen))
-}
-
-/// Lenient measurement for open/config and tests: an unmeasurable store is
-/// reported as empty there because those paths do not admit writes. The
-/// admission path uses [`measure_store_bytes_at`] and fails closed.
-fn current_store_bytes_at(local_path: &std::path::Path) -> u64 {
-    measure_store_bytes_at(local_path).unwrap_or(0)
-}
-
-/// Inclusive boundary: a write that lands exactly on the cap fits; one byte
-/// past it does not. A cap of 0 never refuses.
-fn would_exceed_cap(current: u64, incoming: u64, cap: u64) -> bool {
-    cap != 0 && current.saturating_add(incoming) > cap
-}
-
-/// Sidecar lock for the byte-cap admission. The in-process writer turn only
-/// orders clones of one `LadybugStore`; a second handle (or a second process)
-/// has its own turn, so the check needs an OS-held file lock to be
-/// authoritative across handles too (#453 review).
-fn cap_lock_path_for(local_path: &std::path::Path) -> std::path::PathBuf {
-    canonical_store_path(local_path).with_extension("store-cap.lock")
-}
-
-/// Resolve symlinks and `..` components before deriving a shared sidecar
-/// path. A database that does not exist yet has no canonical form, so the
-/// nearest existing ancestor is resolved and the missing tail appended; two
-/// aliases of a fresh store then still agree on one lock.
-fn canonical_store_path(local_path: &std::path::Path) -> std::path::PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(local_path) {
-        return canonical;
-    }
-    let mut ancestor = local_path.parent();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while let Some(dir) = ancestor {
-        if let Ok(base) = std::fs::canonicalize(dir) {
-            let mut resolved = base;
-            for part in tail.iter().rev() {
-                resolved.push(part);
-            }
-            return resolved;
-        }
-        if let Some(name) = dir.file_name() {
-            tail.push(name.to_os_string());
-        }
-        ancestor = dir.parent();
-    }
-    local_path.to_path_buf()
-}
-
-/// Refuse before any write, naming both the current size and the cap. The only
-/// supported remedies are raising the cap or deleting one hallucinated id via
-/// the CLI; bulk deletion and DB removal are never suggested (#453 review).
-fn store_full_error(current: u64, incoming: u64, cap: u64) -> anyhow::Error {
-    anyhow::anyhow!(
-        "ERROR [STORE_FULL]: the store holds {current} bytes and this write needs about \
-         {incoming} more, past the {cap} byte max_db_bytes cap; raise store.max_db_bytes \
-         (NEUROSTRATA_MAX_DB_BYTES) and restart. If a specific row is a known hallucination, \
-         delete only that single id with `neurostrata-mcp delete`; bulk deletion and removing \
-         the store are not supported"
-    )
-}
-
-/// One database page of headroom per row (#453): a fixed 256-byte allowance
-/// under-counted page, index and WAL growth, so an estimate that fit could
-/// still push the exact byte boundary past the cap.
-const ROW_OVERHEAD_BYTES: u64 = 4096;
-/// Embedding index bookkeeping in addition to the four stored bytes per float.
-const VECTOR_INDEX_BYTES_PER_FLOAT: u64 = 8;
-/// One graph edge row plus its provenance columns.
-const EDGE_ROW_OVERHEAD_BYTES: u64 = 256;
-
-/// Conservative row-size estimate for the pre-write check: the vector's floats
-/// and index entry, every persisted text field, serialized metadata, and a
-/// full page of engine bookkeeping.
-fn estimate_memory_write_bytes(
-    vector_len: usize,
-    id: &str,
-    namespace: &str,
-    payload: &MemoryPayload,
-) -> u64 {
-    let vector = (vector_len as u64).saturating_mul(4 + VECTOR_INDEX_BYTES_PER_FLOAT);
-    let id = id.len() as u64;
-    let namespace = namespace.len() as u64;
-    let content = payload.content.len() as u64;
-    let user_id = payload.user_id.len() as u64;
-    let memory_type = payload.memory_type.len() as u64;
-    let agent_name = payload
-        .agent_name
-        .as_deref()
-        .map_or(0, |name| name.len() as u64);
-    let location = payload.location.len() as u64 + payload.location_lines.len() as u64;
-    let metadata = serde_json::to_vec(&payload.metadata)
-        .map(|bytes| bytes.len() as u64)
-        .unwrap_or(0);
-    vector
-        .saturating_add(id)
-        .saturating_add(namespace)
-        .saturating_add(content)
-        .saturating_add(user_id)
-        .saturating_add(memory_type)
-        .saturating_add(agent_name)
-        .saturating_add(location)
-        .saturating_add(metadata)
-        .saturating_add(ROW_OVERHEAD_BYTES)
-}
-
-/// Estimate for an ordinary row write whose fields are known as plain strings
-/// (counters, access counts, metric samples, intake receipts).
-fn estimate_field_row_bytes(fields: &[&str]) -> u64 {
-    fields.iter().fold(ROW_OVERHEAD_BYTES, |total, field| {
-        total.saturating_add(field.len() as u64)
-    })
-}
-
-/// Conservative WAL growth for a mutation that deletes or rewrites existing
-/// rows: every touched row gets a page, plus the identifier strings the
-/// statement carries. Used by maintenance admission and by the rollback
-/// backfill; only writes that must survive an already-over-cap store use the
-/// exempt recovery path (#453 re-review).
-fn estimate_maintenance_wal_bytes(fields: &[&str], rows: usize) -> u64 {
-    fields.iter().fold(
-        ROW_OVERHEAD_BYTES.saturating_mul(rows.max(1) as u64),
-        |total, field| total.saturating_add(field.len() as u64),
-    )
-}
-
-/// A bulk delete pays for every row it removes and every edge detached from
-/// those rows, not for one nominal row (#453 re-review).
-fn estimate_bulk_delete_bytes(fields: &[&str], rows: u64, edges: u64) -> u64 {
-    estimate_maintenance_wal_bytes(fields, rows.saturating_add(edges).max(1) as usize)
-}
-
-/// Conservative cost of replaying `targets` edge rows plus the metadata
-/// rewrite that carries their provenance. Used before relinking, rebinding
-/// and reconciliation so a growing write cannot pass admission on the cost
-/// of the declarer row alone (#453 follow-up).
-fn estimate_edge_targets_bytes<'a>(
-    rel_type: &str,
-    source: &str,
-    targets: impl Iterator<Item = &'a str>,
-) -> u64 {
-    // The leading allowance is the metadata row rewritten to carry the
-    // provenance; each target then gets its own edge row and full page.
-    targets.fold(ROW_OVERHEAD_BYTES, |total, target| {
-        total
-            .saturating_add(rel_type.len() as u64)
-            .saturating_add(source.len() as u64)
-            .saturating_add(target.len() as u64)
-            .saturating_add(EDGE_ROW_OVERHEAD_BYTES)
-            .saturating_add(ROW_OVERHEAD_BYTES)
-    })
-}
-
-/// Relink replays edges whose source is a real memory id, not a constant.
-/// Counting only the target under-counts long source ids (#453 re-review).
-fn estimate_edge_pairs_bytes<'a>(
-    rel_type: &str,
-    edges: impl Iterator<Item = (&'a str, &'a str)>,
-) -> u64 {
-    edges.fold(ROW_OVERHEAD_BYTES, |total, (source, target)| {
-        total
-            .saturating_add(rel_type.len() as u64)
-            .saturating_add(source.len() as u64)
-            .saturating_add(target.len() as u64)
-            .saturating_add(EDGE_ROW_OVERHEAD_BYTES)
-            .saturating_add(ROW_OVERHEAD_BYTES)
-    })
-}
-
-/// A `governs` stub is a full Memory row with a zero embedding, not just an
-/// edge: account for it before the write, not after (#453 review).
-fn estimate_stub_row_bytes(dimensions: usize, namespace: &str, declared: &str) -> u64 {
-    let path = crate::parser::ingest::normalize_node_path(declared);
-    let stub_id = crate::parser::ingest::qualified_id(namespace, &path);
-    let metadata = serde_json::json!({ "stub": true, "absolute_path": path });
-    let metadata_len = serde_json::to_vec(&metadata)
-        .map(|bytes| bytes.len() as u64)
-        .unwrap_or(0);
-    (dimensions as u64)
-        .saturating_mul(4 + VECTOR_INDEX_BYTES_PER_FLOAT)
-        .saturating_add(stub_id.len() as u64)
-        .saturating_add(namespace.len() as u64)
-        .saturating_add(declared.len() as u64)
-        .saturating_add(metadata_len)
-        .saturating_add(ROW_OVERHEAD_BYTES)
-}
-
-/// Full byte cost of one upsert: the row after canonicalization/enrichment,
-/// every declared edge row with its `edge_sources` provenance, every mention
-/// edge the enriched payload creates, and every stub node it may materialize
-/// (#453 review, #453 re-review).
-fn estimate_upsert_write_bytes(
-    vector_len: usize,
-    id: &str,
-    namespace: &str,
-    payload: &MemoryPayload,
-    dimensions: usize,
-    mentions: &[String],
-) -> u64 {
-    let mut total = estimate_memory_write_bytes(vector_len, id, namespace, payload);
-    let provenance_source = EdgeProvenanceSource::from_row(
-        &payload.metadata,
-        &payload.location,
-        &payload.location_lines,
-        &payload.content,
-    );
-    for spec in edge_specs(&payload.metadata) {
-        total = total
-            .saturating_add(spec.rel_type.len() as u64)
-            .saturating_add(spec.target_id.len() as u64)
-            .saturating_add(id.len() as u64)
-            .saturating_add(namespace.len() as u64)
-            .saturating_add(EDGE_ROW_OVERHEAD_BYTES);
-        // The write repeats the declaration and resolution strings (and the
-        // source path and hash) in `metadata.edge_sources` on the declarer.
-        let (_, entry) = edge_provenance_entry(
-            id,
-            &spec.rel_type,
-            spec.declaration_index,
-            &spec.target_id,
-            &spec.target_id,
-            "self_to_target",
-            &provenance_source,
-        );
-        total = total.saturating_add(
-            serde_json::to_vec(&entry)
-                .map(|bytes| bytes.len() as u64)
-                .unwrap_or(0),
-        );
-        if spec.rel_type == "GOVERNS"
-            && payload.memory_type == "rule"
-            && !spec
-                .target_id
-                .contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
-        {
-            total = total.saturating_add(estimate_stub_row_bytes(
-                dimensions,
-                namespace,
-                &spec.target_id,
-            ));
-        }
-    }
-    // The mention pass creates one RELATES_TO row per enriched mention. Each
-    // edge also persists its `source` (the namespace) and `evidence_id` (the
-    // declaring id), so both strings belong in the estimate (#453 re-review).
-    total
-        .saturating_add(estimate_edge_targets_bytes(
-            "RELATES_TO",
-            id,
-            mentions.iter().map(String::as_str),
-        ))
-        .saturating_add(namespace.len() as u64 * mentions.len() as u64)
-}
-
-fn estimate_action_write_bytes(
-    writes: &[crate::rdf::action::StagedMemoryWrite],
-    edge_deltas: &[crate::rdf::action::EdgeDelta],
-    namespace: &str,
-) -> u64 {
-    let rows = writes.iter().fold(0u64, |total, write| {
-        total.saturating_add(estimate_memory_write_bytes(
-            write.vector.len(),
-            &write.id,
-            namespace,
-            &write.payload,
-        ))
-    });
-    let with_deltas = edge_deltas.iter().fold(rows, |total, edge| {
-        total
-            .saturating_add(edge.source.len() as u64)
-            .saturating_add(edge.relation.len() as u64)
-            .saturating_add(edge.target.len() as u64)
-            .saturating_add(namespace.len() as u64)
-            .saturating_add(EDGE_ROW_OVERHEAD_BYTES)
-            // A materialized edge row costs a full page like every other
-            // edge estimate in this module, not only the edge allowance.
-            .saturating_add(ROW_OVERHEAD_BYTES)
-    });
-    // Every payload-declared edge whose target already exists is materialized
-    // by `conn_upsert_action_row`. At admission we cannot yet know which
-    // targets resolve, so count all of them (#453 re-review).
-    writes.iter().fold(with_deltas, |total, write| {
-        let provenance_source = EdgeProvenanceSource::from_row(
-            &write.payload.metadata,
-            &write.payload.location,
-            &write.payload.location_lines,
-            &write.payload.content,
-        );
-        edge_specs(&write.payload.metadata)
-            .into_iter()
-            .fold(total, |total, spec| {
-                let (_, entry) = edge_provenance_entry(
-                    &write.id,
-                    &spec.rel_type,
-                    spec.declaration_index,
-                    &spec.target_id,
-                    &spec.target_id,
-                    "self_to_target",
-                    &provenance_source,
-                );
-                total
-                    .saturating_add(spec.rel_type.len() as u64)
-                    .saturating_add(spec.target_id.len() as u64)
-                    .saturating_add(write.id.len() as u64)
-                    .saturating_add(namespace.len() as u64)
-                    .saturating_add(ROW_OVERHEAD_BYTES)
-                    .saturating_add(EDGE_ROW_OVERHEAD_BYTES)
-                    .saturating_add(
-                        serde_json::to_vec(&entry)
-                            .map(|bytes| bytes.len() as u64)
-                            .unwrap_or(0),
-                    )
-            })
-    })
+/// Convert MB to the engine's byte count without wrapping. An absurd configured
+/// value saturates; it must never wrap to 0 and silently disable the cap.
+fn buffer_pool_bytes(mb: u64) -> u64 {
+    mb.saturating_mul(1024 * 1024)
 }
 
 /// An engine error that says the buffer pool was too small, with what to do
@@ -2525,16 +2078,11 @@ fn explain_engine_error(e: anyhow::Error) -> anyhow::Error {
     if !text.contains("buffer pool is full") {
         return e;
     }
-    let bytes = BUFFER_POOL_BYTES_IN_USE.load(std::sync::atomic::Ordering::Relaxed);
-    let in_use = if bytes == 0 {
-        "engine-sized".to_string()
-    } else {
-        format!("{bytes} bytes")
-    };
+    let mb = BUFFER_POOL_MB_IN_USE.load(std::sync::atomic::Ordering::Relaxed);
     anyhow::anyhow!(
-        "{text} -- the database engine's buffer pool ({in_use}) is too small for this query. \
-         Raise store.buffer_pool_bytes in ~/.config/neurostrata/config.json, or set \
-         NEUROSTRATA_BUFFER_POOL_BYTES; 0 lets the engine size it, at the cost of memory."
+        "{text} -- the database engine's buffer pool ({mb} MB) is too small for this query. \
+         Raise storage_hygiene.buffer_pool_mb in ~/.config/neurostrata/config.json, or set \
+         NEUROSTRATA_BUFFER_POOL_MB; 0 lets the engine size it, at the cost of memory."
     )
 }
 
@@ -2651,7 +2199,7 @@ fn stop_checkpoints_after_pool_failure(
          ladybug.db, so checkpoints are off until one succeeds or the process restarts; writes \
          still reach the write-ahead log, which is why storage status now reports \
          checkpoints_stopped and counts skipped checkpoints in checkpoint_skips. Raise \
-         NEUROSTRATA_BUFFER_POOL_BYTES (or store.buffer_pool_bytes; 0 lets the engine size it) \
+         NEUROSTRATA_BUFFER_POOL_MB (or storage_hygiene.buffer_pool_mb; 0 lets the engine size it) \
          and restart to checkpoint them. See docs/ops/checkpoint-latch.md."
     );
 }
@@ -2716,94 +2264,69 @@ fn guarded_checkpoint(conn: &Connection, latch: &CheckpointLatch) -> CheckpointR
 }
 
 #[cfg(test)]
-mod store_limits_tests {
+mod buffer_pool_tests {
     use super::*;
 
-    const MIB: u64 = 1024 * 1024;
+    #[test]
+    fn a_huge_value_saturates_instead_of_wrapping_to_zero() {
+        assert_eq!(buffer_pool_bytes(384), 384 * 1024 * 1024);
+        assert_eq!(buffer_pool_bytes(u64::MAX), u64::MAX);
+        assert_ne!(buffer_pool_bytes(u64::MAX), 0);
+    }
 
-    fn limits(pool: Option<u64>, cap: Option<u64>) -> (StoreLimits, Vec<String>) {
-        resolve_store_limits(pool, cap, None, None)
+    #[test]
+    fn the_config_value_is_used_when_the_environment_says_nothing() {
+        assert_eq!(resolve_buffer_pool_mb(384, None), (384, None));
+        assert_eq!(resolve_buffer_pool_mb(384, Some("  ")), (384, None));
     }
 
     #[test]
     fn the_environment_wins_over_the_config() {
-        let (resolved, notes) = resolve_store_limits(
-            Some(512 * MIB),
-            Some(1024 * MIB),
-            Some("805306368"),
-            Some("2147483648"),
-        );
-        assert_eq!(resolved.buffer_pool_bytes, 768 * MIB);
-        assert_eq!(resolved.max_db_bytes, 2048 * MIB);
-        assert!(notes.is_empty(), "{notes:?}");
-
-        let (resolved, notes) =
-            resolve_store_limits(Some(512 * MIB), None, Some(" 671088640 "), Some(""));
-        assert_eq!(resolved.buffer_pool_bytes, 640 * MIB);
-        assert_eq!(resolved.max_db_bytes, 0);
-        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(resolve_buffer_pool_mb(384, Some("512")), (512, None));
+        assert_eq!(resolve_buffer_pool_mb(384, Some(" 640 ")), (640, None));
     }
 
     #[test]
-    fn an_unparseable_environment_value_falls_back_to_the_config() {
-        let (resolved, notes) = resolve_store_limits(
-            Some(512 * MIB),
-            Some(1024 * MIB),
-            Some("lots"),
-            Some("2GiB"),
-        );
-        assert_eq!(resolved.buffer_pool_bytes, 512 * MIB);
-        assert_eq!(resolved.max_db_bytes, 1024 * MIB);
-        assert!(
-            notes
-                .iter()
-                .any(|n| n.contains("NEUROSTRATA_BUFFER_POOL_BYTES")),
-            "{notes:?}"
-        );
-        assert!(
-            notes.iter().any(|n| n.contains("NEUROSTRATA_MAX_DB_BYTES")),
-            "{notes:?}"
-        );
+    fn zero_hands_the_sizing_back_to_the_engine() {
+        assert_eq!(resolve_buffer_pool_mb(0, None), (0, None));
+        assert_eq!(resolve_buffer_pool_mb(384, Some("0")), (0, None));
     }
 
     #[test]
-    fn zero_means_no_cap_and_the_default_pool_is_bytes() {
-        let (resolved, notes) = limits(None, None);
-        assert_eq!(resolved.buffer_pool_bytes, DEFAULT_BUFFER_POOL_BYTES);
-        assert_eq!(DEFAULT_BUFFER_POOL_BYTES, 384 * MIB);
-        assert_eq!(resolved.max_db_bytes, 0);
-        assert!(notes.is_empty(), "{notes:?}");
-
-        let (resolved, notes) =
-            resolve_store_limits(Some(1024 * MIB), Some(1024 * MIB), Some("0"), Some("0"));
+    fn a_value_below_the_floor_is_raised_and_said_so() {
+        let (mb, note) = resolve_buffer_pool_mb(64, None);
+        assert_eq!(mb, MIN_BUFFER_POOL_MB);
+        assert!(note.unwrap().contains("floor"));
+        let (mb, _) = resolve_buffer_pool_mb(384, Some("96"));
+        assert_eq!(mb, MIN_BUFFER_POOL_MB);
         assert_eq!(
-            resolved.buffer_pool_bytes, 0,
-            "0 hands the pool to the engine"
+            resolve_buffer_pool_mb(MIN_BUFFER_POOL_MB, None),
+            (MIN_BUFFER_POOL_MB, None)
         );
-        assert_eq!(resolved.max_db_bytes, 0, "0 means no cap");
-        assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
-    fn a_pool_below_the_floor_is_raised_and_said_so() {
-        let (resolved, notes) = limits(Some(64 * MIB), None);
-        assert_eq!(resolved.buffer_pool_bytes, MIN_BUFFER_POOL_BYTES);
-        assert_eq!(MIN_BUFFER_POOL_BYTES, 128 * MIB);
-        assert!(notes.iter().any(|n| n.contains("floor")), "{notes:?}");
+    fn an_environment_value_that_is_not_a_number_falls_back_to_the_config() {
+        let (mb, note) = resolve_buffer_pool_mb(384, Some("lots"));
+        assert_eq!(mb, 384);
+        assert!(note.unwrap().contains("NEUROSTRATA_BUFFER_POOL_MB"));
+    }
 
-        let (resolved, notes) = limits(Some(MIN_BUFFER_POOL_BYTES), None);
-        assert_eq!(resolved.buffer_pool_bytes, MIN_BUFFER_POOL_BYTES);
-        assert!(notes.is_empty(), "{notes:?}");
+    #[test]
+    fn the_default_is_above_the_floor() {
+        let default_mb = crate::storage::StorageHygieneConfig::default().buffer_pool_mb;
+        assert!(default_mb >= MIN_BUFFER_POOL_MB, "{default_mb}");
     }
 
     #[test]
     fn an_older_config_without_the_key_gets_the_default() {
-        let config: crate::config::Config =
-            serde_json::from_str(r#"{"db_path":"test.db"}"#).unwrap();
-        assert_eq!(config.store, crate::config::StoreConfig::default());
-        let (resolved, _) = limits(config.store.buffer_pool_bytes, config.store.max_db_bytes);
-        assert_eq!(resolved.buffer_pool_bytes, DEFAULT_BUFFER_POOL_BYTES);
-        assert_eq!(resolved.max_db_bytes, 0);
+        let cfg: crate::storage::StorageHygieneConfig =
+            serde_json::from_str(r#"{"checkpoint_interval_secs": 5}"#).unwrap();
+        assert_eq!(cfg.checkpoint_interval_secs, 5);
+        assert_eq!(
+            cfg.buffer_pool_mb,
+            crate::storage::StorageHygieneConfig::default().buffer_pool_mb
+        );
     }
 
     #[test]
@@ -2813,100 +2336,52 @@ mod store_limits_tests {
         );
         let text = explain_engine_error(full).to_string();
         assert!(text.contains("The buffer pool is full"), "{text}");
-        assert!(text.contains("store.buffer_pool_bytes"), "{text}");
-        assert!(text.contains("NEUROSTRATA_BUFFER_POOL_BYTES"), "{text}");
+        assert!(text.contains("storage_hygiene.buffer_pool_mb"), "{text}");
+        assert!(text.contains("NEUROSTRATA_BUFFER_POOL_MB"), "{text}");
 
         let other = explain_engine_error(anyhow::anyhow!("Parser exception: nope")).to_string();
         assert_eq!(other, "Parser exception: nope");
     }
 
-    /// Owner ruling 2026-11-27 (#414): the megabyte variable is not a setting.
-    /// It is rejected with the exact byte replacement and cannot size the pool;
-    /// the byte-denominated path keeps working.
-    #[test]
-    fn a_legacy_megabyte_env_value_is_rejected_and_never_sets_the_pool() {
-        let err = crate::config::legacy_pool_env_error("768");
-        assert!(err.contains("NEUROSTRATA_BUFFER_POOL_MB"), "{err}");
-        assert!(
-            err.contains("NEUROSTRATA_BUFFER_POOL_BYTES=805306368"),
-            "{err}"
-        );
-        assert!(crate::config::reject_legacy_pool_env_at(Some(" 768 ")).is_err());
-        assert!(crate::config::reject_legacy_pool_env_at(Some("lots")).is_err());
-        assert!(crate::config::reject_legacy_pool_env_at(None).is_ok());
-        assert!(crate::config::reject_legacy_pool_env_at(Some("")).is_ok());
-
-        let (limits, notes) = resolve_store_limits(Some(512 * MIB), None, Some("805306368"), None);
-        assert_eq!(limits.buffer_pool_bytes, 768 * MIB);
-        assert!(notes.is_empty(), "{notes:?}");
-    }
-
-    /// The env-reading wrapper itself is under test here, not only the pure
-    /// `_at` helper: if `reject_legacy_pool_env` stopped reading
-    /// `NEUROSTRATA_BUFFER_POOL_MB` or stopped forwarding its value, the
-    /// assertions below fail. Serialized and scoped: the variable is
-    /// process-wide, so the previous value is restored before the lock is
-    /// released.
-    #[test]
-    fn the_legacy_env_lookup_itself_rejects_a_set_megabyte_value() {
-        static LEGACY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _serial = LEGACY_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = std::env::var("NEUROSTRATA_BUFFER_POOL_MB").ok();
-        std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB");
-        assert!(
-            crate::config::reject_legacy_pool_env().is_ok(),
-            "an unset legacy variable is not an error"
-        );
-        std::env::set_var("NEUROSTRATA_BUFFER_POOL_MB", "768");
-        let err = crate::config::reject_legacy_pool_env()
-            .expect_err("the real env lookup must reject a set megabyte value");
-        assert!(
-            err.to_string()
-                .contains("NEUROSTRATA_BUFFER_POOL_BYTES=805306368"),
-            "{err}"
-        );
-        match previous {
-            Some(value) => std::env::set_var("NEUROSTRATA_BUFFER_POOL_MB", value),
-            None => std::env::remove_var("NEUROSTRATA_BUFFER_POOL_MB"),
+    /// A pool far under the floor must fail with the explained error, not
+    /// silently return nothing. Needs a COPY of a database (never the live one):
+    ///   NS_PROBE_DB=<dir with a copy of ladybug.db> cargo test --release \
+    ///   --bin neurostrata-mcp a_pool_too_small_for_the_data_fails_with_advice -- --ignored
+    #[tokio::test]
+    #[ignore]
+    async fn a_pool_too_small_for_the_data_fails_with_advice() {
+        use crate::traits::VectorStore;
+        let dir = std::path::PathBuf::from(std::env::var("NS_PROBE_DB").expect("NS_PROBE_DB"));
+        let cfg = SystemConfig::default()
+            .buffer_pool_size(64 * 1024 * 1024)
+            .throw_on_wal_replay_failure(true);
+        let store =
+            LadybugStore::with_system_config(&dir.join("ladybug.db"), 768, cfg).expect("open");
+        let namespaces = store.list_namespaces().await.expect("namespaces");
+        let mut advised = 0;
+        for ns in &namespaces {
+            if let Err(e) = store.search(ns, vec![0.05; 768], 5, false, false).await {
+                let text = e.to_string();
+                if text.contains("storage_hygiene.buffer_pool_mb") {
+                    advised += 1;
+                }
+            }
         }
-    }
-
-    /// PR #453 review: assert the value that reaches the engine, not just the
-    /// pure backstop helper. `SystemConfig` has no getters, so its Debug form
-    /// is the observable surface of the config passed to `Database`.
-    #[test]
-    fn with_limits_on_installs_the_backstop_and_pool_in_the_engine_config() {
-        let limits = StoreLimits {
-            buffer_pool_bytes: 512 * MIB,
-            max_db_bytes: 20 * MIB,
-        };
-        let cfg = with_limits_on(SystemConfig::default(), limits, 24 * MIB);
-        let shown = format!("{cfg:?}");
         assert!(
-            shown.contains(&format!("max_db_size: {}", 32 * MIB)),
-            "the engine must receive the computed backstop: {shown}"
-        );
-        assert!(
-            shown.contains(&format!("buffer_pool_size: {}", 512 * MIB)),
-            "the engine must receive the resolved pool: {shown}"
+            advised > 0,
+            "no search failed with the advice; the pool may be big enough here"
         );
     }
-}
-
-#[cfg(test)]
-mod checkpoint_latch_tests {
-    use super::*;
 
     /// A WAL too large for the pool to checkpoint, as one big relink leaves it:
     /// without the stop, each write's post-commit checkpoint and each periodic
     /// checkpoint failed again and grew the file each time.
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)]
     async fn a_checkpoint_out_of_pool_is_not_retried() {
         use crate::traits::VectorStore;
         // `checkpoint_failures` is process-global, and the latch tests assert
         // it does not move for a skip (#211).
-        let _guard = counter_lock();
+        let _guard = super::checkpoint_latch_tests::counter_lock();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("ladybug.db");
         let pool = |mb: u64| {
@@ -3005,6 +2480,11 @@ mod checkpoint_latch_tests {
         eprintln!("close changed ladybug.db by {on_close} bytes");
         assert_eq!(on_close, 0, "closing the store retried the checkpoint");
     }
+}
+
+#[cfg(test)]
+mod checkpoint_latch_tests {
+    use super::*;
 
     /// `checkpoint_failures` is process-global, so a test that reads it must
     /// not run beside the one test that deliberately fails checkpoints. A
@@ -3347,11 +2827,10 @@ fn unverified_replay_checksums_for(local_path: &std::path::Path) -> bool {
 /// semantic deserialization failure hidden behind the initial `checkWALHeader`
 /// mismatch still surfaces before a lenient retry can consume a frozen WAL.
 fn wal_header_checksums_config_for(local_path: &std::path::Path) -> SystemConfig {
-    with_store_limits_at(
+    with_buffer_pool(
         SystemConfig::default()
             .throw_on_wal_replay_failure(true)
             .enable_checksums(unverified_replay_checksums_for(local_path)),
-        current_store_bytes_at(local_path),
     )
 }
 
@@ -3363,11 +2842,10 @@ fn wal_header_checksums_config_for(local_path: &std::path::Path) -> SystemConfig
 /// engine's `Deserializer` to mis-parse the 8-byte checksum framing after the
 /// header and discard every record.
 fn unverified_replay_config_for(local_path: &std::path::Path) -> SystemConfig {
-    with_store_limits_at(
+    with_buffer_pool(
         SystemConfig::default()
             .throw_on_wal_replay_failure(false)
             .enable_checksums(unverified_replay_checksums_for(local_path)),
-        current_store_bytes_at(local_path),
     )
 }
 
@@ -3842,21 +3320,14 @@ fn observe_wal_side(
     }
 }
 
-/// True byte sizes of both WAL sides at one instant. An absent side is zero;
-/// any other stat error is returned so capped admission cannot treat a live
-/// WAL as smaller than it is (#453 review).
-fn try_wal_pair_sizes(local_path: &std::path::Path) -> std::io::Result<(u64, u64)> {
-    let len = |side: WalSide| match std::fs::metadata(side.path(local_path)) {
-        Ok(metadata) => Ok(metadata.len()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(e),
-    };
-    Ok((len(WalSide::Active)?, len(WalSide::Frozen)?))
-}
-
-/// Lenient WAL sizes for the accounting and checkpoint paths.
+/// True byte sizes of both WAL sides, taken at one instant.
 fn wal_pair_sizes(local_path: &std::path::Path) -> (u64, u64) {
-    try_wal_pair_sizes(local_path).unwrap_or((0, 0))
+    let len = |side: WalSide| {
+        std::fs::metadata(side.path(local_path))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    (len(WalSide::Active), len(WalSide::Frozen))
 }
 
 fn wal_side_set(side: WalSide) -> crate::store::wal_accounting::SideSet {
@@ -4731,12 +4202,7 @@ fn open_in_mode(mode: ArmMode, request: &ArmRequest) -> Result<Database> {
             .unwrap_or_else(verifying_config),
         ArmMode::WalHeaderChecksums => wal_header_checksums_config_for(request.local_path),
         ArmMode::LenientTail => unverified_replay_config_for(request.local_path),
-        // The reopen must know the store's real current bytes, not 0: an
-        // over-cap store still has to open so it can be read and pruned, and
-        // a backstop sized from 0 would refuse it (#414 Fix 2A).
-        ArmMode::VerifiedReopen | ArmMode::QuarantineReopen => {
-            verifying_config_for(request.local_path)
-        }
+        ArmMode::VerifiedReopen | ArmMode::QuarantineReopen => verifying_config(),
     };
     Ok(Database::new(request.local_path, config)?)
 }
@@ -5107,8 +4573,8 @@ impl Drop for LadybugStore {
                 "WARNING: closing with checkpoints stopped after a buffer-pool failure. The writes \
                  stay in the write-ahead log, so the next open replays them and reports an unclean \
                  shutdown. That report is expected here: restart with a larger pool \
-                 (NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes; 0 lets the \
-                 engine size it) and the log is checkpointed. See docs/ops/checkpoint-latch.md."
+                 (NEUROSTRATA_BUFFER_POOL_MB or storage_hygiene.buffer_pool_mb; 0 lets the engine \
+                 size it) and the log is checkpointed. See docs/ops/checkpoint-latch.md."
             );
             return;
         }
@@ -5513,18 +4979,7 @@ impl LadybugStore {
             .max_db_size(max_db_size)
             .buffer_pool_size(buffer_pool_size)
             .throw_on_wal_replay_failure(true);
-        // Keep the test harness's explicit, small footprint: the production
-        // store limits (including the 384 MiB default pool) deliberately do
-        // not apply here.
-        Self::with_system_config_and_limits(
-            local_path,
-            dimensions,
-            cfg,
-            StoreLimits {
-                buffer_pool_bytes: 0,
-                max_db_bytes: 0,
-            },
-        )
+        Self::with_system_config(local_path, dimensions, cfg)
     }
 
     /// Test-only: replace a row's metadata exactly as given, bypassing the
@@ -5540,7 +4995,7 @@ impl LadybugStore {
         let namespace = namespace.to_string();
         let id = id.to_string();
         let metadata = serde_json::to_string(&metadata)?;
-        self.write_with_deadline_unmetered("test raw metadata overwrite", move |conn| {
+        self.write_with_deadline("test raw metadata overwrite", move |conn| {
             let query = format!(
                 "MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' SET m.metadata = '{}'",
                 escape_ladybug_string(&namespace),
@@ -5559,9 +5014,7 @@ impl LadybugStore {
         if std::env::var("NEUROSTRATA_TEST_DB_CONFIG").is_ok() {
             return Self::for_testing(local_path, dimensions);
         }
-        let local_path = local_path.into();
-        let initial_config = verifying_config_for(&local_path);
-        Self::with_system_config(local_path, dimensions, initial_config)
+        Self::with_system_config(local_path, dimensions, verifying_config())
     }
 
     /// Open the database with a custom `SystemConfig`. Production paths go
@@ -5573,20 +5026,6 @@ impl LadybugStore {
         local_path: impl Into<PathBuf>,
         dimensions: usize,
         initial_config: SystemConfig,
-    ) -> Result<Self> {
-        Self::with_system_config_and_limits(
-            local_path,
-            dimensions,
-            initial_config,
-            resolved_store_limits(),
-        )
-    }
-
-    fn with_system_config_and_limits(
-        local_path: impl Into<PathBuf>,
-        dimensions: usize,
-        initial_config: SystemConfig,
-        limits: StoreLimits,
     ) -> Result<Self> {
         let local_path = local_path.into();
 
@@ -5624,9 +5063,9 @@ impl LadybugStore {
             eprintln!(
                 "If that process logged `checkpoints_stopped` or a checkpoint running out of \
                  buffer pool, it stopped checkpointing on purpose and this log is what it left. \
-                 Restart with a larger pool (NEUROSTRATA_BUFFER_POOL_BYTES or \
-                 store.buffer_pool_bytes; 0 lets the engine size it) so the replay is \
-                 checkpointed; see docs/features-api/ops/checkpoint-latch.md."
+                 Restart with a larger pool (NEUROSTRATA_BUFFER_POOL_MB or \
+                 storage_hygiene.buffer_pool_mb; 0 lets the engine size it) so the replay is \
+                 checkpointed; see docs/ops/checkpoint-latch.md."
             );
         }
         let pre = (
@@ -5669,7 +5108,6 @@ impl LadybugStore {
         let alias_state = db_alias_state(&local_path);
         Ok(Self {
             local_path,
-            max_db_bytes: limits.max_db_bytes,
             dimensions,
             db: Arc::new(db),
             dirty: Arc::new(Dirty::default()),
@@ -5706,6 +5144,7 @@ impl LadybugStore {
             #[cfg(test)]
             legacy_alias_load_failures: std::sync::atomic::AtomicUsize::new(0),
             migration_report: Arc::new(std::sync::Mutex::new(None)),
+            migration_recovery_pending: std::sync::atomic::AtomicBool::new(false),
             census_reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             form_scans: Arc::default(),
@@ -5829,14 +5268,33 @@ impl LadybugStore {
         {
             self.load_legacy_aliases().await?;
         }
-        let aliases = self
-            .legacy_aliases
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Ok(aliases
-            .get(&canonical_id)
-            .cloned()
-            .filter(|stored_id| stored_id != requested_id))
+        let aliased = {
+            let aliases = self
+                .legacy_aliases
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            aliases
+                .get(&canonical_id)
+                .cloned()
+                .filter(|stored_id| stored_id != requested_id)
+        };
+        if aliased.is_some() {
+            return Ok(aliased);
+        }
+        // `#11`: the alias table cannot name a legacy bare row whose own id
+        // begins with `"ns::"` (it is indistinguishable from a qualified id).
+        // Reads must resolve such a request exactly like the writer turn does,
+        // or `get` would miss the row `upsert` just updated. Only a request
+        // whose stripped path still carries the prefix can match, so the
+        // engine turn is skipped for every ordinary id.
+        let prefixed_path = format!("{namespace}{}", crate::parser::ingest::NAMESPACE_SEPARATOR);
+        if !logical_path_in_namespace(requested_id, namespace).starts_with(&prefixed_path) {
+            return Ok(None);
+        }
+        let namespace = namespace.to_string();
+        let requested_id = requested_id.to_string();
+        self.with_conn(move |conn| exact_prefixed_bare_row(conn, &namespace, &requested_id))
+            .await
     }
 
     /// Forget the cached alias map after a generation publication rewrote it.
@@ -5925,59 +5383,95 @@ impl LadybugStore {
         // while this read is in flight, the map describes a state that no
         // longer exists and must not be installed as current.
         let epoch_at_start = LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-        let loaded = self
+        let loaded: HashMap<String, String> = self
             .with_conn(move |conn| {
-                let mut pairs = Vec::new();
-                let query = "MATCH (a:LegacyIdAlias) RETURN a.canonical_id, a.id";
-                match conn.query(query) {
-                    Ok(rows) => {
-                        for row in rows {
-                            if let (
-                                Some(lbug::Value::String(canonical_id)),
-                                Some(lbug::Value::String(id)),
-                            ) = (row.get(0), row.get(1))
-                            {
-                                pairs.push((canonical_id.clone(), id.clone()));
-                            }
-                        }
+                if !open_verified {
+                    // An unverified recovery open must never mutate persistent
+                    // state from its unauthenticated view. Reading an existing
+                    // alias table is safe; an absent one simply answers empty
+                    // and the next verified open migrates (`#17`).
+                    if !table_exists_checked(conn, "LegacyIdAlias")? {
+                        return Ok(HashMap::new());
                     }
-                    Err(error) => {
-                        let message = error.to_string().to_lowercase();
-                        if !(message.contains("does not exist") || message.contains("not found")) {
-                            return Err(error.into());
-                        }
-                        // A legacy store that has not been through `init` yet
-                        // builds the table from the rows themselves so the very
-                        // first qualified upsert resolves the bare identity —
-                        // but an unverified recovery open must never mutate
-                        // persistent state from its unauthenticated view.
-                        if open_verified {
-                            // A pre-init write can reach a legacy row whose
-                            // namespace lives only in metadata. Recover those
-                            // owners before deriving aliases, or the first
-                            // qualified upsert creates a duplicate the later
-                            // init has to reconcile.
-                            migrate_null_namespaces(conn)?;
-                            migrate_legacy_id_aliases(conn)?;
-                        }
-                        for row in conn.query(query)? {
-                            if let (
-                                Some(lbug::Value::String(canonical_id)),
-                                Some(lbug::Value::String(id)),
-                            ) = (row.get(0), row.get(1))
-                            {
-                                pairs.push((canonical_id.clone(), id.clone()));
-                            }
-                        }
+                    // `#8`/`#15`: an existing ledger that is not `complete`
+                    // proves an interrupted alias migration left a partial
+                    // `LegacyIdAlias` table. Publishing it on an unverified open
+                    // would let a later write trust an incomplete map, so fail
+                    // closed instead.
+                    if table_exists_checked(conn, ALIAS_MIGRATION_STATE_TABLE)?
+                        && !alias_migration_complete(conn)?
+                    {
+                        anyhow::bail!(
+                            "legacy alias migration is incomplete; refusing to publish partial aliases on an unverified open"
+                        );
                     }
+                    return Ok(read_legacy_alias_pairs(conn)?.into_iter().collect());
+                }
+
+                // A legacy store whose primary-key rebuild never finished cannot
+                // be read safely: building aliases (or recovering NULL
+                // namespaces) from a half-swapped catalog would write against
+                // the wrong table. Refuse the lazy load and require a full
+                // `init`.
+                if has_pending_rebuild_artifacts(conn)? {
+                    return Err(LegacyPrimaryKeyMigrationError::new(
+                        "pending primary-key rebuild requires store init before writes or alias loads",
+                    )
+                    .into());
+                }
+                if !table_exists_checked(conn, "Memory")? {
+                    return Ok(HashMap::new());
+                }
+                let columns = inspect_memory_columns(conn)?;
+                if needs_primary_key_rebuild(&columns) {
+                    return Err(LegacyPrimaryKeyMigrationError::new(
+                        "legacy Memory primary key requires store init before writes or alias loads",
+                    )
+                    .into());
+                }
+
+                // `#17`: NULL-namespace recovery is decided by the rows on
+                // disk, never by whether the alias table happens to exist. A
+                // store whose namespace recovery failed once (the open is
+                // deliberately non-blocking) can present an existing alias
+                // table beside recoverable NULL rows; treating the table as
+                // authoritative would duplicate those rows on the next write.
+                //
+                // `#17` (partial alias tables): a table that exists has not
+                // necessarily finished. `LegacyAliasMigrationState` records
+                // that the last alias pass ran to completion, so an open whose
+                // alias recording failed after its first insert can never
+                // publish the incomplete map it left behind.
+                let alias_table_exists = table_exists_checked(conn, "LegacyIdAlias")?;
+                let alias_complete = alias_table_exists && alias_migration_complete(conn)?;
+                let has_null_namespace = !columns.iter().any(|column| column.name == "namespace")
+                    || conn
+                        .query("MATCH (m:Memory) WHERE m.namespace IS NULL RETURN m.id LIMIT 1")?
+                        .next()
+                        .is_some();
+                let mut alias_refresh_needed = !alias_complete;
+                if has_null_namespace {
+                    // Recover eligible NULL namespaces BEFORE recording
+                    // aliases: a recovered row's namespace is what its
+                    // canonical identity is built from, so the reverse order
+                    // would alias a row that is about to move (or be
+                    // quarantined) under its old, unknown owner.
+                    let (recovered, quarantined) = migrate_null_namespaces(conn)?;
+                    if recovered > 0 || quarantined > 0 {
+                        alias_refresh_needed = true;
+                    }
+                }
+                if alias_refresh_needed {
+                    migrate_legacy_id_aliases(conn)?;
                 }
 
                 // The cache is shared by reads and writes, so it includes
                 // protected aliases: qualified reads must find sovereign rows
                 // rather than miss them. Write paths re-check the target in
                 // their writer turn (`legacy_alias_in_conn`) and refuse it.
-                let aliases = pairs.into_iter().collect::<HashMap<_, _>>();
-                Ok(aliases)
+                // A failed migration above propagates with `?`, so a partial
+                // cache is never published.
+                Ok(read_legacy_alias_pairs(conn)?.into_iter().collect())
             })
             .await?;
         #[cfg(test)]
@@ -6236,12 +5730,9 @@ impl LadybugStore {
         let (create_node_table, create_rel_tables) = memory_table_ddl(dimensions);
         let stamp = self.locked_unknown_stamp();
         let _ = self
-            .write_with_deadline_unmetered(
-                "re-attesting an empty LockedUnknown store",
-                move |conn| {
-                    stamp.attest_and_stamp(conn, dimensions, &create_node_table, &create_rel_tables)
-                },
-            )
+            .write_with_deadline("re-attesting an empty LockedUnknown store", move |conn| {
+                stamp.attest_and_stamp(conn, dimensions, &create_node_table, &create_rel_tables)
+            })
             .await;
     }
 
@@ -6278,13 +5769,6 @@ impl LadybugStore {
         if !self.serving_matches_configured(&serving) {
             return Ok(false);
         }
-        // The migration writes an identity sidecar and can grow the WAL;
-        // an under-cap store must refuse it rather than cross the cap.
-        let incoming = estimate_field_row_bytes(&[
-            &self.local_path.to_string_lossy(),
-            &format!("{serving:?}"),
-            &self.dimensions.to_string(),
-        ]);
         let migration = LockedUnknownMigration {
             store_state: Arc::clone(&self.store_state),
             local_path: self.local_path.clone(),
@@ -6292,9 +5776,8 @@ impl LadybugStore {
             dimensions: self.dimensions,
         };
         let outcome = self
-            .write_with_deadline_within_cap(
+            .write_with_deadline(
                 "migrating a data-bearing LockedUnknown store",
-                Some(incoming),
                 move |conn| migration.migrate_data_bearing(conn),
             )
             .await?;
@@ -6536,17 +6019,6 @@ impl LadybugStore {
         Ok(())
     }
 
-    /// Compatibility entry point for the store-busy contract from main: same
-    /// bounded turn and dirty-on-dispatch semantics, with no byte-cap estimate.
-    /// New growing writes must use [`Self::write_with_deadline_within_cap`].
-    async fn write_with_deadline<T, F>(&self, what: &'static str, f: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
-    {
-        self.write_with_deadline_unmetered(what, f).await
-    }
-
     /// Runs a write with a deadline, so a caller is told the database is busy
     /// rather than left holding a connection that never answers. Engine-level
     /// lock waits of two and a half minutes were measured while a burst of
@@ -6564,69 +6036,7 @@ impl LadybugStore {
     ///: each waited its 30s, gave up, and handed the
     /// turn to the next. Held by the task, the turn is released when the work
     /// actually finishes, so a caller giving up costs a wait instead.
-    ///
-    /// This variant is EXPLICITLY unmetered: it is only for deletion,
-    /// maintenance and open-time writes that must work on an over-cap store.
-    /// Every growing write uses [`Self::write_with_deadline_within_cap`] with
-    /// a conservative incoming estimate (#453 follow-up).
-    async fn write_with_deadline_unmetered<T, F>(&self, what: &'static str, f: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
-    {
-        self.write_with_deadline_admitted(what, None, false, f)
-            .await
-    }
-
-    /// Strict cap admission. A write that would push an under-cap store past
-    /// `max_db_bytes` is refused before it reaches the engine.
-    async fn write_with_deadline_within_cap<T, F>(
-        &self,
-        what: &'static str,
-        incoming_bytes: Option<u64>,
-        f: F,
-    ) -> Result<T>
-    where
-        T: Send + 'static,
-        F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
-    {
-        self.write_with_deadline_admitted(what, incoming_bytes, false, f)
-            .await
-    }
-
-    /// Cap admission for writes that must remain possible on an already
-    /// over-cap store (single-id deletion, schema init, hygiene repair).
-    /// Their WAL growth is still accounted for while the store is under the
-    /// cap; once it is over, refusing them would prevent recovery (#453 review).
-    async fn write_with_deadline_recovery<T, F>(
-        &self,
-        what: &'static str,
-        incoming_bytes: u64,
-        f: F,
-    ) -> Result<T>
-    where
-        T: Send + 'static,
-        F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
-    {
-        self.write_with_deadline_admitted(what, Some(incoming_bytes), true, f)
-            .await
-    }
-
-    /// [`Self::write_with_deadline_unmetered`] with the `max_db_bytes` admission check
-    /// taken inside the *same* exclusive writer turn as the write itself.
-    ///
-    /// Checking before the turn (as a plain pre-flight does) lets two
-    /// concurrent writers each observe the same headroom and both proceed,
-    /// overshooting the cap (#414 Fix 2B). Here the second writer cannot read
-    /// the store's size until the first writer's turn is released, so the
-    /// serialized check sees the bytes the first write left behind.
-    async fn write_with_deadline_admitted<T, F>(
-        &self,
-        what: &'static str,
-        incoming_bytes: Option<u64>,
-        recovery: bool,
-        f: F,
-    ) -> Result<T>
+    async fn write_with_deadline<T, F>(&self, what: &'static str, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
@@ -6634,19 +6044,6 @@ impl LadybugStore {
         let write_lock = Arc::clone(&self.write_lock);
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
-        let local_path = self.local_path.clone();
-        let max_db_bytes = self.max_db_bytes;
-        let cap_refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let refused_flag = Arc::clone(&cap_refused);
-        // A zero cap is "no bound": admission, its measurement, and the
-        // cross-process cap sidecar must not gate (or fail) an uncapped
-        // write, e.g. in a directory where the sidecar cannot be created.
-        let incoming_bytes = if max_db_bytes == 0 {
-            None
-        } else {
-            incoming_bytes
-        };
-        let cap_lock_path = incoming_bytes.map(|_| cap_lock_path_for(&local_path));
         let dirty = Arc::clone(&self.dirty);
 
         // One deadline covers both the wait for the writer's turn and the
@@ -6663,69 +6060,9 @@ impl LadybugStore {
             // has been started yet.
             let mut turn = write_lock.lock_owned().await;
 
-            // Serialize the measurement against every handle and process that
-            // honours this cap. The in-process turn alone cannot order a second
-            // `LadybugStore` opened on the same path (#453 review). An Arc clone
-            // travels into the blocking task, so a caller that gives up at the
-            // deadline cannot release the OS lock while the detached engine
-            // write is still running.
-            let cap_guard = if let Some(lock_path) = cap_lock_path {
-                match tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
-                    let file = std::fs::OpenOptions::new()
-                        .create(true)
-                        .truncate(false)
-                        .read(true)
-                        .write(true)
-                        .open(&lock_path)?;
-                    fs2::FileExt::lock_exclusive(&file)?;
-                    Ok(file)
-                })
-                .await
-                {
-                    Ok(Ok(file)) => Some(std::sync::Arc::new(file)),
-                    Ok(Err(e)) => {
-                        return Err(anyhow::anyhow!(
-                            "ERROR [STORE_FULL]: cannot hold the cross-process cap lock ({e})"
-                        ))
-                    }
-                    Err(e) => {
-                        return Err(anyhow::anyhow!(
-                            "ERROR [STORE_FULL]: the cap-lock task failed ({e})"
-                        ))
-                    }
-                }
-            } else {
-                None
-            };
-
-            // The authoritative cap check: both the turn and the file lock are
-            // exclusive, so the current bytes cannot change between the check
-            // and the write below.
-            if let Some(incoming) = incoming_bytes {
-                // Fail closed: an unreadable database or WAL must never be
-                // treated as empty at the admission point (#453 review).
-                let current = measure_store_bytes_at(&local_path).map_err(|e| {
-                    anyhow::anyhow!(
-                        "ERROR [STORE_FULL]: cannot measure the store before a capped \
-                         write ({e}); refusing rather than assuming it is empty"
-                    )
-                })?;
-                // Recovery writes still pay for WAL growth while the store is
-                // under the cap. A store already at (or over) the cap must
-                // accept schema init and repair writes or it can never be
-                // opened or repaired again (#453 re-review).
-                let at_or_over_cap = max_db_bytes != 0 && current >= max_db_bytes;
-                if (!recovery || !at_or_over_cap)
-                    && would_exceed_cap(current, incoming, max_db_bytes)
-                {
-                    refused_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    return Err(store_full_error(current, incoming, max_db_bytes));
-                }
-            }
-
-            // The turn orders our own writers and the file lock orders every
-            // other handle that honours the cap. A background checkpoint can
-            // still collide at the engine, so wait and retry rather than
+            // The turn orders our own writers; the background checkpoint and
+            // any other process are outside it, so a refusal can still arrive.
+            // Those clear in milliseconds, so wait and try again rather than
             // handing the caller a failure it can do nothing about.
             let mut attempt = 0;
             loop {
@@ -6734,7 +6071,6 @@ impl LadybugStore {
                     latch.clone(),
                     Some(Arc::clone(&dirty)),
                     turn,
-                    cap_guard.clone(),
                     f.clone(),
                 )
                 .await?;
@@ -6756,8 +6092,7 @@ impl LadybugStore {
         })
         .await;
 
-        let refused = cap_refused.load(std::sync::atomic::Ordering::Relaxed);
-        if outcome.is_err() && !refused {
+        if outcome.is_err() {
             WRITES_ABANDONED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(message) = outcome.as_ref().err().and_then(store_busy_message) {
                 tracing::debug!("write turn ended busy: {message}");
@@ -6769,9 +6104,6 @@ impl LadybugStore {
             );
         }
 
-        // Dirty marking moved into the blocking task: a caller that gave up
-        // while queued started no statement, so it marks nothing; a cap
-        // refusal likewise never reaches the engine.
         outcome
     }
 
@@ -6787,7 +6119,6 @@ impl LadybugStore {
         latch: CheckpointLatch,
         dirty: Option<Arc<Dirty>>,
         turn: tokio::sync::OwnedMutexGuard<()>,
-        cap_guard: Option<Arc<std::fs::File>>,
         f: F,
     ) -> Result<(tokio::sync::OwnedMutexGuard<()>, Result<T>)>
     where
@@ -6796,11 +6127,6 @@ impl LadybugStore {
     {
         ENGINE_CALLS_STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tokio::task::spawn_blocking(move || {
-            // The cap guard is owned by THIS task, not by the awaited future.
-            // A timed-out caller drops its Arc, but the writer keeps the OS
-            // lock until the engine call returns (#453 re-review).
-            let _cap_guard = cap_guard;
-
             // Bind this engine turn to the store's test-only fault plan, if one
             // is armed. Compiled out of production builds.
             #[cfg(test)]
@@ -6888,6 +6214,10 @@ impl LadybugStore {
         ENGINE_CALLS_STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tokio::task::spawn_blocking(move || {
             let _turn = turn;
+            // Bind this engine turn to the store's test-only fault plan, if one
+            // is armed. Compiled out of production builds.
+            #[cfg(test)]
+            let _fault_scope = fault_injection::bind(store_fault_key(&db));
             // As in `with_locked_conn`: the engine runs on this thread, so
             // the crash handler's alternate signal stack is installed here.
             if let Err(e) = crate::crash::install_alt_stack() {
@@ -7561,8 +6891,14 @@ fn plan_hygiene_row(
                 if !view.edge_exists(from_id, to_id, rel_table) {
                     let safe_self = escape_ladybug_string(id);
                     edges.push(format!(
-                        "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) MERGE (a)-[r:{}]->(b) ON CREATE SET r.source = '{}', r.valid_from = 0, r.valid_to = 0, r.generation = 0, r.extractor = 'upsert', r.confidence = 1.0, r.evidence_id = '{}', r.origin = 'local'",
-                        escape_ladybug_string(from_id), escape_ladybug_string(to_id), rel_table, safe, safe_self
+                        "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) WHERE {} AND {} MERGE (a)-[r:{}]->(b) ON CREATE SET r.source = '{}', r.valid_from = 0, r.valid_to = 0, r.generation = 0, r.extractor = 'upsert', r.confidence = 1.0, r.evidence_id = '{}', r.origin = 'local'",
+                        escape_ladybug_string(from_id),
+                        escape_ladybug_string(to_id),
+                        non_quarantine_predicate("a"),
+                        non_quarantine_predicate("b"),
+                        rel_table,
+                        safe,
+                        safe_self
                     ));
                 }
             }
@@ -7733,12 +7069,27 @@ fn hygiene_repair_chunk(
     Ok((shape_n, dangling_n))
 }
 
+/// SQL predicate excluding the reserved recovery namespace for one row
+/// variable. Every target-resolution and edge-creation site applies this same
+/// boundary, so a quarantined row is never an ordinary graph endpoint (#7).
+fn non_quarantine_predicate(var: &str) -> String {
+    format!(
+        "({var}.namespace IS NULL OR {var}.namespace <> '{}')",
+        escape_ladybug_string(QUARANTINE_NAMESPACE)
+    )
+}
+
 /// Exact ID lookup for qualified target resolution.
+///
+/// Quarantined rows are never ordinary edge targets: a row moved out of
+/// tenant scope keeps its id, so an unqualified exact lookup could otherwise
+/// bind a new tenant edge onto it (#7).
 fn exact_target_exists(conn: &Connection, id: &str) -> Result<bool> {
     let safe_id = escape_ladybug_string(id);
     let query = format!(
-        "MATCH (b:Memory) WHERE b.id = '{}' RETURN b.id LIMIT 1",
-        safe_id
+        "MATCH (b:Memory) WHERE b.id = '{}' AND {} RETURN b.id LIMIT 1",
+        safe_id,
+        non_quarantine_predicate("b")
     );
     let mut rows = conn.query(&query)?;
     Ok(rows.next().is_some())
@@ -8889,25 +8240,6 @@ fn norm_path(
         .collect()
 }
 
-/// A Cypher float-array literal for `vector`. There is no native bind in
-/// lbug 0.20.4, so vectors are spelled into the query; every element is
-/// written with a decimal point (0 as 0.0) because the ARRAY_DISTANCE binder
-/// refuses a pure-integer array.
-fn cypher_float_array(vector: &[f32]) -> String {
-    let elements: Vec<String> = vector
-        .iter()
-        .map(|f| {
-            let s = format!("{}", f);
-            if s.contains('.') || s.contains('e') || s.contains('E') {
-                s
-            } else {
-                format!("{}.0", s)
-            }
-        })
-        .collect();
-    format!("[{}]", elements.join(","))
-}
-
 pub(crate) fn escape_ladybug_string(s: &str) -> String {
     s.replace("\\", "\\\\").replace("'", "\\'")
 }
@@ -8999,6 +8331,12 @@ fn create_missing_edges(
 
     let citations = replay.citations.and_then(|by_rel| by_rel.get(rel_type));
     let mut created = 0usize;
+    // The bindings this statement actually materialised. Provenance may be
+    // stamped only for these: a quarantined (or otherwise absent) endpoint
+    // makes the row produce nothing, and claiming the citation anyway would
+    // record an edge that does not exist (#7).
+    let mut actually_created: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     for chunk in missing.chunks(RELINK_BATCH) {
         // A cited chunk is the vault replay path: every endpoint was already
         // checked against the namespace id set, so the edge carries the same
@@ -9035,16 +8373,24 @@ fn create_missing_edges(
             .collect::<Vec<_>>()
             .join(", ");
 
-        // Both ends must exist; a rule naming a file the ingester never reached
-        // still produces nothing, exactly as before.
+        // Both ends must exist and be ordinary rows; a rule naming a file the
+        // ingester never reached still produces nothing, exactly as before.
+        // `#7`: a quarantined endpoint is not an ordinary row either, so the
+        // non-quarantine predicate belongs in the same MATCH that binds them.
         let safe_ns = escape_ladybug_string(replay.namespace);
         let evidence = if cited { ", evidence_id: e.e" } else { "" };
         let query = format!(
-            "UNWIND [{}] AS e MATCH (a:Memory {{id: e.f}}), (b:Memory {{id: e.t}}) CREATE (a)-[:{} {{source: '{}', valid_from: {}, valid_to: 0, generation: {}, extractor: '{}'{}}} ]->(b) RETURN count(*)",
-            list, rel_type, safe_ns, replay.now, replay.generation, safe_extractor, evidence
+            "UNWIND [{}] AS e MATCH (a:Memory {{id: e.f}}), (b:Memory {{id: e.t}}) WHERE {} AND {} CREATE (a)-[:{} {{source: '{}', valid_from: {}, valid_to: 0, generation: {}, extractor: '{}'{}}} ]->(b) RETURN a.id, b.id",
+            list,
+            non_quarantine_predicate("a"),
+            non_quarantine_predicate("b"),
+            rel_type, safe_ns, replay.now, replay.generation, safe_extractor, evidence
         );
         for row in conn.query(&query)? {
-            created += format!("{}", row[0]).parse::<usize>().unwrap_or(0);
+            let pair = (format!("{}", row[0]), format!("{}", row[1]));
+            if actually_created.insert(pair) {
+                created += 1;
+            }
         }
     }
 
@@ -9054,6 +8400,9 @@ fn create_missing_edges(
         let mut by_declarer: std::collections::HashMap<String, Vec<Value>> =
             std::collections::HashMap::new();
         for pair in &missing {
+            if !actually_created.contains(*pair) {
+                continue;
+            }
             if let Some((declaring_id, entry)) = by_pair.get(*pair) {
                 by_declarer
                     .entry(declaring_id.clone())
@@ -9157,7 +8506,8 @@ fn reconcile_declared_edges_on(
         let delete_query = format!(
             "MATCH (a:Memory {{id: '{safe_id}'}})-[r:{rel_type}]->(b:Memory) \
              WHERE a.namespace = '{safe_ns}' AND r.extractor = 'upsert' \
-             AND b.id IN [{stale_list}] DELETE r"
+             AND b.id IN [{stale_list}] AND {} DELETE r",
+            non_quarantine_predicate("b")
         );
         conn.query(&delete_query)?;
     }
@@ -9224,6 +8574,10 @@ impl LadybugStore {
         &self,
         namespace: &str,
     ) -> Result<std::collections::HashSet<u64>> {
+        // `#8`: quarantine has no ingest pointers.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(std::collections::HashSet::new());
+        }
         let namespace = namespace.to_string();
         self.read_with_turn_within(
             "reading active generations",
@@ -9276,69 +8630,18 @@ impl LadybugStore {
             .await
     }
 
-    /// Length of the metadata column a counter write will rewrite in full.
-    /// A failed read is an error: admission must not estimate it as empty.
-    async fn metadata_len_for_estimate(&self, namespace: &str, id: &str) -> Result<u64> {
-        let safe_ns = escape_ladybug_string(namespace);
-        let safe_id = escape_ladybug_string(id);
-        self.with_conn(move |conn| {
-            let query = format!(
-                "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
-                 RETURN m.metadata"
-            );
-            let mut rows = conn.query(&query)?;
-            Ok(rows
-                .next()
-                .map(|row| format!("{}", row[0]).len() as u64)
-                .unwrap_or(0))
-        })
-        .await
-    }
-
-    /// Count the rows a delete predicate will remove and the edges attached
-    /// to them. The counts feed a conservative admission estimate before the
-    /// write; a read failure propagates rather than shrinking the estimate.
-    async fn count_delete_targets(&self, predicate: &str) -> Result<(u64, u64)> {
-        let predicate = predicate.to_string();
-        self.with_conn(move |conn| {
-            let count = |query: String| -> Result<u64> {
-                let mut rows = conn.query(&query)?;
-                Ok(rows
-                    .next()
-                    .map(|row| format!("{}", row[0]).parse::<u64>().unwrap_or(0))
-                    .unwrap_or(0))
-            };
-            let rows = count(format!(
-                "MATCH (m:Memory) WHERE {predicate} RETURN count(*)"
-            ))?;
-            let outgoing = count(format!(
-                "MATCH (m:Memory)-[r]->(:Memory) WHERE {predicate} RETURN count(*)"
-            ))?;
-            let incoming = count(format!(
-                "MATCH (:Memory)-[r]->(m:Memory) WHERE {predicate} RETURN count(*)"
-            ))?;
-            Ok((rows, outgoing.saturating_add(incoming)))
-        })
-        .await
-    }
-
     async fn delete_generation_inner(
         &self,
         namespace: &str,
         generation: u64,
         protect_previous: bool,
     ) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "deleting a generation")?;
         if generation == 0 {
             anyhow::bail!("generation 0 is not generation-scoped");
         }
         let namespace_owned = namespace.to_string();
-        let safe_ns = escape_ladybug_string(namespace);
-        let prefix = crate::parser::ingest::generation_scoped_id(namespace, generation, "");
-        let safe_prefix = escape_ladybug_string(&prefix);
-        let predicate = format!("m.namespace = '{safe_ns}' AND m.id STARTS WITH '{safe_prefix}'");
-        let (rows, edges) = self.count_delete_targets(&predicate).await?;
-        let incoming = estimate_bulk_delete_bytes(&[namespace, &prefix], rows, edges);
-        self.write_with_deadline_recovery("pruning a superseded generation", incoming, move |conn| {
+        self.write_with_deadline("pruning a superseded generation", move |conn| {
             // Both checks run INSIDE the write turn. A publication or rollback
             // (`publish_generation`) takes the same writer lock, so it cannot
             // move the pointer between the check and the delete. The checked
@@ -9398,6 +8701,7 @@ impl LadybugStore {
     /// protect a quiet source's rollback target; the pointer rows record each
     /// source's previous generation and it is retained explicitly.
     pub async fn prune_generations(&self, namespace: &str, keep: usize) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "pruning generations")?;
         let keep = keep.max(2);
         // A failed pointer read must fail the prune, not read as "nothing
         // active" (which would make every generation look superseded).
@@ -9474,34 +8778,9 @@ impl LadybugStore {
         // unprunable forever; the live set below then excludes generations
         // whose ingest is genuinely still running.
         let ns_cleanup = namespace.to_string();
-        // The cleanup deletes every marker past the TTL, not one nominal
-        // row: count them with the same predicate the delete uses and pay
-        // for each at admission.
-        let cutoff = chrono::Utc::now()
-            .timestamp()
-            .saturating_sub(STAGING_TTL_SECS);
-        let stale_markers = self
-            .with_conn({
-                let namespace = namespace.to_string();
-                move |conn| {
-                    let query = format!(
-                        "MATCH (s:StagingGeneration) WHERE s.namespace = '{}' AND s.created_at < {cutoff} RETURN count(*)",
-                        escape_ladybug_string(&namespace)
-                    );
-                    let mut rows = conn.query(&query)?;
-                    Ok(rows
-                        .next()
-                        .map(|row| format!("{}", row[0]).parse::<u64>().unwrap_or(0))
-                        .unwrap_or(0))
-                }
-            })
-            .await?;
-        let incoming = estimate_maintenance_wal_bytes(&[&namespace], stale_markers.max(1) as usize);
-        self.write_with_deadline_recovery(
-            "clearing abandoned staging markers",
-            incoming,
-            move |conn| clear_abandoned_staging(conn, &ns_cleanup, chrono::Utc::now().timestamp()),
-        )
+        self.write_with_deadline("clearing abandoned staging markers", move |conn| {
+            clear_abandoned_staging(conn, &ns_cleanup, chrono::Utc::now().timestamp())
+        })
         .await?;
         let ns_for_staging = namespace.to_string();
         let staging = self
@@ -9533,32 +8812,18 @@ impl LadybugStore {
         // value is current.
         if !backfill.is_empty() {
             let ns_backfill = namespace.to_string();
-            // Each recovered target rewrites one pointer row. Count every
-            // statement's identifier and generation digits, not a single flat
-            // allowance, so a large backfill cannot slip under the cap.
-            let mut fields: Vec<String> = Vec::with_capacity(backfill.len() * 2);
-            for (source, generation) in &backfill {
-                fields.push(crate::parser::ingest::generation_key(&ns_backfill, source));
-                fields.push(generation.to_string());
-            }
-            let field_refs: Vec<&str> = fields.iter().map(String::as_str).collect();
-            let incoming = estimate_maintenance_wal_bytes(&field_refs, backfill.len());
-            self.write_with_deadline_within_cap(
-                "recording recovered rollback targets",
-                Some(incoming),
-                move |conn| {
-                    for (source, generation) in backfill.iter() {
-                        let key = crate::parser::ingest::generation_key(&ns_backfill, source);
-                        let query = format!(
-                            "MATCH (g:IngestGeneration) WHERE g.id = '{}' AND g.previous_generation = 0 SET g.previous_generation = {}",
-                            escape_ladybug_string(&key),
-                            generation
-                        );
-                        conn.query(&query)?;
-                    }
-                    Ok(())
-                },
-            )
+            self.write_with_deadline("recording recovered rollback targets", move |conn| {
+                for (source, generation) in backfill.iter() {
+                    let key = crate::parser::ingest::generation_key(&ns_backfill, source);
+                    let query = format!(
+                        "MATCH (g:IngestGeneration) WHERE g.id = '{}' AND g.previous_generation = 0 SET g.previous_generation = {}",
+                        escape_ladybug_string(&key),
+                        generation
+                    );
+                    conn.query(&query)?;
+                }
+                Ok(())
+            })
             .await?;
         }
         for generation in generations.iter().rev().take(keep) {
@@ -9579,6 +8844,11 @@ impl LadybugStore {
     }
 
     pub async fn symbol_ids(&self, namespace: &str) -> Result<Vec<String>> {
+        // `#8`: the recovery namespace contributes no symbols to mention
+        // detection or lexical scoping.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(Vec::new());
+        }
         let gens = self.active_generations_public(namespace).await?;
         let memories = self.list(namespace, Some("auto-ingestor"), None).await?;
         let mut out = Vec::new();
@@ -9627,6 +8897,10 @@ impl LadybugStore {
 
     pub async fn dangling_edges(&self, namespace: &str) -> Result<Vec<serde_json::Value>> {
         // Diagnostic read-only query - no namespace hygiene repair
+        // `#8`: quarantined rows are not part of any tenant's graph.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(Vec::new());
+        }
 
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
@@ -9814,7 +9088,8 @@ impl LadybugStore {
         conditions: Vec<String>,
     ) -> Result<Vec<SearchResult>> {
         let namespace = namespace.to_string();
-        // `_quarantine` is reachable only through the explicit recovery path.
+        // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
+        // namespace is reachable only through the explicit recovery path.
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(Vec::new());
         }
@@ -9975,6 +9250,7 @@ impl LadybugStore {
     /// marker (the doctor's `last_run_version`) unchanged so the repair is
     /// retried.
     pub async fn repair_namespace_hygiene(&self, namespace: &str) -> Result<(usize, usize)> {
+        reject_quarantine_namespace(namespace, "namespace hygiene repair")?;
         const PAGE: usize = 500;
         self.repair_namespace_hygiene_with_page(namespace, PAGE)
             .await
@@ -10145,13 +9421,9 @@ impl LadybugStore {
         ids: &[String],
     ) -> Result<(usize, usize, usize)> {
         self.run_hygiene_chunks_with(namespace, ids, |ns, chunk| async move {
-            let fields = chunk.iter().map(String::as_str).collect::<Vec<_>>();
-            let incoming = estimate_maintenance_wal_bytes(&fields, chunk.len());
-            self.write_with_deadline_recovery(
-                "repairing namespace hygiene",
-                incoming,
-                move |conn| hygiene_repair_chunk(conn, &ns, &chunk),
-            )
+            self.write_with_deadline("repairing namespace hygiene", move |conn| {
+                hygiene_repair_chunk(conn, &ns, &chunk)
+            })
             .await
         })
         .await
@@ -10258,6 +9530,10 @@ impl LadybugStore {
 
     /// Advisory ontology warnings for a namespace (F21). Never blocks.
     pub async fn ontology_warnings(&self, namespace: &str) -> Vec<serde_json::Value> {
+        // `#8`: quarantine rows are not tenant facts to validate.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Vec::new();
+        }
         crate::ontology_grounding::ontology_warnings(self, namespace).await
     }
 }
@@ -10415,10 +9691,8 @@ impl LadybugStore {
             .remove_where(namespace, predicate);
     }
 
-    /// `VectorStore::search` with explicit `include_code_ast` gating: when it
-    /// is false, ingested code and document rows (`code_ast`, `doc_section`)
-    /// are left out before the candidate budget is spent, so they never take
-    /// a slot another memory could have filled.
+    /// Search with domain expansion, explicit `include_code_ast` gating, and
+    /// configurable `SearchMode` (`Default` vs `Hybrid` RRF).
     pub async fn search_with_code_ast(
         &self,
         namespace: &str,
@@ -10445,6 +9719,7 @@ impl LadybugStore {
 
     /// Search with domain expansion, explicit `include_code_ast` gating, and
     /// configurable `SearchMode` (`Default` vs `Hybrid` RRF).
+    pub async fn search_hybrid_with_domain(
     pub async fn search_hybrid_with_domain(
         &self,
         namespace: &str,
@@ -10499,6 +9774,11 @@ impl LadybugStore {
     }
 
     async fn ensure_lexical_loaded(&self, namespace: &str) -> Result<()> {
+        // `#8`: never index the recovery namespace into a tenant lexical
+        // partition.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(());
+        }
         if self
             .lexical_loaded
             .read()
@@ -10588,11 +9868,6 @@ impl LadybugStore {
         &self.local_path
     }
 
-    /// The store's current on-disk footprint (database plus both WAL sides).
-    pub fn current_store_bytes(&self) -> u64 {
-        current_store_bytes_at(&self.local_path)
-    }
-
     pub fn metrics(&self) -> &crate::time_series::TimeSeriesStore {
         &self.metrics
     }
@@ -10651,6 +9926,11 @@ impl LadybugStore {
         &self,
         namespace: Option<&str>,
     ) -> Result<(usize, String)> {
+        // `#8`: the recovery namespace is never part of the tenant index, and
+        // a whole-store rebuild skips its rows below.
+        if namespace == Some(QUARANTINE_NAMESPACE) {
+            return Ok((0, crate::lexical::INDEX_VERSION.to_string()));
+        }
         self.init("default").await?;
         let ns_opt = namespace.map(|s| s.to_string());
         let rows_data = self
@@ -10669,6 +9949,10 @@ impl LadybugStore {
                 let mut snapshots: HashMap<String, ActiveGenerations> = HashMap::new();
                 for row in rows {
                     let ns: String = format!("{}", row[0]);
+                    // `#8`: a whole-store rebuild never indexes quarantine.
+                    if ns == QUARANTINE_NAMESPACE {
+                        continue;
+                    }
                     let id: String = format!("{}", row[1]);
                     let content: String = format!("{}", row[2]);
                     let user_id: String = format!("{}", row[3]);
@@ -11105,19 +10389,7 @@ impl LadybugStore {
             // the write takes ownership, so query_metrics sees one continuous
             // series across the flush boundary.
             let _merged = self.metrics.range(&key, 0, i64::MAX, &samples);
-            // #453: a metrics flush inserts a new node per sample, so it must
-            // pay for its rows at admission like any other growing write.
-            let incoming = samples.iter().fold(0u64, |total, sample| {
-                let labels =
-                    serde_json::to_string(&sample.labels).unwrap_or_else(|_| "{}".to_string());
-                total.saturating_add(estimate_field_row_bytes(&[
-                    &sample.id, &ns, &kind_str, &name, &labels,
-                ]))
-            });
-            self.write_with_deadline_within_cap(
-                "flushing time-series metrics",
-                Some(incoming),
-                move |conn| {
+            self.write_with_deadline("flushing time-series metrics", move |conn| {
                 let safe_ns = escape_ladybug_string(&ns);
                 let safe_kind = escape_ladybug_string(&kind_str);
                 let safe_name = escape_ladybug_string(&name);
@@ -11133,8 +10405,7 @@ impl LadybugStore {
                     conn.query(&q)?;
                 }
                 Ok(())
-            },
-            )
+            })
             .await?;
             self.metrics.mark_flushed(&key, max_seq);
             total_written += count;
@@ -11219,7 +10490,8 @@ impl LadybugStore {
         Vec<crate::fts::LexicalDoc>,
         Vec<crate::graph_read::related::EdgeSpec>,
     )> {
-        // Quarantine is recovery-only: an export must never carry isolated rows.
+        // `#8`: check BEFORE `init` -- a snapshot of the recovery namespace
+        // is empty by definition and must not perform tenant schema work.
         if namespace == QUARANTINE_NAMESPACE {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -11365,7 +10637,33 @@ static LEGACY_ALIAS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// reserving it verbatim would hide pre-existing tenant data after an upgrade.
 /// The long engine-internal name makes an accidental tenant collision
 /// implausible while keeping quarantine rows queryable by an operator.
+///
+/// The name is syntactically valid under current namespace validation, but
+/// [`reject_quarantine_namespace`] and the store's ordinary read and mutator
+/// guards refuse it, so no caller can create or address it as tenant data. A
+/// legacy store that already holds rows under a tenant literally named
+/// `"_quarantine"` keeps those rows completely intact and accessible: they are
+/// ordinary tenant rows and the migration never touches them (#19).
 pub const QUARANTINE_NAMESPACE: &str = "__neurostrata_migration_quarantine_408_b76e9591";
+
+/// Refuse an operation that would read or mutate the store-migration namespace
+/// as if it were a tenant (`#7`, `#8`).
+///
+/// Quarantine rows are recoverable only through the explicit
+/// [`LadybugStore::get_quarantined`] path. Every ordinary mutator and read
+/// surface funnels its namespace through this check so a quarantined row's
+/// content and edges can never be rewritten, deleted, archived or exposed by a
+/// caller that happened to learn the reserved name.
+fn reject_quarantine_namespace(namespace: &str, operation: &str) -> Result<()> {
+    if namespace == QUARANTINE_NAMESPACE {
+        anyhow::bail!(
+            "namespace '{}' is reserved for store migration; {} is refused",
+            QUARANTINE_NAMESPACE,
+            operation
+        );
+    }
+    Ok(())
+}
 
 /// One column as `CALL table_info('Memory')` reports it (`#408`).
 ///
@@ -11398,6 +10696,14 @@ pub fn needs_primary_key_rebuild(columns: &[ColumnInfo]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyPrimaryKeyMigrationError {
     pub detail: String,
+}
+
+impl LegacyPrimaryKeyMigrationError {
+    fn new(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+        }
+    }
 }
 
 impl std::fmt::Display for LegacyPrimaryKeyMigrationError {
@@ -11463,8 +10769,33 @@ mod fault_injection {
         /// A staging marker appears after the pre-turn alias resolution but
         /// before the writer turn (models a racing `begin_generation`).
         StagingMarkerAfterAliasMatch,
+        /// `abort_generation` cannot record the allocation high-water mark.
+        AbortCounterRecord,
+        /// `migrate_null_namespaces` fails, so the open must not record aliases.
+        NullNamespaceRecovery,
+        /// The alias leg fails after recording its first alias, leaving a real
+        /// but incomplete `LegacyIdAlias` table behind (`#17`).
+        AliasRecordingAfterFirstInsert,
+        /// Staged alias-ledger initialization fails after the scratch table is
+        /// created but before its ownership sentinel row is committed (`#16`).
+        AliasLedgerInitBeforeSentinel,
+        /// Staged alias-ledger initialization fails after the sentinel row is
+        /// committed but before the publish rename (`#16`).
+        AliasLedgerPublishRename,
+        /// `migrate_null_namespaces` fails right after its first row mutation,
+        /// leaving the durable eligibility ledger `in_progress` beside a
+        /// half-recovered store (PR #485 review, `PRRT_kwDOSGVZFM69QU8y`).
+        NamespaceRecoveryAfterFirstRowMutation,
+        /// `migrate_null_namespaces` fails after its final row mutation but
+        /// before it settles the ledger `complete`, stranding `in_progress`
+        /// beside a fully recovered store (PR #485 review,
+        /// `PRRT_kwDOSGVZFM69QU9h`).
+        NamespaceRecoveryBeforeComplete,
         /// The rebuild ledger's existence probe fails with a real error.
         RebuildLedgerProbe,
+        /// An incident edge table's `table_info` probe fails while reading the
+        /// evidence used to recover a NULL namespace (`#4`).
+        EdgeTableInfoProbe,
     }
 
     type Plan = Arc<Mutex<Vec<Fault>>>;
@@ -11525,6 +10856,101 @@ mod fault_injection {
                 })
                 .unwrap_or(false)
         })
+    }
+}
+
+/// Test-only pause between the pre-turn legacy-alias lookup and the writer
+/// turn (`#6`).
+///
+/// The hook is keyed by namespace so arming it for a fixture's unique
+/// namespace cannot stall an unrelated test that happens to run in the same
+/// binary. An RAII [`Guard`] owns the arming: dropping it (including while a
+/// panicking test unwinds) disarms the hook and releases any paused writer, so
+/// a failed assertion can never leave a blocked task or an armed hook behind.
+#[cfg(test)]
+mod alias_race_hook {
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct State {
+        armed: bool,
+        arrived: bool,
+        released: bool,
+        namespace: String,
+    }
+
+    fn slot() -> &'static (Mutex<State>, Condvar) {
+        static SLOT: OnceLock<(Mutex<State>, Condvar)> = OnceLock::new();
+        SLOT.get_or_init(|| {
+            (
+                Mutex::new(State {
+                    armed: false,
+                    arrived: false,
+                    released: false,
+                    namespace: String::new(),
+                }),
+                Condvar::new(),
+            )
+        })
+    }
+
+    /// Arms the hook for `namespace` until dropped.
+    pub struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let (lock, ready) = slot();
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.armed = false;
+            state.released = true;
+            ready.notify_all();
+        }
+    }
+
+    /// Arm the hook. Only one arm may be live at a time.
+    pub fn arm(namespace: &str) -> Guard {
+        let (lock, _ready) = slot();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.armed = true;
+        state.arrived = false;
+        state.released = false;
+        state.namespace = namespace.to_string();
+        Guard
+    }
+
+    /// Called from `upsert`: pause before the writer turn when armed for this
+    /// namespace, until the guard is dropped.
+    pub fn pause_if_armed(namespace: &str) {
+        let (lock, ready) = slot();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.armed || state.namespace != namespace {
+            return;
+        }
+        state.arrived = true;
+        ready.notify_all();
+        while !state.released {
+            state = ready.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Block the test until the hooked upsert has reached the pause point.
+    ///
+    /// Bounded so a hook regression surfaces as a test failure instead of a
+    /// hung binary; an RAII guard always releases the writer.
+    pub fn wait_until_arrived() {
+        let (lock, ready) = slot();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !state.arrived {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "the alias race hook was never reached"
+            );
+            let (next, _timeout) = ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
     }
 }
 
@@ -11606,6 +11032,25 @@ fn journal_literal(value: Option<&String>) -> String {
     }
 }
 
+/// Whether `namespace` can name a tenant scope (`#9`).
+///
+/// A well-formed value is non-empty, not the reserved quarantine namespace,
+/// bounded in length and free of separators, path characters and control or
+/// whitespace characters. Both `metadata.namespace` recovery and generation-
+/// scoped Pass 1 recovery consult this one rule, so an invalid or reserved
+/// namespace can never be assigned to `Memory.namespace`.
+fn is_recoverable_namespace(namespace: &str) -> bool {
+    !namespace.is_empty()
+        && namespace != QUARANTINE_NAMESPACE
+        && namespace.len() <= 128
+        && !namespace.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+        && !namespace.contains('/')
+        && !namespace.contains('\\')
+        && !namespace
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// A `metadata.namespace` value is the row's own stated owner. Issue #408
 /// requires a NULL-namespace row that names a namespace in metadata to be
 /// RESTORED to that namespace, so a well-formed value is accepted directly;
@@ -11618,15 +11063,7 @@ fn namespace_from_metadata(raw: &str) -> Option<String> {
         .get("namespace")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|namespace| {
-            !namespace.is_empty()
-                && *namespace != QUARANTINE_NAMESPACE
-                && namespace.len() <= 128
-                && !namespace.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
-                && !namespace
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace())
-        })
+        .filter(|namespace| is_recoverable_namespace(*namespace))
         .map(str::to_string)
 }
 
@@ -11724,7 +11161,7 @@ fn legacy_alias_exists(conn: &Connection, canonical_id: &str) -> Result<bool> {
 }
 
 /// Whether a bare row archived by a publication of `(generation, scoped_id)`
-/// is still in `_quarantine`.
+/// is still in the reserved `__neurostrata_migration_quarantine_408_b76e9591` namespace.
 ///
 /// Recovery uses this as bridge evidence when a partial rollback restored an
 /// alias's absence but could not restore the bare row: the quarantined row's
@@ -11776,35 +11213,212 @@ fn quarantined_superseded_row_exists(
     Ok(false)
 }
 
-/// The one namespace that unambiguously owns `bare_id`, when exactly one other
-/// row's qualified id carries the same logical path (`#408`). The candidate
-/// must actually be qualified by its own namespace; a bare row with the same
-/// path is not ownership evidence.
-fn unique_namespace_for_bare_id(id: &str, rows: &[(String, Option<String>)]) -> Option<String> {
-    let logical_path = id;
+/// Whether `id` is a legacy **bare** id that merely happens to begin with
+/// `"{namespace}::"` (`#11`).
+///
+/// A file whose real logical path is `alpha::foo` is stored by an older
+/// binary as the bare id `alpha::foo` with `location = "alpha::foo"`; the same
+/// string under a current binary is a qualified identity whose `location` is
+/// the bare `foo`. Only the location distinguishes them, so identity
+/// classification must consult it.
+fn row_is_bare_with_namespace_prefix(id: &str, namespace: &str, location: Option<&str>) -> bool {
+    let Some(location) = location.filter(|location| !location.is_empty()) else {
+        return false;
+    };
+    let prefix = format!("{namespace}{}", crate::parser::ingest::NAMESPACE_SEPARATOR);
+    if !id.starts_with(&prefix) || !location.starts_with(&prefix) {
+        return false;
+    }
+    id == location || id.starts_with(&format!("{location}#"))
+}
+
+/// The generation-scoped tenant a pending row's own id names, when that id is a
+/// genuine scoped identity rather than a legacy bare path that merely begins
+/// with `"ns::"` (`#11`). `None` means pass 2 decides.
+///
+/// Both the eligibility ledger's up-front `saw_scoped_row` capture and pass 1
+/// itself use this one predicate, so the evidence a retry restores can never
+/// disagree with what the interrupted pass classified.
+fn pending_scoped_namespace(id: &str, location: Option<&str>) -> Option<String> {
+    let (scoped_namespace, _, _) = split_scoped_id(id)?;
+    if row_is_bare_with_namespace_prefix(id, &scoped_namespace, location) {
+        return None;
+    }
+    Some(scoped_namespace)
+}
+
+/// Whether `id` names `namespace` structurally — a generation-scoped id
+/// (`alpha::7::path`) or a namespace-qualified id (`alpha::path`) — as opposed
+/// to a legacy bare path that only looks qualified (`#11`).
+fn row_is_qualified_identity(id: &str, namespace: &str, location: Option<&str>) -> bool {
+    (crate::parser::generation::split_scoped_id(id)
+        .is_some_and(|(scoped_namespace, _, _)| scoped_namespace == namespace)
+        || crate::parser::ingest::is_qualified(namespace, id))
+        && !row_is_bare_with_namespace_prefix(id, namespace, location)
+}
+
+/// The logical path a row owns **inside** `namespace` (`#11`).
+///
+/// A bare row whose own id begins with `"{namespace}::"` owns that literal
+/// path; a genuinely qualified row owns the path left after stripping the
+/// namespace and any generation segment.
+fn row_logical_path<'a>(id: &'a str, namespace: &str, location: Option<&str>) -> &'a str {
+    if row_is_bare_with_namespace_prefix(id, namespace, location) {
+        id
+    } else {
+        logical_path_in_namespace(id, namespace)
+    }
+}
+
+/// The structural answer to "which single namespace owns this bare logical
+/// path?" (`#9`).
+///
+/// Three states, not an `Option`: two different tenants corroborating the same
+/// logical path is *ambiguous*, and collapsing that to "no owner" would let an
+/// unverified metadata claim win. Ambiguity must quarantine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StructuralOwner {
+    Unique(String),
+    Ambiguous,
+    None,
+}
+
+/// The one namespace whose qualified identity owns `bare_id`'s logical path
+/// (`#9`, `#11`).
+///
+/// A candidate row must be genuinely qualified by its own namespace (so a
+/// sibling that is itself a bare path beginning with `ns::` does not count),
+/// and its logical path must equal the bare id exactly. More than one tenant
+/// is ambiguous rather than absent.
+fn structural_owner_for_bare_id(
+    id: &str,
+    location: Option<&str>,
+    rows: &[(String, Option<String>, Option<String>)],
+) -> StructuralOwner {
+    // The row's own logical path: a bare legacy path keeps its literal id
+    // (its location proves it is not a qualified id); a genuinely scoped row
+    // that reached pass 2 compares by its stripped path.
+    let bare_logical = match split_scoped_id(id) {
+        Some((scoped_namespace, _, _))
+            if !row_is_bare_with_namespace_prefix(id, &scoped_namespace, location) =>
+        {
+            logical_path_in_namespace(id, &scoped_namespace)
+        }
+        _ => id,
+    };
     let mut namespaces: HashSet<&str> = HashSet::new();
-    for (other_id, namespace) in rows {
+    for (other_id, namespace, other_location) in rows {
         if other_id == id {
             continue;
         }
         let Some(namespace) = namespace else {
             continue;
         };
-        if *namespace == QUARANTINE_NAMESPACE {
+        if namespace.as_str() == QUARANTINE_NAMESPACE {
             continue;
         }
-        if !crate::parser::ingest::is_qualified(namespace, other_id) {
+        if !row_is_qualified_identity(other_id, namespace, other_location.as_deref()) {
             continue;
         }
-        if logical_path_in_namespace(other_id, namespace) == logical_path {
+        if row_logical_path(other_id, namespace, other_location.as_deref()) == bare_logical {
             namespaces.insert(namespace.as_str());
         }
     }
-    if namespaces.len() == 1 {
-        namespaces.into_iter().next().map(str::to_string)
-    } else {
-        None
+    match namespaces.len() {
+        0 => StructuralOwner::None,
+        1 => StructuralOwner::Unique(
+            namespaces
+                .into_iter()
+                .next()
+                .expect("one namespace")
+                .to_string(),
+        ),
+        _ => StructuralOwner::Ambiguous,
     }
+}
+
+/// Every tenant namespace an edge incident on `id` touches (`#9`).
+///
+/// A row that declares one owner must not be recovered into it when an
+/// existing edge already pins it to a different tenant: edges are structural,
+/// caller-independent evidence. Both orientations are read because the store's
+/// mesh edges are directed while several declarations are not, and every
+/// relationship table is probed for its own `source` column so a schema an
+/// older binary wrote (only `source STRING`) reads cleanly.
+fn incident_edge_namespaces(conn: &Connection, id: &str) -> Result<HashSet<String>> {
+    let mut out: HashSet<String> = HashSet::new();
+    let safe_id = escape_ladybug_string(id);
+    for table in [
+        "RELATES_TO",
+        "CONTAINS",
+        "GOVERNS",
+        "EXTRACTED_FROM",
+        "DEPENDS_ON",
+    ] {
+        if !table_exists_checked(conn, table)? {
+            continue;
+        }
+        // `#4`: the probe decides whether `r.source` is read. A silent failure
+        // would omit that structural evidence and could recover a row with a
+        // conflicting edge `source` into the wrong tenant, so the failure must
+        // abort recovery instead.
+        if fault_injected!(EdgeTableInfoProbe) {
+            anyhow::bail!("table_info probe failed for edge table '{table}' (injected fault)");
+        }
+        // A relationship table's property columns are catalog-visible; read
+        // `source` only when this schema actually has it.
+        let table_info = conn.query(&format!("CALL table_info('{table}') RETURN *"))?;
+        let has_source = table_info
+            .into_iter()
+            .any(|row| matches!(row.get(1), Some(lbug::Value::String(name)) if name == "source"));
+        let projection = if has_source { ", r.source" } else { "" };
+        let outgoing = format!(
+            "MATCH (m:Memory {{id: '{safe_id}'}})-[r:{table}]->(o:Memory) RETURN o.namespace{projection}"
+        );
+        collect_edge_namespaces(conn, &outgoing, has_source, &mut out)?;
+        let incoming = format!(
+            "MATCH (o:Memory)-[r:{table}]->(m:Memory {{id: '{safe_id}'}}) RETURN o.namespace{projection}"
+        );
+        collect_edge_namespaces(conn, &incoming, has_source, &mut out)?;
+    }
+    Ok(out)
+}
+
+/// Fold one incident-edge query's rows into `out`: a neighbour's namespace and
+/// (when present) the relationship's `source`, skipping NULL, empty and
+/// reserved values.
+fn collect_edge_namespaces(
+    conn: &Connection,
+    query: &str,
+    has_source: bool,
+    out: &mut HashSet<String>,
+) -> Result<()> {
+    let rows = match conn.query(query) {
+        Ok(rows) => rows,
+        Err(error) => {
+            let message = error.to_string().to_lowercase();
+            if message.contains("does not exist") || message.contains("not found") {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    for row in rows {
+        for index in 0..if has_source { 2 } else { 1 } {
+            if let Some(lbug::Value::String(value)) = row.get(index) {
+                if !value.is_empty() && value != QUARANTINE_NAMESPACE {
+                    out.insert(value.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether the structural evidence collected for a row contradicts
+/// `candidate`: any other tenant present is a conflict.
+fn edge_conflicts_with(edges: &HashSet<String>, candidate: &str) -> bool {
+    edges.iter().any(|namespace| namespace != candidate)
 }
 
 fn set_memory_namespace(conn: &Connection, id: &str, namespace: &str) -> Result<()> {
@@ -11891,94 +11505,379 @@ fn superseded_metadata(raw: Option<&str>, generation: u64, scoped_id: &str) -> S
     metadata.to_string()
 }
 
-/// Recover every `NULL` namespace in two passes (`#408`):
+/// Recover every `NULL` namespace in two passes (`#408`, `#9`, `#11`):
 ///
-/// Pass 1 recovers identities that carry their owner in the row's own scoped
-/// id. Pass 2 re-reads the namespace map and only then resolves bare rows —
-/// first from the namespace the row states in metadata (issue #408 requires
-/// metadata-named rows to be restored), then from a unique qualified sibling
-/// recovered in pass 1. Only rows with no recoverable namespace are quarantined,
-/// atomically with their reason recorded in metadata. Protected imports remain
-/// sovereign: they are recovered only when structural evidence corroborates
-/// their metadata, and otherwise stay untouched rather than being quarantined.
+/// **Pass 1** recovers identities that carry their owner in the row's own
+/// generation-scoped id, but only when independent structural evidence
+/// corroborates that owner: an incident edge already pinned to the tenant, or
+/// exactly one qualified sibling that owns the same logical path. A well-formed
+/// scoped id is forgeable on its own, so it is never sufficient (`#3`). A row
+/// whose id only *looks* scoped (a legacy bare path that begins with
+/// `"alpha::"`, distinguished by its location) is left for pass 2.
+///
+/// **Pass 2** re-reads the namespace map (including every row pass 1 just
+/// recovered) and resolves remaining bare rows from structural evidence: a
+/// unique qualified sibling, a known two-segment namespace prefix, and the
+/// edges already attached to the row. A row's `metadata.namespace` is honoured
+/// only when it agrees with that structural evidence; the single exception is
+/// a genuine pre-namespace-column legacy store, which is exactly the issue
+/// `#408`/`eval/registry.json` upgrade.
+///
+/// That exception is bounded by durable evidence: any pre-existing non-NULL
+/// namespace (**including the reserved quarantine namespace**), or any
+/// `IngestGeneration`/`LegacyIdAlias` entry, proves a modern binary has written
+/// the store. A generation-scoped row that was pending when the pass began
+/// counts as the same evidence, whether the pass went on to recover or
+/// quarantine it, so an uncorroborated metadata claim is quarantined instead of
+/// exposed and a forged claim can never leak a row into another tenant (`#9`).
+/// Pass 1 applies the exception only when the namespace column did not exist
+/// yet, or when the row's own metadata names exactly the scoped tenant.
+///
+/// Only rows with no recoverable owner are quarantined, atomically with their
+/// reason recorded in metadata. Protected imports remain sovereign: they are
+/// recovered only when structural evidence corroborates their metadata, and
+/// otherwise stay untouched rather than being quarantined.
+///
+/// Both pristine-legacy exceptions are decided from evidence this pass itself
+/// destroys: the first recovered row gives the store a non-NULL namespace. The
+/// evidence — the original `namespace` column presence, the pristine verdict,
+/// the scoped-row signal and the ids pending at that moment — is therefore
+/// persisted in [`NAMESPACE_RECOVERY_STATE_TABLE`] before the first mutation,
+/// so an interrupted pass is retried with its original eligibility instead of
+/// quarantining rows the uninterrupted pass recovers. Only those original rows
+/// inherit it; a row that appears after the interruption does not. The ids are
+/// persisted in bounded chunk rows and the ledger is settled after the last row
+/// mutation, so neither a large store nor a crash at the final step changes
+/// that outcome.
 fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
+    #[cfg(test)]
+    if fault_injected!(NullNamespaceRecovery) {
+        anyhow::bail!("injected null namespace recovery failure");
+    }
     let columns = inspect_memory_columns(conn)?;
-    if !columns.iter().any(|column| column.name == "namespace") {
-        conn.query("ALTER TABLE Memory ADD namespace STRING")?;
-    }
-    // Quarantine always needs a metadata column to carry its reason. A legacy
-    // table without one gets it here, before any row is moved.
-    if !columns.iter().any(|column| column.name == "metadata") {
-        conn.query("ALTER TABLE Memory ADD metadata STRING")?;
-    }
+    let has_namespace_column = columns.iter().any(|column| column.name == "namespace");
+    let has_metadata_column = columns.iter().any(|column| column.name == "metadata");
+    // `location` is what separates a genuine qualified identity from a legacy
+    // bare path that begins with `"ns::"` (`#11`). A table without the column
+    // cannot carry that distinction; every row is then classified by id alone.
+    let has_location = columns.iter().any(|column| column.name == "location");
+    let location_projection = if has_location {
+        ", COALESCE(m.location, '')"
+    } else {
+        ""
+    };
 
-    let mut pending: Vec<(String, Option<String>, bool)> = Vec::new();
-    for row in conn
-        .query("MATCH (m:Memory) WHERE m.namespace IS NULL RETURN m.id, COALESCE(m.metadata, '')")?
-    {
+    // Read the pending set before adding any column or touching any row: a
+    // legacy table without `namespace` has no NULL filter to apply (every row
+    // is pending), and one without `metadata` has no claim to project. Doing
+    // this first is what lets the eligibility evidence below be captured
+    // exactly as the store was when recovery started.
+    let metadata_projection = if has_metadata_column {
+        ", COALESCE(m.metadata, '')"
+    } else {
+        ""
+    };
+    let pending_query = format!(
+        "MATCH (m:Memory){} RETURN m.id{metadata_projection}{location_projection}",
+        if has_namespace_column {
+            " WHERE m.namespace IS NULL"
+        } else {
+            ""
+        },
+    );
+    let metadata_index = has_metadata_column.then_some(1);
+    let location_index = match (has_metadata_column, has_location) {
+        (true, true) => Some(2),
+        (false, true) => Some(1),
+        _ => None,
+    };
+    let mut pending: Vec<(String, Option<String>, bool, Option<String>)> = Vec::new();
+    for row in conn.query(&pending_query)? {
         let Some(id) = migration_value_string(row.first()) else {
             continue;
         };
-        let metadata = migration_value_string(row.get(1));
+        let metadata = metadata_index.and_then(|index| migration_value_string(row.get(index)));
+        let location = location_index.and_then(|index| migration_value_string(row.get(index)));
         // Protected imports are sovereign: their metadata is never rewritten
         // and an unproven row is never quarantined. They still participate in
         // recovery when trusted structural evidence corroborates ownership.
         let protected = row_is_protected(metadata.as_deref());
-        pending.push((id, metadata, protected));
+        pending.push((id, metadata, protected, location));
     }
+    // An interrupted pass can strand its ledger `in_progress` after the last
+    // row mutation: the crash landed between that mutation and the settlement
+    // below. Reading it before the empty-pending early return is what lets a
+    // retry settle that ledger instead of leaving the store permanently
+    // "retryable" (PR #485 review, `PRRT_kwDOSGVZFM69QU9h`).
+    let interrupted = namespace_recovery_evidence(conn)?;
     if pending.is_empty() {
+        // Still settle the schema: an empty legacy table must carry the columns
+        // later writes expect. No row can be mutated here, so there is no
+        // eligibility to preserve beyond the ledger read above.
+        if !has_namespace_column {
+            conn.query("ALTER TABLE Memory ADD namespace STRING")?;
+        }
+        if !has_metadata_column {
+            conn.query("ALTER TABLE Memory ADD metadata STRING")?;
+        }
+        if let Some(existing) = interrupted {
+            set_namespace_recovery_state(conn, "complete", &existing)?;
+        }
         return Ok((0, 0));
     }
 
-    // Read every namespace before resolving: a bare row can then be
-    // corroborated by a unique qualified sibling in this same pass.
-    let mut all_rows: Vec<(String, Option<String>)> = Vec::new();
-    for row in conn.query("MATCH (m:Memory) RETURN m.id, m.namespace")? {
+    // Durable recovery eligibility (PR #485 review, PRRT_kwDOSGVZFM69QU8y).
+    //
+    // `pristine_legacy_store` is read before pass 1 because that pass never
+    // writes `IngestGeneration` or `LegacyIdAlias`, but it does write
+    // namespaces. A ledger published by an interrupted pass is therefore the
+    // original evidence, restored verbatim: recomputing it from the rows pass 1
+    // already moved would read "not pristine" and quarantine the remaining
+    // metadata-only rows the uninterrupted pass recovers.
+    let (evidence, resumed) = match interrupted {
+        Some(existing) => (existing, true),
+        None => {
+            let has_any_preexisting_namespace = has_namespace_column
+                && conn
+                    .query("MATCH (m:Memory) WHERE m.namespace IS NOT NULL RETURN m.id LIMIT 1")?
+                    .next()
+                    .is_some();
+            let has_any_ingest_generation = table_exists_checked(conn, "IngestGeneration")?
+                && conn
+                    .query("MATCH (g:IngestGeneration) RETURN g.id LIMIT 1")?
+                    .next()
+                    .is_some();
+            let has_any_legacy_alias = table_exists_checked(conn, "LegacyIdAlias")?
+                && conn
+                    .query("MATCH (a:LegacyIdAlias) RETURN a.canonical_id LIMIT 1")?
+                    .next()
+                    .is_some();
+            let pristine_legacy_store = !has_any_preexisting_namespace
+                && !has_any_ingest_generation
+                && !has_any_legacy_alias;
+            let evidence = NamespaceRecoveryEvidence {
+                has_namespace_column,
+                pristine_legacy_store,
+                // A pending row whose own id names a generation owner is
+                // durable evidence of a modern write surface, whether pass 1
+                // recovers it or quarantines it. Classified here with the same
+                // predicate pass 1 uses, so a retry cannot disagree.
+                saw_scoped_row: pending.iter().any(|(id, _, _, location)| {
+                    pending_scoped_namespace(id, location.as_deref()).is_some()
+                }),
+                eligible_ids: pending.iter().map(|(id, _, _, _)| id.clone()).collect(),
+            };
+            // Only a pristine store can grant either exception, so only then is
+            // there eligibility to preserve. Publishing it now — staged table
+            // plus ownership sentinel, exactly as the alias ledger does — puts
+            // it on disk before the first namespace mutation.
+            if evidence.pristine_legacy_store {
+                set_namespace_recovery_state(conn, "in_progress", &evidence)?;
+            }
+            (evidence, false)
+        }
+    };
+    // A resumed pass applies the restored evidence only to the rows that were
+    // pending when it was captured. A row that appeared after the interruption
+    // has its own structural evidence or none, never an inherited exception.
+    let is_original = |id: &str| !resumed || evidence.eligible_ids.contains(id);
+
+    // Quarantine needs a metadata column to carry its reason and every recovery
+    // writes the namespace column. Both are added only now, after the
+    // eligibility evidence is durable, so a crash here cannot lose it.
+    if !has_namespace_column {
+        conn.query("ALTER TABLE Memory ADD namespace STRING")?;
+    }
+    if !has_metadata_column {
+        conn.query("ALTER TABLE Memory ADD metadata STRING")?;
+    }
+
+    // Read every row (id, namespace, location) before resolving. Pass 2 then
+    // sees both the pre-existing tenants and every row pass 1 recovered.
+    let all_query = format!("MATCH (m:Memory) RETURN m.id, m.namespace{location_projection}");
+    let mut all_rows: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    for row in conn.query(&all_query)? {
         let Some(id) = migration_value_string(row.first()) else {
             continue;
         };
-        all_rows.push((id, migration_value_string(row.get(1))));
-    }
-
-    let mut recovered = 0usize;
-    let mut quarantined = 0usize;
-    for (id, metadata, protected) in pending {
-        // Check metadata.namespace FIRST — #408 restores a row that names its
-        // owner in metadata. Metadata is caller-controlled, though, so it is
-        // only proof when no trusted structural evidence contradicts it: a
-        // scoped id or a unique qualified sibling both authenticate ownership.
-        // A conflicting claim quarantines the row instead of exposing it under
-        // a tenant that never owned it.
-        let declared = metadata.as_deref().and_then(namespace_from_metadata);
-        let scoped = split_scoped_id(&id).map(|(namespace, _, _)| namespace);
-        let sibling = if scoped.is_none() {
-            unique_namespace_for_bare_id(&id, &all_rows)
+        let location = if has_location {
+            migration_value_string(row.get(2))
         } else {
             None
         };
-        let trusted = scoped.or(sibling);
+        all_rows.push((id, migration_value_string(row.get(1)), location));
+    }
+
+    let mut known_namespaces: HashSet<String> = all_rows
+        .iter()
+        .filter_map(|(_, namespace, _)| namespace.clone())
+        .filter(|namespace| namespace != QUARANTINE_NAMESPACE)
+        .collect();
+
+    let mut recovered = 0usize;
+    let mut quarantined = 0usize;
+    let mut row_mutations = 0usize;
+
+    let record_recovery = |all_rows: &mut Vec<(String, Option<String>, Option<String>)>,
+                           known: &mut HashSet<String>,
+                           id: &str,
+                           namespace: &str,
+                           location: &Option<String>| {
+        known.insert(namespace.to_string());
+        match all_rows.iter_mut().find(|(row_id, _, _)| row_id == id) {
+            Some(row) => row.1 = Some(namespace.to_string()),
+            None => all_rows.push((
+                id.to_string(),
+                Some(namespace.to_string()),
+                location.clone(),
+            )),
+        }
+    };
+
+    // ---- Pass 1: generation-scoped identities -----------------------------
+    let mut remaining: Vec<(String, Option<String>, bool, Option<String>)> = Vec::new();
+    for (id, metadata, protected, location) in pending {
+        // A legacy bare path that merely begins with "ns::" is not structurally
+        // qualified; pass 2 decides with full evidence.
+        let Some(scoped_namespace) = pending_scoped_namespace(&id, location.as_deref()) else {
+            remaining.push((id, metadata, protected, location));
+            continue;
+        };
+        let declared = metadata.as_deref().and_then(namespace_from_metadata);
+        let edges = incident_edge_namespaces(conn, &id)?;
+        // `#3`: a well-formed scoped id is forgeable, so it is never ownership
+        // evidence by itself. Corroboration must come from outside the row's
+        // own id: an edge already pins it to the tenant, or exactly one
+        // qualified sibling owns the same logical path.
+        let structurally_corroborated = edges.contains(&scoped_namespace)
+            || matches!(
+                structural_owner_for_bare_id(&id, location.as_deref(), &all_rows),
+                StructuralOwner::Unique(ref owner) if owner == &scoped_namespace
+            );
+        // The bounded `#408` pristine-legacy exception. A store that never had
+        // a namespace column cannot have written a modern scoped row, and a
+        // pristine store whose own metadata names exactly the scoped tenant
+        // describes the genuine upgrade fixture. Anything else must be
+        // corroborated structurally. A resumed pass restores the evidence, but
+        // only for the rows that were pending when it was captured.
+        let legacy_scoped_exception = is_original(&id)
+            && evidence.pristine_legacy_store
+            && (!evidence.has_namespace_column
+                || declared.as_deref() == Some(scoped_namespace.as_str()));
+        let recoverable = is_recoverable_namespace(&scoped_namespace)
+            && !edge_conflicts_with(&edges, &scoped_namespace)
+            && (structurally_corroborated || legacy_scoped_exception)
+            && if protected {
+                declared.as_deref() == Some(scoped_namespace.as_str())
+            } else {
+                declared.is_none() || declared.as_deref() == Some(scoped_namespace.as_str())
+            };
+        if recoverable {
+            set_memory_namespace(conn, &id, &scoped_namespace)?;
+            row_mutations += 1;
+            note_namespace_mutation(row_mutations)?;
+            recovered += 1;
+            record_recovery(
+                &mut all_rows,
+                &mut known_namespaces,
+                &id,
+                &scoped_namespace,
+                &location,
+            );
+        } else if protected {
+            // Sovereign import with an unproven claim: leave it exactly as the
+            // older binary wrote it (pass 2 may still corroborate it).
+            remaining.push((id, metadata, protected, location));
+        } else {
+            let record = quarantined_metadata(metadata.as_deref(), &id);
+            quarantine_row(conn, &id, &record)?;
+            row_mutations += 1;
+            note_namespace_mutation(row_mutations)?;
+            quarantined += 1;
+        }
+    }
+
+    // An uncorroborated metadata claim may be trusted only on the evidence
+    // captured before pass 1: a pristine store with no generation-scoped row.
+    let allow_uncorroborated_metadata = evidence.pristine_legacy_store && !evidence.saw_scoped_row;
+
+    // ---- Pass 2: bare identities -----------------------------------------
+    for (id, metadata, protected, location) in remaining {
+        let declared = metadata.as_deref().and_then(namespace_from_metadata);
+        let edges = incident_edge_namespaces(conn, &id)?;
+
+        // Structural owner from a unique qualified sibling...
+        let mut owner = structural_owner_for_bare_id(&id, location.as_deref(), &all_rows);
+        // ...corroborated by a known two-segment namespace prefix. A bare path
+        // that merely begins with the prefix (see `row_is_bare_with_namespace_prefix`)
+        // is not structural evidence.
+        if let Some(prefix) = crate::graph_read::traversal::extract_namespace_prefix(&id) {
+            if known_namespaces.contains(prefix)
+                && !row_is_bare_with_namespace_prefix(&id, prefix, location.as_deref())
+            {
+                owner = match owner {
+                    StructuralOwner::None => StructuralOwner::Unique(prefix.to_string()),
+                    StructuralOwner::Unique(current) if current == prefix => {
+                        StructuralOwner::Unique(current)
+                    }
+                    // Any disagreement (including Ambiguous already) is
+                    // ambiguity: never pick a winner by accident.
+                    _ => StructuralOwner::Ambiguous,
+                };
+            }
+        }
+
         let resolved = if protected {
-            // A protected import's namespace is never inferred from metadata
-            // alone: an unverified claim must not move it into another tenant.
-            // Structural corroboration is required, and a conflict leaves the
-            // sovereign row untouched (not quarantined).
-            match (declared, trusted) {
-                (Some(declared), Some(trusted)) if declared == trusted => Some(declared),
+            // Never inferred from metadata alone: a corroborated claim is
+            // required, and a conflict leaves the sovereign row untouched.
+            match (declared.as_deref(), &owner) {
+                (Some(declared), StructuralOwner::Unique(trusted))
+                    if declared == trusted && !edge_conflicts_with(&edges, declared) =>
+                {
+                    Some(declared.to_string())
+                }
                 _ => None,
             }
         } else {
-            match (declared, trusted) {
-                (Some(declared), Some(trusted)) if declared == trusted => Some(declared),
-                (Some(declared), None) => Some(declared),
-                (None, Some(trusted)) => Some(trusted),
-                (Some(_), Some(_)) => None,
-                (None, None) => None,
+            match (declared.as_deref(), &owner) {
+                (_, StructuralOwner::Ambiguous) => None,
+                (Some(declared), StructuralOwner::Unique(trusted))
+                    if declared == trusted && !edge_conflicts_with(&edges, declared) =>
+                {
+                    Some(declared.to_string())
+                }
+                (None, StructuralOwner::Unique(trusted))
+                    if !edge_conflicts_with(&edges, trusted) =>
+                {
+                    Some(trusted.clone())
+                }
+                (Some(declared), StructuralOwner::None)
+                    if allow_uncorroborated_metadata
+                        && is_original(&id)
+                        && !edge_conflicts_with(&edges, declared) =>
+                {
+                    // The genuine pre-namespace-column upgrade (#408): there
+                    // is no tenant row, generation-scoped row, or migration
+                    // record on disk to forge a claim against.
+                    Some(declared.to_string())
+                }
+                _ => None,
             }
         };
+
         match resolved {
             Some(namespace) => {
                 set_memory_namespace(conn, &id, &namespace)?;
+                row_mutations += 1;
+                note_namespace_mutation(row_mutations)?;
                 recovered += 1;
+                record_recovery(
+                    &mut all_rows,
+                    &mut known_namespaces,
+                    &id,
+                    &namespace,
+                    &location,
+                );
             }
             None if protected => {
                 // Sovereign import: leave its NULL namespace and metadata
@@ -11987,11 +11886,722 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
             None => {
                 let record = quarantined_metadata(metadata.as_deref(), &id);
                 quarantine_row(conn, &id, &record)?;
+                row_mutations += 1;
+                note_namespace_mutation(row_mutations)?;
                 quarantined += 1;
             }
         }
     }
+    // The pass reached its end, so the captured eligibility is spent: a later
+    // open recomputes from the store and never hands this evidence to a row
+    // that appears afterwards. The ledger is settled *after* every row
+    // mutation and before this return, so a crash in between must be settled by
+    // the retry's empty-pending path (see the early return above).
+    #[cfg(test)]
+    if row_mutations > 0 && fault_injected!(NamespaceRecoveryBeforeComplete) {
+        anyhow::bail!("injected fault after the final null namespace row mutation");
+    }
+    if resumed || evidence.pristine_legacy_store {
+        set_namespace_recovery_state(conn, "complete", &evidence)?;
+    }
     Ok((recovered, quarantined))
+}
+
+/// The test-only fault point after the first row this pass mutates
+/// (PR #485 review, PRRT_kwDOSGVZFM69QU8y): a crash there is exactly the state
+/// a durable eligibility ledger has to survive.
+fn note_namespace_mutation(mutations: usize) -> Result<()> {
+    #[cfg(test)]
+    if mutations == 1 && fault_injected!(NamespaceRecoveryAfterFirstRowMutation) {
+        anyhow::bail!("injected fault after the first null namespace row mutation");
+    }
+    let _ = mutations;
+    Ok(())
+}
+
+/// Durable eligibility ledger for NULL-namespace recovery (PR #485 review,
+/// PRRT_kwDOSGVZFM69QU8y).
+///
+/// The pristine-legacy exceptions are decided from evidence the pass itself
+/// destroys: recovering the first row gives the store a non-NULL namespace, so
+/// a retried pass would read "not pristine" and quarantine the remaining
+/// metadata-only rows an uninterrupted pass recovers. Two unrelated bare rows
+/// that both name `alpha` therefore recover uninterrupted but not after an
+/// interruption. This ledger is published before the first mutation and holds
+/// the exact evidence the interrupted pass started from, so its retry can
+/// finish the job instead of destroying rows.
+///
+/// It is modeled on [`ALIAS_MIGRATION_STATE_TABLE`]: a staged first creation
+/// (scratch table, committed sentinel, one atomic rename), an exact-schema and
+/// ownership-token check so a colliding user table is never read or written,
+/// and a `state` column (`in_progress` / `complete`).
+///
+/// The eligibility ids are *not* stored in one cell. A large pristine store
+/// would otherwise splice the whole pending set into a single string literal,
+/// and the `CREATE`/`MERGE` that carries it could exceed the engine's
+/// per-statement or per-value bound exactly when recovery is needed most. Ids
+/// therefore live in ordered chunk rows under the same ledger, each payload
+/// bounded by [`NAMESPACE_RECOVERY_CHUNK_MAX_BYTES`], and the sentinel row only
+/// carries the three verdicts (PR #485 review, `PRRT_kwDOSGVZFM69QU8y`).
+const NAMESPACE_RECOVERY_STATE_TABLE: &str = "LegacyNamespaceRecoveryState";
+/// The single ledger row that records the namespace leg's durable eligibility.
+const NAMESPACE_RECOVERY_SENTINEL_ID: &str = "__legacy_namespace_recovery__";
+/// The durable owner token that proves this store wrote the ledger (`#5`).
+const NAMESPACE_RECOVERY_OWNER_TOKEN: &str = "__neurostrata_migration_408_namespace_ledger__";
+/// The id prefix of one ordered chunk row: `<sentinel>::chunk::<12-digit index>`.
+/// The fixed-width index keeps the rows legible in the catalog; the reader sorts
+/// by parsed index and requires the sequence to be contiguous from zero.
+const NAMESPACE_RECOVERY_CHUNK_PREFIX: &str = "__legacy_namespace_recovery__::chunk::";
+/// The largest escaped payload literal any one chunk row may carry. A chunk is
+/// filled until the *escaped* array would exceed this, so the statement that
+/// writes it stays bounded no matter how many rows are pending. A single id
+/// whose own escaped literal is larger gets a chunk to itself, so the real bound
+/// is `max(this, largest single id)`.
+const NAMESPACE_RECOVERY_CHUNK_MAX_BYTES: usize = 4096;
+
+/// The evidence a NULL-namespace recovery pass decides its exceptions from,
+/// captured before the first mutation and stored in
+/// [`NAMESPACE_RECOVERY_STATE_TABLE`] so an interrupted pass can restore it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NamespaceRecoveryEvidence {
+    /// Whether the store already had a `namespace` column when recovery began.
+    /// The pass adds the column, so a retry always reads `true` regardless.
+    has_namespace_column: bool,
+    /// The `#9` verdict: no non-NULL namespace, no `IngestGeneration` row and no
+    /// `LegacyIdAlias` row existed when recovery began.
+    pristine_legacy_store: bool,
+    /// Whether a pending row's own id named a generation-scoped owner. Durable
+    /// evidence of a modern write surface, whether pass 1 recovers or
+    /// quarantines it, so it disqualifies the uncorroborated-metadata path.
+    saw_scoped_row: bool,
+    /// The rows pending when the evidence was captured. A resumed pass applies
+    /// the restored evidence to these ids only, so a row inserted after the
+    /// interruption cannot inherit the exception.
+    eligible_ids: BTreeSet<String>,
+}
+
+impl NamespaceRecoveryEvidence {
+    /// The sentinel payload: strict JSON with the three verdicts and no ids, so
+    /// the one row every reader loads is always the same small literal. The ids
+    /// travel in ordered chunk rows (see [`namespace_recovery_chunk_payloads`]).
+    fn to_payload(&self) -> String {
+        serde_json::json!({
+            "has_namespace_column": self.has_namespace_column,
+            "pristine_legacy_store": self.pristine_legacy_store,
+            "saw_scoped_row": self.saw_scoped_row,
+        })
+        .to_string()
+    }
+}
+
+/// The three verdicts the sentinel payload carries. Ids are read separately so
+/// a retry never depends on one statement's string bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NamespaceRecoveryHeader {
+    has_namespace_column: bool,
+    pristine_legacy_store: bool,
+    saw_scoped_row: bool,
+}
+
+impl NamespaceRecoveryHeader {
+    /// Parse the sentinel payload strictly. A missing field or a wrong type is
+    /// refused rather than half-restored: partial evidence would silently grant
+    /// or deny the pristine-legacy exception to the wrong rows.
+    fn from_payload(payload: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(payload).ok()?;
+        let object = value.as_object()?;
+        Some(Self {
+            has_namespace_column: object.get("has_namespace_column")?.as_bool()?,
+            pristine_legacy_store: object.get("pristine_legacy_store")?.as_bool()?,
+            saw_scoped_row: object.get("saw_scoped_row")?.as_bool()?,
+        })
+    }
+}
+
+/// The id of chunk row `index`. Fixed width keeps the sequence order-stable in
+/// the catalog, though the reader always sorts by the parsed index.
+fn namespace_recovery_chunk_id(index: usize) -> String {
+    format!("{NAMESPACE_RECOVERY_CHUNK_PREFIX}{index:012}")
+}
+
+/// The chunk index encoded in a ledger row id, or `None` when the id is not a
+/// chunk row this migration could have written.
+fn namespace_recovery_chunk_index(id: &str) -> Option<usize> {
+    id.strip_prefix(NAMESPACE_RECOVERY_CHUNK_PREFIX)?
+        .parse()
+        .ok()
+}
+
+/// Serialize `ids` into ordered chunk payloads, each a strict JSON array whose
+/// escaped Cypher literal stays within [`NAMESPACE_RECOVERY_CHUNK_MAX_BYTES`].
+///
+/// The size is measured on the escaped form because that is what the statement
+/// actually carries; measuring the raw JSON would undercount backslashes and
+/// quotes. A single id larger than the cap becomes its own chunk, so the bound
+/// degrades to the largest single id instead of to the whole pending set.
+fn namespace_recovery_chunk_payloads(ids: &BTreeSet<String>) -> Vec<String> {
+    let mut payloads: Vec<String> = Vec::new();
+    // The array text so far, without its closing bracket.
+    let mut current = String::from("[");
+    // Elements already in `current`.
+    let mut elements = 0usize;
+    for id in ids {
+        let encoded = serde_json::to_string(id).expect("a memory id is serializable");
+        let mut candidate = current.clone();
+        if elements > 0 {
+            candidate.push(',');
+        }
+        candidate.push_str(&encoded);
+        candidate.push(']');
+        let fits = escape_ladybug_string(&candidate).len() <= NAMESPACE_RECOVERY_CHUNK_MAX_BYTES;
+        if !fits && elements > 0 {
+            payloads.push(format!("{current}]"));
+            current = format!("[{encoded}");
+            elements = 1;
+        } else {
+            // `candidate` closed the array; keep the open form for the next id.
+            candidate.pop();
+            current = candidate;
+            elements += 1;
+        }
+    }
+    if elements > 0 {
+        payloads.push(format!("{current}]"));
+    }
+    payloads
+}
+
+/// The evidence an interrupted NULL-namespace pass left behind, if any.
+///
+/// Only an `in_progress` ledger is consulted: a `complete` pass settled every
+/// row that was pending when its evidence was captured, so its eligibility is
+/// spent and the next pass recomputes from the store (which is no longer
+/// pristine, exactly as before this ledger existed). A missing ledger means no
+/// row was mutated either — the ledger is published before the first mutation —
+/// so recomputation is sound there too.
+fn namespace_recovery_evidence(conn: &Connection) -> Result<Option<NamespaceRecoveryEvidence>> {
+    if !table_exists_checked(conn, NAMESPACE_RECOVERY_STATE_TABLE)? {
+        return Ok(None);
+    }
+    validate_namespace_recovery_state_table(conn)?;
+    let query = format!(
+        "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE} {{id: '{}'}}) RETURN s.state, s.payload LIMIT 1",
+        escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+    );
+    let Some(row) = conn.query(&query)?.next() else {
+        return Ok(None);
+    };
+    if migration_value_string(row.get(0)).as_deref() != Some("in_progress") {
+        return Ok(None);
+    }
+    let payload = migration_value_string(row.get(1)).ok_or_else(|| {
+        anyhow::anyhow!(
+            "table '{NAMESPACE_RECOVERY_STATE_TABLE}' records an in-progress namespace recovery without a payload; refusing to retry it without its original eligibility"
+        )
+    })?;
+    let header = NamespaceRecoveryHeader::from_payload(&payload).ok_or_else(|| {
+        anyhow::anyhow!(
+            "table '{NAMESPACE_RECOVERY_STATE_TABLE}' records an unreadable namespace recovery payload; refusing to retry the pass on partial evidence"
+        )
+    })?;
+    Ok(Some(NamespaceRecoveryEvidence {
+        has_namespace_column: header.has_namespace_column,
+        pristine_legacy_store: header.pristine_legacy_store,
+        saw_scoped_row: header.saw_scoped_row,
+        eligible_ids: read_namespace_recovery_chunk_ids(conn)?,
+    }))
+}
+
+/// Reassemble the eligible-id set from the ledger's ordered chunk rows.
+///
+/// Each row is one bounded JSON array, so no single statement was ever asked to
+/// carry the whole pending set. A gap, a duplicate index, or an unreadable
+/// payload refuses the leg: retrying on a partial id set would silently narrow
+/// which rows keep their pristine-legacy exception, and the rows it omitted
+/// would be quarantined.
+fn read_namespace_recovery_chunk_ids(conn: &Connection) -> Result<BTreeSet<String>> {
+    let query = format!(
+        "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE}) WHERE s.id <> '{}' RETURN s.id, s.payload",
+        escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+    );
+    let mut chunks: Vec<(usize, String)> = Vec::new();
+    for row in conn.query(&query)? {
+        let id = migration_value_string(row.get(0))
+            .ok_or_else(|| unreadable_namespace_recovery_chunks("a chunk row has no id"))?;
+        let index = namespace_recovery_chunk_index(&id).ok_or_else(|| {
+            unreadable_namespace_recovery_chunks(&format!("row '{id}' is not a chunk row"))
+        })?;
+        let payload = migration_value_string(row.get(1)).ok_or_else(|| {
+            unreadable_namespace_recovery_chunks(&format!("chunk row '{id}' has no payload"))
+        })?;
+        chunks.push((index, payload));
+    }
+    chunks.sort_by_key(|(index, _)| *index);
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for (position, (index, payload)) in chunks.iter().enumerate() {
+        if *index != position {
+            return Err(unreadable_namespace_recovery_chunks(&format!(
+                "chunk sequence is not contiguous at position {position}"
+            )));
+        }
+        let chunk: Vec<String> = serde_json::from_str(payload).map_err(|_| {
+            unreadable_namespace_recovery_chunks(&format!("chunk {index} is not a JSON id array"))
+        })?;
+        ids.extend(chunk);
+    }
+    Ok(ids)
+}
+
+fn unreadable_namespace_recovery_chunks(detail: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "table '{NAMESPACE_RECOVERY_STATE_TABLE}' records an unreadable namespace recovery id ledger ({detail}); refusing to retry the pass on partial evidence"
+    )
+}
+
+/// Validate that an existing `LegacyNamespaceRecoveryState` table is exactly
+/// the node table this store owns before reading or writing it (`#5` pattern).
+///
+/// A user table under this name must never be read as the ledger (a bogus
+/// `in_progress` row would hijack the pass's eligibility) or merged into. Every
+/// catalog fact is checked — table kind, exact columns, names, types and `id`
+/// primary key — and then the rows: exactly one sentinel at the reserved id
+/// carrying this migration's owner token and a legal state, and nothing else
+/// except the chunk rows that token also covers. A foreign extra row, a forged
+/// owner, or a second sentinel refuses the leg without touching the table.
+fn validate_namespace_recovery_state_table(conn: &Connection) -> Result<()> {
+    let incompatible = || {
+        anyhow::anyhow!(
+            "table '{NAMESPACE_RECOVERY_STATE_TABLE}' exists but is not owned by store migration (incompatible schema or foreign rows); refusing to overwrite it"
+        )
+    };
+    let tables = catalog_tables(conn)?;
+    // `true` means a relationship table; the ledger must be a node table.
+    if tables.get(NAMESPACE_RECOVERY_STATE_TABLE) != Some(&false) {
+        return Err(incompatible());
+    }
+    let mut columns: Vec<(String, String, bool)> = Vec::new();
+    for row in conn.query(&format!(
+        "CALL table_info('{NAMESPACE_RECOVERY_STATE_TABLE}') RETURN *"
+    ))? {
+        let (Some(lbug::Value::String(name)), Some(lbug::Value::String(ty))) =
+            (row.get(1), row.get(2))
+        else {
+            return Err(incompatible());
+        };
+        columns.push((
+            name.to_ascii_lowercase(),
+            ty.to_ascii_uppercase(),
+            matches!(row.get(4), Some(lbug::Value::Bool(true))),
+        ));
+    }
+    let expected = [("id", true), ("state", false), ("owner", false), ("payload", false)];
+    let matches_expected = columns.len() == expected.len()
+        && expected.iter().all(|(expected_name, expected_pk)| {
+            columns.iter().any(|(name, ty, is_pk)| {
+                name.as_str() == *expected_name && ty.as_str() == "STRING" && *is_pk == *expected_pk
+            })
+        });
+    if !matches_expected {
+        return Err(incompatible());
+    }
+    let sentinel_query = format!(
+        "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE} {{id: '{}'}}) RETURN s.state, s.owner",
+        escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+    );
+    let mut sentinel = conn.query(&sentinel_query)?;
+    let owned = match sentinel.next() {
+        Some(row) => {
+            let state = migration_value_string(row.get(0));
+            let owner = migration_value_string(row.get(1));
+            owner.as_deref() == Some(NAMESPACE_RECOVERY_OWNER_TOKEN)
+                && namespace_recovery_state_is_legal(state.as_deref())
+        }
+        None => false,
+    };
+    if !owned {
+        return Err(incompatible());
+    }
+    // Chunk rows are the only other rows this migration writes. Anything else
+    // is a row this store did not write, even when the sentinel looks right.
+    let rows_query = format!(
+        "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE}) WHERE s.id <> '{}' RETURN s.id, s.state, s.owner",
+        escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+    );
+    for row in conn.query(&rows_query)? {
+        let id = migration_value_string(row.get(0));
+        let state = migration_value_string(row.get(1));
+        let owner = migration_value_string(row.get(2));
+        let chunk_row = id
+            .as_deref()
+            .is_some_and(|id| namespace_recovery_chunk_index(id).is_some());
+        if !chunk_row
+            || owner.as_deref() != Some(NAMESPACE_RECOVERY_OWNER_TOKEN)
+            || !namespace_recovery_state_is_legal(state.as_deref())
+        {
+            return Err(incompatible());
+        }
+    }
+    Ok(())
+}
+
+/// The only two states this leg writes. Anything else on a ledger row means the
+/// table is not the ledger this migration maintains.
+fn namespace_recovery_state_is_legal(state: Option<&str>) -> bool {
+    matches!(state, Some("in_progress") | Some("complete"))
+}
+
+/// Initialization attempts for the namespace ledger, so each staged table name
+/// is unique within one process (`#16` pattern).
+static NAMESPACE_LEDGER_INIT_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Insert one chunk row per bounded payload into `table`, in chunk order.
+///
+/// Each `CREATE` is its own auto-committed statement carrying one bounded
+/// array, which is the point: the statement that persists eligibility never
+/// grows with the size of the pending set. Order is recorded in the id so a
+/// reader can require a contiguous sequence.
+fn insert_namespace_recovery_chunks(
+    conn: &Connection,
+    table: &str,
+    state: &str,
+    payloads: &[String],
+) -> Result<()> {
+    let state_escaped = escape_ladybug_string(state);
+    let owner = escape_ladybug_string(NAMESPACE_RECOVERY_OWNER_TOKEN);
+    for (index, payload) in payloads.iter().enumerate() {
+        let id = escape_ladybug_string(&namespace_recovery_chunk_id(index));
+        let payload = escape_ladybug_string(payload);
+        conn.query(&format!(
+            "CREATE (:{table} {{id: '{id}', state: '{state_escaped}', owner: '{owner}', payload: '{payload}'}})"
+        ))?;
+    }
+    Ok(())
+}
+
+/// Drop every chunk row, leaving only the sentinel. Only rows this migration
+/// wrote can reach here: [`validate_namespace_recovery_state_table`] refuses a
+/// table with anything else in it.
+fn clear_namespace_recovery_chunks(conn: &Connection) -> Result<()> {
+    conn.query(&format!(
+        "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE}) WHERE s.id <> '{}' DELETE s",
+        escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+    ))?;
+    Ok(())
+}
+
+/// Record the namespace leg's durable state (`in_progress` / `complete`) and
+/// the eligibility evidence it captured.
+///
+/// The write is idempotent: the table is created if absent and the sentinel row
+/// is merged with the migration owner token. An existing table is validated
+/// first, including one a concurrent creator won the race to create, so a
+/// user-owned table is never merged into. Initial creation is staged exactly
+/// like [`set_alias_migration_state`]: engine DDL is auto-commit, so a bare
+/// `CREATE` plus a crash would leave an empty unowned table that every retry
+/// refuses. The scratch table gets its sentinel and chunk rows before one
+/// atomic rename publishes it.
+///
+/// The sentinel is the commit point for an existing table. `in_progress` writes
+/// its chunk rows first and merges the sentinel last, so a crash can only leave
+/// a `complete` sentinel beside fresh chunks (ignored, and replaced by the next
+/// attempt). `complete` merges the sentinel first and drops the chunks after,
+/// so its sentinel never carries an id payload and a crash can never leave
+/// `in_progress` beside a ledger whose ids were already discarded.
+fn set_namespace_recovery_state(
+    conn: &Connection,
+    state: &str,
+    evidence: &NamespaceRecoveryEvidence,
+) -> Result<()> {
+    let sentinel = escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID);
+    let state_escaped = escape_ladybug_string(state);
+    let owner = escape_ladybug_string(NAMESPACE_RECOVERY_OWNER_TOKEN);
+    let payload = escape_ladybug_string(&evidence.to_payload());
+    // Only an unfinished leg needs its ids back; a complete ledger is never
+    // read for eligibility again, so its sentinel carries no id payload.
+    let chunk_payloads = if state == "in_progress" {
+        namespace_recovery_chunk_payloads(&evidence.eligible_ids)
+    } else {
+        Vec::new()
+    };
+    if !table_exists_checked(conn, NAMESPACE_RECOVERY_STATE_TABLE)? {
+        // Re-check against one catalog snapshot: a concurrent creator that
+        // published between the probe and the snapshot is validated below.
+        let present = catalog_tables(conn)?;
+        if !present.contains_key(NAMESPACE_RECOVERY_STATE_TABLE) {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let pid = std::process::id();
+            let seq = NAMESPACE_LEDGER_INIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut staging =
+                format!("{NAMESPACE_RECOVERY_STATE_TABLE}__init408_{stamp}_{pid}_{seq}");
+            let mut suffix = 0u64;
+            // Never stage onto a name the catalog already owns.
+            while present.contains_key(&staging) {
+                suffix += 1;
+                staging = format!(
+                    "{NAMESPACE_RECOVERY_STATE_TABLE}__init408_{stamp}_{pid}_{seq}_{suffix}"
+                );
+            }
+            conn.query(&format!(
+                "CREATE NODE TABLE {staging} (id STRING, state STRING, owner STRING, payload STRING, PRIMARY KEY (id))"
+            ))?;
+            insert_namespace_recovery_chunks(conn, &staging, state, &chunk_payloads)?;
+            conn.query(&format!(
+                "CREATE (:{staging} {{id: '{sentinel}', state: '{state_escaped}', owner: '{owner}', payload: '{payload}'}})"
+            ))?;
+            match conn.query(&format!(
+                "ALTER TABLE {staging} RENAME TO {NAMESPACE_RECOVERY_STATE_TABLE}"
+            )) {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    // A concurrent creator may have published the ledger first;
+                    // then this pass validates and merges into what the winner
+                    // wrote instead of failing the leg.
+                    if !table_exists_checked(conn, NAMESPACE_RECOVERY_STATE_TABLE)? {
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+    }
+    validate_namespace_recovery_state_table(conn)?;
+    let merge = format!(
+        "MERGE (s:{NAMESPACE_RECOVERY_STATE_TABLE} {{id: '{sentinel}'}}) ON CREATE SET s.state = '{state_escaped}', s.owner = '{owner}', s.payload = '{payload}' ON MATCH SET s.state = '{state_escaped}', s.owner = '{owner}', s.payload = '{payload}'"
+    );
+    if state == "in_progress" {
+        clear_namespace_recovery_chunks(conn)?;
+        insert_namespace_recovery_chunks(
+            conn,
+            NAMESPACE_RECOVERY_STATE_TABLE,
+            state,
+            &chunk_payloads,
+        )?;
+        conn.query(&merge)?;
+    } else {
+        conn.query(&merge)?;
+        clear_namespace_recovery_chunks(conn)?;
+    }
+    Ok(())
+}
+
+/// Durable completion ledger for the alias leg of the store-open migration
+/// (`#17`).
+///
+/// `LegacyIdAlias` is written one auto-committed statement at a time, so a
+/// failure partway through leaves a real but incomplete table behind. A table
+/// is therefore authoritative only when this ledger's sentinel row says the
+/// last pass reached `complete`; anything else makes the next verified load
+/// rebuild the map instead of trusting it.
+const ALIAS_MIGRATION_STATE_TABLE: &str = "LegacyAliasMigrationState";
+/// The single ledger row that records the alias leg's durable state.
+const ALIAS_MIGRATION_SENTINEL_ID: &str = "__legacy_alias_migration__";
+/// The durable owner token the migration writes into its own ledger row.
+///
+/// `#5`: the table name alone cannot prove ownership. A ledger is treated as
+/// this store's only when its exact schema matches and its single sentinel row
+/// carries both this token and a migration state, so a user table that merely
+/// collides on name (or on name and schema) is never overwritten.
+const ALIAS_MIGRATION_OWNER_TOKEN: &str = "__neurostrata_migration_408_alias_ledger__";
+
+/// Whether the alias leg of the store-open migration last ran to completion
+/// (`#17`).
+///
+/// A missing ledger table or a missing/unfinished sentinel answers `false`, so
+/// the caller reconciles instead of publishing a partial map.
+fn alias_migration_complete(conn: &Connection) -> Result<bool> {
+    if !table_exists_checked(conn, ALIAS_MIGRATION_STATE_TABLE)? {
+        return Ok(false);
+    }
+    validate_alias_migration_state_table(conn)?;
+    let query = format!(
+        "MATCH (s:{ALIAS_MIGRATION_STATE_TABLE} {{id: '{}'}}) RETURN s.state LIMIT 1",
+        escape_ladybug_string(ALIAS_MIGRATION_SENTINEL_ID)
+    );
+    let state = conn
+        .query(&query)?
+        .next()
+        .and_then(|row| match row.first() {
+            Some(lbug::Value::String(state)) => Some(state.clone()),
+            _ => None,
+        });
+    Ok(state.as_deref() == Some("complete"))
+}
+
+/// Validate that an existing `LegacyAliasMigrationState` table is exactly the
+/// node table this store owns before reading or writing it (`#5`).
+///
+/// A table under this name may belong to a user or an older/foreign schema.
+/// Reading it as the ledger could publish a bogus `complete`, and merging into
+/// it would overwrite rows this store does not own. Every catalog fact is
+/// checked: the table kind (node, not rel), the exact column count, names,
+/// types and the `id` primary key. Then the ownership row is checked: exactly
+/// one row, at the sentinel id, carrying this migration's owner token and a
+/// legal state. An empty pre-existing table, extra user rows, a wrong/NULL
+/// owner or an invalid state all refuse the open leg instead of touching it.
+fn validate_alias_migration_state_table(conn: &Connection) -> Result<()> {
+    let incompatible = || {
+        anyhow::anyhow!(
+            "table '{ALIAS_MIGRATION_STATE_TABLE}' exists but is not owned by store migration (incompatible schema or foreign rows); refusing to overwrite it"
+        )
+    };
+    let tables = catalog_tables(conn)?;
+    // `true` means a relationship table; the ledger must be a node table.
+    if tables.get(ALIAS_MIGRATION_STATE_TABLE) != Some(&false) {
+        return Err(incompatible());
+    }
+    let mut columns: Vec<(String, String, bool)> = Vec::new();
+    for row in conn.query(&format!(
+        "CALL table_info('{ALIAS_MIGRATION_STATE_TABLE}') RETURN *"
+    ))? {
+        let (Some(lbug::Value::String(name)), Some(lbug::Value::String(ty))) =
+            (row.get(1), row.get(2))
+        else {
+            return Err(incompatible());
+        };
+        columns.push((
+            name.to_ascii_lowercase(),
+            ty.to_ascii_uppercase(),
+            matches!(row.get(4), Some(lbug::Value::Bool(true))),
+        ));
+    }
+    let expected = [("id", true), ("state", false), ("owner", false)];
+    let matches_expected = columns.len() == expected.len()
+        && expected.iter().all(|(expected_name, expected_pk)| {
+            columns.iter().any(|(name, ty, is_pk)| {
+                name.as_str() == *expected_name && ty.as_str() == "STRING" && *is_pk == *expected_pk
+            })
+        });
+    if !matches_expected {
+        return Err(incompatible());
+    }
+    let mut ledger = conn.query(&format!(
+        "MATCH (s:{ALIAS_MIGRATION_STATE_TABLE}) RETURN s.id, s.state, s.owner"
+    ))?;
+    let owned = match ledger.next() {
+        Some(row) => {
+            let id = migration_value_string(row.get(0));
+            let state = migration_value_string(row.get(1));
+            let owner = migration_value_string(row.get(2));
+            id.as_deref() == Some(ALIAS_MIGRATION_SENTINEL_ID)
+                && owner.as_deref() == Some(ALIAS_MIGRATION_OWNER_TOKEN)
+                && matches!(state.as_deref(), Some("in_progress") | Some("complete"))
+        }
+        None => false,
+    };
+    // More than one row means the table holds rows this migration did not
+    // write, even when the first one looks like the sentinel.
+    if !owned || ledger.next().is_some() {
+        return Err(incompatible());
+    }
+    Ok(())
+}
+
+/// Initialization attempts for the alias ledger, so each staged table name is
+/// unique within one process even when several stores initialize at once
+/// (`#16`).
+static ALIAS_LEDGER_INIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record the alias leg's durable state (`in_progress` / `complete`) (`#17`).
+///
+/// The write is idempotent: the ledger table is created if absent and the one
+/// sentinel row is merged with the migration owner token, so a retried pass
+/// always leaves a single owned row. An existing table is validated first
+/// (`#5`), including one a concurrent creator won the race to create, so a
+/// user-owned table is never merged into.
+///
+/// Initial creation is staged (`#16`). Engine DDL is auto-commit, so a bare
+/// `CREATE` and a following crash would leave an empty, unowned table under the
+/// ledger name that every retry refuses, blocking the alias leg forever.
+/// Instead the table is created under an unoccupied scratch name, its ownership
+/// sentinel row is committed there, and one atomic `ALTER TABLE ... RENAME TO`
+/// publishes it — so an interrupted first open leaves no ledger behind and the
+/// retry simply stages again.
+fn set_alias_migration_state(conn: &Connection, state: &str) -> Result<()> {
+    let sentinel = escape_ladybug_string(ALIAS_MIGRATION_SENTINEL_ID);
+    let state_escaped = escape_ladybug_string(state);
+    let owner = escape_ladybug_string(ALIAS_MIGRATION_OWNER_TOKEN);
+    if !table_exists_checked(conn, ALIAS_MIGRATION_STATE_TABLE)? {
+        // Re-check against one catalog snapshot: a concurrent creator that
+        // published between the probe and the snapshot is validated below.
+        let present = catalog_tables(conn)?;
+        if !present.contains_key(ALIAS_MIGRATION_STATE_TABLE) {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let pid = std::process::id();
+            let seq = ALIAS_LEDGER_INIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut staging = format!("{ALIAS_MIGRATION_STATE_TABLE}__init408_{stamp}_{pid}_{seq}");
+            let mut suffix = 0u64;
+            // Never stage onto a name the catalog already owns.
+            while present.contains_key(&staging) {
+                suffix += 1;
+                staging =
+                    format!("{ALIAS_MIGRATION_STATE_TABLE}__init408_{stamp}_{pid}_{seq}_{suffix}");
+            }
+            conn.query(&format!(
+                "CREATE NODE TABLE {staging} (id STRING, state STRING, owner STRING, PRIMARY KEY (id))"
+            ))?;
+            if fault_injected!(AliasLedgerInitBeforeSentinel) {
+                anyhow::bail!("injected fault before alias ledger sentinel insert");
+            }
+            conn.query(&format!(
+                "CREATE (:{staging} {{id: '{sentinel}', state: '{state_escaped}', owner: '{owner}'}})"
+            ))?;
+            if fault_injected!(AliasLedgerPublishRename) {
+                anyhow::bail!("injected fault before alias ledger publish rename");
+            }
+            match conn.query(&format!(
+                "ALTER TABLE {staging} RENAME TO {ALIAS_MIGRATION_STATE_TABLE}"
+            )) {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    // A concurrent creator may have published the ledger first;
+                    // then this pass validates and merges into what the winner
+                    // wrote instead of failing the leg.
+                    if !table_exists_checked(conn, ALIAS_MIGRATION_STATE_TABLE)? {
+                        return Err(error.into());
+                    }
+                }
+            }
+        }
+    }
+    validate_alias_migration_state_table(conn)?;
+    conn.query(&format!(
+        "MERGE (s:{ALIAS_MIGRATION_STATE_TABLE} {{id: '{sentinel}'}}) ON CREATE SET s.state = '{state_escaped}', s.owner = '{owner}' ON MATCH SET s.state = '{state_escaped}', s.owner = '{owner}'"
+    ))?;
+    Ok(())
+}
+
+/// Whether a store-open migration report records a leg that must be retried
+/// before a qualified write can trust the store (`#17`).
+///
+/// A partial alias table is the fail-open case: the open succeeded, so the
+/// store keeps serving, but the alias map it would publish is incomplete.
+fn migration_report_needs_retry(report: &MigrationReport) -> bool {
+    let Some(reason) = report.skipped_reason.as_deref() else {
+        return false;
+    };
+    reason.starts_with("namespace_recovery_failed:")
+        || reason.starts_with("alias_recording_failed:")
+}
+
+/// Read every recorded alias as `(canonical_id, stored_id)` pairs. The loader
+/// and the lazy migration both use this one reader, so the cache can never be
+/// built with a different query than the one the migration wrote.
+fn read_legacy_alias_pairs(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    for row in conn.query("MATCH (a:LegacyIdAlias) RETURN a.canonical_id, a.id")? {
+        if let (Some(lbug::Value::String(canonical_id)), Some(lbug::Value::String(id))) =
+            (row.get(0), row.get(1))
+        {
+            pairs.push((canonical_id.clone(), id.clone()));
+        }
+    }
+    Ok(pairs)
 }
 
 /// `LegacyIdAlias (id, namespace, canonical_id)` (`#408`): the canonical,
@@ -12004,6 +12614,11 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
 /// identity: with bare+scoped coexistence the scoped row is the current-binary
 /// target, and an alias on the bare row would divert writes away from it.
 fn migrate_legacy_id_aliases(conn: &Connection) -> Result<usize> {
+    // `#17`: mark the pass as running BEFORE the table exists or any alias is
+    // written. A pass that dies partway therefore leaves `in_progress`, which
+    // every reader treats as "not complete" and reconciles before trusting the
+    // table.
+    set_alias_migration_state(conn, "in_progress")?;
     if let Err(error) = conn.query(
         "CREATE NODE TABLE LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))",
     ) {
@@ -12019,18 +12634,54 @@ fn migrate_legacy_id_aliases(conn: &Connection) -> Result<usize> {
         }
     }
 
-    let mut rows: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-    for row in conn.query("MATCH (m:Memory) RETURN m.id, m.namespace, COALESCE(m.metadata, '')")? {
+    // `location` distinguishes a genuine qualified identity (`alpha::foo`
+    // with location `foo`) from a legacy bare path that merely begins with
+    // `"alpha::"` (location `alpha::foo`) — the two must not be conflated when
+    // deciding which canonical identity a row owns (`#11`).
+    let has_location = inspect_memory_columns(conn)?
+        .iter()
+        .any(|column| column.name == "location");
+    let location_projection = if has_location {
+        ", COALESCE(m.location, '')"
+    } else {
+        ""
+    };
+
+    let mut rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = Vec::new();
+    let row_query = format!(
+        "MATCH (m:Memory) RETURN m.id, m.namespace, COALESCE(m.metadata, ''){location_projection}"
+    );
+    for row in conn.query(&row_query)? {
         let Some(id) = migration_value_string(row.first()) else {
             continue;
+        };
+        let location = if has_location {
+            migration_value_string(row.get(3))
+        } else {
+            None
         };
         rows.push((
             id,
             migration_value_string(row.get(1)),
             migration_value_string(row.get(2)),
+            location,
         ));
     }
     rows.sort_by(|left, right| left.0.cmp(&right.0));
+
+    // Live `(namespace, exact id)` pairs. A bare row must never be aliased
+    // onto a canonical identity whose exact id is already owned by another
+    // live row: qualified writes would be diverted onto the bare row and the
+    // real owner would go stale (`#11`).
+    let exact_ids: HashSet<(String, String)> = rows
+        .iter()
+        .filter_map(|(id, namespace, _, _)| {
+            namespace
+                .as_ref()
+                .filter(|namespace| *namespace != QUARANTINE_NAMESPACE)
+                .map(|namespace| (namespace.clone(), id.clone()))
+        })
+        .collect();
 
     // Canonical identities already owned by a scoped/canonical row: a
     // generation-scoped (`ns::7::path`) or namespace-qualified (`ns::path`)
@@ -12038,7 +12689,7 @@ fn migrate_legacy_id_aliases(conn: &Connection) -> Result<usize> {
     // its alias. Doing so would make a later qualified re-ingest resolve onto
     // the bare row and leave the scoped row stale (bare+scoped coexistence).
     let mut scoped_identities: HashSet<String> = HashSet::new();
-    for (id, namespace, _) in &rows {
+    for (id, namespace, _, location) in &rows {
         let Some(namespace) = namespace else {
             continue;
         };
@@ -12048,19 +12699,23 @@ fn migrate_legacy_id_aliases(conn: &Connection) -> Result<usize> {
         // A protected qualified row still owns its canonical identity for
         // suppression purposes: the bare row must not be aliased onto it, even
         // though the protected row itself is never an alias target.
-        if !crate::parser::ingest::is_qualified(namespace, id) {
+        if !row_is_qualified_identity(id, namespace, location.as_deref()) {
             // A legacy bare id derives its canonical identity below; it does
             // not itself own a scoped identity.
             continue;
         }
         scoped_identities.insert(crate::parser::ingest::qualified_id(
             namespace,
-            logical_path_in_namespace(id, namespace),
+            row_logical_path(id, namespace, location.as_deref()),
         ));
     }
 
     let mut recorded = 0usize;
-    for (id, namespace, metadata) in rows {
+    // Alias candidates this pass reached. The injected mid-recording failure
+    // keys on it so a retried pass over a partially populated table still
+    // fails after the alias that already landed (`#17`).
+    let mut seen = 0usize;
+    for (id, namespace, metadata, location) in rows {
         let Some(namespace) = namespace else {
             continue;
         };
@@ -12080,24 +12735,29 @@ fn migrate_legacy_id_aliases(conn: &Connection) -> Result<usize> {
         if row_is_foreign_surface(metadata.as_deref()) {
             continue;
         }
-        // Only a generation-scoped id (`ns::7::path`) is already a current
-        // binary identity. A legacy bare path may itself start with `ns::`;
-        // that is a logical path, not a scoped id, and still needs its alias.
-        if crate::parser::generation::split_scoped_id(&id).is_some() {
+        // A genuine qualified identity (including a generation-scoped id) is
+        // already a current-binary identity. A legacy bare path may itself
+        // start with `ns::`; `row_is_qualified_identity` keeps that case in
+        // the alias flow while excluding the real qualified rows.
+        if row_is_qualified_identity(&id, &namespace, location.as_deref()) {
             continue;
         }
         let canonical_id = crate::parser::ingest::qualified_id(
             &namespace,
-            logical_path_in_namespace(&id, &namespace),
+            row_logical_path(&id, &namespace, location.as_deref()),
         );
         if canonical_id == id {
             continue;
         }
-        // A scoped/canonical row now owns this identity. Retire any earlier
-        // alias so the in-memory map cannot keep redirecting qualified writes
-        // onto the superseded bare row after the next reload. A failed delete
-        // is fatal: an alias left active would keep diverting writes.
-        if scoped_identities.contains(&canonical_id) {
+        seen += 1;
+        // A scoped/canonical row now owns this identity, or a live row already
+        // holds the exact canonical id. Retire any earlier alias so the
+        // in-memory map cannot keep redirecting qualified writes onto the
+        // superseded bare row after the next reload. A failed delete is fatal:
+        // an alias left active would keep diverting writes.
+        if scoped_identities.contains(&canonical_id)
+            || exact_ids.contains(&(namespace.clone(), canonical_id.clone()))
+        {
             let delete = format!(
                 "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) DELETE a",
                 escape_ladybug_string(&canonical_id)
@@ -12109,6 +12769,14 @@ fn migrate_legacy_id_aliases(conn: &Connection) -> Result<usize> {
         if existing.contains(&canonical_id) {
             continue;
         }
+        // `#17`: a failure after the first alias has landed leaves a real but
+        // partially populated table. `seen` counts every alias candidate this
+        // pass reaches, so a retried pass over an incomplete table hits the
+        // same injection after the alias that already landed instead of
+        // quietly completing.
+        if (recorded >= 1 || seen > 1) && fault_injected!(AliasRecordingAfterFirstInsert) {
+            anyhow::bail!("alias recording failed after first insert (injected fault)");
+        }
         conn.query(&format!(
             "MERGE (a:LegacyIdAlias {{canonical_id: '{}'}}) ON CREATE SET a.id = '{}', a.namespace = '{}'",
             escape_ladybug_string(&canonical_id),
@@ -12118,6 +12786,7 @@ fn migrate_legacy_id_aliases(conn: &Connection) -> Result<usize> {
         existing.insert(canonical_id);
         recorded += 1;
     }
+    set_alias_migration_state(conn, "complete")?;
     Ok(recorded)
 }
 
@@ -12205,13 +12874,24 @@ fn staging_marker_state(
     }
 }
 
-/// A generation whose counter was allocated but whose pointer no longer names
-/// it is closed: it was aborted or superseded. Its scoped ids must never fall
-/// through a legacy alias onto the live bare row, or a write the generation
-/// discarded would be resurrected. A store that never began a generation has
-/// no counter row, so an ordinary qualified re-ingest keeps alias resolution.
+/// A generation is closed when it can no longer be published: it was aborted
+/// or superseded. Its scoped ids must never fall through a legacy alias onto
+/// the live bare row, or a write the generation discarded would be
+/// resurrected.
+///
+/// The decision inspects **every** `IngestGeneration` row that belongs to the
+/// namespace, not just the namespace counter row: a store opened before
+/// `begin_generation` wrote `g.id = '{namespace}'` can present a
+/// source-keyed pointer (`{namespace}::{source}`) whose counter proves the
+/// generation was allocated. The maximum counter is the real high-water mark;
+/// a generation above it was never begun and stays ordinary alias-eligible,
+/// while an allocated generation that no pointer still names is closed (#12).
+///
+/// The table itself is probed first: a store that never began a generation has
+/// no `IngestGeneration` table at all, and "no generation was ever begun" is an
+/// open answer, not an engine error.
 fn generation_is_closed(conn: &Connection, namespace: &str, generation: u64) -> Result<bool> {
-    if generation == 0 {
+    if generation == 0 || !table_exists_checked(conn, "IngestGeneration")? {
         return Ok(false);
     }
     // Counters live under the bare namespace while each source's active
@@ -12242,10 +12922,41 @@ fn generation_is_closed(conn: &Connection, namespace: &str, generation: u64) -> 
 /// Re-read the alias inside the writer turn. A publication may have repointed
 /// it since the earlier async lookup; using a stale mapping writes to an
 /// archived row and leaves a duplicate identity visible.
+///
+/// This is the shared second-lookup contract, so it never records the `#11`
+/// prefixed-bare bridge: [`VectorStore::delete`] resolves a row through it and
+/// would otherwise persist a `LegacyIdAlias` for the row it is about to
+/// remove, leaving a dangling alias. Only
+/// [`legacy_alias_in_conn_for_upsert`] owns that write.
 fn legacy_alias_in_conn(
     conn: &Connection,
     namespace: &str,
     requested_id: &str,
+) -> Result<Option<String>> {
+    legacy_alias_in_conn_inner(conn, namespace, requested_id, false)
+}
+
+/// The `upsert` form of [`legacy_alias_in_conn`]: it also records the durable
+/// `LegacyIdAlias` bridge when the prefixed-bare fallback resolves the row
+/// (`#11`).
+///
+/// Only an upsert may create the bridge. That write rewrites the row's
+/// `location`, so without the recorded alias a later read could no longer
+/// re-derive that the row is a prefixed bare identity. A delete must not,
+/// because the alias would outlive the row it names.
+fn legacy_alias_in_conn_for_upsert(
+    conn: &Connection,
+    namespace: &str,
+    requested_id: &str,
+) -> Result<Option<String>> {
+    legacy_alias_in_conn_inner(conn, namespace, requested_id, true)
+}
+
+fn legacy_alias_in_conn_inner(
+    conn: &Connection,
+    namespace: &str,
+    requested_id: &str,
+    record_bridge: bool,
 ) -> Result<Option<String>> {
     if let Some((scoped_namespace, generation, _)) =
         crate::parser::generation::split_scoped_id(requested_id)
@@ -12262,24 +12973,58 @@ fn legacy_alias_in_conn(
         "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) RETURN a.id",
         escape_ladybug_string(&canonical_id)
     );
-    let rows = match conn.query(&query) {
-        Ok(rows) => rows,
+    let alias_rows = match conn.query(&query) {
+        Ok(rows) => Some(rows),
         Err(error) => {
             let message = error.to_string().to_lowercase();
             if message.contains("does not exist") || message.contains("not found") {
-                return Ok(None);
+                // No alias table yet (a pre-init write through an unverified
+                // view). The prefixed fallback below still resolves the row;
+                // recording the bridge is skipped, not fatal.
+                None
+            } else {
+                return Err(error.into());
             }
-            return Err(error.into());
         }
     };
-    for row in rows {
-        let Some(lbug::Value::String(stored)) = row.first() else {
-            continue;
-        };
+    if let Some(rows) = alias_rows {
+        for row in rows {
+            let Some(lbug::Value::String(stored)) = row.first() else {
+                continue;
+            };
+            let protected = conn
+                .query(&format!(
+                    "MATCH (m:Memory {{id: '{}'}}) RETURN COALESCE(m.metadata, '')",
+                    escape_ladybug_string(stored)
+                ))?
+                .next()
+                .and_then(|row| migration_value_string(row.first()))
+                .map(|metadata| row_is_protected(Some(&metadata)))
+                .unwrap_or(false);
+            if protected && stored != requested_id {
+                anyhow::bail!(
+                    "legacy row '{}' is protected; refusing to modify it through alias '{}'",
+                    stored,
+                    canonical_id
+                );
+            }
+            // Naming the protected row by its exact stored id is direct
+            // stewardship (taxonomy and other owners do this), not alias
+            // redirection; preserve that existing contract.
+            return Ok(Some(stored.clone()));
+        }
+    }
+
+    // `#11`: a legacy bare row whose id itself begins with `"ns::"` is not
+    // distinguishable from a qualified identity by its id, so the alias table
+    // (correctly) leaves it alone. A qualified request for
+    // `"ns::ns::path"` must still land on that row instead of creating a
+    // duplicate, so fall back to an exact-id lookup of the prefixed path.
+    if let Some(stored) = exact_prefixed_bare_row(conn, namespace, requested_id)? {
         let protected = conn
             .query(&format!(
                 "MATCH (m:Memory {{id: '{}'}}) RETURN COALESCE(m.metadata, '')",
-                escape_ladybug_string(stored)
+                escape_ladybug_string(&stored)
             ))?
             .next()
             .and_then(|row| migration_value_string(row.first()))
@@ -12287,15 +13032,194 @@ fn legacy_alias_in_conn(
             .unwrap_or(false);
         if protected && stored != requested_id {
             anyhow::bail!(
-                "legacy row '{}' is protected; refusing to modify it through alias '{}'",
+                "legacy row '{}' is protected; refusing to modify it through qualified id '{}'",
                 stored,
-                canonical_id
+                requested_id
             );
         }
-        // Naming the protected row by its exact stored id is direct
-        // stewardship (taxonomy and other owners do this), not alias
-        // redirection; preserve that existing contract.
-        return Ok(Some(stored.clone()));
+        if record_bridge {
+            // Persist the bridge inside the same write turn. The row's
+            // `location` is rewritten by this very write, so without the
+            // recorded alias a later read could no longer re-derive that it is
+            // a prefixed bare identity; the alias table is the durable answer.
+            record_prefixed_bare_alias(conn, namespace, requested_id, &stored)?;
+        }
+        return Ok(Some(stored));
+    }
+    Ok(None)
+}
+
+/// Record the durable bridge for a legacy bare row whose id begins with
+/// `"{namespace}::"` (`#11`).
+///
+/// `upsert`/`get` resolve `"ns::ns::path"` to the stored row `"ns::path"`
+/// through [`exact_prefixed_bare_row`]; that decision depends on the row's
+/// `location`, which a re-ingest legitimately rewrites. Persisting the alias
+/// makes every later read independent of the rewritten location. A store
+/// without the alias table (an unverified pre-init write) simply skips it.
+fn record_prefixed_bare_alias(
+    conn: &Connection,
+    namespace: &str,
+    requested_id: &str,
+    stored_id: &str,
+) -> Result<()> {
+    let canonical_id = crate::parser::ingest::qualified_id(
+        namespace,
+        logical_path_in_namespace(requested_id, namespace),
+    );
+    let query = format!(
+        "MERGE (a:LegacyIdAlias {{canonical_id: '{}'}}) \
+         ON CREATE SET a.id = '{}', a.namespace = '{}' \
+         ON MATCH SET a.id = '{}', a.namespace = '{}'",
+        escape_ladybug_string(&canonical_id),
+        escape_ladybug_string(stored_id),
+        escape_ladybug_string(namespace),
+        escape_ladybug_string(stored_id),
+        escape_ladybug_string(namespace)
+    );
+    match conn.query(&query) {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let message = error.to_string().to_lowercase();
+            if message.contains("does not exist") || message.contains("not found") {
+                Ok(())
+            } else {
+                Err(error.into())
+            }
+        }
+    }
+}
+
+/// Resolve a qualified request to a legacy bare row whose own id begins with
+/// `"{namespace}::"` (`#11`).
+///
+/// For request `"alpha::alpha::bar"` inside `"alpha"` the logical path is
+/// `"alpha::bar"`; if a live row in `"alpha"` holds exactly that id and its
+/// `location` is empty or names the same path (a bare path, or a symbol under
+/// it), that row is the identity being re-ingested. A row a foreign surface
+/// owns is never a target. A bare row that coexists with a live canonical
+/// (`ns::ns::path`) or generation-scoped (`ns::7::ns::path`) owner of the same
+/// canonical identity is never a target either: the owner keeps its claim, the
+/// same suppression `migrate_legacy_id_aliases` applies. Callers apply the
+/// protection refusal at the writer turn (reads must still find protected
+/// rows).
+fn exact_prefixed_bare_row(
+    conn: &Connection,
+    namespace: &str,
+    requested_id: &str,
+) -> Result<Option<String>> {
+    // Defense in depth: the quarantine namespace is recovery-only, never tenant
+    // scope, so its rows are never a bare fallback target.
+    if namespace == QUARANTINE_NAMESPACE {
+        return Ok(None);
+    }
+    let logical_path = logical_path_in_namespace(requested_id, namespace);
+    let prefix = format!("{namespace}{}", crate::parser::ingest::NAMESPACE_SEPARATOR);
+    if !logical_path.starts_with(&prefix) {
+        return Ok(None);
+    }
+    // A store that never created `Memory` has no prefixed bare row to find;
+    // probing its columns would turn a read miss into an engine error.
+    if !table_exists_checked(conn, "Memory")? {
+        return Ok(None);
+    }
+    let canonical_id = crate::parser::ingest::qualified_id(namespace, logical_path);
+    let has_location = inspect_memory_columns(conn)?
+        .iter()
+        .any(|column| column.name == "location");
+    // A live row that already owns the canonical identity keeps it.
+    // `migrate_legacy_id_aliases` refuses to alias the bare row onto an
+    // identity a canonical or generation-scoped row already owns, so this
+    // fallback must refuse it too. Otherwise a qualified upsert would overwrite
+    // the bare row and leave the real owner stale, and a qualified delete would
+    // remove the wrong row (`#11`). A bare symbol row
+    // (`id = "alpha::foo#fn"`, `location = "alpha::foo"`) is not a qualified
+    // identity (`row_is_bare_with_namespace_prefix` says so), so it never
+    // suppresses the bare path it belongs to.
+    let owner_query = if has_location {
+        format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{ns}' AND m.id STARTS WITH '{prefix}' \
+             RETURN m.id, COALESCE(m.location, '')",
+            ns = escape_ladybug_string(namespace),
+            prefix = escape_ladybug_string(&prefix),
+        )
+    } else {
+        format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{ns}' AND m.id STARTS WITH '{prefix}' \
+             RETURN m.id",
+            ns = escape_ladybug_string(namespace),
+            prefix = escape_ladybug_string(&prefix),
+        )
+    };
+    for row in conn.query(&owner_query)? {
+        let Some(id) = migration_value_string(row.first()) else {
+            continue;
+        };
+        // The exact canonical or requested id is already held by a live row:
+        // that row is the write/read target, never the bare fallback.
+        if id.as_str() == canonical_id.as_str() || id.as_str() == requested_id {
+            return Ok(None);
+        }
+        // The bare row itself: it is the fallback target, not an owner.
+        if id.as_str() == logical_path {
+            continue;
+        }
+        let location = if has_location {
+            migration_value_string(row.get(1))
+        } else {
+            None
+        };
+        // A generation-scoped (`ns::7::path`) or namespace-qualified row owns
+        // `canonical_id` exactly like the owner set
+        // `migrate_legacy_id_aliases` builds.
+        if crate::parser::ingest::qualified_id(
+            namespace,
+            row_logical_path(&id, namespace, location.as_deref()),
+        ) == canonical_id
+            && row_is_qualified_identity(&id, namespace, location.as_deref())
+        {
+            return Ok(None);
+        }
+    }
+    let query = if has_location {
+        format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{ns}' AND m.id = '{id}' \
+             RETURN COALESCE(m.metadata, ''), COALESCE(m.location, '')",
+            ns = escape_ladybug_string(namespace),
+            id = escape_ladybug_string(logical_path),
+        )
+    } else {
+        format!(
+            "MATCH (m:Memory) WHERE m.namespace = '{ns}' AND m.id = '{id}' \
+             RETURN COALESCE(m.metadata, '')",
+            ns = escape_ladybug_string(namespace),
+            id = escape_ladybug_string(logical_path),
+        )
+    };
+    for row in conn.query(&query)? {
+        let metadata = migration_value_string(row.first());
+        if row_is_foreign_surface(metadata.as_deref()) {
+            continue;
+        }
+        let location = if has_location {
+            migration_value_string(row.get(1))
+        } else {
+            None
+        };
+        let location = location.as_deref().unwrap_or("");
+        // Empty (a location-less bare row) or the same path (a bare file row)
+        // proves this row is the identity, not a different file that merely
+        // shares a prefix. A symbol row carries the *prefix* as its location
+        // (`id = "alpha::foo#fn_bar"`, `location = "alpha::foo"`), which is the
+        // same direction `row_is_bare_with_namespace_prefix` asserts; testing
+        // the reverse would instead match a file row that merely names a
+        // symbol, and would never see a symbol under a prefixed bare path.
+        let location_matches = location.is_empty()
+            || location == logical_path
+            || logical_path.starts_with(&format!("{location}#"));
+        if location_matches {
+            return Ok(Some(logical_path.to_string()));
+        }
     }
     Ok(None)
 }
@@ -13455,12 +14379,29 @@ fn reconcile_publication_journaled(
             continue;
         };
         let canonical_id = crate::parser::ingest::qualified_id(namespace, logical_path);
-        let candidates =
-            format!("MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' RETURN m.id, m.metadata");
+        // `#11`: a legacy bare path may itself begin with `"ns::"`. Location
+        // separates it from a genuine qualified row, so the archival decision
+        // reads it when the catalog has the column.
+        let has_location = inspect_memory_columns(conn)?
+            .iter()
+            .any(|column| column.name == "location");
+        let candidates = if has_location {
+            format!(
+                "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' RETURN m.id, m.metadata, COALESCE(m.location, '')"
+            )
+        } else {
+            format!("MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' RETURN m.id, m.metadata")
+        };
         let mut bare_rows = Vec::new();
         for row in conn.query(&candidates)? {
             if let Some(lbug::Value::String(id)) = row.first() {
-                if id == &scoped_id || logical_path_in_namespace(id, namespace) != logical_path {
+                let location = if has_location {
+                    migration_value_string(row.get(2))
+                } else {
+                    None
+                };
+                let location = location.as_deref();
+                if id == &scoped_id || row_logical_path(id, namespace, location) != logical_path {
                     continue;
                 }
                 // `None` is a NULL metadata column, not an empty string: the
@@ -13468,11 +14409,13 @@ fn reconcile_publication_journaled(
                 let metadata = journal_property(row.get(1));
                 // Only a genuine legacy bare row is archived. Protected rows,
                 // scoped rows of any generation, qualified rows and rows a
-                // foreign surface (e.g. the vault import) owns stay put.
+                // foreign surface (e.g. the vault import) owns stay put. A
+                // legacy bare path that begins with `"ns::"` is NOT qualified
+                // (its location proves it), so it is archived like any other
+                // bare row and its alias moves to the published generation.
                 if row_is_protected(metadata.as_deref())
                     || row_is_foreign_surface(metadata.as_deref())
-                    || crate::parser::generation::split_scoped_id(id).is_some()
-                    || crate::parser::ingest::is_qualified(namespace, id)
+                    || row_is_qualified_identity(id, namespace, location)
                 {
                     continue;
                 }
@@ -13684,19 +14627,39 @@ fn migrate_legacy_store(conn: &Connection) -> Result<MigrationReport> {
         Ok((recovered, quarantined)) => {
             report.null_namespace_recovered = recovered;
             report.quarantined = quarantined;
+            // `#17`: aliases are only meaningful once namespaces are settled.
+            // Recording them after a failed recovery would create the exact
+            // state that suppressed recovery on the next lazy load (an existing
+            // alias table beside still-NULL rows), so skip the alias leg and
+            // let the next verified open/write retry both.
+            match migrate_legacy_id_aliases(conn) {
+                Ok(recorded) => report.aliases_recorded = recorded,
+                Err(error) => {
+                    // `#13`: a retryable leg failure is an operator signal, not
+                    // just a string in the report. Emit structured fields so
+                    // log routing can alert on it without parsing prose.
+                    tracing::warn!(
+                        leg = "legacy_id_aliases",
+                        retry_pending = true,
+                        error = %error,
+                        "store-open migration leg failed and will be retried"
+                    );
+                    let reason = format!("alias_recording_failed: {error}");
+                    report.skipped_reason = Some(match report.skipped_reason.take() {
+                        Some(existing) => format!("{existing}; {reason}"),
+                        None => reason,
+                    });
+                }
+            }
         }
         Err(error) => {
+            tracing::warn!(
+                leg = "null_namespace_recovery",
+                retry_pending = true,
+                error = %error,
+                "store-open migration leg failed and will be retried"
+            );
             report.skipped_reason = Some(format!("namespace_recovery_failed: {error}"));
-        }
-    }
-    match migrate_legacy_id_aliases(conn) {
-        Ok(recorded) => report.aliases_recorded = recorded,
-        Err(error) => {
-            let reason = format!("alias_recording_failed: {error}");
-            report.skipped_reason = Some(match report.skipped_reason.take() {
-                Some(existing) => format!("{existing}; {reason}"),
-                None => reason,
-            });
         }
     }
     Ok(report)
@@ -14792,8 +15755,8 @@ pub(crate) async fn search_lexical_paged(
 
 impl LadybugStore {
     /// Explicit recovery read for rows the store quarantined. Ordinary read
-    /// paths must not expose `_quarantine`; an operator-directed repair path
-    /// can still reach a specific row by id.
+    /// paths must not expose `__neurostrata_migration_quarantine_408_b76e9591`;
+    /// an operator-directed repair path can still reach a specific row by id.
     pub async fn get_quarantined(&self, id: &str) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
         self.get_row(QUARANTINE_NAMESPACE, id, true).await
     }
@@ -14836,13 +15799,8 @@ impl LadybugStore {
         let location = payload.location.clone();
         let location_lines = payload.location_lines.clone();
         let metadata = payload.metadata.to_string();
-        // An in-place update rewrites the row's payload fields in full, so
-        // it is a growing write for the cap even though it creates no row:
-        // admit it with the payload's estimate instead of the unmetered
-        // compatibility wrapper.
-        let incoming = estimate_memory_write_bytes(0, id, namespace, payload);
         let updated = self
-            .write_with_deadline_within_cap("updating a legacy row", Some(incoming), move |conn| {
+            .write_with_deadline("updating a legacy row", move |conn| {
                 let safe_ns = escape_ladybug_string(&namespace_owned);
                 let safe_id = escape_ladybug_string(&id_owned);
                 let exists = conn
@@ -14974,155 +15932,6 @@ fn legacy_row_still_present(conn: &Connection, namespace: &str, id: &str) -> Res
     Ok(result.next().is_some())
 }
 
-impl LadybugStore {
-    /// The write behind `append_record` and `put_record`: one write turn,
-    /// no store reads before it.
-    ///
-    /// `upsert` reads the store before it writes: a legacy-alias lookup, an
-    /// ontology refresh (a typed scan of the namespace) and the symbol list
-    /// for mention detection. A machine-made record with no edges, topology or
-    /// domain has nothing for the first two to resolve, and on a large store
-    /// the ontology read alone took 114-127 ms of a 170-373 ms audit write
-    /// (median of 9). The bus that writes these records drops a subscriber at
-    /// 250 ms. Mention detection is skipped on purpose: a machine-made
-    /// record's text is not about the code its words happen to match, so it
-    /// gets no `mentions` and no mention-detector edges, and an update in
-    /// place removes any it carried. Metadata `upsert` would resolve first is
-    /// refused rather than stored unresolved.
-    async fn write_machine_record(
-        &self,
-        namespace: &str,
-        id: &str,
-        vector: Vec<f32>,
-        payload: MemoryPayload,
-        replace: bool,
-    ) -> Result<()> {
-        crate::domain::validate_id_for_namespace(id, namespace)?;
-        let id = crate::domain::canonicalize_id_for_namespace(id, namespace)?;
-        crate::domain::validate_namespace(namespace)?;
-        crate::domain::validate_id(&id)?;
-        if namespace == QUARANTINE_NAMESPACE {
-            anyhow::bail!("namespace '_quarantine' is reserved for store migration");
-        }
-        if let Some(key) = [
-            "related_to",
-            "contained_by",
-            "governs",
-            "extracted_from",
-            "depends_on",
-            "topology",
-            "domain",
-            "mentions",
-        ]
-        .iter()
-        .find(|key| payload.metadata.get(**key).is_some())
-        {
-            anyhow::bail!("a machine-made record does not resolve metadata.{key}; use upsert");
-        }
-        // `upsert` refreshes the namespace's ontology after writing these two.
-        if payload.memory_type == "action_type" || id == crate::registry::registry_row_id(namespace)
-        {
-            anyhow::bail!("an action type or registry row refreshes the ontology; use upsert");
-        }
-        self.guard_first_write()?;
-        self.check_data_bearing_identity()?;
-        let first_write_flip = self.first_write_flip();
-
-        let mut payload = payload;
-        if payload.metadata.is_object() {
-            crate::domain::materialize_facets_bitemporal(
-                &payload.memory_type,
-                &mut payload.metadata,
-                chrono::Utc::now().timestamp(),
-            );
-        }
-        let safe_id = escape_ladybug_string(&id);
-        let safe_ns = escape_ladybug_string(namespace);
-        let fields = [
-            ("content", escape_ladybug_string(&payload.content)),
-            ("user_id", escape_ladybug_string(&payload.user_id)),
-            ("memory_type", escape_ladybug_string(&payload.memory_type)),
-            (
-                "agent_name",
-                escape_ladybug_string(payload.agent_name.as_deref().unwrap_or("unknown")),
-            ),
-            ("location", escape_ladybug_string(&payload.location)),
-            (
-                "location_lines",
-                escape_ladybug_string(&payload.location_lines),
-            ),
-            (
-                "metadata",
-                escape_ladybug_string(&serde_json::to_string(&payload.metadata)?),
-            ),
-        ];
-        let vec_str = cypher_float_array(&vector);
-        let create = format!(
-            "CREATE (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}', {}, embedding: {vec_str}}})",
-            fields
-                .iter()
-                .map(|(k, v)| format!("{k}: '{v}'"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let update = format!(
-            "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) SET {}, m.embedding = {vec_str}",
-            fields
-                .iter()
-                .map(|(k, v)| format!("m.{k} = '{v}'"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let owner_query =
-            format!("MATCH (m:Memory {{id: '{safe_id}'}}) RETURN m.namespace LIMIT 1");
-        let drop_mentions = format!(
-            "MATCH (a:Memory {{id: '{safe_id}'}})-[r:RELATES_TO]->(b:Memory) WHERE r.extractor = 'mention-detector' DELETE r"
-        );
-        let namespace_owned = namespace.to_string();
-        let what = if replace {
-            "writing a record"
-        } else {
-            "appending a record"
-        };
-        self.write_with_deadline(what, move |conn| {
-            if replace {
-                let owner = conn
-                    .query(&owner_query)?
-                    .next()
-                    .map(|row| format!("{}", row[0]));
-                match owner {
-                    Some(owner) if owner != namespace_owned => anyhow::bail!(
-                        "cross-namespace id collision: record belongs to namespace '{owner}', cannot write it into '{namespace_owned}'"
-                    ),
-                    Some(_) => {
-                        // Links first: if this fails, the row is unchanged.
-                        conn.query(&drop_mentions)?;
-                        conn.query(&update)?;
-                    }
-                    None => {
-                        conn.query(&create)?;
-                    }
-                }
-            } else {
-                conn.query(&create)?;
-            }
-            first_write_flip.flip_store_state_to_data();
-            Ok(())
-        })
-        .await?;
-        self.metrics.record(
-            namespace,
-            crate::telemetry::anomaly::MetricKind::MemoryCount,
-            "upsert",
-            chrono::Utc::now().timestamp(),
-            1.0,
-            std::collections::BTreeMap::new(),
-        );
-        self.lexical_apply_doc(Self::lexical_doc(namespace, &id, &payload));
-        Ok(())
-    }
-}
-
 #[async_trait]
 impl VectorStore for LadybugStore {
     async fn init(&self, namespace: &str) -> Result<()> {
@@ -15141,6 +15950,28 @@ impl VectorStore for LadybugStore {
         )?;
 
         if self.schema_ready.load(std::sync::atomic::Ordering::Acquire) {
+            // `#17`: a previous `init` in this process can have finished inside
+            // a failed alias leg. The open stayed non-blocking, so this fast
+            // path is the retry point: reconcile the durable alias table before
+            // any qualified write reads the partial map it left behind.
+            if self
+                .migration_recovery_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+                && self.open_provenance.is_verified()
+            {
+                let retried = self
+                    .write_with_deadline("retrying store migration recovery", migrate_legacy_store)
+                    .await?;
+                self.migration_recovery_pending.store(
+                    migration_report_needs_retry(&retried),
+                    std::sync::atomic::Ordering::Release,
+                );
+                *self
+                    .migration_report
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(retried);
+                self.invalidate_legacy_aliases();
+            }
             // A previous init in this process already succeeded; the
             // sidecar maintenance is cached and idempotent.
             self.maintain_store_state();
@@ -15247,17 +16078,7 @@ impl VectorStore for LadybugStore {
         // Use write_with_deadline so the write lock is held INSIDE the
         // spawn_blocking closure (see R5). Holding an async lock across
         // with_conn releases it on timeout while the C++ call is still running.
-        // Schema DDL uses `CREATE ... IF NOT EXISTS`, so re-init on an existing
-        // store grows nothing; only a fresh (zero-byte) store pays for the
-        // catalog pages. The authoritative check still re-measures inside the
-        // writer turn, so this only chooses the estimate, never the verdict.
-        let incoming = if current_store_bytes_at(&self.local_path) == 0 {
-            estimate_maintenance_wal_bytes(&[], 2)
-        } else {
-            0
-        };
-        let outcome =
-            self.write_with_deadline_recovery("initializing schema", incoming, move |conn| {
+        let outcome = self.write_with_deadline("initializing schema", move |conn| {
 
             // An interrupted rename swap must be resumed or rolled back before
             // a fresh `Memory` table can be created; otherwise this open would
@@ -15448,7 +16269,7 @@ impl VectorStore for LadybugStore {
             }
             for table in EDGE_PROVENANCE_TABLES {
                 let backfill_sql = format!(
-                    "MATCH (a:Memory)-[r:{}]->(b:Memory) WHERE r.valid_to IS NULL SET r.source = a.namespace, r.valid_from = 0, r.valid_to = 0, r.generation = 0, r.extractor = 'upsert', r.confidence = 1.0, r.evidence_id = a.id, r.origin = 'local'",
+                    "MATCH (a:Memory)-[r:{}]->(b:Memory) WHERE r.valid_to IS NULL SET r.source = COALESCE(r.source, a.namespace), r.valid_from = COALESCE(r.valid_from, 0), r.valid_to = 0, r.generation = COALESCE(r.generation, 0), r.extractor = COALESCE(r.extractor, 'upsert'), r.confidence = COALESCE(r.confidence, 1.0), r.evidence_id = COALESCE(r.evidence_id, a.id), r.origin = COALESCE(r.origin, 'local')",
                     table
                 );
                 if let Err(e) = conn.query(&backfill_sql) {
@@ -15561,6 +16382,23 @@ impl VectorStore for LadybugStore {
         if outcome.is_ok() {
             self.schema_ready
                 .store(true, std::sync::atomic::Ordering::Release);
+            // `#17`: a migration leg that failed partway (an incomplete alias
+            // table, or a namespace-recovery pass that could not finish) must be
+            // retried before any qualified write trusts the store. The open
+            // itself stays non-blocking; this only records that a retry is owed
+            // and drops the alias cache the failed pass would otherwise leave.
+            if let Some(report) = self.last_migration_report() {
+                let needs_retry = migration_report_needs_retry(&report);
+                let changed = report.pk_rebuilt
+                    || report.null_namespace_recovered > 0
+                    || report.quarantined > 0
+                    || report.aliases_recorded > 0;
+                self.migration_recovery_pending
+                    .store(needs_retry, std::sync::atomic::Ordering::Release);
+                if needs_retry || changed {
+                    self.invalidate_legacy_aliases();
+                }
+            }
             // Issue #74: an engine-attested empty LockedUnknown store
             // first records its pristine identity under the serving
             // descriptor (see
@@ -15670,11 +16508,14 @@ impl VectorStore for LadybugStore {
         };
         let legacy_address = legacy_refusal.is_some();
         let namespace = namespace.to_string();
-        // `#408`: `_quarantine` is reserved for rows the store moved out of
-        // tenant scope. Ordinary writes must never be able to place a row there.
-        if namespace == QUARANTINE_NAMESPACE {
-            anyhow::bail!("namespace '_quarantine' is reserved for store migration");
+        // R14: reject empty/whitespace namespaces before hitting the store.
+        if namespace.trim().is_empty() {
+            anyhow::bail!("namespace must be non-empty");
         }
+        // `#408`: the quarantine namespace is reserved for rows the store
+        // moved out of tenant scope. Ordinary writes must never be able to
+        // place a row there (#7).
+        reject_quarantine_namespace(&namespace, "an upsert")?;
         // First-write race guard: on a pristine store, refuse the first
         // write if the configured model changed since this process
         // recorded the store's descriptor (a setup pick landed while the
@@ -15716,6 +16557,12 @@ impl VectorStore for LadybugStore {
             }
             _ => requested_id.clone(),
         };
+        // Deterministic race window (`#6`): a `begin_generation` that lands
+        // after the alias lookup above but before the write turn is what the
+        // `requested_id` reset inside the turn exists to survive. Tests arm
+        // this hook to pause exactly there; production builds compile it out.
+        #[cfg(test)]
+        alias_race_hook::pause_if_armed(&namespace);
         // Parse shape warnings from the ORIGINAL payload before the write.
         let mut payload = payload;
         // AC3: canonicalize resolvable (unqualified) edge targets at write time,
@@ -16038,19 +16885,6 @@ impl VectorStore for LadybugStore {
         // The stub materializer needs the embedding width for its zero vector;
         // captured here so the closure stays `FnOnce + Send + 'static`.
         let dimensions = self.dimensions;
-        // #414/#453: estimate AFTER canonicalization/enrichment so the facets,
-        // mentions, declared edges and stub nodes actually written are all
-        // counted. The authoritative cap check runs inside the writer turn.
-        let incoming_bytes = estimate_upsert_write_bytes(
-            vector.len(),
-            &id,
-            &namespace,
-            &payload,
-            dimensions,
-            &mentions_for_write,
-        );
-        // No pre-flight here: capacity can be freed between a measurement and
-        // the writer turn. The authoritative check inside the turn decides.
         let zero_vec = zero_vector_str(dimensions);
         // Keep a payload copy: the lexical id must be the one the write turn
         // actually chose, which can differ from the id resolved before it.
@@ -16058,12 +16892,52 @@ impl VectorStore for LadybugStore {
         let refresh_ont_after_upsert = payload.memory_type == "action_type";
         let registry_id = crate::registry::registry_row_id(&namespace);
         let ns_for_post_refresh = namespace.clone();
+        // `#11`: a request whose stripped logical path still begins with
+        // `"{namespace}::"` may resolve through the prefixed-bare fallback,
+        // which records an alias inside the write turn. Invalidate the cached
+        // alias map afterwards so reads see the new bridge immediately.
+        let prefixed_request_alias = {
+            let logical = logical_path_in_namespace(&requested_id, &namespace);
+            logical.starts_with(&format!(
+                "{namespace}{}",
+                crate::parser::ingest::NAMESPACE_SEPARATOR
+            ))
+        };
         // Set only when the writer turn retired a stale alias; the in-memory
         // alias cache must be dropped before its next lookup.
         let retired_alias = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let retired_alias_in_turn = retired_alias.clone();
-        let outcome = self.write_with_deadline_within_cap("writing a memory", Some(incoming_bytes), move |conn| {
-
+        // Snapshot provenance before the write turn so the unverified-open
+        // guard below never observes a later state change.
+        let open_verified = self.open_provenance.is_verified();
+        let outcome = self.write_with_deadline("writing a memory", move |conn| {
+            // `#8`/`#15`: an unverified recovery open must fail closed before
+            // touching `Memory` when a qualified write would depend on migration
+            // state it cannot verify — an interrupted alias ledger, or a legacy
+            // store whose aliases or namespaces have not been migrated yet.
+            // Snapshotting `open_verified` before the turn keeps this decision
+            // stable while the closure runs.
+            if !open_verified && table_exists_checked(conn, "Memory")? {
+                let ledger_incomplete = table_exists_checked(conn, ALIAS_MIGRATION_STATE_TABLE)?
+                    && !alias_migration_complete(conn)?;
+                let alias_table_exists = table_exists_checked(conn, "LegacyIdAlias")?;
+                let columns = inspect_memory_columns(conn)?;
+                let has_null_namespace = !columns.iter().any(|column| column.name == "namespace")
+                    || conn
+                        .query("MATCH (m:Memory) WHERE m.namespace IS NULL RETURN m.id LIMIT 1")?
+                        .next()
+                        .is_some();
+                let is_qualified_req =
+                    crate::parser::ingest::is_qualified(&namespace, &requested_id)
+                        || crate::parser::generation::split_scoped_id(&requested_id).is_some();
+                if ledger_incomplete
+                    || (is_qualified_req && (has_null_namespace || !alias_table_exists))
+                {
+                    anyhow::bail!(
+                        "unverified recovery open cannot perform qualified writes while legacy store migration is pending or incomplete"
+                    );
+                }
+            }
             // Composite Rec #14: memory ids are globally unique (PRIMARY KEY), so
             // an upsert of an existing id into a DIFFERENT namespace would silently
             // relocate the row. The owner check runs inside the write turn, once,
@@ -16155,27 +17029,29 @@ impl VectorStore for LadybugStore {
                             }
                             // No marker: an older binary may have written a
                             // generation-scoped id directly. Re-read the alias
-                            // inside this turn; `legacy_alias_in_conn` refuses
-                            // closed generations, so an aborted or superseded
-                            // id keeps its own identity instead of mutating the
+                            // inside this turn; the lookup refuses closed
+                            // generations, so an aborted or superseded id
+                            // keeps its own identity instead of mutating the
                             // live bare row.
                             StagingMarkerState::Absent => {
-                                if let Some(stored) =
-                                    legacy_alias_in_conn(conn, &namespace, &requested_id)?
-                                {
+                                if let Some(stored) = legacy_alias_in_conn_for_upsert(
+                                    conn,
+                                    &namespace,
+                                    &requested_id,
+                                )? {
                                     write_id = stored;
                                     used_alias = true;
                                 }
                             }
                         }
                     } else if let Some(stored) =
-                        legacy_alias_in_conn(conn, &namespace, &requested_id)?
+                        legacy_alias_in_conn_for_upsert(conn, &namespace, &requested_id)?
                     {
                         write_id = stored;
                         used_alias = true;
                     }
                 } else if let Some(stored) =
-                    legacy_alias_in_conn(conn, &namespace, &requested_id)?
+                    legacy_alias_in_conn_for_upsert(conn, &namespace, &requested_id)?
                 {
                     write_id = stored;
                     used_alias = true;
@@ -16233,7 +17109,20 @@ impl VectorStore for LadybugStore {
             let safe_location_lines = escape_ladybug_string(&payload.location_lines);
             let safe_metadata = escape_ladybug_string(&serde_json::to_string(&payload.metadata)?);
 
-            let vec_str = cypher_float_array(&vector);
+            let vec_str = format!(
+                "[{}]",
+                // R16: defense-in-depth (no native bind in lbug 0.20.4).
+                // Always emit decimal (e.g. 0 → 0.0) so ARRAY_DISTANCE
+                // binder never sees pure-integer arrays.
+                vector.iter().map(|f| {
+                    let s = format!("{}", f);
+                    if s.contains('.') || s.contains('e') || s.contains('E') {
+                        s
+                    } else {
+                        format!("{}.0", s)
+                    }
+                }).collect::<Vec<_>>().join(",")
+            );
 
             if row_exists {
                 // Update only the row this namespace owns. A foreign row with
@@ -16446,7 +17335,11 @@ impl VectorStore for LadybugStore {
                 };
                 // F18 endpoint role matrix: check source/target memory types.
                 let target_type = {
-                    let q = format!("MATCH (m:Memory {{id: '{}'}}) RETURN m.memory_type", escape_ladybug_string(&target));
+                    let q = format!(
+                        "MATCH (m:Memory {{id: '{}'}}) WHERE {} RETURN m.memory_type",
+                        escape_ladybug_string(&target),
+                        non_quarantine_predicate("m")
+                    );
                     match conn.query(&q) {
                         Ok(mut r) => r.next().map(|row| format!("{}", row[0])).unwrap_or_default(),
                         Err(e) => {
@@ -16505,8 +17398,12 @@ impl VectorStore for LadybugStore {
                 };
                 let evidence_id_safe = escape_ladybug_string(&evidence_id);
                 let edge_query = format!(
-                    "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) MERGE (a)-[r:{}]->(b) ON CREATE SET r.source = '{}', r.valid_from = {}, r.valid_to = 0, r.generation = 0, r.extractor = 'upsert', r.evidence_id = '{}' ON MATCH SET r.source = '{}', r.valid_from = {}, r.extractor = 'upsert', r.evidence_id = '{}'",
-                    from, to, edge.rel_type, safe_ns, edge_now, evidence_id_safe, safe_ns, edge_now, evidence_id_safe
+                    "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) WHERE {} AND {} MERGE (a)-[r:{}]->(b) ON CREATE SET r.source = '{}', r.valid_from = {}, r.valid_to = 0, r.generation = 0, r.extractor = 'upsert', r.evidence_id = '{}' ON MATCH SET r.source = '{}', r.valid_from = {}, r.extractor = 'upsert', r.evidence_id = '{}'",
+                    from,
+                    to,
+                    non_quarantine_predicate("a"),
+                    non_quarantine_predicate("b"),
+                    edge.rel_type, safe_ns, edge_now, evidence_id_safe, safe_ns, edge_now, evidence_id_safe
                 );
                 if let Err(e) = conn.query(&edge_query) {
                     deferred_edges.push(crate::traits::EdgeResolutionStatus {
@@ -16572,8 +17469,9 @@ impl VectorStore for LadybugStore {
             // upsert that did have them. Ingested rows never carry mention edges.
             if payload.user_id != "auto-ingestor" {
                 let del_q = format!(
-                    "MATCH (a:Memory {{id: '{}'}})-[r:RELATES_TO]->(b:Memory) WHERE r.extractor = 'mention-detector' DELETE r",
-                    escape_ladybug_string(&id)
+                    "MATCH (a:Memory {{id: '{}'}})-[r:RELATES_TO]->(b:Memory) WHERE r.extractor = 'mention-detector' AND {} DELETE r",
+                    escape_ladybug_string(&id),
+                    non_quarantine_predicate("b")
                 );
                 if let Err(e) = conn.query(&del_q) {
                     tracing::warn!("stale mention-edge cleanup failed for '{namespace}:{id}': {e}");
@@ -16581,9 +17479,11 @@ impl VectorStore for LadybugStore {
                 for m in &mentions_for_write {
                     let m_safe = escape_ladybug_string(m);
                     let q = format!(
-                        "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) CREATE (a)-[:RELATES_TO {{source: '{}', valid_from: {}, valid_to: 0, generation: 0, extractor: 'mention-detector', evidence_id: '{}'}}]->(b)",
+                        "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) WHERE {} AND {} CREATE (a)-[:RELATES_TO {{source: '{}', valid_from: {}, valid_to: 0, generation: 0, extractor: 'mention-detector', evidence_id: '{}'}}]->(b)",
                         escape_ladybug_string(&id),
                         m_safe,
+                        non_quarantine_predicate("a"),
+                        non_quarantine_predicate("b"),
                         escape_ladybug_string(&namespace),
                         edge_now,
                         escape_ladybug_string(&id),
@@ -16619,6 +17519,9 @@ impl VectorStore for LadybugStore {
             // from the spelling the caller asked for.
             let doc = Self::lexical_doc(&ns_for_post_refresh, &report.id, &lexical_payload);
             self.lexical_apply_doc(doc);
+            if prefixed_request_alias {
+                self.invalidate_legacy_aliases();
+            }
             if refresh_ont_after_upsert || report.id == registry_id {
                 self.refresh_ontology(&ns_for_post_refresh).await;
             }
@@ -16630,52 +17533,17 @@ impl VectorStore for LadybugStore {
         outcome
     }
 
-    /// One `CREATE` in one write turn, for a fresh machine-made record. The
-    /// engine refuses an id that already exists, so this can never overwrite
-    /// or move a row. See `write_machine_record` for what it skips.
-    async fn append_record(
-        &self,
-        namespace: &str,
-        id: &str,
-        vector: Vec<f32>,
-        payload: MemoryPayload,
-    ) -> Result<()> {
-        self.write_machine_record(namespace, id, vector, payload, false)
-            .await
-    }
-
-    /// The same one-turn write for a machine-made record under a fixed id:
-    /// the row is updated in place when this namespace owns it, created when
-    /// no row has the id, and refused when another namespace owns it.
-    async fn put_record(
-        &self,
-        namespace: &str,
-        id: &str,
-        vector: Vec<f32>,
-        payload: MemoryPayload,
-    ) -> Result<()> {
-        self.write_machine_record(namespace, id, vector, payload, true)
-            .await
-    }
-
     /// CAS-by-write-turn: the read and the write happen inside one turn, and
     /// the store's single-writer lock serialises it against every other writer
     /// (in-process and, via the database file lock, cross-process). Concurrent
     /// rule firings therefore serialize instead of losing increments between a
     /// separate get and upsert.
     async fn increment_metadata_counter(&self, namespace: &str, id: &str, key: &str) -> Result<()> {
+        reject_quarantine_namespace(namespace, "a metadata counter increment")?;
         let namespace = namespace.to_string();
         let id = id.to_string();
         let key = key.to_string();
-        // #453: a metadata counter rewrite is a growing write; it shares the
-        // byte-cap admission instead of slipping through as maintenance.
-        let metadata_len = self.metadata_len_for_estimate(&namespace, &id).await?;
-        let incoming =
-            estimate_field_row_bytes(&[&namespace, &id, &key]).saturating_add(metadata_len);
-        self.write_with_deadline_within_cap(
-            "recording a metadata counter",
-            Some(incoming),
-            move |conn| {
+        self.write_with_deadline("recording a metadata counter", move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_id = escape_ladybug_string(&id);
             let read = format!(
@@ -16707,8 +17575,7 @@ impl VectorStore for LadybugStore {
             );
             conn.query(&write)?;
             Ok(())
-        },
-        )
+        })
         .await
     }
 
@@ -16774,6 +17641,17 @@ impl VectorStore for LadybugStore {
         principal: &str,
         fuzzy_max_distance: usize,
     ) -> Result<crate::traits::LexicalSearchOutcome> {
+        // The lexical partition is keyed by namespace; the reserved
+        // `__neurostrata_migration_quarantine_408_b76e9591` namespace is
+        // recovery-only and must never be searchable as a tenant namespace.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(crate::traits::LexicalSearchOutcome {
+                results: Vec::new(),
+                domain_filter_applied: false,
+                incomplete: false,
+                next_offset: 0,
+            });
+        }
         search_lexical_paged(
             self,
             namespace,
@@ -16790,6 +17668,10 @@ impl VectorStore for LadybugStore {
     }
 
     async fn rebuild_lexical_index(&self, namespace: Option<&str>) -> Result<usize> {
+        // `#8`: a rebuild of the recovery namespace indexes nothing.
+        if namespace == Some(QUARANTINE_NAMESPACE) {
+            return Ok(0);
+        }
         let namespaces = match namespace {
             Some(namespace) => vec![namespace.to_string()],
             None => self.list_namespaces().await?,
@@ -16825,6 +17707,10 @@ impl VectorStore for LadybugStore {
         vector: Vec<f32>,
         query: crate::traits::RawDistanceQuery,
     ) -> Result<Vec<crate::traits::RawDistanceCandidate>> {
+        // `#8`: quarantined rows never compete as dedup candidates.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(Vec::new());
+        }
         let scope = query.scope;
         let limit = query.limit;
         let namespace = namespace.to_string();
@@ -16837,7 +17723,20 @@ impl VectorStore for LadybugStore {
 
         self.with_conn(move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
-            let vec_str = cypher_float_array(&vector);
+            let vec_str = format!(
+                "[{}]",
+                // R16: defense-in-depth (no native bind in lbug 0.20.4).
+                // Always emit decimal (e.g. 0 → 0.0) so ARRAY_DISTANCE
+                // binder never sees pure-integer arrays.
+                vector.iter().map(|f| {
+                    let s = format!("{}", f);
+                    if s.contains('.') || s.contains('e') || s.contains('E') {
+                        s
+                    } else {
+                        format!("{}.0", s)
+                    }
+                }).collect::<Vec<_>>().join(",")
+            );
             let now = chrono::Utc::now().timestamp();
 
             const FETCH_MULTIPLIER: usize = 10;
@@ -16970,6 +17869,10 @@ impl VectorStore for LadybugStore {
         exact_content: &str,
         scope: crate::traits::DedupCandidateScope,
     ) -> Result<Vec<crate::traits::ExactContentCandidate>> {
+        // `#8`: quarantined rows never compete as duplicate-content candidates.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(Vec::new());
+        }
         let is_procedure_scope =
             matches!(scope, crate::traits::DedupCandidateScope::Procedure { .. });
         let proc_trigger = match &scope {
@@ -17079,9 +17982,7 @@ impl VectorStore for LadybugStore {
     }
 
     async fn delete(&self, namespace: &str, id: &str) -> Result<()> {
-        if namespace == QUARANTINE_NAMESPACE {
-            anyhow::bail!("namespace '{QUARANTINE_NAMESPACE}' is reserved for store migration");
-        }
+        reject_quarantine_namespace(namespace, "a delete")?;
         // A namespace that no release would have written is refused before
         // the write turn, so a malformed scope cannot reach a Cypher match.
         crate::domain::validate_namespace_legacy(namespace)?;
@@ -17121,16 +18022,7 @@ impl VectorStore for LadybugStore {
             None
         };
         let index_namespace = namespace.clone();
-        let index_id = id.clone();
-        let safe_ns_for_estimate = escape_ladybug_string(&namespace);
-        let safe_id_for_estimate = escape_ladybug_string(&id);
-        let predicate =
-            format!("m.namespace = '{safe_ns_for_estimate}' AND m.id = '{safe_id_for_estimate}'");
-        let (rows, edges) = self.count_delete_targets(&predicate).await?;
-        let incoming = estimate_bulk_delete_bytes(&[&namespace, &id], rows, edges);
-        let outcome =
-            self.write_with_deadline_recovery("deleting a memory", incoming, move |conn| {
-
+        let outcome = self.write_with_deadline("deleting a memory", move |conn| {
             // Re-resolve inside the same writer turn as publication. The
             // outer lookup preserves staging-generation semantics; this
             // second lookup catches a repointed alias and refuses a protected
@@ -17143,9 +18035,7 @@ impl VectorStore for LadybugStore {
             } else {
                 None
             };
-
             let safe_ns = escape_ladybug_string(&namespace);
-
 
             let exists = |candidate: &str| -> Result<bool> {
                 Ok(conn
@@ -17241,6 +18131,10 @@ impl VectorStore for LadybugStore {
         let canonical_id = crate::domain::canonicalize_id_for_namespace(id, from)?;
         let strict_id = crate::domain::validate_id(&canonical_id);
         let legacy_source = strict_id.is_err();
+        // A quarantined row is not tenant data in any direction: neither its
+        // source nor its destination may be the reserved namespace (#7).
+        reject_quarantine_namespace(from, "relocating out of the namespace")?;
+        reject_quarantine_namespace(to, "relocating into the namespace")?;
         if !legacy_source && from == to {
             // A strict id in its own namespace is a no-op: no store read.
             return Ok(RelocateOutcome::SameNamespace);
@@ -17284,10 +18178,7 @@ impl VectorStore for LadybugStore {
         let index_from = from.to_string();
         let index_to = to.to_string();
         let (id, from, to) = (effective_id, from.to_string(), to.to_string());
-        let incoming = estimate_maintenance_wal_bytes(&[&id, &from, &to], 1);
-        let outcome =
-            self.write_with_deadline_within_cap("moving a memory", Some(incoming), move |conn| {
-
+        let outcome = self.write_with_deadline("moving a memory", move |conn| {
             // One statement, so there is no moment at which the memory exists in
             // neither namespace, and the row keeps its id, vector and edges.
             // VERIFY the row actually sat in `from` before claiming the move:
@@ -17349,15 +18240,11 @@ impl VectorStore for LadybugStore {
         let started = std::time::Instant::now();
         let latch = self.checkpoints.clone();
         let checkpoint_run: CheckpointRun = {
-            let (returned, outcome) = Self::write_owning_turn(
-                self.db.clone(),
-                latch.clone(),
-                None,
-                turn,
-                None,
-                move |conn| Ok(guarded_checkpoint(conn, &latch)),
-            )
-            .await?;
+            let (returned, outcome) =
+                Self::write_owning_turn(self.db.clone(), latch.clone(), None, turn, move |conn| {
+                    Ok(guarded_checkpoint(conn, &latch))
+                })
+                .await?;
             turn = returned;
             outcome?
         };
@@ -17366,7 +18253,7 @@ impl VectorStore for LadybugStore {
             CheckpointRun::Skipped => {
                 anyhow::bail!(
                     "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
-                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart"
+                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_MB and restart"
                 );
             }
             CheckpointRun::Attempted(result) => {
@@ -17405,7 +18292,7 @@ impl VectorStore for LadybugStore {
                 }
                 anyhow::bail!(
                     "checkpoint skipped: an earlier one ran out of buffer pool and a retry would \
-                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_BYTES and restart"
+                     grow ladybug.db; raise NEUROSTRATA_BUFFER_POOL_MB and restart"
                 );
             }
             Ok(CheckpointRun::Attempted(result)) => {
@@ -17452,21 +18339,14 @@ impl VectorStore for LadybugStore {
         rel_type: &str,
         keep: &[String],
     ) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "declared-edge reconciliation")?;
         let namespace = namespace.to_string();
         let id = id.to_string();
         let rel_type = rel_type.to_string();
         let keep = keep.to_vec();
-        // A reconcile rewrites provenance metadata and can re-add retained
-        // bindings; pay for every edge before the write (#453 follow-up).
-        // The rewrite serializes the row's whole metadata column, so the
-        // existing metadata length pays too, not only the edge targets.
-        let incoming = estimate_edge_targets_bytes(&rel_type, &id, keep.iter().map(String::as_str))
-            .saturating_add(self.metadata_len_for_estimate(&namespace, &id).await?);
-        self.write_with_deadline_within_cap(
-            "reconciling declared edges",
-            Some(incoming),
-            move |conn| reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep),
-        )
+        self.write_with_deadline("reconciling declared edges", move |conn| {
+            reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep)
+        })
         .await
     }
 
@@ -17478,111 +18358,96 @@ impl VectorStore for LadybugStore {
         declared: &[String],
         keep: &[String],
     ) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "declared-edge rebinding")?;
         if !is_valid_relation_name(rel_type) {
             anyhow::bail!("invalid relation name for edge rebind: {rel_type}");
         }
         let namespace = namespace.to_string();
         let id = id.to_string();
         let rel_type = rel_type.to_string();
+        let namespace_key = namespace.clone();
+        let id_key = id.clone();
+        let rel_type_key = rel_type.clone();
+        let keep_for_reconcile = keep.to_vec();
         let keep_owned = keep.to_vec();
         let declared_owned = declared.to_vec();
-        // Rebinding and stale-edge reconciliation are ONE admitted write: a
-        // refused second phase must not leave the first phase's edges behind.
-        // Both phases rewrite the row's metadata column in full (the
-        // rebind adds provenance; the reconcile can rewrite it again), so
-        // the existing metadata length is charged twice, once per rewrite.
-        let metadata_len = self.metadata_len_for_estimate(&namespace, &id).await?;
-        let incoming = estimate_edge_targets_bytes(&rel_type, &id, keep.iter().map(String::as_str))
-            .saturating_add(estimate_edge_targets_bytes(
-                &rel_type,
-                &id,
-                keep.iter().map(String::as_str),
-            ))
-            .saturating_add(estimate_maintenance_wal_bytes(
-                &[&namespace, &id, &rel_type],
-                1,
-            ))
-            .saturating_add(metadata_len.saturating_mul(2));
         let created = self
-            .write_with_deadline_within_cap(
-                "rebinding declared edges",
-                Some(incoming),
-                move |conn| {
-                    if keep_owned.is_empty() {
-                        reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep_owned)?;
-                        return Ok(0);
-                    }
-                    let safe_ns = escape_ladybug_string(&namespace);
-                    let safe_id = escape_ladybug_string(&id);
-                    let targets = keep_owned
-                        .iter()
-                        .map(|target| format!("'{}'", escape_ladybug_string(target)))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    // Existing targets are not churn: only a genuinely new binding
-                    // is reported as materialised.
-                    let existing_query = format!(
-                        "MATCH (a:Memory {{id: '{safe_id}'}})-[r:{rel_type}]->(b:Memory) \
+            .write_with_deadline("rebinding declared edges", move |conn| {
+                if keep_owned.is_empty() {
+                    return Ok(0);
+                }
+                let safe_ns = escape_ladybug_string(&namespace);
+                let safe_id = escape_ladybug_string(&id);
+                let targets = keep_owned
+                    .iter()
+                    .map(|target| format!("'{}'", escape_ladybug_string(target)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                // Existing targets are not churn: only a genuinely new binding
+                // is reported as materialised.
+                let existing_query = format!(
+                    "MATCH (a:Memory {{id: '{safe_id}'}})-[r:{rel_type}]->(b:Memory) \
                      WHERE a.namespace = '{safe_ns}' AND b.id IN [{targets}] RETURN b.id"
-                    );
-                    let mut existing = std::collections::HashSet::new();
-                    for row in conn.query(&existing_query)? {
-                        existing.insert(format!("{}", row[0]));
-                    }
-                    // The unchanged head is the provenance source: its stored
-                    // coordinates are what `upsert` would have stamped had the
-                    // declaration reached it on this pass.
-                    let source = {
-                        let query = format!(
+                );
+                let mut existing = std::collections::HashSet::new();
+                for row in conn.query(&existing_query)? {
+                    existing.insert(format!("{}", row[0]));
+                }
+                // The unchanged head is the provenance source: its stored
+                // coordinates are what `upsert` would have stamped had the
+                // declaration reached it on this pass.
+                let source = {
+                    let query = format!(
                         "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
                          RETURN m.metadata, m.location, m.location_lines, m.content"
                     );
-                        let mut rows = conn.query(&query)?;
-                        rows.next().map(|row| {
-                            let metadata = match &row[0] {
-                                lbug::Value::String(raw) => serde_json::from_str(raw)
-                                    .unwrap_or_else(|_| serde_json::json!({})),
-                                _ => serde_json::json!({}),
-                            };
-                            EdgeProvenanceSource::from_row(
-                                &metadata,
-                                &format!("{}", row[1]),
-                                &format!("{}", row[2]),
-                                &format!("{}", row[3]),
-                            )
-                        })
-                    };
-                    let now = chrono::Utc::now().timestamp();
-                    let mut created = 0usize;
-                    let mut fresh_entries: Vec<Value> = Vec::new();
-                    for (index, target) in keep_owned.iter().enumerate() {
-                        if existing.contains(target) {
-                            continue;
-                        }
-                        let declared_target = declared_owned
-                            .get(index)
-                            .map(String::as_str)
-                            .unwrap_or(target.as_str());
-                        let (evidence_id, entry) = match &source {
-                            Some(source) => {
-                                let (evidence_id, entry) = edge_provenance_entry(
-                                    &id,
-                                    &rel_type,
-                                    index,
-                                    declared_target,
-                                    target,
-                                    "self_to_target",
-                                    source,
-                                );
-                                (evidence_id, Some(entry))
+                    let mut rows = conn.query(&query)?;
+                    rows.next().map(|row| {
+                        let metadata = match &row[0] {
+                            lbug::Value::String(raw) => {
+                                serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}))
                             }
-                            None => (id.clone(), None),
+                            _ => serde_json::json!({}),
                         };
-                        let safe_target = escape_ladybug_string(target);
-                        let safe_evidence = escape_ladybug_string(&evidence_id);
-                        // Both endpoints must belong to the namespace; a global
-                        // MATCH on a repeated id would otherwise bridge namespaces.
-                        let query = format!(
+                        EdgeProvenanceSource::from_row(
+                            &metadata,
+                            &format!("{}", row[1]),
+                            &format!("{}", row[2]),
+                            &format!("{}", row[3]),
+                        )
+                    })
+                };
+                let now = chrono::Utc::now().timestamp();
+                let mut created = 0usize;
+                let mut fresh_entries: Vec<Value> = Vec::new();
+                for (index, target) in keep_owned.iter().enumerate() {
+                    if existing.contains(target) {
+                        continue;
+                    }
+                    let declared_target = declared_owned
+                        .get(index)
+                        .map(String::as_str)
+                        .unwrap_or(target.as_str());
+                    let (evidence_id, entry) = match &source {
+                        Some(source) => {
+                            let (evidence_id, entry) = edge_provenance_entry(
+                                &id,
+                                &rel_type,
+                                index,
+                                declared_target,
+                                target,
+                                "self_to_target",
+                                source,
+                            );
+                            (evidence_id, Some(entry))
+                        }
+                        None => (id.clone(), None),
+                    };
+                    let safe_target = escape_ladybug_string(target);
+                    let safe_evidence = escape_ladybug_string(&evidence_id);
+                    // Both endpoints must belong to the namespace; a global
+                    // MATCH on a repeated id would otherwise bridge namespaces.
+                    let query = format!(
                         "MATCH (a:Memory {{id: '{safe_id}'}}), (b:Memory {{id: '{safe_target}'}}) \
                          WHERE a.namespace = '{safe_ns}' AND b.namespace = '{safe_ns}' \
                          MERGE (a)-[r:{rel_type}]->(b) ON CREATE SET r.source = '{safe_ns}', \
@@ -17590,68 +18455,69 @@ impl VectorStore for LadybugStore {
                          r.extractor = 'upsert', r.confidence = 1.0, \
                          r.evidence_id = '{safe_evidence}', r.origin = 'local' RETURN r"
                     );
-                        // A target that vanished between planning and this write
-                        // binds nothing, exactly like upsert, and reports no edge.
-                        for _row in conn.query(&query)? {
-                            created += 1;
-                            if let Some(entry) = entry.clone() {
-                                fresh_entries.push(entry);
-                            }
+                    // A target that vanished between planning and this write
+                    // binds nothing, exactly like upsert, and reports no edge.
+                    for _row in conn.query(&query)? {
+                        created += 1;
+                        if let Some(entry) = entry.clone() {
+                            fresh_entries.push(entry);
                         }
                     }
-                    if !fresh_entries.is_empty() {
-                        let read_q = format!(
+                }
+                if !fresh_entries.is_empty() {
+                    let read_q = format!(
                         "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' \
                          RETURN m.metadata"
                     );
-                        let mut rows = conn.query(&read_q)?;
-                        if let Some(row) = rows.next() {
-                            if let lbug::Value::String(meta_str) = &row[0] {
-                                if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
-                                    if let Some(obj) = meta.as_object_mut() {
-                                        let sources = obj
-                                            .entry("edge_sources".to_string())
-                                            .or_insert_with(|| serde_json::json!([]));
-                                        if !sources.is_array() {
-                                            *sources = serde_json::json!([]);
-                                        }
-                                        let sources = sources.as_array_mut().expect("array");
-                                        for entry in fresh_entries {
-                                            // One citation per live binding: only
-                                            // the entry for this binding is
-                                            // replaced, so retained declarations
-                                            // and earlier rebinds keep theirs.
-                                            sources.retain(|existing| {
-                                                !(existing.get("rel_type") == entry.get("rel_type")
-                                                    && existing.get("extractor")
-                                                        == entry.get("extractor")
-                                                    && existing.get("resolved_target")
-                                                        == entry.get("resolved_target"))
-                                            });
-                                            sources.push(entry);
-                                        }
-                                        if let Ok(new_meta) = serde_json::to_string(&meta) {
-                                            let update_q = format!(
-                                                "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' \
+                    let mut rows = conn.query(&read_q)?;
+                    if let Some(row) = rows.next() {
+                        if let lbug::Value::String(meta_str) = &row[0] {
+                            if let Ok(mut meta) = serde_json::from_str::<Value>(meta_str) {
+                                if let Some(obj) = meta.as_object_mut() {
+                                    let sources = obj
+                                        .entry("edge_sources".to_string())
+                                        .or_insert_with(|| serde_json::json!([]));
+                                    if !sources.is_array() {
+                                        *sources = serde_json::json!([]);
+                                    }
+                                    let sources = sources.as_array_mut().expect("array");
+                                    for entry in fresh_entries {
+                                        // One citation per live binding: only
+                                        // the entry for this binding is
+                                        // replaced, so retained declarations
+                                        // and earlier rebinds keep theirs.
+                                        sources.retain(|existing| {
+                                            !(existing.get("rel_type") == entry.get("rel_type")
+                                                && existing.get("extractor")
+                                                    == entry.get("extractor")
+                                                && existing.get("resolved_target")
+                                                    == entry.get("resolved_target"))
+                                        });
+                                        sources.push(entry);
+                                    }
+                                    if let Ok(new_meta) = serde_json::to_string(&meta) {
+                                        let update_q = format!(
+                                            "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' \
                                              AND m.id = '{safe_id}' SET m.metadata = '{}'",
-                                                escape_ladybug_string(&new_meta)
-                                            );
-                                            conn.query(&update_q)?;
-                                        }
+                                            escape_ladybug_string(&new_meta)
+                                        );
+                                        conn.query(&update_q)?;
                                     }
                                 }
                             }
                         }
                     }
-                    reconcile_declared_edges_on(conn, &namespace, &id, &rel_type, &keep_owned)?;
-                    Ok(created)
-                },
-            )
+                }
+                Ok(created)
+            })
+            .await?;
+        self.reconcile_declared_edges(&namespace_key, &id_key, &rel_type_key, &keep_for_reconcile)
             .await?;
         Ok(created)
     }
 
     async fn relink_edges(&self, namespace: &str, source_key: &str) -> Result<usize> {
+        reject_quarantine_namespace(namespace, "edge relinking")?;
         // Declarations live in each memory's metadata, which survives ingestion;
         // only the edges themselves are lost with the nodes. Replaying them is
         // therefore a read of what is already stored, not a guess.
@@ -17888,31 +18754,6 @@ impl VectorStore for LadybugStore {
         }
 
         let namespace_owned = namespace.to_string();
-        // Replay writes every retained binding and every mention edge, plus
-        // the metadata rows carrying their provenance. Account for all of it
-        // before the write, not just for the declarer (#453 follow-up).
-        let incoming = wanted
-            .iter()
-            .chain(vault_wanted.iter())
-            .fold(0u64, |total, (rel, pairs)| {
-                total.saturating_add(estimate_edge_pairs_bytes(
-                    rel,
-                    pairs
-                        .iter()
-                        .map(|(source, target)| (source.as_str(), target.as_str())),
-                ))
-            })
-            .saturating_add(estimate_edge_pairs_bytes(
-                "RELATES_TO",
-                mention_pairs
-                    .iter()
-                    .map(|(source, target)| (source.as_str(), target.as_str())),
-            ))
-            .saturating_add(mention_updates.iter().fold(0u64, |total, (_, meta)| {
-                total
-                    .saturating_add(meta.len() as u64)
-                    .saturating_add(ROW_OVERHEAD_BYTES)
-            }));
         let source_key_owned = source_key.to_string();
         let pointer_id = escape_ladybug_string(&crate::parser::ingest::generation_key(
             namespace, source_key,
@@ -17920,7 +18761,7 @@ impl VectorStore for LadybugStore {
         let lease = escape_ladybug_string(&crate::parser::generation::stage_lease_id(
             namespace, source_key, active_gen,
         ));
-        self.write_with_deadline_within_cap("relinking the graph", Some(incoming), move |conn| {
+        self.write_with_deadline("relinking the graph", move |conn| {
             // One transaction: a later statement failing must not leave an
             // earlier mentions rewrite, stub retirement or edge replay
             // committed against a pointer the caller is about to roll back.
@@ -18038,8 +18879,9 @@ impl VectorStore for LadybugStore {
                 });
             if has_stale_mention_edges {
                 let del_q = format!(
-                    "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) WHERE a.namespace = '{}' AND r.extractor = 'mention-detector' DELETE r",
-                    escape_ladybug_string(&namespace_owned)
+                    "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) WHERE a.namespace = '{}' AND r.extractor = 'mention-detector' AND {} DELETE r",
+                    escape_ladybug_string(&namespace_owned),
+                    non_quarantine_predicate("b")
                 );
                 conn.query(&del_q).map_err(|e| {
                     anyhow::anyhow!("relink: mention-detector edge cleanup failed: {e}")
@@ -18089,18 +18931,10 @@ impl VectorStore for LadybugStore {
     }
 
     async fn clear_ingested(&self, namespace: &str) -> Result<()> {
+        reject_quarantine_namespace(namespace, "clearing ingested rows")?;
         let namespace = namespace.to_string();
         let index_namespace = namespace.clone();
-        let safe_ns = escape_ladybug_string(&namespace);
-        let predicate = format!("m.namespace = '{safe_ns}' AND m.user_id = 'auto-ingestor'");
-        let (rows, edges) = self.count_delete_targets(&predicate).await?;
-        // Strict admission: bulk ingest deletion is not a remedy for a full
-        // store. Only raising the cap or a specific-id delete is supported.
-        let incoming = estimate_bulk_delete_bytes(&[&namespace], rows, edges);
-        let outcome = self.write_with_deadline_within_cap(
-            "clearing the ingested rows",
-            Some(incoming),
-            move |conn| {
+        let outcome = self.write_with_deadline("clearing the ingested rows", move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
 
             // Every row the ingester owns: the AST symbols and the directory/file
@@ -18108,8 +18942,7 @@ impl VectorStore for LadybugStore {
             let query = format!("MATCH (m:Memory) WHERE m.namespace = '{}' AND m.user_id = 'auto-ingestor' DETACH DELETE m", safe_ns);
             conn.query(&query)?;
             Ok(())
-            },
-        )
+        })
         .await;
         if outcome.is_ok() {
             self.lexical_remove_where(&index_namespace, |doc| doc.user_id == "auto-ingestor");
@@ -18118,15 +18951,10 @@ impl VectorStore for LadybugStore {
     }
 
     async fn begin_generation(&self, namespace: &str, source_key: &str) -> Result<u64> {
+        reject_quarantine_namespace(namespace, "beginning a generation")?;
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
-        // #453: a begin creates the generation and pointer rows, so it is a
-        // growing write subject to the byte cap.
-        let incoming = estimate_field_row_bytes(&[&namespace, &source_key]).saturating_mul(3);
-        self.write_with_deadline_within_cap(
-            "beginning a staging generation",
-            Some(incoming),
-            move |conn| {
+        self.write_with_deadline("beginning a staging generation", move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_sk = escape_ladybug_string(&source_key);
 
@@ -18201,8 +19029,7 @@ impl VectorStore for LadybugStore {
             conn.query(&staging)?;
 
             Ok(next)
-        },
-        )
+        })
         .await
     }
 
@@ -18212,6 +19039,7 @@ impl VectorStore for LadybugStore {
         source_key: &str,
         generation: u64,
     ) -> Result<()> {
+        reject_quarantine_namespace(namespace, "publishing a generation")?;
         #[cfg(test)]
         publication_phase_barrier("staged", generation);
         let namespace = namespace.to_string();
@@ -18222,14 +19050,7 @@ impl VectorStore for LadybugStore {
         // one row and only an unambiguous lease id can attribute the marker.
         let lease = crate::parser::generation::stage_lease_id(&namespace, &source_key, generation);
         let safe_lease = escape_ladybug_string(&lease);
-        // The flip MERGEs one pointer row; the namespace/source strings are
-        // the only fields it can grow (#453 follow-up).
-        let pointer_id_est = crate::parser::ingest::generation_key(&namespace, &source_key);
-        let incoming = estimate_field_row_bytes(&[&pointer_id_est, &namespace, &source_key]);
-        self.write_with_deadline_within_cap(
-            "publishing a staging generation",
-            Some(incoming),
-            move |conn| {
+        self.write_with_deadline("publishing a staging generation", move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_sk = escape_ladybug_string(&source_key);
             let pointer_id = escape_ladybug_string(&crate::parser::ingest::generation_key(
@@ -18385,8 +19206,7 @@ impl VectorStore for LadybugStore {
                 return Err(original);
             }
             Ok(())
-            },
-        )
+        })
         .await?;
         self.invalidate_legacy_aliases();
         self.refresh_lexical_after_pointer_change(&refresh_ns).await;
@@ -18659,19 +19479,12 @@ impl VectorStore for LadybugStore {
         source_key: &str,
         generation: u64,
     ) -> Result<()> {
+        reject_quarantine_namespace(namespace, "aborting a generation")?;
         let namespace = namespace.to_string();
         let refresh_ns = namespace.clone();
         let source_key = source_key.to_string();
-        let safe_ns_for_estimate = escape_ladybug_string(&namespace);
-        let prefix = crate::parser::ingest::generation_scoped_id(&namespace, generation, "");
-        let safe_prefix = escape_ladybug_string(&prefix);
-        let predicate =
-            format!("m.namespace = '{safe_ns_for_estimate}' AND m.id STARTS WITH '{safe_prefix}'");
-        let (rows, edges) = self.count_delete_targets(&predicate).await?;
-        let incoming = estimate_bulk_delete_bytes(&[&namespace, &prefix], rows, edges);
-        self.write_with_deadline_recovery("aborting a staging generation", incoming, move |conn| {
+        self.write_with_deadline("aborting a staging generation", move |conn| {
             // A publication marker means the durable state of this generation
-
             // is owned by recovery: its rows may be half-reconciled and a
             // failed rollback may already have left a `reconciling` phase for
             // startup to finish forward. Deleting rows or clearing the marker
@@ -18706,6 +19519,44 @@ impl VectorStore for LadybugStore {
             );
             conn.query(&clear)?;
 
+            // Durable closure BEFORE discarding the staging evidence (#12).
+            //
+            // `write_with_deadline` runs each statement in its own committed
+            // turn, so this ordering is what makes the abort recoverable: a
+            // failure here leaves the marker and every staged row intact (a
+            // fresh marker keeps a retried scoped write on its own id), while a
+            // success means `generation_is_closed` durably sees
+            // `counter >= generation` even if the deletes below then fail.
+            //
+            // An aborted generation must stay closed even when
+            // `begin_generation` never wrote the namespace counter row (a
+            // store whose generation was allocated by an older binary). Record
+            // the allocation high-water mark so a later qualified write cannot
+            // resolve through a legacy alias onto the live bare row (#12).
+            if fault_injected!(AbortCounterRecord) {
+                anyhow::bail!(
+                    "injected counter record failure while aborting generation {generation}; \
+                     staging marker preserved"
+                );
+            }
+            let safe_counter_ns = escape_ladybug_string(&namespace);
+            let counter_query = format!(
+                "MATCH (g:IngestGeneration) WHERE g.id = '{safe_counter_ns}' RETURN g.counter"
+            );
+            let current_counter = conn
+                .query(&counter_query)?
+                .next()
+                .and_then(|row| format!("{}", row[0]).parse::<i64>().ok())
+                .unwrap_or(0);
+            if current_counter < generation as i64 {
+                let record = format!(
+                    "MERGE (g:IngestGeneration {{id: '{safe_counter_ns}'}}) \
+                     ON CREATE SET g.namespace = '{safe_counter_ns}', g.source_key = '', \
+                     g.counter = {generation}, g.active_generation = 0 \
+                     ON MATCH SET g.counter = {generation}"
+                );
+                conn.query(&record)?;
+            }
 
             // A staged node's id is `ns::<generation>::<path>`, so every row of
             // this generation shares the prefix. The namespace predicate keeps
@@ -18722,7 +19573,8 @@ impl VectorStore for LadybugStore {
 
 
             // Remove this generation's staging row (and only that one), so
-            // retention is free to prune the discarded rows.
+            // retention is free to prune the discarded rows. This is the last
+            // step: the marker is the recovery handle a failed abort needs.
             let clear_staging = format!(
                 "MATCH (s:StagingGeneration) WHERE s.namespace = '{}' AND s.source_key = '{}' AND s.generation = {} DELETE s",
                 escape_ladybug_string(&namespace),
@@ -18730,6 +19582,7 @@ impl VectorStore for LadybugStore {
                 generation
             );
             conn.query(&clear_staging)?;
+
             Ok(())
         })
         .await?;
@@ -18738,6 +19591,10 @@ impl VectorStore for LadybugStore {
     }
 
     async fn active_generation(&self, namespace: &str, source_key: &str) -> Result<u64> {
+        // `#8`: quarantine has no ingest pointers.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(0);
+        }
         let namespace = namespace.to_string();
         let source_key = source_key.to_string();
         self.with_conn(move |conn| Ok(active_generation_of_source(conn, &namespace, &source_key)))
@@ -18745,6 +19602,10 @@ impl VectorStore for LadybugStore {
     }
 
     async fn generation_nodes(&self, namespace: &str, generation: u64) -> Result<Vec<String>> {
+        // `#8`: quarantine has no generations.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(Vec::new());
+        }
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
             let prefix = crate::parser::ingest::generation_scoped_id(&namespace, generation, "");
@@ -18774,6 +19635,10 @@ impl VectorStore for LadybugStore {
         namespace: &str,
         generation: u64,
     ) -> Result<Vec<crate::traits::GenerationRow>> {
+        // `#8`: quarantine has no generations.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(Vec::new());
+        }
         let namespace = namespace.to_string();
         self.with_conn(move |conn| {
             let active = ActiveGenerations::read(conn, &namespace);
@@ -18921,7 +19786,8 @@ impl VectorStore for LadybugStore {
         namespaces: &[&str],
         ids: &[String],
     ) -> Result<Vec<(String, MemoryPayload)>> {
-        // `_quarantine` is reserved: ordinary callers cannot bulk-read it.
+        // The reserved `__neurostrata_migration_quarantine_408_b76e9591`
+        // namespace is not bulk-readable by ordinary callers.
         let namespaces: Vec<&str> = namespaces
             .iter()
             .copied()
@@ -19257,13 +20123,10 @@ impl VectorStore for LadybugStore {
     /// delete issued with no pause after a search took 154s where an idle one
     /// takes none (bead neurostrata-3fi.6). Touch one column instead.
     async fn increment_access_count(&self, namespace: &str, id: &str) -> Result<()> {
+        reject_quarantine_namespace(namespace, "an access-count increment")?;
         let namespace = namespace.to_string();
         let id = id.to_string();
-        // #453: retrieval rewrites a metadata column, so this is a metered
-        // write too -- it cannot bypass the store cap as maintenance.
-        let metadata_len = self.metadata_len_for_estimate(&namespace, &id).await?;
-        let incoming = estimate_field_row_bytes(&[&namespace, &id]).saturating_add(metadata_len);
-        self.write_with_deadline_within_cap("counting a read", Some(incoming), move |conn| {
+        self.write_with_deadline("counting a read", move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_id = escape_ladybug_string(&id);
 
@@ -19326,6 +20189,19 @@ fn materialize_stub_file_node(
     let safe_id = escape_ladybug_string(&stub_id);
     let safe_ns = escape_ladybug_string(namespace);
     let safe_location = escape_ladybug_string(&node_path);
+    // `#7`: never adopt an id a quarantined row already holds. The MERGE is
+    // keyed by id alone, so it would otherwise silently keep a recovery-only
+    // row as a live edge endpoint (and `ON CREATE` would not even run).
+    let quarantine_probe = format!(
+        "MATCH (m:Memory) WHERE m.id = '{}' AND m.namespace = '{}' RETURN m.id LIMIT 1",
+        safe_id,
+        escape_ladybug_string(QUARANTINE_NAMESPACE)
+    );
+    if conn.query(&quarantine_probe)?.next().is_some() {
+        anyhow::bail!(
+            "refusing to materialise stub '{stub_id}': that id belongs to a quarantined row"
+        );
+    }
     let memory_type = if is_directory { "directory" } else { "file" };
     let metadata = serde_json::json!({ "stub": true, "absolute_path": node_path });
     let safe_metadata = escape_ladybug_string(&serde_json::to_string(&metadata)?);
@@ -19396,48 +20272,14 @@ fn is_symbol_of(logical_path: &str, path: &str, symbol: &str) -> bool {
     name == symbol
 }
 
-/// The extractor the mention detector stamps on the `RELATES_TO` edges it
-/// writes from a memory's text.
-const MENTION_EXTRACTOR: &str = "mention-detector";
-
-/// Whether a memory that governs a file inside the folder `folder_id` is
-/// about that file rather than the whole folder. Then naming the folder in
-/// its text (an automatic mention link) must not serve it on every file the
-/// folder holds. Declared links are not judged here: the caller asks only
-/// for mention edges.
-fn governs_a_file_inside(folder_id: &str, metadata: &Value) -> bool {
-    let path = |id: &str| -> String {
-        let logical = crate::parser::generation::logical_path_of(id);
-        // `./a`, `a\b` and a trailing `/` are the same path to the store.
-        crate::parser::ingest::normalize_node_path(logical.split('#').next().unwrap_or(""))
-    };
-    let folder = path(folder_id);
-    if folder.is_empty() {
-        return false;
-    }
-    let inside = format!("{folder}/");
-    metadata
-        .get("governs")
-        .and_then(Value::as_array)
-        .is_some_and(|governs| {
-            governs
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|g| path(g).starts_with(&inside))
-        })
-}
-
 /// Runs one edge query and turns its rows into hits. `kind_of` maps a returned
-/// target id, the hit's metadata and the edge's extractor (the optional 11th
-/// column, empty when the query returns none) to the match kind it
-/// represents, or to `None` when that edge does not make the memory a match;
-/// `edge_name` names the relation in the explanation (`governs` vs
-/// `relates to`).
+/// target id to the match kind it represents; `edge_name` names the relation in
+/// the explanation (`governs` vs `relates to`).
 fn edge_hits_from_rows(
     conn: &Connection,
     query: &str,
     memory_types: &[String],
-    kind_of: impl Fn(&str, &Value, &str) -> Option<GraphMatchKind>,
+    kind_of: impl Fn(&str) -> GraphMatchKind,
     edge_name: &str,
     census: &mut LinkedFilesCensus,
     active_by_ns: &mut std::collections::HashMap<String, ActiveGenerations>,
@@ -19497,13 +20339,6 @@ fn edge_hits_from_rows(
         {
             continue;
         }
-        let extractor = match row.get(10) {
-            Some(lbug::Value::String(s)) => s.as_str(),
-            _ => "",
-        };
-        let Some(match_kind) = kind_of(&target_id, &metadata, extractor) else {
-            continue;
-        };
         let access_count = metadata
             .get("access_count")
             .and_then(|v| v.as_i64())
@@ -19512,7 +20347,7 @@ fn edge_hits_from_rows(
             id,
             memory_type,
             content,
-            match_kind,
+            match_kind: kind_of(&target_id),
             access_count,
             explanation: format!("{} {}", edge_name, target_id),
             metadata,
@@ -19564,13 +20399,11 @@ fn graph_hits_from_edges(
             conn,
             &governs_query,
             memory_types,
-            |target, _, _| {
-                Some(
-                    kind_by_id
-                        .get(target)
-                        .copied()
-                        .unwrap_or(GraphMatchKind::MetadataFallback),
-                )
+            |target| {
+                kind_by_id
+                    .get(target)
+                    .copied()
+                    .unwrap_or(GraphMatchKind::MetadataFallback)
             },
             "governs",
             census,
@@ -19580,28 +20413,14 @@ fn graph_hits_from_edges(
         // RELATES_TO is undirected, so both orientations are queried explicitly
         // (the stored edge is still a directed row).
         let relates_out_query = format!(
-            "MATCH (m:Memory)-[r:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata, r.extractor",
+            "MATCH (m:Memory)-[:RELATES_TO]->(t:Memory) WHERE t.id IN [{}] AND m.namespace = '{}' MATCH (m:Memory)-[:GOVERNS|RELATES_TO]-(fan:Memory) RETURN t.id, m.id, m.content, m.memory_type, m.metadata, fan.id, fan.namespace, fan.location, fan.memory_type, fan.metadata",
             id_list, safe_ns
         );
-        // Only this orientation carries automatic mention links (the mention
-        // detector writes `memory -RELATES_TO-> target`). A mention link to a
-        // folder does not count when the memory governs a file inside it; a
-        // declared link to the same folder is its own row and still counts.
         hits.extend(edge_hits_from_rows(
             conn,
             &relates_out_query,
             memory_types,
-            |target, metadata, extractor| {
-                let folder = kind_by_id.get(target) == Some(&GraphMatchKind::AncestorDirectory);
-                if folder
-                    && extractor == MENTION_EXTRACTOR
-                    && governs_a_file_inside(target, metadata)
-                {
-                    None
-                } else {
-                    Some(GraphMatchKind::Related)
-                }
-            },
+            |_| GraphMatchKind::Related,
             "relates to",
             census,
             active_by_ns,
@@ -19614,7 +20433,7 @@ fn graph_hits_from_edges(
             conn,
             &relates_in_query,
             memory_types,
-            |_, _, _| Some(GraphMatchKind::Related),
+            |_| GraphMatchKind::Related,
             "relates to",
             census,
             active_by_ns,
@@ -19635,7 +20454,7 @@ fn graph_hits_from_edges(
             conn,
             &query,
             memory_types,
-            |_, _, _| Some(GraphMatchKind::SymbolTwoHop),
+            |_| GraphMatchKind::SymbolTwoHop,
             "governs",
             census,
             active_by_ns,
@@ -19777,35 +20596,15 @@ struct MetadataFallbackRow {
     memory_type: String,
     metadata: Value,
     declared_paths: Vec<String>,
-    /// What the row cites without governing: `refs[].file`,
-    /// `locations[].path` and its own `location`, as written.
-    cited_paths: Vec<String>,
     access_count: i64,
 }
 
-/// The files a row cites: `refs[].file`, `locations[].path` and its
-/// `location` column.
-fn cited_paths_of(metadata: &Value, location: &str) -> Vec<String> {
-    let mut cited: Vec<String> = ["refs", "locations"]
-        .iter()
-        .zip(["file", "path"])
-        .filter_map(|(list, key)| Some((metadata.get(*list)?.as_array()?, key)))
-        .flat_map(|(entries, key)| entries.iter().filter_map(move |e| e.get(key)?.as_str()))
-        .map(str::to_string)
-        .collect();
-    if !location.is_empty() {
-        cited.push(location.to_string());
-    }
-    cited
-}
-
-/// Read the rows the fallback stages match against once. Their retirement is
-/// evaluated in each form's fallback stage, after that form's edge reads.
+/// Read the metadata declarations once. Their retirement is evaluated in each
+/// form's fallback stage, after that form's edge reads.
 ///
 /// The query is scoped to the memory types asked for (rules/facts/procedures
-/// by default), so the ingested AST bulk -- file/symbol/directory rows -- is
-/// never scanned. A row is kept when it declares `governs` or, as a rule,
-/// fact or procedure, cites a file (`GraphMatchKind::CitesFile`).
+/// by default), so the ingested AST bulk -- file/symbol/directory rows, which
+/// never carry a `governs` declaration -- is never scanned.
 fn read_metadata_fallback_rows(
     conn: &Connection,
     safe_ns: &str,
@@ -19823,7 +20622,7 @@ fn read_metadata_fallback_rows(
         None => format!("m.namespace = '{}'", safe_ns),
     };
     let query = format!(
-        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.memory_type, m.metadata, m.location",
+        "MATCH (m:Memory) WHERE {} RETURN m.id, m.content, m.memory_type, m.metadata",
         where_clause
     );
     #[cfg(test)]
@@ -19912,7 +20711,12 @@ fn read_metadata_fallback_rows(
         // in memory.
         if declared_paths.is_empty() && cited_paths.is_empty() {
             continue;
-        }
+        };
+        let declared_paths = governs
+            .iter()
+            .filter_map(Value::as_str)
+            .map(crate::parser::ingest::normalize_node_path)
+            .collect();
         let access_count = metadata
             .get("access_count")
             .and_then(Value::as_i64)
@@ -19920,10 +20724,9 @@ fn read_metadata_fallback_rows(
         declarations.push(MetadataFallbackRow {
             id,
             content: format!("{}", row[1]),
-            memory_type,
+            memory_type: format!("{}", row[2]),
             metadata,
             declared_paths,
-            cited_paths,
             access_count,
         });
     }
@@ -19945,33 +20748,19 @@ fn add_metadata_fallback_hits(
         if edge_ids.contains(&row.id) || is_retired_at(&row.metadata, now) {
             continue;
         }
-        let declared = row.declared_paths.iter().find(|declared| {
+        let Some(declared) = row.declared_paths.iter().find(|declared| {
             *declared == path || (include_ancestors && is_ancestor_of(declared, path))
-        });
-        // A governs declaration wins over a citation of the file. Each has
-        // its own match kind so a caller can tell a link from a citation.
-        let (match_kind, explanation) = if let Some(declared) = declared {
-            form.fallback_ids.insert(row.id.clone());
-            (
-                GraphMatchKind::MetadataFallback,
-                format!("declares governs {declared}"),
-            )
-        } else if let Some(cited) = row
-            .cited_paths
-            .iter()
-            .find(|cited| crate::graph_read::memories_for_file::cites_path(cited, path))
-        {
-            (GraphMatchKind::CitesFile, format!("cites {cited}"))
-        } else {
+        }) else {
             continue;
         };
+        form.fallback_ids.insert(row.id.clone());
         form.hits.push(MemoryHit {
             id: row.id.clone(),
             memory_type: row.memory_type.clone(),
             content: row.content.clone(),
-            match_kind,
+            match_kind: GraphMatchKind::MetadataFallback,
             access_count: row.access_count,
-            explanation,
+            explanation: format!("declares governs {declared}"),
             metadata: row.metadata.clone(),
             conceptual_bridges: Vec::new(),
             linked_files: 0,
@@ -20401,10 +21190,6 @@ struct FileFormHits {
 
 type RawFileFormHits = (Vec<MemoryHit>, bool);
 
-/// Bridge enrichment's per-pass read cache: node id to its 1-hop neighbors
-/// as (id, memory_type).
-type BridgeNeighborCache = HashMap<String, Vec<(String, String)>>;
-
 fn rank_and_cap_file_form(mut form: FileFormHits, exclude_ids: &[String]) -> RawFileFormHits {
     // Drop exclusions before they can crowd out a live hit at either cap.
     if !exclude_ids.is_empty() {
@@ -20443,149 +21228,145 @@ impl LadybugStore {
         // Populate conceptual_bridges: for each seed hit, find up to 2
         // 2-hop cross-domain bridges via 1-hop via nodes whose domain
         // is disjoint from the seed's domain. Target must be normative.
-        //
-        // Hits that govern the same file share their via node and its
-        // targets, so one pass reads each neighborhood and each target row
-        // once, not once per hit.
-        let relations_vec: Vec<String> = [
-            "GOVERNS",
-            "CONTAINS",
-            "RELATES_TO",
-            "EXTRACTED_FROM",
-            "DEPENDS_ON",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let is_normative =
-            |memory_type: &str| matches!(memory_type, "rule" | "fact" | "decision" | "procedure");
-        let mut neighbors: BridgeNeighborCache = HashMap::new();
-        let mut payloads: HashMap<String, Option<MemoryPayload>> = HashMap::new();
         for hit in hits.iter_mut() {
             let mut bridges: Vec<crate::graph_read::memories_for_file::ConceptualBridge> =
                 Vec::with_capacity(2);
             let mut seen_targets: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
-            let Some(via_nodes) = self
-                .bridge_neighbors(namespace, &hit.id, &relations_vec, &mut neighbors)
+            let relations_vec: Vec<String> = [
+                "GOVERNS",
+                "CONTAINS",
+                "RELATES_TO",
+                "EXTRACTED_FROM",
+                "DEPENDS_ON",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            if let Ok(related) = self
+                .related(
+                    namespace,
+                    &hit.id,
+                    &relations_vec,
+                    crate::graph_read::related::Direction::Both,
+                    1,
+                    &[],
+                    50,
+                    None,
+                    &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                )
                 .await
-            else {
-                hit.conceptual_bridges = bridges;
-                continue;
-            };
-            let mut seed_tokens: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
-            for (via_id, _) in via_nodes.iter().filter(|(id, _)| *id != hit.id) {
-                if bridges.len() >= 2 {
-                    break;
-                }
-                let Some(targets) = self
-                    .bridge_neighbors(namespace, via_id, &relations_vec, &mut neighbors)
-                    .await
-                else {
-                    continue;
-                };
-                for (target_id, target_type) in targets.iter() {
+            {
+                let via_ids: Vec<&str> = related
+                    .nodes
+                    .iter()
+                    .filter(|n| n.id != hit.id)
+                    .map(|n| n.id.as_str())
+                    .collect();
+                for via_id in &via_ids {
                     if bridges.len() >= 2 {
                         break;
                     }
-                    if *target_id == hit.id || target_id == via_id {
-                        continue;
-                    }
-                    if seen_targets.contains(target_id) {
-                        continue;
-                    }
-                    // The traversal node carries the row's memory_type, so a
-                    // code or file node is ruled out without reading its row.
-                    if !is_normative(target_type) {
-                        continue;
-                    }
-                    if !payloads.contains_key(target_id) {
-                        // A failed read is retried by the next hit, as before.
-                        let Ok(row) = self.get(namespace, target_id).await else {
-                            continue;
-                        };
-                        payloads.insert(target_id.clone(), row.map(|(_, payload)| payload));
-                    }
-                    let Some(target_payload) = payloads.get(target_id).and_then(Option::as_ref)
-                    else {
-                        continue;
-                    };
-                    if !is_normative(&target_payload.memory_type) {
-                        continue;
-                    }
-                    // Cross-domain token sets for the jaccard < 0.35 filter.
-                    let target_domain = crate::domain::domain_keys(&target_payload.metadata);
-                    let mut target_tokens: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
-                    for d in &target_domain {
-                        target_tokens.insert(d.clone());
-                    }
-                    target_tokens.extend(crate::task::feature_tokens(
-                        &target_payload.metadata,
-                        &target_payload.location,
-                    ));
-                    if !target_tokens.is_empty() {
-                        let sim = crate::task::jaccard_similarity(&seed_tokens, &target_tokens);
-                        if sim >= 0.35 {
-                            continue;
+                    let relations_vec: Vec<String> = [
+                        "GOVERNS",
+                        "CONTAINS",
+                        "RELATES_TO",
+                        "EXTRACTED_FROM",
+                        "DEPENDS_ON",
+                    ]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                    if let Ok(related2) = self
+                        .related(
+                            namespace,
+                            via_id,
+                            &relations_vec,
+                            crate::graph_read::related::Direction::Both,
+                            1,
+                            &[],
+                            50,
+                            None,
+                            &crate::graph_read::traversal::CrossNamespacePolicy::default(),
+                        )
+                        .await
+                    {
+                        for target_node in &related2.nodes {
+                            if bridges.len() >= 2 {
+                                break;
+                            }
+                            if target_node.id == hit.id || target_node.id == *via_id {
+                                continue;
+                            }
+                            if seen_targets.contains(&target_node.id) {
+                                continue;
+                            }
+                            if let Ok(Some((_, target_payload))) =
+                                self.get(namespace, &target_node.id).await
+                            {
+                                let is_normative = matches!(
+                                    target_payload.memory_type.as_str(),
+                                    "rule" | "fact" | "decision" | "procedure"
+                                );
+                                if !is_normative {
+                                    continue;
+                                }
+                                // Cross-domain token sets for the jaccard < 0.35 filter.
+                                let target_domain =
+                                    crate::domain::domain_keys(&target_payload.metadata);
+                                let mut target_tokens: std::collections::HashSet<String> =
+                                    std::collections::HashSet::new();
+                                for d in &target_domain {
+                                    target_tokens.insert(d.clone());
+                                }
+                                target_tokens.extend(crate::task::feature_tokens(
+                                    &target_payload.metadata,
+                                    &target_payload.location,
+                                ));
+                                let mut seed_tokens: std::collections::HashSet<String> =
+                                    std::collections::HashSet::new();
+                                seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
+                                if !target_tokens.is_empty() {
+                                    let sim = crate::task::jaccard_similarity(
+                                        &seed_tokens,
+                                        &target_tokens,
+                                    );
+                                    if sim >= 0.35 {
+                                        continue;
+                                    }
+                                }
+                                seen_targets.insert(target_node.id.clone());
+                                let target_type = target_payload.memory_type.clone();
+                                let target_summary = if target_payload.content.chars().count() > 160
+                                {
+                                    target_payload.content.chars().take(160).collect::<String>()
+                                } else {
+                                    target_payload.content.clone()
+                                };
+                                bridges.push(
+                                    crate::graph_read::memories_for_file::ConceptualBridge {
+                                        source_id: hit.id.clone(),
+                                        via_id: via_id.to_string(),
+                                        target_id: target_node.id.clone(),
+                                        target_domain: target_domain
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_default(),
+                                        target_type,
+                                        target_summary,
+                                        path: format!(
+                                            "{} -> {} -> {}",
+                                            hit.id, via_id, target_node.id
+                                        ),
+                                    },
+                                );
+                            }
                         }
                     }
-                    seen_targets.insert(target_id.clone());
-                    let target_summary = if target_payload.content.chars().count() > 160 {
-                        target_payload.content.chars().take(160).collect::<String>()
-                    } else {
-                        target_payload.content.clone()
-                    };
-                    bridges.push(crate::graph_read::memories_for_file::ConceptualBridge {
-                        source_id: hit.id.clone(),
-                        via_id: via_id.clone(),
-                        target_id: target_id.clone(),
-                        target_domain: target_domain.first().cloned().unwrap_or_default(),
-                        target_type: target_payload.memory_type.clone(),
-                        target_summary,
-                        path: format!("{} -> {} -> {}", hit.id, via_id, target_id),
-                    });
                 }
             }
             hit.conceptual_bridges = bridges;
         }
-    }
-
-    /// The 1-hop neighbors (id, memory_type) of `id` that bridge enrichment
-    /// walks, read once per enrichment pass. `None` when the read failed; a
-    /// failed read is not cached, so the next hit retries it.
-    async fn bridge_neighbors(
-        &self,
-        namespace: &str,
-        id: &str,
-        relations: &[String],
-        cache: &mut BridgeNeighborCache,
-    ) -> Option<Vec<(String, String)>> {
-        if let Some(cached) = cache.get(id) {
-            return Some(cached.clone());
-        }
-        let nodes = self
-            .related(
-                namespace,
-                id,
-                relations,
-                crate::graph_read::related::Direction::Both,
-                1,
-                &[],
-                50,
-                None,
-                &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-            )
-            .await
-            .ok()?
-            .nodes
-            .into_iter()
-            .map(|n| (n.id, n.memory_type))
-            .collect::<Vec<_>>();
-        cache.insert(id.to_string(), nodes.clone());
-        Some(nodes)
     }
 
     /// Collect raw candidate hits for one normalized spelling, without applying
@@ -20630,6 +21411,12 @@ impl LadybugStore {
         memory_types: &[String],
         exclude_ids: &[String],
     ) -> Result<Vec<Result<RawFileFormHits>>> {
+        // `#8`: no quarantine row is ever a file-form candidate. Return one
+        // empty hit set per requested form so the caller's per-form zip keeps
+        // its shape.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(paths.into_iter().map(|_| Ok((Vec::new(), false))).collect());
+        }
         let ns = namespace.to_string();
         let sym_c = symbol.map(|s| s.to_string());
         let types = memory_types.to_vec();
@@ -20760,11 +21547,10 @@ impl LadybugStore {
             .collect())
     }
 
-    /// The distance from `vector` to the stored embedding of each listed
-    /// memory, measured by the engine's `array_distance` as `search` measures
-    /// it (before search's boosts): lower is closer. Only the listed ids are
-    /// read, so the cost is bounded by the list, not the namespace. A memory
-    /// without a usable embedding is absent from the answer.
+    /// Retrieve memories for every distinct logical form of one file as a
+    /// single logical query: collect raw candidates per form, merge/rank/dedup
+    /// globally, cap to the caller's limit, then enrich bridges exactly once.
+    #[allow(clippy::too_many_arguments)]
     pub async fn embedding_distances(
         &self,
         namespace: &str,
@@ -20806,38 +21592,6 @@ impl LadybugStore {
     /// Retrieve memories for every distinct logical form of one file as a
     /// single logical query: collect raw candidates per form, merge/rank/dedup
     /// globally, cap to the caller's limit, then enrich bridges exactly once.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn memories_for_file_forms(
-        &self,
-        namespace: &str,
-        source: Option<&str>,
-        forms: &[String],
-        symbol: Option<&str>,
-        include_ancestors: bool,
-        memory_types: &[String],
-        exclude_ids: &[String],
-        limit: usize,
-    ) -> Result<MultiFormMemoryRetrieval> {
-        let mut retrieval = self
-            .memories_for_file_forms_without_bridges(
-                namespace,
-                source,
-                forms,
-                symbol,
-                include_ancestors,
-                memory_types,
-                exclude_ids,
-                limit,
-            )
-            .await?;
-        // One enrichment pass over the final per-logical-file hit set.
-        self.enrich_conceptual_bridges(namespace, &mut retrieval.hits)
-            .await;
-        Ok(retrieval)
-    }
-
-    /// `memories_for_file_forms` without conceptual bridges, for callers that
-    /// never read them. Bridge enrichment is most of a lookup's time.
     #[allow(clippy::too_many_arguments)]
     pub async fn memories_for_file_forms_without_bridges(
         &self,
@@ -21059,11 +21813,238 @@ impl LadybugStore {
     /// Resolve a caller-supplied file-path seed (expanded into every spelling
     /// it may be stored under) to exactly one active node id in `namespace`.
     /// Deterministic: form order first, then priority rank, then id lexical.
+    pub async fn memories_for_file_forms(
+        &self,
+        namespace: &str,
+        source: Option<&str>,
+        forms: &[String],
+        symbol: Option<&str>,
+        include_ancestors: bool,
+        memory_types: &[String],
+        exclude_ids: &[String],
+        limit: usize,
+    ) -> Result<MultiFormMemoryRetrieval> {
+        // `#8`: the recovery namespace is not tenant data; every file-form
+        // read returns the same empty answer `list`/`search` produce.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(MultiFormMemoryRetrieval::default());
+        }
+        let mut hits: Vec<crate::graph_read::memories_for_file::MemoryHit> = Vec::new();
+        let mut candidate_truncated = false;
+        let mut any_success = false;
+        let mut first_error: Option<anyhow::Error> = None;
+        let mut seen_paths = HashSet::new();
+        let (originals, paths): (Vec<_>, Vec<_>) = forms
+            .iter()
+            .filter_map(|form| {
+                let path = crate::parser::ingest::normalize_node_path(form);
+                if !seen_paths.insert(path.clone()) {
+                    return None;
+                }
+                // The context-plan benchmark counts distinct logical forms.
+                // Physical scans and retries are counted at their query sites.
+                #[cfg(test)]
+                crate::server::context_plan_benchmark_instrumentation::record_store_memory_multiform_op(
+                );
+                Some((form, path))
+            })
+            .unzip();
+
+        let mut batched = if paths.len() > 1 {
+            match self
+                .raw_memories_for_forms(
+                    namespace,
+                    source,
+                    paths.clone(),
+                    symbol,
+                    include_ancestors,
+                    memory_types,
+                    exclude_ids,
+                )
+                .await
+            {
+                Ok(results) => Some(results.into_iter()),
+                Err(error) => {
+                    tracing::warn!("shared memories_for_file query failed, retrying forms individually: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        for (form, path) in originals.into_iter().zip(paths) {
+            let result = match &mut batched {
+                Some(results) => results.next().expect("one result per form"),
+                None => {
+                    self.raw_memories_for_single_form(
+                        namespace,
+                        source,
+                        &path,
+                        symbol,
+                        include_ancestors,
+                        memory_types,
+                        exclude_ids,
+                    )
+                    .await
+                }
+            };
+            match result {
+                Ok((batch, truncated)) => {
+                    any_success = true;
+                    candidate_truncated |= truncated;
+                    hits.extend(batch);
+                }
+                Err(e) => {
+                    tracing::warn!("memories_for_file lookup of {form:?} failed: {e}");
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+
+        if !any_success {
+            if let Some(e) = first_error {
+                return Err(e);
+            }
+        }
+
+        // Global merge: rank the whole candidate pool, dedup by id keeping the
+        // best-ranked occurrence, then cap to the caller's limit.
+        crate::graph_read::memories_for_file::rank_hits(&mut hits);
+        let mut seen = std::collections::HashSet::new();
+        hits.retain(|h| seen.insert(h.id.clone()));
+        let effective_limit = limit.min(crate::graph_read::memories_for_file::MAX_LIMIT);
+        hits.truncate(effective_limit);
+
+        // One enrichment pass over the final per-logical-file hit set.
+        self.enrich_conceptual_bridges(namespace, &mut hits).await;
+
+        Ok(MultiFormMemoryRetrieval {
+            hits,
+            candidate_truncated,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl GraphRead for LadybugStore {
+    async fn memories_for_file(
+        &self,
+        namespace: &str,
+        source: Option<&str>,
+        path: &str,
+        symbol: Option<&str>,
+        include_ancestors: bool,
+        memory_types: &[String],
+        exclude_ids: &[String],
+        limit: usize,
+    ) -> Result<Vec<MemoryHit>> {
+        self.memories_for_file_forms(
+            namespace,
+            source,
+            &[path.to_string()],
+            symbol,
+            include_ancestors,
+            memory_types,
+            exclude_ids,
+            limit,
+        )
+        .await
+        .map(|r| r.hits)
+    }
+
+    async fn related(
+        &self,
+        namespace: &str,
+        seed: &str,
+        relations: &[String],
+        direction: crate::graph_read::related::Direction,
+        max_hops: usize,
+        memory_types: &[String],
+        limit: usize,
+        cursor: Option<&crate::graph_read::related::Cursor>,
+        cross_namespace: &crate::graph_read::traversal::CrossNamespacePolicy,
+    ) -> Result<crate::graph_read::related::RelatedResult> {
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(crate::graph_read::related::RelatedResult {
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                evidence: Vec::new(),
+                total: 0,
+                truncated: false,
+                next_cursor: None,
+            });
+        }
+        let namespace = namespace.to_string();
+        let seed = seed.to_string();
+        // Spec §6: `related` consumes the ontology's relation expansion — each
+        // caller-named relation is widened through the subPropertyOf* chain,
+        // direct subproperties, and inverses before the subgraph fetch, so
+        // variant relations (e.g. a strict-governs subproperty) are present in
+        // the fetched edges. No ontology loaded → caller relations pass
+        // through unchanged.
+        let mut expanded_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let relations: Vec<String> = if relations.is_empty() {
+            relations.to_vec()
+        } else {
+            match self.ontology.load().get(namespace.as_str()).cloned() {
+                Some(index) => {
+                    let adapter = crate::rdf::reasoning::ReasoningAdapter::new();
+                    let mut expanded: Vec<String> = Vec::new();
+                    for rel in relations {
+                        for r in adapter.expand_relations_for_search(&index, &rel) {
+                            expanded_set.insert(r.clone());
+                            expanded.push(r);
+                        }
+                    }
+                    expanded
+                }
+                None => relations.to_vec(),
+            }
+        };
+        let memory_types = memory_types.to_vec();
+        let max_hops = crate::graph_read::related::clamp_max_hops(max_hops);
+        let limit = crate::graph_read::related::clamp_limit(limit);
+        let policy = cross_namespace.clone();
+
+        let ns = namespace.clone();
+        let seed_c = seed.clone();
+        let rels = relations.clone();
+
+        let (nodes, edges, generation, resolved_seed_id) = self
+            .with_conn(move |conn| {
+                fetch_related_subgraph(conn, &ns, &seed_c, &rels, max_hops, &policy, &expanded_set)
+            })
+            .await?;
+
+        Ok(crate::graph_read::related::graph_read_related(
+            &resolved_seed_id,
+            &nodes,
+            &edges,
+            &relations,
+            direction,
+            max_hops,
+            &memory_types,
+            limit,
+            generation,
+            cursor,
+        ))
+    }
+}
+
+impl LadybugStore {
+    /// Resolve a caller-supplied file-path seed (expanded into every spelling
+    /// it may be stored under) to exactly one active node id in `namespace`.
+    /// Deterministic: form order first, then priority rank, then id lexical.
     pub async fn resolve_canonical_file_seed_id(
         &self,
         namespace: &str,
         forms: &[String],
     ) -> Result<Option<String>> {
+        // `#8`: nothing in the recovery namespace resolves as a file seed.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(None);
+        }
         let namespace = namespace.to_string();
         let forms = forms.to_vec();
         self.with_conn(move |conn| {
@@ -21225,6 +22206,12 @@ fn fetch_related_subgraph(
 )> {
     use crate::graph_read::related::{EdgeSpec, NodeSpec};
 
+    // `#8`: quarantine rows are invisible to every ordinary graph read,
+    // including a traversal rooted directly at the reserved namespace.
+    if namespace == QUARANTINE_NAMESPACE {
+        return Ok((Vec::new(), Vec::new(), 0, seed.to_string()));
+    }
+
     let safe_ns = escape_ladybug_string(namespace);
     let now = chrono::Utc::now().timestamp();
     let active_gens = active_generations_of(conn, namespace);
@@ -21377,8 +22364,14 @@ fn fetch_related_subgraph(
 
         let mut next_frontier = Vec::new();
 
+        // `#8`: a cross-namespace traversal may never walk into the recovery
+        // namespace — its rows are not tenant data, even when their stored id
+        // still begins with a tenant prefix.
         let ns_filter = if cross_namespace.allow_cross_namespace {
-            String::new()
+            format!(
+                " AND (b.namespace IS NULL OR b.namespace <> '{}')",
+                escape_ladybug_string(QUARANTINE_NAMESPACE)
+            )
         } else {
             format!(" AND b.namespace = '{}'", safe_ns)
         };
@@ -21409,6 +22402,13 @@ fn fetch_related_subgraph(
                 let valid_from = format!("{}", row[7]).parse::<i64>().unwrap_or(0);
                 let valid_to = format!("{}", row[8]).parse::<i64>().unwrap_or(0);
                 if !allowed.contains(relation.as_str()) {
+                    continue;
+                }
+                // `#8`: skip a quarantined neighbour BEFORE reading its
+                // namespace prefix. A quarantined row keeps its id, which may
+                // still begin with `"alpha::"`, so `extract_namespace_prefix`
+                // would read it as a tenant and let `is_allowed` admit it.
+                if neighbor_ns == QUARANTINE_NAMESPACE {
                     continue;
                 }
                 let target_ns =
@@ -21468,6 +22468,13 @@ fn fetch_related_subgraph(
                 let valid_from = format!("{}", row[7]).parse::<i64>().unwrap_or(0);
                 let valid_to = format!("{}", row[8]).parse::<i64>().unwrap_or(0);
                 if !allowed.contains(relation.as_str()) {
+                    continue;
+                }
+                // `#8`: skip a quarantined neighbour BEFORE reading its
+                // namespace prefix. A quarantined row keeps its id, which may
+                // still begin with `"alpha::"`, so `extract_namespace_prefix`
+                // would read it as a tenant and let `is_allowed` admit it.
+                if neighbor_ns == QUARANTINE_NAMESPACE {
                     continue;
                 }
                 let target_ns =
@@ -21581,6 +22588,24 @@ impl LadybugStore {
         path: &str,
         governing_ids: &[String],
     ) -> Result<(Vec<Value>, Value)> {
+        // `#8`: the recovery namespace has no AST neighbourhood; return the
+        // exact empty shape `ast_summary_for_file` produces.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok((
+                Vec::new(),
+                serde_json::json!({
+                    "symbols": [],
+                    "callers": [],
+                    "callees": [],
+                    "imports": [],
+                    "importers": [],
+                    "blast_radius_count": 0,
+                    "truncated": false,
+                    "truncated_collections": [],
+                    "related_memories_truncated": false,
+                }),
+            ));
+        }
         let namespace = namespace.to_string();
         let path = crate::parser::ingest::normalize_node_path(path);
         let governing_ids = governing_ids.to_vec();
@@ -22271,58 +23296,7 @@ impl crate::traits::IntakeStore for LadybugStore {
 
         // Transactional write: receipt + candidates atomically
         let candidates_clone = candidates.clone();
-        // #453: the receipt and every candidate are real inserted rows; pay
-        // for all of them at admission instead of bypassing the cap.
-        // Every persisted receipt column pays: the source kind, revision,
-        // and digest strings are stored verbatim and can be arbitrarily
-        // large, so they belong in the estimate alongside the text.
-        let source_kind_stored = format!("{:?}", source_kind).to_lowercase();
-        let mut incoming = estimate_field_row_bytes(&[
-            &receipt_id,
-            &namespace,
-            &source_kind_stored,
-            &source_revision,
-            &source_digest,
-            &intents_json,
-            &text,
-            &now,
-        ]);
-        for cand in &candidates {
-            incoming = incoming.saturating_add(estimate_field_row_bytes(&[
-                &cand.id,
-                &cand.receipt_id,
-                &cand.title,
-                cand.description.as_deref().unwrap_or(""),
-                &cand.created_at,
-                &cand.updated_at,
-                &cand.candidate_kind,
-                &cand.kind,
-                &format!("{:?}", cand.review_state),
-                &format!("{:?}", cand.disposition),
-                cand.task_id.as_deref().unwrap_or(""),
-                cand.category.as_deref().unwrap_or(""),
-                cand.extractor_fingerprint.as_deref().unwrap_or(""),
-            ]));
-            // These three columns are serialized JSON written verbatim; a
-            // large payload or provenance span must be paid for at admission.
-            for value in [
-                serde_json::to_string(&cand.payload).unwrap_or_default(),
-                cand.source_span
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok())
-                    .unwrap_or_default(),
-                cand.provenance
-                    .as_ref()
-                    .and_then(|v| serde_json::to_string(v).ok())
-                    .unwrap_or_default(),
-            ] {
-                incoming = incoming.saturating_add(value.len() as u64);
-            }
-        }
-        self.write_with_deadline_within_cap(
-            "creating intake receipt and candidates",
-            Some(incoming),
-            move |conn| {
+        self.write_with_deadline("creating intake receipt and candidates", move |conn| {
             // Insert receipt
             let receipt_query = format!(
                 "MERGE (r:IntakeReceipt {{id: '{}'}})
@@ -22383,8 +23357,7 @@ impl crate::traits::IntakeStore for LadybugStore {
             }
 
             Ok(())
-        },
-        )
+        })
         .await
         .map_err(|e| format!("Failed to create intake receipt: {}", e))?;
 
@@ -22531,7 +23504,7 @@ impl crate::traits::IntakeStore for LadybugStore {
 
             // Get paginated results
             let query = format!(
-                "MATCH (c:IntakeCandidate) WHERE {} RETURN c.id, c.namespace, c.receipt_id, c.title, c.description, c.review_state, c.disposition, c.task_id, c.cas_version, c.created_at, c.updated_at, c.candidate_kind, c.kind, c.category, c.provenance, c.payload, c.confidence, c.source_span, c.extractor_fingerprint ORDER BY c.created_at DESC, c.id ASC LIMIT {}",
+                "MATCH (c:IntakeCandidate) WHERE {} RETURN c.id, c.namespace, c.receipt_id, c.title, c.description, c.review_state, c.disposition, c.task_id, c.cas_version, c.created_at, c.updated_at, c.candidate_kind, c.kind, c.category, c.provenance, c.payload, c.confidence, c.source_span, c.extractor_fingerprint ORDER BY c.created_at DESC LIMIT {}",
                 where_clause,
                 offset.saturating_add(limit)
             );
@@ -22624,17 +23597,7 @@ impl crate::traits::IntakeStore for LadybugStore {
         let task_id_for_closure = task_id.clone();
         let cas_version = request.cas_version;
 
-        // #453: a disposition rewrite is a growing metadata write, not a
-        // maintenance deletion; it goes through the byte-cap admission.
-        let incoming = estimate_field_row_bytes(&[
-            &namespace,
-            &candidate_id,
-            task_id.as_deref().unwrap_or(""),
-        ]);
-        self.write_with_deadline_within_cap(
-            "resolving intake candidate",
-            Some(incoming),
-            move |conn| {
+        self.write_with_deadline("resolving intake candidate", move |conn| {
             let safe_ns = escape_ladybug_string(&namespace);
             let safe_cand_id = escape_ladybug_string(&candidate_id);
             let safe_disposition = escape_ladybug_string(&format!("{:?}", disposition).to_lowercase());
@@ -22768,8 +23731,7 @@ impl crate::traits::IntakeStore for LadybugStore {
                 task_created: disposition == crate::task::intake::Disposition::Created,
                 task_id: task_id_for_closure.clone(),
             })
-        },
-        )
+        })
         .await
         .map_err(|e| format!("Failed to resolve candidate: {}", e))
     }
@@ -23014,17 +23976,25 @@ fn resolve_target_on_write(
     namespace: &str,
     declared: &str,
 ) -> crate::traits::TargetResolution {
+    // `#7`: the recovery namespace is not writable tenant scope, so nothing a
+    // write declares may resolve into it.
+    if namespace == QUARANTINE_NAMESPACE {
+        return crate::traits::TargetResolution::Missing;
+    }
     let active_gen = active_generation_of(conn, namespace);
     let candidates = declared_target_candidates(namespace, active_gen, declared)
         .iter()
         .map(|c| format!("'{}'", escape_ladybug_string(c)))
         .collect::<Vec<_>>()
         .join(", ");
+    // Parentheses around the `OR` keep the non-quarantine predicate applied to
+    // *both* branches: an exact global id and an inferred same-namespace id.
     let query = format!(
-        "MATCH (b:Memory) WHERE b.id = '{}' OR (b.namespace = '{}' AND b.id IN [{}]) RETURN DISTINCT b.id",
+        "MATCH (b:Memory) WHERE (b.id = '{}' OR (b.namespace = '{}' AND b.id IN [{}])) AND {} RETURN DISTINCT b.id",
         escape_ladybug_string(declared),
         escape_ladybug_string(namespace),
-        candidates
+        candidates,
+        non_quarantine_predicate("b")
     );
     let mut rows = match conn.query(&query) {
         Ok(rows) => rows,
@@ -23650,44 +24620,6 @@ eurostrata\src\daemon.rs",
         store.test_cleanup_dir = Some(TestCleanupDir(dir));
         store.init("probe").await.expect("create the schema");
         store
-    }
-
-    /// Candidates created in the same second tie on created_at, so the id
-    /// orders them: the listing is in id order, and adjacent pages neither
-    /// skip nor repeat a candidate.
-    #[tokio::test]
-    async fn intake_candidates_with_one_created_at_are_listed_by_id_across_pages() {
-        use crate::traits::IntakeStore;
-        let store = retired_test_store().await;
-        store
-            .with_conn(|conn| {
-                for id in ["cand-3", "cand-1", "cand-5", "cand-4", "cand-2"] {
-                    conn.query(&format!(
-                        "CREATE (:IntakeCandidate {{id: '{id}', namespace: 'probe', receipt_id: 'r', title: '{id}', review_state: 'pending', disposition: 'pending', cas_version: 1, created_at: '2026-12-02T00:00:00Z', updated_at: '2026-12-02T00:00:00Z'}})"
-                    ))?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let page = |offset: usize, limit: usize| {
-            store.list_candidates(crate::task::intake::ListCandidatesRequest {
-                namespace: "probe".to_string(),
-                review_state: None,
-                disposition: None,
-                limit: Some(limit),
-                offset: Some(offset),
-            })
-        };
-        let ids = |r: crate::task::intake::IntakeListResponse<crate::task::intake::IntakeCandidate>| {
-            r.items.into_iter().map(|c| c.id).collect::<Vec<_>>()
-        };
-        let all = ids(page(0, 10).await.unwrap());
-        assert_eq!(all, ["cand-1", "cand-2", "cand-3", "cand-4", "cand-5"]);
-        let mut paged = ids(page(0, 2).await.unwrap());
-        paged.extend(ids(page(2, 2).await.unwrap()));
-        paged.extend(ids(page(4, 2).await.unwrap()));
-        assert_eq!(paged, all, "pages skip or repeat no candidate");
     }
 
     const SCAN_FORM_A: &str = "src/l'ib.rs";
@@ -24384,267 +25316,6 @@ eurostrata\src\daemon.rs",
         crate::store::ladybug::set_bridge_enrichment_test_active(false);
     }
 
-    /// The bridge loop before it cached reads per pass, kept as the oracle
-    /// for `enrich_conceptual_bridges`.
-    async fn bridges_without_cache(
-        store: &LadybugStore,
-        namespace: &str,
-        hits: &mut [crate::graph_read::memories_for_file::MemoryHit],
-    ) {
-        for hit in hits.iter_mut() {
-            let mut bridges: Vec<crate::graph_read::memories_for_file::ConceptualBridge> =
-                Vec::with_capacity(2);
-            let mut seen_targets: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            let relations_vec: Vec<String> = [
-                "GOVERNS",
-                "CONTAINS",
-                "RELATES_TO",
-                "EXTRACTED_FROM",
-                "DEPENDS_ON",
-            ]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-            if let Ok(related) = store
-                .related(
-                    namespace,
-                    &hit.id,
-                    &relations_vec,
-                    crate::graph_read::related::Direction::Both,
-                    1,
-                    &[],
-                    50,
-                    None,
-                    &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-                )
-                .await
-            {
-                let via_ids: Vec<&str> = related
-                    .nodes
-                    .iter()
-                    .filter(|n| n.id != hit.id)
-                    .map(|n| n.id.as_str())
-                    .collect();
-                for via_id in &via_ids {
-                    if bridges.len() >= 2 {
-                        break;
-                    }
-                    let relations_vec: Vec<String> = [
-                        "GOVERNS",
-                        "CONTAINS",
-                        "RELATES_TO",
-                        "EXTRACTED_FROM",
-                        "DEPENDS_ON",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect();
-                    if let Ok(related2) = store
-                        .related(
-                            namespace,
-                            via_id,
-                            &relations_vec,
-                            crate::graph_read::related::Direction::Both,
-                            1,
-                            &[],
-                            50,
-                            None,
-                            &crate::graph_read::traversal::CrossNamespacePolicy::default(),
-                        )
-                        .await
-                    {
-                        for target_node in &related2.nodes {
-                            if bridges.len() >= 2 {
-                                break;
-                            }
-                            if target_node.id == hit.id || target_node.id == *via_id {
-                                continue;
-                            }
-                            if seen_targets.contains(&target_node.id) {
-                                continue;
-                            }
-                            if let Ok(Some((_, target_payload))) =
-                                store.get(namespace, &target_node.id).await
-                            {
-                                let is_normative = matches!(
-                                    target_payload.memory_type.as_str(),
-                                    "rule" | "fact" | "decision" | "procedure"
-                                );
-                                if !is_normative {
-                                    continue;
-                                }
-                                // Cross-domain token sets for the jaccard < 0.35 filter.
-                                let target_domain =
-                                    crate::domain::domain_keys(&target_payload.metadata);
-                                let mut target_tokens: std::collections::HashSet<String> =
-                                    std::collections::HashSet::new();
-                                for d in &target_domain {
-                                    target_tokens.insert(d.clone());
-                                }
-                                target_tokens.extend(crate::task::feature_tokens(
-                                    &target_payload.metadata,
-                                    &target_payload.location,
-                                ));
-                                let mut seed_tokens: std::collections::HashSet<String> =
-                                    std::collections::HashSet::new();
-                                seed_tokens.extend(crate::task::feature_tokens(&hit.metadata, ""));
-                                if !target_tokens.is_empty() {
-                                    let sim = crate::task::jaccard_similarity(
-                                        &seed_tokens,
-                                        &target_tokens,
-                                    );
-                                    if sim >= 0.35 {
-                                        continue;
-                                    }
-                                }
-                                seen_targets.insert(target_node.id.clone());
-                                let target_type = target_payload.memory_type.clone();
-                                let target_summary = if target_payload.content.chars().count() > 160
-                                {
-                                    target_payload.content.chars().take(160).collect::<String>()
-                                } else {
-                                    target_payload.content.clone()
-                                };
-                                bridges.push(
-                                    crate::graph_read::memories_for_file::ConceptualBridge {
-                                        source_id: hit.id.clone(),
-                                        via_id: via_id.to_string(),
-                                        target_id: target_node.id.clone(),
-                                        target_domain: target_domain
-                                            .first()
-                                            .cloned()
-                                            .unwrap_or_default(),
-                                        target_type,
-                                        target_summary,
-                                        path: format!(
-                                            "{} -> {} -> {}",
-                                            hit.id, via_id, target_node.id
-                                        ),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            hit.conceptual_bridges = bridges;
-        }
-    }
-
-    /// Hits that share a file node share its neighborhood. Reading each
-    /// neighborhood and target row once per pass must find the same bridges
-    /// as reading them per hit: non-normative and same-domain targets are
-    /// skipped, cross-domain rules and procedures are kept, two per hit.
-    #[tokio::test]
-    async fn cached_bridge_enrichment_matches_per_hit_reads() {
-        let store = retired_test_store().await;
-        store
-            .with_conn(|conn| {
-                let file = "probe::src/shared.rs";
-                create_form_scan_row(conn, file, "file", "src/shared.rs", json!({}))?;
-                create_form_scan_row(
-                    conn,
-                    "probe::src/shared.rs#function:entry@1",
-                    "symbol",
-                    "src/shared.rs",
-                    json!({}),
-                )?;
-                create_form_scan_edge(
-                    conn,
-                    file,
-                    "probe::src/shared.rs#function:entry@1",
-                    "CONTAINS",
-                )?;
-                for i in 0..8 {
-                    let id = format!("rule-{i}");
-                    create_form_scan_row(
-                        conn,
-                        &id,
-                        "rule",
-                        "",
-                        json!({"domain": ["store"], "governs": ["src/shared.rs"]}),
-                    )?;
-                    create_form_scan_edge(conn, &id, file, "GOVERNS")?;
-                }
-                for (id, kind, metadata) in [
-                    ("ui-fact", "fact", json!({"domain": ["ui"]})),
-                    (
-                        "runtime-procedure",
-                        "procedure",
-                        json!({"domain": ["runtime"]}),
-                    ),
-                    ("plain-context", "context", json!({"domain": ["ui"]})),
-                    ("via-note", "fact", json!({"domain": ["docs"]})),
-                    ("deploy-rule", "rule", json!({"domain": ["deploy"]})),
-                ] {
-                    create_form_scan_row(conn, id, kind, "", metadata)?;
-                }
-                for (from, to, edge) in [
-                    ("ui-fact", file, "GOVERNS"),
-                    ("runtime-procedure", file, "RELATES_TO"),
-                    ("plain-context", file, "RELATES_TO"),
-                    ("rule-0", "via-note", "RELATES_TO"),
-                    ("rule-3", "via-note", "RELATES_TO"),
-                    ("via-note", "deploy-rule", "RELATES_TO"),
-                ] {
-                    create_form_scan_edge(conn, from, to, edge)?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let types = [
-            "rule".to_string(),
-            "fact".to_string(),
-            "procedure".to_string(),
-        ];
-        let cached = store
-            .memories_for_file_forms(
-                "probe",
-                None,
-                &["src/shared.rs".to_string()],
-                None,
-                true,
-                &types,
-                &[],
-                20,
-            )
-            .await
-            .unwrap()
-            .hits;
-        let mut reference = cached.clone();
-        for hit in &mut reference {
-            hit.conceptual_bridges.clear();
-        }
-        bridges_without_cache(&store, "probe", &mut reference).await;
-
-        let bridges = |hits: &[MemoryHit]| {
-            serde_json::to_string(
-                &hits
-                    .iter()
-                    .map(|hit| (&hit.id, &hit.conceptual_bridges))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap()
-        };
-        assert!(
-            cached.len() >= 9,
-            "rules and the fact are hits: {}",
-            bridges(&cached)
-        );
-        assert!(
-            cached
-                .iter()
-                .filter(|hit| !hit.conceptual_bridges.is_empty())
-                .count()
-                >= 2,
-            "the fixture must produce bridges: {}",
-            bridges(&cached)
-        );
-        assert_eq!(bridges(&cached), bridges(&reference));
-    }
     /// Composite Recommendation #11: the first embedding descriptor recorded
     /// per namespace is authoritative; an incompatible descriptor (different
     /// dimensions or model) follows with an Err, a compatible one with Ok.
@@ -24878,1154 +25549,34 @@ eurostrata\src\daemon.rs",
         }
     }
 
-    // --- Issue #414: store size cap -------------------------------------
-
-    fn cap_test_limits(max_db_bytes: u64) -> StoreLimits {
-        StoreLimits {
-            buffer_pool_bytes: 64 * 1024 * 1024,
-            max_db_bytes,
-        }
-    }
-
-    async fn capped_test_store(path: &std::path::Path, max_db_bytes: u64) -> LadybugStore {
-        let limits = cap_test_limits(max_db_bytes);
-        let cfg = engine_config_for(limits, current_store_bytes_at(path));
-        let store =
-            LadybugStore::with_system_config_and_limits(path, 4, cfg, limits).expect("open store");
-        store.init("probe").await.expect("create the schema");
+    /// Seed a row whose qualified id names a foreign prefix, straight into the
+    /// engine. The strict write gate refuses that spelling through `upsert`
+    /// now, but the generation-scoping fixtures pin that aborts and deletes
+    /// stay robust against one anyway: a database opened from an older binary
+    /// can still hold such a row, and a namespace-scoped operation must not
+    /// touch it just because its id starts with this namespace's prefix.
+    async fn seed_foreign_prefixed_row(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        payload: &MemoryPayload,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(namespace),
+            escape_ladybug_string(&payload.content),
+            escape_ladybug_string(&payload.user_id),
+            escape_ladybug_string(&payload.memory_type),
+            escape_ladybug_string(&payload.metadata.to_string()),
+        );
         store
-    }
-
-    /// The pre-write check is inclusive at the boundary: a write that lands
-    /// exactly on the cap is allowed, one byte past it is refused.
-    #[test]
-    fn a_write_exactly_at_the_cap_is_allowed_and_one_byte_over_is_not() {
-        assert!(!would_exceed_cap(100, 50, 150), "exactly at the cap");
-        assert!(would_exceed_cap(100, 51, 150), "one byte past the cap");
-        assert!(!would_exceed_cap(100, 50, 0), "0 is no cap");
-        assert!(would_exceed_cap(200, 1, 150), "already over the cap");
-    }
-
-    /// #414 Fix 2D: the estimate is a refusal guarantee, so every field the
-    /// row persists (including the id/namespace columns and the edge strings)
-    /// has to count. Under-counting lets a write through the cap check and
-    /// only then past the cap.
-    #[test]
-    fn estimates_count_every_persisted_field_and_edge() {
-        use crate::rdf::action::{EdgeDelta, EdgeMutationOp, StagedMemoryWrite};
-
-        let payload = retired_test_payload("fact", "agent", json!({}));
-        let base = estimate_memory_write_bytes(4, "id", "ns", &payload);
-        let mut wide = payload.clone();
-        wide.user_id = "u".repeat(1000);
-        wide.agent_name = Some("a".repeat(1000));
-        wide.memory_type = "m".repeat(1000);
-        let wide_estimate =
-            estimate_memory_write_bytes(4, &"i".repeat(1000), &"n".repeat(1000), &wide);
-        assert!(
-            wide_estimate >= base + 4900,
-            "id, namespace, user_id, agent_name, and memory_type must count: {base} -> {wide_estimate}"
-        );
-
-        let write = StagedMemoryWrite {
-            id: "edge-owner".to_string(),
-            vector: vec![0.0; 4],
-            payload,
-        };
-        let without_edges = estimate_action_write_bytes(std::slice::from_ref(&write), &[], "ns");
-        let edge = EdgeDelta {
-            source: "s".repeat(1000),
-            relation: "r".repeat(1000),
-            target: "t".repeat(1000),
-            existed_before: false,
-            op: EdgeMutationOp::EnsurePresent,
-        };
-        let with_edge = estimate_action_write_bytes(std::slice::from_ref(&write), &[edge], "ns");
-        assert!(
-            with_edge >= without_edges + 3000,
-            "edge source, relation, and target must count: {without_edges} -> {with_edge}"
-        );
-    }
-
-    /// Two layers: the engine gets `cap.max(current)` so an over-cap store
-    /// still opens, while a cap of 0 leaves the engine's own default alone.
-    #[test]
-    fn the_engine_config_carries_the_size_cap_backstop() {
-        const MIB: u64 = 1024 * 1024;
-        assert_eq!(
-            size_cap_backstop(0, 4096),
-            None,
-            "0 leaves the engine alone"
-        );
-        assert_eq!(
-            size_cap_backstop(16 * MIB, 4096),
-            Some(16 * MIB),
-            "a cap above the store is the backstop"
-        );
-        assert_eq!(
-            size_cap_backstop(32 * MIB, 64 * MIB),
-            Some(64 * MIB),
-            "an over-cap store still opens"
-        );
-        assert_eq!(
-            size_cap_backstop(1024, 4096),
-            Some(ENGINE_MIN_DB_BYTES),
-            "the engine refuses max_db_size below 8 MiB"
-        );
-        assert_eq!(
-            size_cap_backstop(16 * MIB, 20 * MIB + 1),
-            Some(32 * MIB),
-            "the engine requires a power of two, so a real over-cap byte count rounds up"
-        );
-        // `next_power_of_two` panics above `1 << 63`; the round-up must instead
-        // saturate at the largest power-of-two `u64`.
-        assert_eq!(
-            size_cap_backstop(u64::MAX, 0),
-            Some(MAX_POWER_OF_TWO_U64),
-            "a wild cap must saturate instead of panicking"
-        );
-        assert_eq!(
-            size_cap_backstop((1u64 << 63) + 1, 0),
-            Some(MAX_POWER_OF_TWO_U64),
-            "one byte over the largest power of two must saturate, not panic"
-        );
-        assert_eq!(
-            size_cap_backstop(0, u64::MAX),
-            None,
-            "0 still leaves the engine alone even with a wild store size"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_write_that_would_pass_the_cap_is_refused_and_lands_nothing() {
-        use crate::traits::VectorStore;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("capped.db");
-        let seed = capped_test_store(&path, 0).await;
-        seed.upsert(
-            "probe",
-            "seed-row",
-            vec![0.0; 4],
-            retired_test_payload("fact", "agent", json!({})),
-        )
-        .await
-        .expect("uncapped seed write");
-        drop(seed);
-
-        let cap = current_store_bytes_at(&path);
-        let store = capped_test_store(&path, cap).await;
-        let before = store.current_store_bytes();
-        let err = store
-            .upsert(
-                "probe",
-                "refused-row",
-                vec![0.1; 4],
-                retired_test_payload("fact", "agent", json!({"note": "would pass the cap"})),
-            )
-            .await
-            .expect_err("a write past the cap must be refused");
-        let text = err.to_string();
-        assert!(text.contains("STORE_FULL"), "{text}");
-        assert!(text.contains(&cap.to_string()), "cap not named: {text}");
-        assert!(
-            text.contains(&before.to_string()),
-            "current size not named: {text}"
-        );
-        assert!(
-            store.get("probe", "refused-row").await.unwrap().is_none(),
-            "the refused write landed a row"
-        );
-        assert_eq!(
-            store.current_store_bytes(),
-            before,
-            "the refused write changed the store's bytes"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_oversized_single_payload_is_refused_before_the_engine_write() {
-        use crate::traits::VectorStore;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("oversized.db");
-        let seed = capped_test_store(&path, 0).await;
-        seed.upsert(
-            "probe",
-            "seed-row",
-            vec![0.0; 4],
-            retired_test_payload("fact", "agent", json!({})),
-        )
-        .await
-        .expect("uncapped seed write");
-        drop(seed);
-
-        let cap = current_store_bytes_at(&path) + 4096;
-        let store = capped_test_store(&path, cap).await;
-        let before = store.current_store_bytes();
-        let oversized = "x".repeat(4 * 1024 * 1024);
-        let err = store
-            .upsert(
-                "probe",
-                "oversized-row",
-                vec![0.0; 4],
-                retired_test_payload("fact", "agent", json!({"body": oversized})),
-            )
-            .await
-            .expect_err("a payload larger than the remaining room must be refused");
-        let text = err.to_string();
-        assert!(text.contains("STORE_FULL"), "{text}");
-        assert!(store.get("probe", "oversized-row").await.unwrap().is_none());
-        assert_eq!(store.current_store_bytes(), before);
-    }
-
-    #[tokio::test]
-    async fn an_action_batch_that_would_pass_the_cap_lands_nothing() {
-        use crate::traits::VectorStore;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("batch.db");
-        let seed = capped_test_store(&path, 0).await;
-        seed.upsert(
-            "probe",
-            "seed-row",
-            vec![0.0; 4],
-            retired_test_payload("fact", "agent", json!({})),
-        )
-        .await
-        .expect("uncapped seed write");
-        drop(seed);
-
-        let cap = current_store_bytes_at(&path) + 4096;
-        let store = capped_test_store(&path, cap).await;
-        let before = store.current_store_bytes();
-        let batch = crate::rdf::action::ActionWriteSet {
-            expected_heads: Vec::new(),
-            writes: vec![crate::rdf::action::StagedMemoryWrite {
-                id: "batch-refused".to_string(),
-                vector: vec![0.0; 4],
-                payload: retired_test_payload("fact", "agent", json!({"body": "y".repeat(8192)})),
-            }],
-            edge_deltas: Vec::new(),
-        };
-        let err = store
-            .commit_action_batch("probe", batch)
-            .await
-            .expect_err("a batch past the cap must be refused");
-        let text = err.to_string();
-        assert!(text.contains("STORE_FULL"), "{text}");
-        assert!(store.get("probe", "batch-refused").await.unwrap().is_none());
-        assert_eq!(store.current_store_bytes(), before);
-    }
-
-    #[tokio::test]
-    async fn an_over_cap_store_still_opens_and_reads() {
-        use crate::traits::VectorStore;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("over-cap.db");
-        let seed = capped_test_store(&path, 0).await;
-        seed.upsert(
-            "probe",
-            "seed-row",
-            vec![0.0; 4],
-            retired_test_payload("fact", "agent", json!({"kept": true})),
-        )
-        .await
-        .expect("uncapped seed write");
-        drop(seed);
-
-        let current = current_store_bytes_at(&path);
-        let cap = current / 2;
-        let limits = cap_test_limits(cap);
-        let cfg = engine_config_for(limits, current);
-        let store = LadybugStore::with_system_config_and_limits(&path, 4, cfg, limits)
-            .expect("a store above a lowered cap must still open");
-        store.init("probe").await.expect("init over-cap store");
-        assert_eq!(store.max_db_bytes, cap);
-        assert!(
-            store.get("probe", "seed-row").await.unwrap().is_some(),
-            "an over-cap store must still serve reads"
-        );
-    }
-
-    /// #414 Fix 2A: WAL recovery must finish on an over-cap store. The
-    /// verified-reopen arm builds its size-cap backstop from the store's real
-    /// current bytes; a backstop sized from 0 stays at the engine's 8 MiB
-    /// floor, which is below this fixture's database, and the reopen is
-    /// refused.
-    #[tokio::test]
-    async fn an_over_cap_store_recovers_its_wal_and_verified_reopens() {
-        use crate::traits::VectorStore;
-
-        let _env_guard = WAL_ENV_LOCK.lock().await;
-        // This test also sets NEUROSTRATA_MAX_DB_BYTES below; hold the cap
-        // lock for the whole run so the temporary cap cannot leak into a
-        // concurrent store open.
-        let _cap_env_guard = CAP_ENV_LOCK.lock().await;
-        let root = tempfile::tempdir().unwrap();
-        let db = root.path().join("over-cap-recovery.lbug");
-
-        let creator_limits = StoreLimits {
-            buffer_pool_bytes: 512 * 1024 * 1024,
-            max_db_bytes: 0,
-        };
-        let creator_cfg = engine_config_for(creator_limits, current_store_bytes_at(&db));
-        let creator =
-            LadybugStore::with_system_config_and_limits(&db, 8, creator_cfg, creator_limits)
-                .expect("open the seed store");
-        creator.init("probe").await.expect("init");
-        // Several incompressible rows rather than one huge one: enough
-        // on-disk bytes to clear the engine's 8 MiB floor without asking a
-        // single statement for an outsized buffer-pool allocation.
-        for index in 0..24u64 {
-            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ index;
-            let body: String = (0..1024 * 1024)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    const ALPHABET: &[u8] =
-                        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/";
-                    ALPHABET[(seed as usize) % ALPHABET.len()] as char
-                })
-                .collect();
-            creator
-                .upsert(
-                    "probe",
-                    &format!("big-row-{index}"),
-                    vec![0.0; 8],
-                    retired_test_payload("fact", "agent", json!({ "body": body })),
-                )
-                .await
-                .expect("write the rows that put the store above the engine minimum");
-        }
-        drop(creator);
-        assert!(
-            current_store_bytes_at(&db) > ENGINE_MIN_DB_BYTES,
-            "the fixture must exceed the engine's 8 MiB floor, got {}",
-            current_store_bytes_at(&db)
-        );
-
-        plant_recoverable_wal_with_corrupted_tail(&db, 2);
-
-        let previous_wal = allow_unverified_wal_recovery();
-        let previous_cap = std::env::var("NEUROSTRATA_MAX_DB_BYTES").ok();
-        std::env::set_var(
-            "NEUROSTRATA_MAX_DB_BYTES",
-            (ENGINE_MIN_DB_BYTES / 2).to_string(),
-        );
-
-        let reopen_limits = StoreLimits {
-            buffer_pool_bytes: 512 * 1024 * 1024,
-            max_db_bytes: 0,
-        };
-        let reopen_cfg = engine_config_for(reopen_limits, current_store_bytes_at(&db));
-        let store = LadybugStore::with_system_config_and_limits(&db, 8, reopen_cfg, reopen_limits)
-            .expect("an over-cap store must recover its WAL and reopen verified");
-        assert_eq!(
-            store.open_provenance(),
-            OpenProvenance::UnverifiedWalReplay,
-            "the corrupted tail recovers through the unverified replay arm"
-        );
-        let recovered: i64 = store
-            .with_conn(|conn| {
-                let mut rows = conn.query(
-                    "MATCH (m:Memory) WHERE m.id STARTS WITH 'wal-only-' RETURN count(m);",
-                )?;
-                match rows.next() {
-                    Some(row) => match row.first() {
-                        Some(lbug::Value::Int64(n)) => Ok(*n),
-                        other => anyhow::bail!("unexpected count cell: {other:?}"),
-                    },
-                    None => Ok(0),
-                }
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
             })
             .await
-            .expect("count recovered rows");
-        assert_eq!(recovered, 2, "the committed WAL rows must be recovered");
-        drop(store);
-
-        match previous_cap {
-            Some(value) => std::env::set_var("NEUROSTRATA_MAX_DB_BYTES", value),
-            None => std::env::remove_var("NEUROSTRATA_MAX_DB_BYTES"),
-        }
-        restore_wal_env(previous_wal);
-    }
-
-    /// #414 Fix 2B: the cap admission shares the writer turn with the write.
-    /// Two writers started together each fit alone; without the serialized
-    /// check both observe the same headroom and both land, overshooting the
-    /// cap. With it, the second writer sees the first one's bytes and is
-    /// refused.
-    #[tokio::test]
-    async fn concurrent_writers_cannot_both_pass_the_cap() {
-        use crate::traits::VectorStore;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("concurrent.db");
-        let seed = capped_test_store(&path, 0).await;
-        seed.upsert(
-            "probe",
-            "seed-row",
-            vec![0.0; 4],
-            retired_test_payload("fact", "agent", json!({})),
-        )
-        .await
-        .expect("uncapped seed write");
-        drop(seed);
-
-        // Room for one of the two rows below, not both.
-        let cap = current_store_bytes_at(&path) + 80 * 1024;
-        let store = capped_test_store(&path, cap).await;
-
-        let first = store.upsert(
-            "probe",
-            "concurrent-a",
-            vec![0.0; 4],
-            retired_test_payload("fact", "agent", json!({"body": "a".repeat(64 * 1024)})),
-        );
-        let second = store.upsert(
-            "probe",
-            "concurrent-b",
-            vec![0.0; 4],
-            retired_test_payload("fact", "agent", json!({"body": "b".repeat(64 * 1024)})),
-        );
-        let (first, second) = tokio::join!(first, second);
-
-        let results = [first, second];
-        let admitted = results.iter().filter(|result| result.is_ok()).count();
-        let refused = results
-            .iter()
-            .filter(|result| {
-                result
-                    .as_ref()
-                    .err()
-                    .map(|e| e.to_string().contains("STORE_FULL"))
-                    .unwrap_or(false)
-            })
-            .count();
-        assert_eq!(
-            admitted, 1,
-            "exactly one concurrent writer may pass the cap"
-        );
-        assert_eq!(
-            refused, 1,
-            "the second writer must see the first writer's bytes and refuse"
-        );
-
-        let rows = [
-            store.get("probe", "concurrent-a").await.unwrap().is_some(),
-            store.get("probe", "concurrent-b").await.unwrap().is_some(),
-        ];
-        assert_eq!(
-            rows.iter().filter(|present| **present).count(),
-            1,
-            "only the admitted row may persist: {rows:?}"
-        );
-    }
-
-    /// #414 Fix 2E: a real write admitted under a configured cap must land.
-    /// The refusal tests alone would also pass a store that refused
-    /// everything, so pin the success side end to end.
-    #[tokio::test]
-    async fn a_write_within_the_cap_succeeds_and_persists() {
-        use crate::traits::VectorStore;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("admitted.db");
-        let seed = capped_test_store(&path, 0).await;
-        seed.upsert(
-            "probe",
-            "seed-row",
-            vec![0.0; 4],
-            retired_test_payload("fact", "agent", json!({})),
-        )
-        .await
-        .expect("uncapped seed write");
-        drop(seed);
-
-        let cap = current_store_bytes_at(&path) + 256 * 1024;
-        let store = capped_test_store(&path, cap).await;
-
-        store
-            .upsert(
-                "probe",
-                "admitted-row",
-                vec![0.5; 4],
-                retired_test_payload("fact", "agent", json!({"note": "fits under the cap"})),
-            )
-            .await
-            .expect("a write inside the configured cap must be admitted");
-
-        let row = store
-            .get("probe", "admitted-row")
-            .await
-            .unwrap()
-            .expect("the admitted row must persist");
-        assert_eq!(row.1.memory_type, "fact");
-        assert!(
-            store.current_store_bytes() <= cap,
-            "the admitted write left the store above its cap"
-        );
-    }
-
-    /// PR #453 review: an upsert that materialises stub `governs` targets and
-    /// edges must pay for them at admission, not only for the submitted row.
-    #[test]
-    fn estimates_include_generated_stubs_edges_and_provenance() {
-        let plain = retired_test_payload("rule", "agent", json!({}));
-        let mut two = plain.clone();
-        two.metadata = json!({"governs": ["src/one.rs", "src/two.rs"]});
-        let mut three = plain.clone();
-        three.metadata = json!({"governs": ["src/one.rs", "src/two.rs", "src/three.rs"]});
-        let two_bytes = estimate_upsert_write_bytes(4, "rule-id", "probe", &two, 4, &[]);
-        let three_bytes = estimate_upsert_write_bytes(4, "rule-id", "probe", &three, 4, &[]);
-        assert!(
-            three_bytes - two_bytes >= estimate_stub_row_bytes(4, "probe", "src/three.rs"),
-            "one extra declared target must pay for its own stub row: {two_bytes} -> {three_bytes}"
-        );
-
-        let none = estimate_upsert_write_bytes(4, "rule-id", "probe", &plain, 4, &[]);
-        let one = estimate_upsert_write_bytes(
-            4,
-            "rule-id",
-            "probe",
-            &plain,
-            4,
-            &["probe::one".to_string()],
-        );
-        assert!(
-            one - none
-                >= "RELATES_TO".len() as u64
-                    + "rule-id".len() as u64
-                    + "probe::one".len() as u64
-                    + EDGE_ROW_OVERHEAD_BYTES
-                    + ROW_OVERHEAD_BYTES
-                    + "probe".len() as u64,
-            "one generated mention must pay for its edge and namespace: {none} -> {one}"
-        );
-    }
-
-    /// PR #453 review: an unreadable database or WAL stat must not be read as
-    /// zero bytes on the admission path.
-    #[test]
-    fn a_failed_size_measurement_is_an_error_not_zero() {
-        let root = tempfile::tempdir().unwrap();
-        let blocker = root.path().join("not-a-directory");
-        std::fs::write(&blocker, b"x").unwrap();
-        let path = blocker.join("ladybug.db");
-        assert!(
-            measure_store_bytes_at(&path).is_err(),
-            "an ENOTDIR stat must surface as an error"
-        );
-        assert_eq!(
-            current_store_bytes_at(&path),
-            0,
-            "the lenient open/test wrapper stays lenient"
-        );
-    }
-
-    /// PR #453 re-review: the stat failure must be exercised through the
-    /// admission path, not only through the measurement helper. A stat that
-    /// fails has to refuse the write with STORE_FULL, never read as zero.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_failed_stat_refuses_a_capped_write_through_admission() {
-        use std::os::unix::fs::symlink;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("stat-failure.lbug");
-        let store = capped_test_store(&path, 100 * 1024 * 1024).await;
-        std::fs::remove_file(&path).unwrap();
-        symlink("stat-failure.lbug", &path).unwrap();
-
-        let err = store
-            .write_with_deadline_within_cap("write with broken stats", Some(1), |_| Ok(()))
-            .await
-            .expect_err("a failed measurement must refuse the capped write");
-        assert!(err.to_string().contains("STORE_FULL"), "{err}");
-    }
-
-    /// PR #453 re-review: the sidecar lock must be derived from the canonical
-    /// database path. Two aliases of one file that produce different lock
-    /// paths let both processes pass the size check before either writes.
-    #[test]
-    fn cap_lock_is_shared_across_path_aliases() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("sub");
-        std::fs::create_dir_all(&dir).unwrap();
-        let real = root.path().join("aliased.lbug");
-        std::fs::write(&real, b"").unwrap();
-        let dotted = dir.join("..").join("aliased.lbug");
-        assert_eq!(
-            cap_lock_path_for(&real),
-            cap_lock_path_for(&dotted),
-            "a .. alias must not get a second cap lock"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let link = root.path().join("link.lbug");
-            symlink(&real, &link).unwrap();
-            assert_eq!(
-                cap_lock_path_for(&real),
-                cap_lock_path_for(&link),
-                "a symlink alias must not get a second cap lock"
-            );
-        }
-    }
-
-    /// PR #453 re-review: namespace bytes are persisted on every emitted
-    /// edge, so a long namespace has to raise the estimate once per edge.
-    #[test]
-    fn long_namespaces_raise_the_estimate_for_every_declared_edge() {
-        use crate::rdf::action::StagedMemoryWrite;
-
-        let short_ns = "n";
-        let long_ns = "n".repeat(1024);
-        let metadata = json!({"related_to": ["probe::a", "probe::b", "probe::c"]});
-        let upsert_short = estimate_upsert_write_bytes(
-            4,
-            "id",
-            short_ns,
-            &retired_test_payload("fact", "agent", metadata.clone()),
-            4,
-            &[],
-        );
-        let upsert_long = estimate_upsert_write_bytes(
-            4,
-            "id",
-            &long_ns,
-            &retired_test_payload("fact", "agent", metadata),
-            4,
-            &[],
-        );
-        assert!(
-            upsert_long >= upsert_short + 3 * (long_ns.len() - short_ns.len()) as u64,
-            "each declared edge must pay for the stored namespace: {upsert_short} -> {upsert_long}"
-        );
-
-        let write = StagedMemoryWrite {
-            id: "action-row".to_string(),
-            vector: vec![0.0; 4],
-            payload: retired_test_payload(
-                "fact",
-                "agent",
-                json!({"related_to": ["probe::a", "probe::b", "probe::c"]}),
-            ),
-        };
-        let action_short = estimate_action_write_bytes(std::slice::from_ref(&write), &[], short_ns);
-        let action_long = estimate_action_write_bytes(std::slice::from_ref(&write), &[], &long_ns);
-        assert!(
-            action_long >= action_short + 3 * (long_ns.len() - short_ns.len()) as u64,
-            "each action edge must pay for the stored namespace: {action_short} -> {action_long}"
-        );
-    }
-
-    /// PR #453 review: ordinary growing writes (counters among them) share the
-    /// cap admission instead of bypassing it through a `None` estimate.
-    #[tokio::test]
-    async fn an_ordinary_counter_write_is_refused_when_the_store_is_full() {
-        use crate::traits::VectorStore;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("counter.db");
-        let seed = capped_test_store(&path, 0).await;
-        seed.upsert(
-            "probe",
-            "seed-row",
-            vec![0.0; 4],
-            retired_test_payload("fact", "agent", json!({})),
-        )
-        .await
-        .expect("uncapped seed write");
-        drop(seed);
-
-        // Half the current footprint guarantees the next metered write is
-        // over the cap regardless of what the reopen checkpointed.
-        let cap = current_store_bytes_at(&path) / 2;
-        let store = capped_test_store(&path, cap).await;
-        let err = store
-            .increment_access_count("probe", "seed-row")
-            .await
-            .expect_err("a counter write with no headroom must be refused");
-        assert!(err.to_string().contains("STORE_FULL"), "{err}");
-    }
-
-    /// PR #453 review: the refusal must not recommend broad deletion.
-    #[test]
-    fn the_cap_error_permits_only_individual_hallucination_deletes() {
-        let text = store_full_error(100, 20, 110).to_string();
-        assert!(text.contains("STORE_FULL"), "{text}");
-        assert!(text.contains("neurostrata-mcp delete"), "{text}");
-        assert!(text.contains("hallucination"), "{text}");
-        assert!(
-            !text.to_lowercase().contains("prune"),
-            "generic pruning advice is not a supported remedy: {text}"
-        );
-        // Pin the explicit disallowance itself, not only the absence of one
-        // keyword: a rewrite that recommends bulk deletion in other words
-        // while dropping this sentence fails here.
-        assert!(
-            text.contains("bulk deletion and removing the store are not supported"),
-            "the error must explicitly disallow bulk deletion and store removal: {text}"
-        );
-    }
-
-    /// PR #453 follow-up: generation publishing is a persistent write. It
-    /// must not bypass `max_db_bytes` through the unmetered wrapper.
-    #[tokio::test]
-    async fn publishing_a_generation_is_refused_when_the_store_is_full() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("publish-cap.db");
-        let seed = capped_test_store(&path, 0).await;
-        drop(seed);
-
-        // Half the seeded footprint leaves no headroom for the pointer row.
-        let cap = current_store_bytes_at(&path) / 2;
-        let store = capped_test_store(&path, cap).await;
-        let err = store
-            .publish_generation("probe", PROBE_SOURCE, 1)
-            .await
-            .expect_err("a publish with no headroom must be refused");
-        assert!(err.to_string().contains("STORE_FULL"), "{err}");
-    }
-
-    /// PR #453 follow-up: relink/rebind admission pays for every replayed
-    /// edge, not just the declarer row.
-    #[test]
-    fn an_edge_batch_estimate_counts_every_target_and_the_metadata_rewrite() {
-        let targets = vec!["probe::a.rs".to_string(), "probe::b.rs".to_string()];
-        let two = estimate_edge_targets_bytes(
-            "GOVERNS",
-            "probe::rule",
-            targets.iter().map(String::as_str),
-        );
-        let one = estimate_edge_targets_bytes(
-            "GOVERNS",
-            "probe::rule",
-            targets[..1].iter().map(String::as_str),
-        );
-        assert!(
-            two > one,
-            "two targets must cost more than one: {one} -> {two}"
-        );
-        assert!(
-            two >= 2 * (ROW_OVERHEAD_BYTES + EDGE_ROW_OVERHEAD_BYTES),
-            "each edge carries a full row allowance: {two}"
-        );
-    }
-
-    /// PR #453 re-review: the cross-process cap guard must outlive a timed-out
-    /// caller. Dropping it with the future lets a second writer measure stale
-    /// bytes while the detached engine write is still running.
-    #[tokio::test]
-    async fn the_cap_guard_outlives_a_timed_out_write() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("guard-life.db");
-        // A nonzero cap: an uncapped store takes no cap guard at all, and
-        // the guard's lifetime is a property of capped admission. The cap
-        // is far above the fixture's bytes so admission itself passes.
-        let store = capped_test_store(&path, 1 << 40).await;
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
-
-        // The shared guard serializes against every other test that sets
-        // this process-wide variable and restores the previous value on
-        // drop; setting it bare here raced the guarded tests.
-        let _timeout_guard = WriteTimeoutEnvGuard::set("1");
-        let write = tokio::spawn(async move {
-            store
-                .write_with_deadline_within_cap("holding the cap guard", Some(1), move |_| {
-                    let _ = started_tx.send(());
-                    let _ = release.lock().unwrap().recv();
-                    Ok(())
-                })
-                .await
-        });
-        tokio::task::spawn_blocking(move || started_rx.recv())
-            .await
-            .unwrap()
-            .expect("the blocking write started");
-        let err = write.await.unwrap().expect_err("the caller times out");
-        assert!(
-            err.to_string().contains("database is busy"),
-            "the caller must see the deadline: {err}"
-        );
-
-        let lock_path = cap_lock_path_for(&path);
-        let second = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .unwrap();
-        assert!(
-            fs2::FileExt::try_lock_exclusive(&second).is_err(),
-            "the detached write must still hold the cap guard"
-        );
-
-        release_tx.send(()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            if fs2::FileExt::try_lock_exclusive(&second).is_ok() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the cap guard was never released"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
-
-    /// PR #453 re-review: a sidecar-lock test that locks the file directly
-    /// proves nothing about admission. Drive two real capped writes and
-    /// assert the second waits for the first. LadybugDB permits only one open
-    /// Database per path per process, so cross-process exclusion is exercised
-    /// by the preceding test's competing sidecar handle; this one proves the
-    /// admission call itself serializes.
-    #[tokio::test]
-    async fn capped_writes_serialize_admission_while_a_write_is_detached() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("two-admissions.db");
-        let seed = capped_test_store(&path, 0).await;
-        drop(seed);
-        // Cap BELOW the current size. Checking before the writer turn would
-        // refuse immediately with STORE_FULL while the first writer is still
-        // detached; a check inside the turn must wait for it instead.
-        let current = current_store_bytes_at(&path);
-        let store = capped_test_store(&path, current.saturating_sub(1)).await;
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let release = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
-
-        let held = store.write_with_deadline_recovery("first admission", 1, move |_| {
-            let _ = started_tx.send(());
-            let _ = release.lock().unwrap().recv();
-            Ok(())
-        });
-        let queued = async {
-            tokio::task::spawn_blocking(move || started_rx.recv())
-                .await
-                .unwrap()
-                .expect("the first admission's write started");
-            let result = tokio::time::timeout(
-                std::time::Duration::from_millis(250),
-                store.write_with_deadline_within_cap("second admission", Some(1), |_| Ok(())),
-            )
-            .await;
-            release_tx.send(()).unwrap();
-            result
-        };
-        let (held_result, queued_result) = tokio::join!(held, queued);
-        held_result.expect("the held write completes");
-        assert!(
-            matches!(queued_result, Err(ref e) if e.to_string().contains("elapsed")),
-            "the second admission must wait in the writer turn, not refuse \
-             from a stale pre-flight measurement: {queued_result:?}"
-        );
-
-        let err = store
-            .write_with_deadline_within_cap("later admission", Some(1), |_| Ok(()))
-            .await
-            .expect_err("a strict write refuses once the writer turn is free");
-        assert!(err.to_string().contains("STORE_FULL"), "{err}");
-    }
-
-    /// PR #453 re-review: a bulk delete detaches every edge attached to the
-    /// removed rows, so the estimate must scale with both counts.
-    #[test]
-    fn bulk_delete_estimate_counts_rows_and_attached_edges() {
-        let one = estimate_bulk_delete_bytes(&["probe"], 1, 0);
-        let many = estimate_bulk_delete_bytes(&["probe"], 40, 0);
-        let with_edges = estimate_bulk_delete_bytes(&["probe"], 40, 60);
-        assert!(
-            many > one,
-            "each removed row must be paid for: {one} -> {many}"
-        );
-        assert!(
-            with_edges > many,
-            "attached edges must be paid for: {many} -> {with_edges}"
-        );
-    }
-
-    /// PR #453 re-review: relocating a memory is a growing write, not
-    /// maintenance; it must be refused when it would cross the cap.
-    #[tokio::test]
-    async fn a_relocation_is_admitted_against_the_cap() {
-        use crate::traits::VectorStore;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("relocate-cap.db");
-        let seed = capped_test_store(&path, 0).await;
-        seed.upsert(
-            "from",
-            "movable",
-            vec![0.0; 4],
-            retired_test_payload("fact", "agent", json!({})),
-        )
-        .await
-        .expect("uncapped seed write");
-        drop(seed);
-
-        let cap = current_store_bytes_at(&path);
-        let store = capped_test_store(&path, cap).await;
-        let err = store
-            .relocate("movable", "from", "to")
-            .await
-            .expect_err("relocation past the cap must be refused");
-        assert!(err.to_string().contains("STORE_FULL"), "{err}");
-        assert!(
-            store.get("from", "movable").await.unwrap().is_some(),
-            "the refused relocation moved the row"
-        );
-        assert!(
-            store.get("to", "movable").await.unwrap().is_none(),
-            "the refused relocation created a destination row"
-        );
-    }
-
-    /// PR #453 re-review: counters rewrite the full metadata column, so the
-    /// admission estimate measures it instead of assuming an empty value.
-    #[tokio::test]
-    async fn a_rewrite_estimate_includes_the_existing_metadata_column() {
-        use crate::traits::VectorStore;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("metadata-rewrite.db");
-        let store = capped_test_store(&path, 0).await;
-        let note = "x".repeat(4096);
-        store
-            .upsert(
-                "probe",
-                "meta-row",
-                vec![0.0; 4],
-                retired_test_payload("fact", "agent", json!({ "note": note })),
-            )
-            .await
-            .expect("seed write");
-        let measured = store
-            .metadata_len_for_estimate("probe", "meta-row")
-            .await
-            .expect("metadata is readable");
-        assert!(
-            measured >= note.len() as u64,
-            "the full metadata column must be counted: {measured}"
-        );
-        assert_eq!(
-            store
-                .metadata_len_for_estimate("probe", "missing")
-                .await
-                .expect("a missing row is not a read failure"),
-            0
-        );
-    }
-
-    /// PR #453 re-review: fixed row allowances alone must not make the edge
-    /// estimate pass; the variable strings themselves have to be counted.
-    #[test]
-    fn an_edge_estimate_tracks_variable_string_lengths() {
-        let short = estimate_edge_targets_bytes("GOVERNS", "a", ["b"].into_iter());
-        let source = "a".repeat(200);
-        let target = "b".repeat(200);
-        let long = estimate_edge_targets_bytes("GOVERNS", &source, [target.as_str()].into_iter());
-        assert!(
-            long >= short + 390,
-            "variable source and target bytes must be counted: {short} -> {long}"
-        );
-    }
-
-    /// PR #453 re-review: the upsert estimate must pay for the mention edges
-    /// it creates and for the `edge_sources` strings it repeats on the row.
-    #[test]
-    fn upsert_estimate_counts_mentions_and_long_edge_provenance() {
-        let plain = retired_test_payload("rule", "agent", json!({}));
-        let base = estimate_upsert_write_bytes(4, "rule-id", "probe", &plain, 4, &[]);
-        let mentions = vec![
-            "probe::one".to_string(),
-            format!("probe::{}", "m".repeat(200)),
-        ];
-        let with_mentions =
-            estimate_upsert_write_bytes(4, "rule-id", "probe", &plain, 4, &mentions);
-        assert!(
-            with_mentions >= base + 1000,
-            "two mention edges must be counted: {base} -> {with_mentions}"
-        );
-        // Each mention must pay for itself: a single edge's page allowance
-        // alone clears the +1000 threshold above, so pin the incremental
-        // cost of the second mention as well as the first.
-        let one_mention =
-            estimate_upsert_write_bytes(4, "rule-id", "probe", &plain, 4, &mentions[..1]);
-        let per_edge_floor = ROW_OVERHEAD_BYTES + EDGE_ROW_OVERHEAD_BYTES;
-        assert!(
-            one_mention >= base + per_edge_floor,
-            "the first mention edge must be counted in full: {base} -> {one_mention}"
-        );
-        assert!(
-            with_mentions >= one_mention + per_edge_floor,
-            "the second mention edge must be counted in full: {one_mention} -> {with_mentions}"
-        );
-
-        let short = retired_test_payload("rule", "agent", json!({"related_to": ["probe::x"]}));
-        let long = retired_test_payload(
-            "rule",
-            "agent",
-            json!({"related_to": [format!("probe::{}", "t".repeat(200))]}),
-        );
-        let short_bytes = estimate_upsert_write_bytes(4, "rule-id", "probe", &short, 4, &[]);
-        let long_bytes = estimate_upsert_write_bytes(4, "rule-id", "probe", &long, 4, &[]);
-        let short_target = "probe::x";
-        let long_target = format!("probe::{}", "t".repeat(200));
-        let short_prov = EdgeProvenanceSource::from_row(
-            &short.metadata,
-            &short.location,
-            &short.location_lines,
-            &short.content,
-        );
-        let (_, short_entry) = edge_provenance_entry(
-            "rule-id",
-            "RELATES_TO",
-            0,
-            short_target,
-            short_target,
-            "self_to_target",
-            &short_prov,
-        );
-        let (_, long_entry) = edge_provenance_entry(
-            "rule-id",
-            "RELATES_TO",
-            0,
-            &long_target,
-            &long_target,
-            "self_to_target",
-            &short_prov,
-        );
-        let prov_delta = serde_json::to_vec(&long_entry).unwrap().len() as u64
-            - serde_json::to_vec(&short_entry).unwrap().len() as u64;
-        let meta_delta = estimate_memory_write_bytes(4, "rule-id", "probe", &long)
-            - estimate_memory_write_bytes(4, "rule-id", "probe", &short);
-        assert!(
-            long_bytes - short_bytes
-                >= meta_delta + prov_delta + (long_target.len() - short_target.len()) as u64,
-            "a long declared target must pay for provenance, not only metadata and target bytes: {short_bytes} -> {long_bytes}"
-        );
-    }
-
-    /// PR #453 re-review: an action batch materializes payload-declared edges,
-    /// so their bytes belong in the estimate before admission.
-    #[test]
-    fn action_estimate_counts_payload_declared_edges_and_variable_strings() {
-        use crate::rdf::action::StagedMemoryWrite;
-        let plain = StagedMemoryWrite {
-            id: "action-row".to_string(),
-            vector: vec![0.0; 4],
-            payload: retired_test_payload("fact", "agent", json!({})),
-        };
-        let short = StagedMemoryWrite {
-            id: "action-row".to_string(),
-            vector: vec![0.0; 4],
-            payload: retired_test_payload("fact", "agent", json!({"related_to": ["probe::a"]})),
-        };
-        let long = StagedMemoryWrite {
-            id: "action-row".to_string(),
-            vector: vec![0.0; 4],
-            payload: retired_test_payload(
-                "fact",
-                "agent",
-                json!({"related_to": [format!("probe::{}", "t".repeat(200))]}),
-            ),
-        };
-        let bare = estimate_action_write_bytes(std::slice::from_ref(&plain), &[], "probe");
-        let declared = estimate_action_write_bytes(std::slice::from_ref(&short), &[], "probe");
-        let long_bytes = estimate_action_write_bytes(std::slice::from_ref(&long), &[], "probe");
-        assert!(
-            declared > bare,
-            "declared edges must count: {bare} -> {declared}"
-        );
-        assert!(
-            long_bytes >= declared + 390,
-            "declared edge strings must count: {declared} -> {long_bytes}"
-        );
-        // Isolate the materialized edge's own string costs: metadata and
-        // provenance growth alone clear +390, so pin the target-string
-        // delta on top of both, exactly as the upsert estimate test does.
-        let short_target = "probe::a";
-        let long_target = format!("probe::{}", "t".repeat(200));
-        let short_prov = EdgeProvenanceSource::from_row(
-            &short.payload.metadata,
-            &short.payload.location,
-            &short.payload.location_lines,
-            &short.payload.content,
-        );
-        let (_, short_entry) = edge_provenance_entry(
-            "action-row",
-            "RELATES_TO",
-            0,
-            short_target,
-            short_target,
-            "self_to_target",
-            &short_prov,
-        );
-        let (_, long_entry) = edge_provenance_entry(
-            "action-row",
-            "RELATES_TO",
-            0,
-            &long_target,
-            &long_target,
-            "self_to_target",
-            &short_prov,
-        );
-        let prov_delta = serde_json::to_vec(&long_entry).unwrap().len() as u64
-            - serde_json::to_vec(&short_entry).unwrap().len() as u64;
-        let meta_delta = estimate_memory_write_bytes(4, "action-row", "probe", &long.payload)
-            - estimate_memory_write_bytes(4, "action-row", "probe", &short.payload);
-        assert!(
-            long_bytes - declared
-                >= meta_delta + prov_delta + (long_target.len() - short_target.len()) as u64,
-            "a long declared target must pay its edge string costs, not only metadata and provenance: {declared} -> {long_bytes}"
-        );
-    }
-
-    /// PR #453 re-review: relinked edges carry both endpoints, not just the
-    /// target; a long source id must raise the estimate.
-    #[test]
-    fn relink_estimate_counts_each_edge_source_id() {
-        let short = estimate_edge_pairs_bytes("GOVERNS", [("s", "t")].into_iter());
-        let source = "s".repeat(200);
-        let long = estimate_edge_pairs_bytes("GOVERNS", [(source.as_str(), "t")].into_iter());
-        assert!(
-            long >= short + 190,
-            "source id bytes must count: {short} -> {long}"
-        );
-    }
-
-    /// PR #453 re-review: a full store must not offer bulk ingest deletion as
-    /// a remedy; only raising the cap or a specific-id delete is supported.
-    #[tokio::test]
-    async fn clearing_ingested_rows_is_refused_when_the_store_is_full() {
-        use crate::traits::VectorStore;
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("clear-full.db");
-        let seed = capped_test_store(&path, 0).await;
-        seed.upsert(
-            "probe",
-            "seed-row",
-            vec![0.0; 4],
-            retired_test_payload("fact", "auto-ingestor", json!({})),
-        )
-        .await
-        .expect("uncapped seed");
-        drop(seed);
-        let cap = current_store_bytes_at(&path) / 2;
-        let store = capped_test_store(&path, cap).await;
-        let err = store
-            .clear_ingested("probe")
-            .await
-            .expect_err("bulk ingest deletion must not be a full-store remedy");
-        assert!(err.to_string().contains("STORE_FULL"), "{err}");
+            .expect("seed the foreign-prefixed row");
     }
 
     /// Task 2: TaskStore and OntologyStore round-trip against a temporary
@@ -26956,38 +26507,6 @@ eurostrata\src\daemon.rs",
             .is_empty());
     }
 
-    /// Write one row straight into the engine under the exact `id` spelling
-    /// given, in `namespace`, bypassing the current write gate: the row's id
-    /// may carry a foreign, differently-cased, or otherwise non-canonical
-    /// prefix (or a legacy shape the strict gate refuses today), exactly as
-    /// an earlier binary or a foreign import left it behind. The payload's
-    /// content, user_id, memory_type, and metadata land verbatim, so a later
-    /// read through the public API returns the seeded row under its raw
-    /// spelling.
-    async fn seed_foreign_prefixed_row(
-        store: &LadybugStore,
-        namespace: &str,
-        id: &str,
-        payload: &MemoryPayload,
-    ) {
-        let query = format!(
-            "CREATE (:Memory {{id: '{}', namespace: '{}', content: '{}', user_id: '{}', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
-            escape_ladybug_string(id),
-            escape_ladybug_string(namespace),
-            escape_ladybug_string(&payload.content),
-            escape_ladybug_string(&payload.user_id),
-            escape_ladybug_string(&payload.memory_type),
-            escape_ladybug_string(&payload.metadata.to_string()),
-        );
-        store
-            .with_conn(move |conn| {
-                conn.query(&query)?;
-                Ok(())
-            })
-            .await
-            .expect("seed the foreign-prefixed row");
-    }
-
     /// Write one row straight into the engine under an exact id and payload,
     /// the way a release that predates DR-2 left it behind.
     async fn seed_legacy_row_with_payload(
@@ -27733,298 +27252,6 @@ eurostrata\src\daemon.rs",
         // The original row stays intact in ns-a.
         let original = store.get("ns-a", "shared-id").await.expect("read ns-a row");
         assert!(original.is_some(), "original row must remain untouched");
-    }
-
-    fn audit_test_payload(trace: &str) -> MemoryPayload {
-        MemoryPayload {
-            content: format!(
-                "guard_validate [allow] Bash: trace {trace}, payload_hash 7, rules none"
-            ),
-            user_id: "system".to_string(),
-            memory_type: "guard_event".to_string(),
-            agent_name: Some("thalamic_bus".to_string()),
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({"trace_id": trace, "verdict": "allow", "rule_ids_triggered": []}),
-        }
-    }
-
-    /// The lean path must store the same row `upsert` would for an audit
-    /// record: same fields, same metadata after the write-time stamping.
-    #[tokio::test]
-    async fn append_record_stores_the_row_upsert_would() {
-        let store = retired_test_store().await;
-        store
-            .upsert(
-                "ns-a",
-                "ns-a::guard_event::via-upsert",
-                vec![0.0; 4],
-                audit_test_payload("t-1"),
-            )
-            .await
-            .expect("upsert the reference row");
-        store
-            .append_record(
-                "ns-a",
-                "ns-a::guard_event::via-append",
-                vec![0.0; 4],
-                audit_test_payload("t-1"),
-            )
-            .await
-            .expect("append the same record");
-        let (_, upserted) = store
-            .get("ns-a", "ns-a::guard_event::via-upsert")
-            .await
-            .unwrap()
-            .expect("the upserted row exists");
-        let (vector, appended) = store
-            .get("ns-a", "ns-a::guard_event::via-append")
-            .await
-            .unwrap()
-            .expect("the appended row exists");
-        assert_eq!(vector, vec![0.0; 4]);
-        assert_eq!(appended.content, upserted.content);
-        assert_eq!(appended.user_id, upserted.user_id);
-        assert_eq!(appended.memory_type, upserted.memory_type);
-        assert_eq!(appended.agent_name, upserted.agent_name);
-        assert_eq!(appended.metadata, upserted.metadata);
-    }
-
-    /// `CREATE` is the id check: an existing id, in this namespace or under
-    /// another namespace's prefix, is refused and the stored row is untouched.
-    #[tokio::test]
-    async fn append_record_never_overwrites_or_moves_a_row() {
-        let store = retired_test_store().await;
-        let mut original = audit_test_payload("t-original");
-        original.content = "the original row".to_string();
-        store
-            .upsert("ns-a", "ns-a::guard_event::taken", vec![0.0; 4], original)
-            .await
-            .expect("seed the row");
-        let err = store
-            .append_record(
-                "ns-a",
-                "ns-a::guard_event::taken",
-                vec![0.0; 4],
-                audit_test_payload("t-2"),
-            )
-            .await
-            .expect_err("an existing id is refused");
-        assert!(
-            err.to_string().to_lowercase().contains("primary key"),
-            "the engine's CREATE refuses the duplicate: {err}"
-        );
-        let err = store
-            .append_record(
-                "ns-b",
-                "ns-a::guard_event::taken",
-                vec![0.0; 4],
-                audit_test_payload("t-3"),
-            )
-            .await
-            .expect_err("another namespace's id is refused");
-        // Refused by the id's namespace prefix, before any statement runs.
-        assert!(
-            !err.to_string().to_lowercase().contains("primary key"),
-            "the prefix check refuses it, not CREATE: {err}"
-        );
-        let (_, kept) = store
-            .get("ns-a", "ns-a::guard_event::taken")
-            .await
-            .unwrap()
-            .expect("the row is still in ns-a");
-        assert_eq!(kept.content, "the original row");
-        assert!(store
-            .get("ns-b", "ns-a::guard_event::taken")
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    /// Edges, topology and domain are what `upsert` resolves before writing;
-    /// the lean path refuses them instead of storing them unresolved.
-    #[tokio::test]
-    async fn append_record_refuses_metadata_it_does_not_resolve() {
-        let store = retired_test_store().await;
-        for key in [
-            "related_to",
-            "contained_by",
-            "governs",
-            "extracted_from",
-            "depends_on",
-            "topology",
-            "domain",
-            "mentions",
-        ] {
-            let mut payload = audit_test_payload("t-4");
-            payload.metadata[key] = json!(["src/main.rs"]);
-            let id = format!("ns-a::guard_event::{key}");
-            let err = store
-                .append_record("ns-a", &id, vec![0.0; 4], payload)
-                .await
-                .expect_err("metadata to resolve is refused");
-            assert!(err.to_string().contains(key), "unexpected error: {err}");
-            assert!(
-                store.get("ns-a", &id).await.unwrap().is_none(),
-                "nothing is written"
-            );
-        }
-        let mut action = audit_test_payload("t-9");
-        action.memory_type = "action_type".to_string();
-        let err = store
-            .append_record("ns-a", "ns-a::action", vec![0.0; 4], action)
-            .await
-            .expect_err("an action type refreshes the ontology; it goes through upsert");
-        assert!(
-            err.to_string().contains("ontology"),
-            "unexpected error: {err}"
-        );
-        let registry = crate::registry::registry_row_id("ns-a");
-        let err = store
-            .put_record("ns-a", &registry, vec![0.0; 4], audit_test_payload("t-10"))
-            .await
-            .expect_err("the registry row refreshes the ontology; it goes through upsert");
-        assert!(
-            err.to_string().contains("ontology"),
-            "unexpected error: {err}"
-        );
-    }
-
-    /// `put_record` keeps one row per id: the first write creates it, the
-    /// next updates it in place, and the row reads back as `upsert` writes it.
-    #[tokio::test]
-    async fn put_record_creates_then_updates_one_row_like_upsert() {
-        let store = retired_test_store().await;
-        let mut first = audit_test_payload("t-5");
-        first.content = "first flip".to_string();
-        store
-            .put_record("ns-a", "ns-a::flag", vec![0.0; 4], first)
-            .await
-            .expect("the first put creates the row");
-        let mut second = audit_test_payload("t-6");
-        second.content = "second flip".to_string();
-        store
-            .put_record("ns-a", "ns-a::flag", vec![0.0; 4], second.clone())
-            .await
-            .expect("the second put updates it");
-        store
-            .upsert("ns-a", "ns-a::flag-via-upsert", vec![0.0; 4], second)
-            .await
-            .expect("upsert the reference row");
-
-        let (_, put) = store
-            .get("ns-a", "ns-a::flag")
-            .await
-            .unwrap()
-            .expect("the row exists");
-        let (_, upserted) = store
-            .get("ns-a", "ns-a::flag-via-upsert")
-            .await
-            .unwrap()
-            .expect("the reference row exists");
-        assert_eq!(put.content, "second flip", "updated in place");
-        assert_eq!(put.user_id, upserted.user_id);
-        assert_eq!(put.memory_type, upserted.memory_type);
-        assert_eq!(put.agent_name, upserted.agent_name);
-        assert_eq!(put.metadata, upserted.metadata);
-        let rows = store
-            .list("ns-a", None, None)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|r| r.id == "ns-a::flag")
-            .count();
-        assert_eq!(rows, 1, "two puts leave one row");
-    }
-
-    /// An update in place removes the row's mention-detector links (it gets
-    /// no new ones) and keeps every other link.
-    #[tokio::test]
-    async fn put_record_drops_old_mention_links_and_keeps_the_rest() {
-        let store = retired_test_store().await;
-        store
-            .put_record(
-                "ns-a",
-                "ns-a::flag",
-                vec![0.0; 4],
-                audit_test_payload("t-11"),
-            )
-            .await
-            .expect("create the row");
-        store
-            .upsert(
-                "ns-a",
-                "ns-a::target",
-                vec![0.0; 4],
-                retired_test_payload("fact", "agent", json!({})),
-            )
-            .await
-            .expect("seed a link target");
-        store
-            .with_conn(|conn| {
-                for extractor in ["mention-detector", "upsert"] {
-                    conn.query(&format!(
-                        "MATCH (a:Memory {{id: 'ns-a::flag'}}), (b:Memory {{id: 'ns-a::target'}}) CREATE (a)-[:RELATES_TO {{source: 'ns-a', extractor: '{extractor}'}}]->(b)"
-                    ))?;
-                }
-                Ok(())
-            })
-            .await
-            .expect("seed one mention link and one declared link");
-
-        store
-            .put_record(
-                "ns-a",
-                "ns-a::flag",
-                vec![0.0; 4],
-                audit_test_payload("t-12"),
-            )
-            .await
-            .expect("update in place");
-
-        let extractors: Vec<String> = store
-            .with_conn(|conn| {
-                let mut rows = conn.query(
-                    "MATCH (a:Memory {id: 'ns-a::flag'})-[r:RELATES_TO]->(b:Memory) RETURN r.extractor",
-                )?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next() {
-                    out.push(format!("{}", row[0]));
-                }
-                Ok(out)
-            })
-            .await
-            .expect("read the links");
-        assert_eq!(extractors, vec!["upsert".to_string()]);
-    }
-
-    /// A row with this id that another namespace owns is refused inside the
-    /// write turn, and left untouched.
-    #[tokio::test]
-    async fn put_record_never_moves_another_namespaces_row() {
-        let store = retired_test_store().await;
-        let mut seeded = audit_test_payload("t-7");
-        seeded.content = "owned by ns-a".to_string();
-        seed_foreign_prefixed_row(&store, "ns-a", "ns-b::flag", &seeded).await;
-        let err = store
-            .put_record(
-                "ns-b",
-                "ns-b::flag",
-                vec![0.0; 4],
-                audit_test_payload("t-8"),
-            )
-            .await
-            .expect_err("another namespace's row is refused");
-        assert!(
-            err.to_string().contains("cross-namespace"),
-            "unexpected error: {err}"
-        );
-        let (_, kept) = store
-            .get("ns-a", "ns-b::flag")
-            .await
-            .unwrap()
-            .expect("the row is still in ns-a");
-        assert_eq!(kept.content, "owned by ns-a");
     }
 
     #[tokio::test]
@@ -30882,141 +30109,6 @@ eurostrata\src\daemon.rs",
             "the registry row is not a file memory: {:?}",
             hits.iter().map(|h| &h.id).collect::<Vec<_>>()
         );
-    }
-
-    /// A memory that governs one file in a folder is about that file. When its
-    /// text also names the folder, the automatic mention link to the folder
-    /// must not serve it on every other file there. A memory that names the
-    /// folder and governs nothing inside it still reaches the folder's files.
-    #[tokio::test]
-    async fn a_folder_mention_does_not_spread_a_memory_past_the_file_it_governs() {
-        let store = retired_test_store().await;
-        let nodes = [
-            ("tests/cd", "directory"),
-            ("tests/cd/a.py", "file"),
-            ("tests/cd/b.py", "file"),
-        ];
-        for (path, kind) in nodes {
-            let mut payload = retired_test_payload(kind, "auto-ingestor", json!({}));
-            payload.location = path.to_string();
-            store
-                .upsert(
-                    "probe",
-                    &crate::parser::ingest::generation_scoped_id("probe", 1, path),
-                    vec![0.0; 4],
-                    payload,
-                )
-                .await
-                .unwrap();
-        }
-        store
-            .publish_generation("probe", PROBE_SOURCE, 1)
-            .await
-            .unwrap();
-
-        let dir_id = crate::parser::ingest::generation_scoped_id("probe", 1, "tests/cd");
-        let mut governing = retired_test_payload(
-            "rule",
-            "agent",
-            json!({ "governs": ["probe::tests/cd/a.py"] }),
-        );
-        governing.content = "The fixture in a.py is shared by every test in tests/cd".into();
-        store
-            .upsert("probe", "governs-one-file", vec![0.0; 4], governing)
-            .await
-            .unwrap();
-        let mut folder_only = retired_test_payload("rule", "agent", json!({}));
-        folder_only.content = "Every test in tests/cd runs without network".into();
-        store
-            .upsert("probe", "names-the-folder", vec![0.0; 4], folder_only)
-            .await
-            .unwrap();
-        let mut declared = retired_test_payload(
-            "rule",
-            "agent",
-            json!({ "governs": ["probe::tests/cd/a.py"], "related_to": [dir_id.clone()] }),
-        );
-        declared.content = "Tests in tests/cd load the fixture from a.py".into();
-        store
-            .upsert("probe", "declares-the-folder", vec![0.0; 4], declared)
-            .await
-            .unwrap();
-        for id in ["governs-one-file", "names-the-folder"] {
-            let (_, payload) = store.get("probe", id).await.unwrap().unwrap();
-            assert!(
-                payload.metadata["mentions"]
-                    .as_array()
-                    .is_some_and(|m| m.iter().any(|v| v.as_str() == Some(dir_id.as_str()))),
-                "precondition: {id} mentions the folder: {:?}",
-                payload.metadata.get("mentions")
-            );
-        }
-
-        let hits = store
-            .memories_for_file(
-                "probe",
-                None,
-                "tests/cd/b.py",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                5,
-            )
-            .await
-            .expect("graph read succeeds");
-        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
-        assert!(
-            !ids.contains(&"governs-one-file"),
-            "a memory governing a.py is not served on b.py through its folder mention: {ids:?}"
-        );
-        assert!(
-            ids.contains(&"names-the-folder"),
-            "a memory that only names the folder still reaches its files: {ids:?}"
-        );
-        assert!(
-            ids.contains(&"declares-the-folder"),
-            "a declared link to the folder still counts: {ids:?}"
-        );
-
-        let on_governed_file = store
-            .memories_for_file(
-                "probe",
-                None,
-                "tests/cd/a.py",
-                None,
-                true,
-                &["rule".to_string()],
-                &[],
-                5,
-            )
-            .await
-            .expect("graph read succeeds");
-        assert!(
-            on_governed_file.iter().any(|h| h.id == "governs-one-file"),
-            "the memory is still served on the file it governs: {:?}",
-            on_governed_file.iter().map(|h| &h.id).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn governs_a_file_inside_checks_the_folder_path_only() {
-        let folder = "probe::3::tests/cd";
-        let inside = |metadata: Value| governs_a_file_inside(folder, &metadata);
-        // A file inside the folder, in any spelling the store keeps.
-        assert!(inside(json!({ "governs": ["probe::3::tests/cd/a.py"] })));
-        assert!(inside(json!({ "governs": ["probe::tests/cd/a.py"] })));
-        assert!(inside(
-            json!({ "governs": ["tests/cd/sub/a.py#functions:f"] })
-        ));
-        assert!(inside(json!({ "governs": ["./tests/cd/a.py"] })));
-        assert!(inside(json!({ "governs": [r"tests\cd\a.py"] })));
-        // Files elsewhere, a sibling folder sharing the prefix, the folder
-        // itself, or nothing governed.
-        assert!(!inside(json!({ "governs": ["probe::src/a.py"] })));
-        assert!(!inside(json!({ "governs": ["probe::tests/cdx/a.py"] })));
-        assert!(!inside(json!({ "governs": ["probe::tests/cd"] })));
-        assert!(!inside(json!({})));
     }
 
     /// The `related` traversal reaches a depth-2 neighbour through a real
@@ -39530,13 +38622,6 @@ eurostrata\src\daemon.rs",
     /// engine calls inside the guarded section.
     pub(super) static WAL_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    /// Serializes tests that set `NEUROSTRATA_MAX_DB_BYTES`: the variable
-    /// is process-wide and every store open resolves limits from it, so an
-    /// unguarded temporary cap leaks into concurrent store tests. Same
-    /// pattern as [`WAL_ENV_LOCK`]; tokio's mutex so the guard may be held
-    /// across engine calls.
-    pub(super) static CAP_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     pub(super) fn allow_unverified_wal_recovery() -> (Option<String>, Option<String>) {
         let previous = (
             std::env::var("NEUROSTRATA_STRICT_WAL").ok(),
@@ -44710,88 +43795,6 @@ eurostrata\src\daemon.rs",
             .is_some());
     }
 
-    /// PR #453 re-review: recording recovered rollback targets is itself a
-    /// growing write. With no headroom it must be refused with the cap-specific
-    /// error and leave the pointers untouched; essential recovery still works
-    /// on the full store, and the same backfill runs once headroom exists.
-    #[tokio::test]
-    async fn rollback_backfill_is_admitted_against_the_cap_without_blocking_recovery() {
-        use crate::traits::VectorStore;
-
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("backfill-cap.lbug");
-        let seed = capped_test_store(&path, 0).await;
-        seed.init("gen").await.unwrap();
-        publish_fixture_generation(&seed, "gen", "source-a", &[("src/a.rs", "a one")]).await;
-        let a2 =
-            publish_fixture_generation(&seed, "gen", "source-a", &[("src/a.rs", "a two")]).await;
-        // An upgraded store has the column but no recorded target.
-        seed.with_conn(|conn| {
-            conn.query(
-                "MATCH (g:IngestGeneration) WHERE g.namespace = 'gen' SET g.previous_generation = 0",
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        drop(seed);
-
-        async fn previous_values(store: &LadybugStore) -> Vec<u64> {
-            store
-                .with_conn(|conn| {
-                    let mut rows = conn.query(
-                        "MATCH (g:IngestGeneration) WHERE g.namespace = 'gen' RETURN g.previous_generation",
-                    )?;
-                    let mut values = Vec::new();
-                    while let Some(row) = rows.next() {
-                        values.push(format!("{}", row[0]).parse::<u64>().unwrap_or(0));
-                    }
-                    Ok(values)
-                })
-                .await
-                .unwrap()
-        }
-
-        let full = current_store_bytes_at(&path);
-        let capped = capped_test_store(&path, full).await;
-        let err = capped
-            .prune_generations("gen", 2)
-            .await
-            .expect_err("rollback backfill with no headroom must be refused");
-        assert!(err.to_string().contains("STORE_FULL"), "{err}");
-        let after = previous_values(&capped).await;
-        assert!(
-            after.iter().all(|value| *value == 0),
-            "a refused backfill must land nothing: {after:?}"
-        );
-
-        // Required recovery stays possible on a store at its cap.
-        capped
-            .init("gen")
-            .await
-            .expect("idempotent schema recovery still works at the cap");
-        capped
-            .delete(
-                "gen",
-                &crate::parser::ingest::generation_scoped_id("gen", a2, "src/a.rs"),
-            )
-            .await
-            .expect("single-id recovery delete still works at the cap");
-        drop(capped);
-
-        // With headroom the backfill is admitted and records the target.
-        let with_room = capped_test_store(&path, full + 256 * 1024).await;
-        with_room
-            .prune_generations("gen", 2)
-            .await
-            .expect("rollback backfill admitted when headroom exists");
-        let recorded = previous_values(&with_room).await;
-        assert!(
-            recorded.iter().any(|value| *value != 0),
-            "the recovered rollback target must be persisted: {recorded:?}"
-        );
-    }
-
     /// Prune's delete rechecks the rollback target inside its own write turn;
     /// the explicit delete API still permits an operator purge.
     #[tokio::test]
@@ -49090,6 +48093,8 @@ impl LadybugStore {
         &self,
         namespace: &str,
     ) -> Result<Vec<(String, String, String, Option<crate::rdf::EdgeProvenance>)>> {
+        // `#8`: quarantined edges are recovery evidence, never ordinary graph
+        // data.
         if namespace == QUARANTINE_NAMESPACE {
             return Ok(Vec::new());
         }
@@ -49145,6 +48150,10 @@ impl LadybugStore {
         tier: crate::rdf::Tier,
         generation: u64,
     ) -> Result<Vec<crate::rdf::Quad>> {
+        // `#8`: the recovery namespace has no RDF projection.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(Vec::new());
+        }
         let memories = crate::traits::VectorStore::list(self, namespace, None, None).await?;
         let rows: Vec<(String, crate::traits::MemoryPayload)> =
             memories.into_iter().map(|m| (m.id, m.payload)).collect();
@@ -49158,6 +48167,10 @@ impl LadybugStore {
 
 impl LadybugStore {
     pub async fn refresh_ontology(&self, namespace: &str) {
+        // `#8`: the recovery namespace never contributes ontology rows.
+        if namespace == QUARANTINE_NAMESPACE {
+            return;
+        }
         let namespace_owned = namespace.to_string();
         let loaded = self
             .with_conn(
@@ -49399,6 +48412,12 @@ impl LadybugStore {
         relation: &str,
         to: &str,
     ) -> Result<bool> {
+        // `#8`: the recovery namespace is not an ordinary graph. Answer the
+        // same empty result `list_edges` does before opening any query, so a
+        // caller cannot observe recovery-only edges.
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(false);
+        }
         let rel = match relation {
             "GOVERNS" | "DEPENDS_ON" | "RELATES_TO" | "CONTAINS" | "EXTRACTED_FROM" => {
                 relation.to_string()
@@ -49573,7 +48592,14 @@ impl LadybugStore {
             }
         }
         let ns = namespace.to_string();
-
+        // Kinetic action batches are tenant writes: the recovery-only
+        // quarantine namespace is not addressable (#7).
+        if ns == QUARANTINE_NAMESPACE {
+            return Err(ActionError::Storage(format!(
+                "namespace '{}' is reserved for store migration; a kinetic action batch is refused",
+                QUARANTINE_NAMESPACE
+            )));
+        }
         self.guard_first_write()
             .map_err(|e| ActionError::Storage(e.to_string()))?;
         self.check_data_bearing_identity()
@@ -49614,13 +48640,9 @@ impl LadybugStore {
         let expected_heads = batch.expected_heads;
         let writes = batch.writes;
         let edge_deltas = batch.edge_deltas;
-        let incoming_bytes = estimate_action_write_bytes(&writes, &edge_deltas, &ns);
 
         let tx_outcome = self
-            .write_with_deadline_within_cap(
-                "committing a kinetic action batch",
-                Some(incoming_bytes),
-                move |conn| {
+            .write_with_deadline("committing a kinetic action batch", move |conn| {
                 conn.query("BEGIN TRANSACTION")?;
 
                 let inner: std::result::Result<Vec<String>, ActionError> = (|| {
@@ -50314,7 +49336,21 @@ fn conn_upsert_action_row(
     let safe_location_lines = escape_ladybug_string(&payload.location_lines);
     let safe_metadata = escape_ladybug_string(&serde_json::to_string(&payload.metadata)?);
 
-    let vec_str = cypher_float_array(vector);
+    let vec_str = format!(
+        "[{}]",
+        vector
+            .iter()
+            .map(|f| {
+                let s = format!("{}", f);
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    s
+                } else {
+                    format!("{}.0", s)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    );
 
     if row_exists {
         // Update only the row this namespace owns. A foreign row with the same
@@ -50349,8 +49385,12 @@ fn conn_upsert_action_row(
                 (target_safe.as_str(), safe_id.as_str())
             };
             let edge_query = format!(
-                "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) MERGE (a)-[r:{}]->(b) ON CREATE SET r.source = '{}', r.valid_from = {}, r.valid_to = 0, r.generation = 0, r.extractor = 'upsert', r.evidence_id = '{}' ON MATCH SET r.source = '{}', r.valid_from = {}, r.extractor = 'upsert', r.evidence_id = '{}'",
-                from, to, edge.rel_type, safe_ns, edge_now, safe_id, safe_ns, edge_now, safe_id
+                "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) WHERE {} AND {} MERGE (a)-[r:{}]->(b) ON CREATE SET r.source = '{}', r.valid_from = {}, r.valid_to = 0, r.generation = 0, r.extractor = 'upsert', r.evidence_id = '{}' ON MATCH SET r.source = '{}', r.valid_from = {}, r.extractor = 'upsert', r.evidence_id = '{}'",
+                from,
+                to,
+                non_quarantine_predicate("a"),
+                non_quarantine_predicate("b"),
+                edge.rel_type, safe_ns, edge_now, safe_id, safe_ns, edge_now, safe_id
             );
             conn.query(&edge_query)?;
         }
@@ -50409,7 +49449,24 @@ mod store_migration {
         "CREATE REL TABLE RELATES_TO (FROM Memory TO Memory, source STRING, valid_from INT64, valid_to INT64, generation INT64, extractor STRING, confidence DOUBLE, evidence_id STRING, origin STRING)"
     }
 
-    fn insert_row(id: &str, namespace: Option<&str>, metadata: &str) -> String {
+    /// The `location` an older binary would have written for `id` in
+    /// `namespace`: the bare logical path for a namespaced row and the id
+    /// itself for a `NULL`-namespace row. This mirrors `ingest.rs`, where a
+    /// qualified id carries a bare location (`alpha::src/main.rs` has location
+    /// `src/main.rs`); the distinction is what lets identity classification
+    /// (`#11`) tell a qualified row from a bare path that begins with `ns::`.
+    fn row_location(id: &str, namespace: Option<&str>) -> String {
+        namespace
+            .map(|ns| logical_path_in_namespace(id, ns).to_string())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn insert_row_with_location(
+        id: &str,
+        namespace: Option<&str>,
+        metadata: &str,
+        location: &str,
+    ) -> String {
         let namespace = namespace
             .map(|ns| format!(", namespace: '{}'", escape_ladybug_string(ns)))
             .unwrap_or_default();
@@ -50417,13 +49474,38 @@ mod store_migration {
             "CREATE (:Memory {{id: '{}'{namespace}, content: 'content-{}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: '{}', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n-{}'}})",
             escape_ladybug_string(id),
             escape_ladybug_string(id),
-            escape_ladybug_string(id),
+            escape_ladybug_string(location),
             escape_ladybug_string(metadata),
             escape_ladybug_string(id),
         )
     }
 
+    fn insert_row(id: &str, namespace: Option<&str>, metadata: &str) -> String {
+        insert_row_with_location(id, namespace, metadata, &row_location(id, namespace))
+    }
+
+    /// A seeded row carrying explicit `content`, so a test can tell two rows
+    /// with different ids apart after a write.
+    fn insert_row_with_content(
+        id: &str,
+        namespace: Option<&str>,
+        location: &str,
+        content: &str,
+    ) -> String {
+        let namespace = namespace
+            .map(|ns| format!(", namespace: '{}'", escape_ladybug_string(ns)))
+            .unwrap_or_default();
+        format!(
+            "CREATE (:Memory {{id: '{}'{namespace}, content: '{}', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: '{}', location_lines: '', metadata: '{{}}', embedding: [0.0,0.0,0.0,0.0], name: 'n-{}'}})",
+            escape_ladybug_string(id),
+            escape_ladybug_string(content),
+            escape_ladybug_string(location),
+            escape_ladybug_string(id),
+        )
+    }
+
     fn insert_row_as(id: &str, namespace: Option<&str>, metadata: &str, user_id: &str) -> String {
+        let location = row_location(id, namespace);
         let namespace = namespace
             .map(|ns| format!(", namespace: '{}'", escape_ladybug_string(ns)))
             .unwrap_or_default();
@@ -50432,7 +49514,7 @@ mod store_migration {
             escape_ladybug_string(id),
             escape_ladybug_string(id),
             escape_ladybug_string(user_id),
-            escape_ladybug_string(id),
+            escape_ladybug_string(&location),
             escape_ladybug_string(metadata),
             escape_ladybug_string(id),
         )
@@ -50559,6 +49641,90 @@ mod store_migration {
             })
             .await
             .expect("table_info query")
+    }
+
+    /// The durable state the alias leg recorded for itself (`#17`).
+    async fn alias_migration_state(store: &LadybugStore) -> Option<String> {
+        store
+            .with_conn(|conn| {
+                let query = format!(
+                    "MATCH (s:{} {{id: '{}'}}) RETURN s.state LIMIT 1",
+                    ALIAS_MIGRATION_STATE_TABLE,
+                    escape_ladybug_string(ALIAS_MIGRATION_SENTINEL_ID)
+                );
+                let mut rows = conn.query(&query)?;
+                Ok(rows.next().and_then(|row| match row.first() {
+                    Some(lbug::Value::String(state)) => Some(state.clone()),
+                    _ => None,
+                }))
+            })
+            .await
+            .expect("alias migration state query")
+    }
+
+    /// The durable eligibility state the NULL-namespace leg recorded for itself
+    /// (PR #485 review, `PRRT_kwDOSGVZFM69QU8y`).
+    async fn namespace_recovery_state(store: &LadybugStore) -> Option<String> {
+        store
+            .with_conn(|conn| {
+                let query = format!(
+                    "MATCH (s:{} {{id: '{}'}}) RETURN s.state LIMIT 1",
+                    NAMESPACE_RECOVERY_STATE_TABLE,
+                    escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+                );
+                let mut rows = conn.query(&query)?;
+                Ok(rows.next().and_then(|row| match row.first() {
+                    Some(lbug::Value::String(state)) => Some(state.clone()),
+                    _ => None,
+                }))
+            })
+            .await
+            .expect("namespace recovery state query")
+    }
+
+    /// The eligibility evidence the NULL-namespace leg recorded for itself.
+    async fn namespace_recovery_payload(store: &LadybugStore) -> Option<String> {
+        store
+            .with_conn(|conn| {
+                let query = format!(
+                    "MATCH (s:{} {{id: '{}'}}) RETURN s.payload LIMIT 1",
+                    NAMESPACE_RECOVERY_STATE_TABLE,
+                    escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+                );
+                let mut rows = conn.query(&query)?;
+                Ok(rows.next().and_then(|row| match row.first() {
+                    Some(lbug::Value::String(payload)) => Some(payload.clone()),
+                    _ => None,
+                }))
+            })
+            .await
+            .expect("namespace recovery payload query")
+    }
+
+    /// The chunk rows the NULL-namespace ledger holds, sorted by their parsed
+    /// index, as `(index, payload)`.
+    async fn namespace_recovery_chunk_rows(store: &LadybugStore) -> Vec<(usize, String)> {
+        store
+            .with_conn(|conn| {
+                let query = format!(
+                    "MATCH (s:{}) WHERE s.id <> '{}' RETURN s.id, s.payload",
+                    NAMESPACE_RECOVERY_STATE_TABLE,
+                    escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
+                );
+                let mut chunks: Vec<(usize, String)> = Vec::new();
+                for row in conn.query(&query)? {
+                    let id = migration_value_string(row.get(0)).unwrap_or_default();
+                    let payload = migration_value_string(row.get(1)).unwrap_or_default();
+                    chunks.push((
+                        namespace_recovery_chunk_index(&id).expect("a ledger chunk row id"),
+                        payload,
+                    ));
+                }
+                chunks.sort_by_key(|(index, _)| *index);
+                Ok(chunks)
+            })
+            .await
+            .expect("namespace recovery chunk query")
     }
 
     /// The declared endpoint kinds of a relationship table, as the engine
@@ -51787,10 +50953,11 @@ mod store_migration {
         seed(
             &db,
             &memory_ddl("id"),
-            &[&insert_row(
+            &[&insert_row_with_location(
                 "alpha::7::src/main.rs",
                 None,
                 r#"{"namespace":"beta"}"#,
+                "src/main.rs",
             )],
         );
 
@@ -51862,7 +51029,12 @@ mod store_migration {
         seed(
             &db,
             &memory_ddl("id"),
-            &[&insert_row("beta::7::imported-row", None, metadata)],
+            &[&insert_row_with_location(
+                "beta::7::imported-row",
+                None,
+                metadata,
+                "imported-row",
+            )],
         );
 
         let store = open(&db);
@@ -51896,7 +51068,12 @@ mod store_migration {
         seed(
             &db,
             &memory_ddl("id"),
-            &[&insert_row("alpha::7::imported-row", None, metadata)],
+            &[&insert_row_with_location(
+                "alpha::7::imported-row",
+                None,
+                metadata,
+                "imported-row",
+            )],
         );
 
         let store = open(&db);
@@ -53680,8 +52857,9 @@ mod store_migration {
 
     /// `#M1`: a selective bare-row rollback failure with a SUCCESSFUL alias
     /// delete leaves a heterogeneous partial state — the bare row stays in
-    /// `_quarantine` while the alias this publication created is gone. Startup
-    /// recovery must rebuild that alias from the quarantined row's
+    /// `__neurostrata_migration_quarantine_408_b76e9591` while the alias this
+    /// publication created is gone. Startup recovery must rebuild that alias
+    /// from the quarantined row's
     /// `superseded_by_generation` record instead of fabricating nothing.
     #[tokio::test]
     async fn a_selective_bare_row_rollback_failure_still_recovers_the_alias_forward() {
@@ -54833,6 +54011,3730 @@ mod store_migration {
                 .legacy_aliases_loaded
                 .load(std::sync::atomic::Ordering::Acquire),
             "a map that raced a publication stays unloaded"
+        );
+    }
+
+    // =====================================================================
+    // PR #456 Wave 2 regression tests (#19, #7, #8, #6, #12, #17, #9, #11).
+    // =====================================================================
+
+    fn edge_statement(table: &str, from: &str, to: &str, source: &str) -> String {
+        format!(
+            "MATCH (a:Memory {{id: '{}'}}), (b:Memory {{id: '{}'}}) CREATE (a)-[:{table} {{source: '{}'}}]->(b)",
+            escape_ladybug_string(from),
+            escape_ladybug_string(to),
+            escape_ladybug_string(source),
+        )
+    }
+
+    async fn outgoing_edge_count(store: &LadybugStore, table: &str, id: &str) -> i64 {
+        let table = table.to_string();
+        let id = id.to_string();
+        store
+            .with_conn(move |conn| {
+                let query = format!(
+                    "MATCH (a:Memory {{id: '{}'}})-[r:{}]->() RETURN count(r)",
+                    escape_ladybug_string(&id),
+                    table
+                );
+                let mut rows = conn.query(&query)?;
+                Ok(rows
+                    .next()
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::Int64(n)) => Some(*n),
+                        _ => None,
+                    })
+                    .unwrap_or(-1))
+            })
+            .await
+            .expect("edge count query")
+    }
+
+    async fn generation_closed(store: &LadybugStore, namespace: &str, generation: u64) -> bool {
+        let namespace = namespace.to_string();
+        store
+            .with_conn(move |conn| generation_is_closed(conn, &namespace, generation))
+            .await
+            .expect("generation check")
+    }
+
+    fn generation_table_ddl() -> &'static str {
+        "CREATE NODE TABLE IngestGeneration (id STRING, namespace STRING, source_key STRING, active_generation INT64, counter INT64, PRIMARY KEY (id))"
+    }
+
+    /// `#19`: the reserved namespace must not be a legal tenant name (so no
+    /// caller can ever address it), and a pre-existing tenant literally named
+    /// `_quarantine` must keep every row and every read path.
+    #[tokio::test]
+    async fn a_legacy_tenant_named_quarantine_keeps_its_rows_and_read_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let tenant_row = "CREATE (:Memory {id: 'tenant-row', namespace: '_quarantine', content: 'tenant content', user_id: 'tenant-user', memory_type: 'fact', agent_name: 'unknown', location: 'notes.md', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n-tenant'})".to_string();
+        let orphan = insert_row("orphan-row", None, "{}");
+        let statements = vec![tenant_row, orphan];
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+
+        assert!(
+            reject_quarantine_namespace(QUARANTINE_NAMESPACE, "a test").is_err(),
+            "store mutation guards refuse the reserved quarantine namespace"
+        );
+
+        // The legacy `_quarantine` tenant is an ordinary tenant, untouched.
+        assert!(store
+            .get("_quarantine", "tenant-row")
+            .await
+            .expect("tenant lookup")
+            .is_some());
+        assert_eq!(
+            store.list("_quarantine", None, None).await.unwrap().len(),
+            1
+        );
+        let hits = store
+            .search("_quarantine", vec![0.0; DIMS], 10, false, false)
+            .await
+            .expect("tenant search");
+        assert!(
+            hits.iter().any(|hit| hit.id == "tenant-row"),
+            "a pre-existing `_quarantine` tenant stays searchable"
+        );
+        assert!(store
+            .list_namespaces()
+            .await
+            .unwrap()
+            .contains(&"_quarantine".to_string()));
+        let graph = store
+            .export_graph(false, true, &std::collections::HashMap::new(), None)
+            .await
+            .expect("export");
+        assert!(graph.to_string().contains("tenant-row"));
+        store
+            .upsert(
+                "_quarantine",
+                "tenant-row-2",
+                vec![0.0; DIMS],
+                row_payload("tenant write"),
+            )
+            .await
+            .expect("an ordinary tenant named `_quarantine` accepts writes");
+
+        // The orphan moved to the real reserved namespace, hidden from every
+        // ordinary surface and reachable only through recovery.
+        assert_eq!(
+            stored_namespace(&store, "orphan-row").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert!(store
+            .list(QUARANTINE_NAMESPACE, None, None)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .get(QUARANTINE_NAMESPACE, "orphan-row")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .get_quarantined("orphan-row")
+            .await
+            .expect("recovery lookup")
+            .is_some());
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.quarantined, 1);
+        assert_eq!(report.null_namespace_recovered, 0);
+    }
+
+    /// `#7`: every mutator refuses the reserved namespace and a refusal leaves
+    /// the quarantined row and its edges exactly as they were.
+    #[tokio::test]
+    async fn quarantine_mutators_are_refused_and_preserve_rows_and_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let orphan = insert_row_with_location("orphan", None, "{}", "src/orphan.rs");
+        let tenant = insert_row("alpha-file", Some("alpha"), "{}");
+        let edge = edge_statement("RELATES_TO", "orphan", "alpha-file", "alpha");
+        let statements = vec![rel_table_ddl().to_string(), orphan, tenant, edge];
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            stored_namespace(&store, "orphan").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert_eq!(outgoing_edge_count(&store, "RELATES_TO", "orphan").await, 1);
+
+        let error = store
+            .delete(QUARANTINE_NAMESPACE, "orphan")
+            .await
+            .expect_err("delete must refuse the reserved namespace");
+        assert!(
+            error.to_string().contains("reserved for store migration"),
+            "{error}"
+        );
+        assert!(store.get_quarantined("orphan").await.unwrap().is_some());
+        assert_eq!(
+            outgoing_edge_count(&store, "RELATES_TO", "orphan").await,
+            1,
+            "a refused delete keeps the row's edges"
+        );
+
+        assert!(store
+            .relocate("orphan", QUARANTINE_NAMESPACE, "alpha")
+            .await
+            .is_err());
+        assert!(store
+            .relocate("orphan", "alpha", QUARANTINE_NAMESPACE)
+            .await
+            .is_err());
+        assert!(store.clear_ingested(QUARANTINE_NAMESPACE).await.is_err());
+        assert!(store
+            .increment_metadata_counter(QUARANTINE_NAMESPACE, "orphan", "hits")
+            .await
+            .is_err());
+        assert!(store
+            .increment_access_count(QUARANTINE_NAMESPACE, "orphan")
+            .await
+            .is_err());
+        assert!(store
+            .begin_generation(QUARANTINE_NAMESPACE, "source-a")
+            .await
+            .is_err());
+        assert!(store
+            .publish_generation(QUARANTINE_NAMESPACE, "source-a", 1)
+            .await
+            .is_err());
+        assert!(store
+            .abort_generation(QUARANTINE_NAMESPACE, "source-a", 1)
+            .await
+            .is_err());
+        assert!(store
+            .reconcile_declared_edges(QUARANTINE_NAMESPACE, "orphan", "RELATES_TO", &[])
+            .await
+            .is_err());
+        assert!(store
+            .rebind_declared_edges(QUARANTINE_NAMESPACE, "orphan", "RELATES_TO", &[], &[])
+            .await
+            .is_err());
+        assert!(store
+            .relink_edges(QUARANTINE_NAMESPACE, "source-a")
+            .await
+            .is_err());
+        assert!(store
+            .prune_generations(QUARANTINE_NAMESPACE, 2)
+            .await
+            .is_err());
+        assert!(store
+            .delete_generation(QUARANTINE_NAMESPACE, 1)
+            .await
+            .is_err());
+        assert!(store
+            .repair_namespace_hygiene(QUARANTINE_NAMESPACE)
+            .await
+            .is_err());
+
+        let action_error = store
+            .commit_action_batch(
+                QUARANTINE_NAMESPACE,
+                crate::rdf::action::ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: Vec::new(),
+                    edge_deltas: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("a kinetic action batch must refuse the reserved namespace");
+        assert!(matches!(
+            action_error,
+            crate::rdf::action::ActionError::Storage(_)
+        ));
+
+        // The refused mutators changed nothing.
+        assert_eq!(
+            stored_namespace(&store, "orphan").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert_eq!(outgoing_edge_count(&store, "RELATES_TO", "orphan").await, 1);
+    }
+
+    /// `#7`: a quarantined row is not an exact edge target, so an ordinary
+    /// upsert cannot bind a new tenant edge onto it.
+    #[tokio::test]
+    async fn a_quarantined_row_is_not_an_exact_edge_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let quarantined = insert_row_with_location(
+            "beta::orphan-exact",
+            None,
+            r#"{"namespace":"alpha"}"#,
+            "orphan-exact",
+        );
+        let tenant = insert_row("alpha-file", Some("alpha"), "{}");
+        // Positive control: the same declaration path must still bind a live
+        // tenant target, so the assertions below cannot pass vacuously.
+        let live_target = insert_row("alpha::live-target", Some("alpha"), "{}");
+        let statements = vec![
+            rel_table_ddl().to_string(),
+            quarantined,
+            tenant,
+            live_target,
+        ];
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            stored_namespace(&store, "beta::orphan-exact")
+                .await
+                .as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+
+        let mut payload = row_payload("declares a quarantined target");
+        payload.metadata = json!({ "related_to": ["beta::orphan-exact", "alpha::live-target"] });
+        store
+            .upsert("alpha", "alpha-declarer", vec![0.0; DIMS], payload)
+            .await
+            .expect("the upsert lands without binding the edge");
+        assert_eq!(
+            outgoing_edge_count(&store, "RELATES_TO", "alpha-declarer").await,
+            1,
+            "the live target binds and the quarantined target does not"
+        );
+        assert!(
+            store
+                .has_edge(
+                    "alpha",
+                    "alpha-declarer",
+                    "RELATES_TO",
+                    "alpha::live-target"
+                )
+                .await
+                .expect("edge lookup"),
+            "the positive-control target gains the edge"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory {id: 'beta::orphan-exact'}) RETURN count(r)"
+                    .to_string()
+            )
+            .await,
+            0,
+            "no ordinary edge may bind onto a quarantined row"
+        );
+    }
+
+    /// `#7`: an *unqualified* declaration is not exempt from the quarantine
+    /// boundary. Mention canonicalization does not know the quarantined row, so
+    /// the target stays a bare id; the resolver and the edge statement must
+    /// still refuse it (a global exact-id MATCH would otherwise bind it).
+    #[tokio::test]
+    async fn an_unqualified_declaration_never_binds_an_edge_to_a_quarantined_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let statements = vec![
+            rel_table_ddl().to_string(),
+            insert_row("orphan", None, "{}"),
+            // Positive control: an ordinary bare target in the same namespace
+            // resolves on the very same unqualified path.
+            insert_row("live-bare", Some("alpha"), "{}"),
+        ];
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            stored_namespace(&store, "orphan").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+
+        let mut payload = row_payload("declares a quarantined bare target");
+        payload.metadata = json!({ "related_to": ["orphan", "live-bare"] });
+        store
+            .upsert("alpha", "alpha-doc", vec![0.0; DIMS], payload)
+            .await
+            .expect("the upsert lands without binding the edge");
+        assert_eq!(
+            outgoing_edge_count(&store, "RELATES_TO", "alpha-doc").await,
+            1,
+            "only the live bare target binds"
+        );
+        assert!(
+            store
+                .has_edge("alpha", "alpha-doc", "RELATES_TO", "live-bare")
+                .await
+                .expect("edge lookup"),
+            "the positive-control target gains the edge"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory {id: 'orphan'}) RETURN count(r)"
+                    .to_string()
+            )
+            .await,
+            0,
+            "the quarantined row gains no incoming edge"
+        );
+    }
+
+    /// `#7`/`#14`: replaying a retained declaration (and the exact-mode vault
+    /// path) must recreate a live edge while never materializing an edge whose
+    /// endpoint is quarantined. Neither declarer has any edge before the
+    /// replay, so a disabled replay cannot pass on an earlier upsert's work.
+    /// Provenance is only stamped for a binding the replay actually created.
+    #[tokio::test]
+    async fn relink_edges_never_replays_an_edge_onto_a_quarantined_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        // Seed only the quarantined row and the relationship table. The live
+        // positive-control target is created *after* both declarers, so neither
+        // upsert can materialize an edge.
+        let statements = vec![
+            rel_table_ddl().to_string(),
+            insert_row("orphan", None, "{}"),
+        ];
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            stored_namespace(&store, "orphan").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+
+        // Declarers must be non-ingested rules/facts so `relink_edges` treats
+        // them as live declarations rather than an un-published ingested file.
+        let mut payload = row_payload("declares a quarantined bare target");
+        payload.user_id = "agent".to_string();
+        payload.memory_type = "rule".to_string();
+        payload.metadata = json!({ "related_to": ["orphan", "alpha::live-target"] });
+        store
+            .upsert("alpha", "alpha-doc", vec![0.0; DIMS], payload)
+            .await
+            .expect("the upsert lands");
+
+        let mut vault_payload = row_payload("declares a quarantined exact target");
+        vault_payload.user_id = "agent".to_string();
+        vault_payload.memory_type = "rule".to_string();
+        vault_payload.metadata = json!({
+            "exact_edge_targets": true,
+            "related_to": ["orphan", "alpha::live-target"],
+        });
+        store
+            .upsert("alpha", "alpha-vault", vec![0.0; DIMS], vault_payload)
+            .await
+            .expect("the exact-mode upsert lands");
+
+        // The live target appears only now. An upsert never runs the replay, so
+        // both declarations are still unresolved at this point.
+        store
+            .upsert(
+                "alpha",
+                "alpha::live-target",
+                vec![0.0; DIMS],
+                row_payload("live target"),
+            )
+            .await
+            .expect("the live target lands");
+
+        for declarer in ["alpha-doc", "alpha-vault"] {
+            assert_eq!(
+                outgoing_edge_count(&store, "RELATES_TO", declarer).await,
+                0,
+                "{declarer} has no edge before the replay, so the later assertions are not vacuous"
+            );
+        }
+
+        store
+            .relink_edges("alpha", "source-a")
+            .await
+            .expect("the replay runs");
+
+        for declarer in ["alpha-doc", "alpha-vault"] {
+            assert_eq!(
+                outgoing_edge_count(&store, "RELATES_TO", declarer).await,
+                1,
+                "{declarer} binds only the live target, never the quarantined row"
+            );
+            assert!(
+                store
+                    .has_edge("alpha", declarer, "RELATES_TO", "alpha::live-target")
+                    .await
+                    .expect("edge lookup"),
+                "{declarer} gains the live target from the replay"
+            );
+            assert!(
+                !store
+                    .has_edge("alpha", declarer, "RELATES_TO", "orphan")
+                    .await
+                    .expect("edge lookup"),
+                "the replay never binds the quarantined row"
+            );
+            let metadata = stored_metadata(&store, declarer)
+                .await
+                .expect("declarer metadata");
+            let metadata: serde_json::Value =
+                serde_json::from_str(&metadata).expect("declarer metadata is JSON");
+            if declarer == "alpha-vault" {
+                let sources = metadata
+                    .get("edge_sources")
+                    .and_then(|sources| sources.as_array())
+                    .expect("declarer edge_sources");
+                let resolved_targets: Vec<&str> = sources
+                    .iter()
+                    .filter_map(|entry| entry.get("resolved_target").and_then(|t| t.as_str()))
+                    .collect();
+                assert!(
+                    resolved_targets.contains(&"alpha::live-target"),
+                    "{declarer} provenance cites the live target: {resolved_targets:?}"
+                );
+                assert!(
+                    !resolved_targets.contains(&"orphan"),
+                    "no edge_sources entry may claim a binding that never materialized"
+                );
+            } else {
+                assert!(
+                    metadata.get("edge_sources").is_none(),
+                    "ordinary declarer {declarer} must not gain edge_sources: {metadata:?}"
+                );
+            }
+        }
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory {id: 'orphan'}) RETURN count(r)"
+                    .to_string()
+            )
+            .await,
+            0
+        );
+    }
+
+    /// `#8`: no ordinary graph, export, file-form, generation or lexical read
+    /// path may return or index a quarantined row or edge — including a
+    /// quarantined row whose id still begins with a tenant prefix.
+    #[tokio::test]
+    async fn quarantined_rows_never_leak_through_read_export_or_lexical_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let orphan_a = insert_row_with_location("orphan-a", None, "{}", "src/main.rs");
+        let orphan_b = insert_row_with_location(
+            "alpha::7::orphan-b",
+            None,
+            r#"{"namespace":"beta"}"#,
+            "src/orphan.rs",
+        );
+        // A non-structural tenant row so the lexical rebuild has exactly one
+        // indexable document (`file` rows are deliberately not indexed).
+        let tenant = "CREATE (:Memory {id: 'alpha-file', namespace: 'alpha', content: 'content-alpha-file', user_id: 'auto-ingestor', memory_type: 'fact', agent_name: 'unknown', location: 'src/main.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n-alpha-file'})".to_string();
+        // An unrecoverable `NULL`-namespace row whose type is just as
+        // indexable as the tenant's: `fact` is not a structural type, so the
+        // only reason the whole-store rebuild leaves it out is the quarantine
+        // guard. Without it the `indexed == 1` assertion below would pass
+        // vacuously on the structural-type skip alone.
+        let orphan_fact = "CREATE (:Memory {id: 'orphan-fact', content: 'orphan fact secret needle', user_id: 'auto-ingestor', memory_type: 'fact', agent_name: 'unknown', location: 'src/orphan-fact.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n-orphan-fact'})".to_string();
+        let statements = vec![
+            rel_table_ddl().to_string(),
+            orphan_a,
+            orphan_b,
+            orphan_fact,
+            tenant,
+            edge_statement("RELATES_TO", "orphan-a", "alpha-file", "alpha"),
+            edge_statement("RELATES_TO", "orphan-a", "alpha::7::orphan-b", "alpha"),
+            edge_statement("RELATES_TO", "alpha-file", "alpha::7::orphan-b", "alpha"),
+        ];
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            stored_namespace(&store, "orphan-a").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert_eq!(
+            stored_namespace(&store, "alpha::7::orphan-b")
+                .await
+                .as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert_eq!(
+            stored_namespace(&store, "orphan-fact").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE),
+            "an unrecoverable NULL-namespace `fact` row is quarantined"
+        );
+
+        // Direct traversal of the reserved namespace is empty.
+        let direct = store
+            .related(
+                QUARANTINE_NAMESPACE,
+                "orphan-a",
+                &[],
+                crate::graph_read::related::Direction::Both,
+                2,
+                &[],
+                50,
+                None,
+                &crate::graph_read::traversal::CrossNamespacePolicy::new(true, vec![]),
+            )
+            .await
+            .expect("direct quarantine traversal");
+        assert!(direct.nodes.is_empty() && direct.edges.is_empty());
+
+        // `#8`: the public graph-read API refuses the recovery namespace even
+        // for an edge that exists in the database between two quarantined rows.
+        assert!(!store
+            .has_edge(
+                QUARANTINE_NAMESPACE,
+                "orphan-a",
+                "RELATES_TO",
+                "alpha::7::orphan-b",
+            )
+            .await
+            .expect("quarantine has_edge"));
+
+        // Cross-namespace traversal from a tenant must not walk into it, even
+        // though `alpha::7::orphan-b` still carries the `alpha` prefix.
+        let cross = store
+            .related(
+                "alpha",
+                "alpha-file",
+                &[],
+                crate::graph_read::related::Direction::Both,
+                2,
+                &[],
+                50,
+                None,
+                &crate::graph_read::traversal::CrossNamespacePolicy::new(true, vec![]),
+            )
+            .await
+            .expect("cross-namespace traversal");
+        let leaked_nodes: Vec<&str> = cross
+            .nodes
+            .iter()
+            .map(|node| node.id.as_str())
+            .filter(|id| id.contains("orphan"))
+            .collect();
+        assert!(
+            leaked_nodes.is_empty(),
+            "cross-namespace traversal leaked: {leaked_nodes:?}"
+        );
+
+        assert!(store
+            .memories_for_file_forms(
+                QUARANTINE_NAMESPACE,
+                None,
+                &["src/main.rs".to_string()],
+                None,
+                false,
+                &[],
+                &[],
+                10,
+            )
+            .await
+            .expect("file forms")
+            .hits
+            .is_empty());
+        assert!(store
+            .list_edges(QUARANTINE_NAMESPACE)
+            .await
+            .unwrap()
+            .is_empty());
+        let (docs, edges) = store
+            .export_wasm_snapshot(QUARANTINE_NAMESPACE, true)
+            .await
+            .expect("quarantine snapshot");
+        assert!(docs.is_empty() && edges.is_empty());
+
+        let (related_memories, ast_summary) = store
+            .ast_neighborhood_for_file(QUARANTINE_NAMESPACE, None, "src/main.rs", &[])
+            .await
+            .expect("quarantine AST neighborhood");
+        assert!(related_memories.is_empty());
+        assert_eq!(ast_summary["blast_radius_count"], json!(0));
+        assert_eq!(ast_summary["symbols"], json!([]));
+        assert_eq!(ast_summary["callers"], json!([]));
+        assert_eq!(ast_summary["callees"], json!([]));
+        assert_eq!(ast_summary["imports"], json!([]));
+        assert_eq!(ast_summary["importers"], json!([]));
+        assert_eq!(ast_summary["truncated"], json!(false));
+        assert_eq!(ast_summary["truncated_collections"], json!([]));
+        assert_eq!(ast_summary["related_memories_truncated"], json!(false));
+
+        assert!(store
+            .resolve_canonical_file_seed_id(QUARANTINE_NAMESPACE, &["src/main.rs".to_string()])
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .nearest_by_raw_distance(
+                QUARANTINE_NAMESPACE,
+                vec![0.0; DIMS],
+                crate::traits::RawDistanceQuery {
+                    limit: 5,
+                    scope: crate::traits::DedupCandidateScope::Domain,
+                },
+            )
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .find_active_exact_content(
+                QUARANTINE_NAMESPACE,
+                "content-orphan-a",
+                crate::traits::DedupCandidateScope::Domain,
+            )
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .dangling_edges(QUARANTINE_NAMESPACE)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .project_namespace_rdf(QUARANTINE_NAMESPACE, crate::rdf::Tier::Domain, 0)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .rebuild_lexical_index(Some(QUARANTINE_NAMESPACE))
+                .await
+                .unwrap(),
+            0
+        );
+
+        // A whole-store rebuild indexes every reachable tenant row and no
+        // quarantine row: one ordinary row is seeded here, and the quarantined
+        // `fact` row is just as indexable, so `1` (not `2`) proves the guard.
+        let (indexed, version) = store
+            .rebuild_tantivy_lexical(None)
+            .await
+            .expect("whole-store lexical rebuild");
+        assert_eq!(
+            indexed, 1,
+            "only the ordinary tenant row is indexed; the quarantined `fact` row is not"
+        );
+        assert!(!version.is_empty());
+        assert_eq!(
+            store
+                .active_generations_public(QUARANTINE_NAMESPACE)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .generation_nodes(QUARANTINE_NAMESPACE, 1)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .generation_summary(QUARANTINE_NAMESPACE, 1)
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(
+            store
+                .active_generation(QUARANTINE_NAMESPACE, "source-a")
+                .await
+                .unwrap(),
+            0
+        );
+
+        // `export_wasm_snapshot` for a tenant never carries quarantined ids.
+        let (tenant_docs, tenant_edges) = store
+            .export_wasm_snapshot("alpha", true)
+            .await
+            .expect("tenant snapshot");
+        assert!(tenant_docs.iter().all(|doc| !doc.id.contains("orphan")));
+        assert!(tenant_edges
+            .iter()
+            .all(|edge| !edge.source.contains("orphan") && !edge.target.contains("orphan")));
+
+        // Recovery still reaches the quarantined rows.
+        assert!(store.get_quarantined("orphan-a").await.unwrap().is_some());
+        assert!(store
+            .get_quarantined("alpha::7::orphan-b")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(
+            store
+                .get_quarantined("orphan-fact")
+                .await
+                .unwrap()
+                .is_some(),
+            "the quarantined `fact` row is still recoverable"
+        );
+    }
+
+    /// `#6`: a `begin_generation` that lands after the pre-turn alias lookup
+    /// must not redirect the write onto the live legacy row. The fresh staging
+    /// marker keeps the generation-scoped `requested_id`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fresh_staging_marker_keeps_the_generation_scoped_requested_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("aliasrace"), "{}")],
+        );
+
+        let store = std::sync::Arc::new(open(&db));
+        store.init("aliasrace").await.expect("legacy store opens");
+        assert_eq!(
+            alias_target(&store, "aliasrace::src/main.rs")
+                .await
+                .as_deref(),
+            Some("src/main.rs")
+        );
+
+        let guard = alias_race_hook::arm("aliasrace");
+        let writer = {
+            let store = std::sync::Arc::clone(&store);
+            tokio::spawn(async move {
+                store
+                    .upsert(
+                        "aliasrace",
+                        "aliasrace::1::src/main.rs",
+                        vec![0.0; DIMS],
+                        row_payload("staged write"),
+                    )
+                    .await
+            })
+        };
+        alias_race_hook::wait_until_arrived();
+
+        let generation = store
+            .begin_generation("aliasrace", "source-a")
+            .await
+            .expect("generation begins after the alias lookup");
+        assert_eq!(generation, 1);
+        drop(guard);
+
+        tokio::time::timeout(std::time::Duration::from_secs(60), writer)
+            .await
+            .expect("the paused upsert resumes")
+            .expect("writer task")
+            .expect("the staged upsert lands");
+
+        let (_, staged) = store
+            .get("aliasrace", "aliasrace::1::src/main.rs")
+            .await
+            .expect("staged lookup")
+            .expect("the staged row exists");
+        assert_eq!(staged.content, "staged write");
+        let (_, bare) = store
+            .get("aliasrace", "src/main.rs")
+            .await
+            .expect("bare lookup")
+            .expect("the legacy row still exists");
+        assert_eq!(
+            bare.content, "content-src/main.rs",
+            "a fresh marker must keep the write on its scoped id"
+        );
+        assert_eq!(count_memory(&store, "m.namespace = 'aliasrace'").await, 2);
+
+        store
+            .abort_generation("aliasrace", "source-a", generation)
+            .await
+            .expect("the generation aborts");
+        assert!(store
+            .get("aliasrace", "aliasrace::1::src/main.rs")
+            .await
+            .expect("staged lookup after abort")
+            .is_none());
+        let (_, bare) = store
+            .get("aliasrace", "src/main.rs")
+            .await
+            .expect("bare lookup after abort")
+            .expect("the legacy row survives the abort");
+        assert_eq!(bare.content, "content-src/main.rs");
+    }
+
+    /// `#12`: an aborted generation remains durably closed, so a retried scoped
+    /// write never falls through the legacy alias.
+    #[tokio::test]
+    async fn an_aborted_generation_is_closed_for_a_retried_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        let generation = store.begin_generation("alpha", "source-a").await.unwrap();
+        let staged_id =
+            crate::parser::ingest::generation_scoped_id("alpha", generation, "src/main.rs");
+        store
+            .upsert("alpha", &staged_id, vec![0.0; DIMS], row_payload("staged"))
+            .await
+            .expect("the staged write lands");
+        store
+            .abort_generation("alpha", "source-a", generation)
+            .await
+            .expect("the generation aborts");
+        assert!(generation_closed(&store, "alpha", generation).await);
+
+        store
+            .upsert("alpha", &staged_id, vec![0.0; DIMS], row_payload("retried"))
+            .await
+            .expect("the retried write lands");
+        let (_, bare) = store
+            .get("alpha", "src/main.rs")
+            .await
+            .expect("bare lookup")
+            .expect("the legacy row exists");
+        assert_eq!(
+            bare.content, "content-src/main.rs",
+            "an aborted generation must not mutate the live bare row"
+        );
+    }
+
+    /// `#12`: a source-keyed pointer row alone proves the generation was
+    /// allocated, even without the namespace counter row.
+    #[tokio::test]
+    async fn a_source_keyed_only_pointer_marks_the_generation_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let source_row = "CREATE (:IngestGeneration {id: 'alpha::source-a', namespace: 'alpha', source_key: 'source-a', active_generation: 0, counter: 1})".to_string();
+        let memory_ddl_string = memory_ddl("id");
+        let legacy_row = insert_row("src/main.rs", Some("alpha"), "{}");
+        let statements = vec![
+            memory_ddl_string.as_str(),
+            legacy_row.as_str(),
+            source_row.as_str(),
+        ];
+        seed(&db, generation_table_ddl(), &statements);
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert!(generation_closed(&store, "alpha", 1).await);
+        assert!(!generation_closed(&store, "alpha", 2).await);
+
+        store
+            .upsert(
+                "alpha",
+                "alpha::1::src/main.rs",
+                vec![0.0; DIMS],
+                row_payload("retried"),
+            )
+            .await
+            .expect("the retried write lands");
+        let (_, bare) = store
+            .get("alpha", "src/main.rs")
+            .await
+            .expect("bare lookup")
+            .expect("the legacy row exists");
+        assert_eq!(
+            bare.content, "content-src/main.rs",
+            "a closed generation must not overwrite the bare row"
+        );
+    }
+
+    /// `#12`: the allocation high-water mark is recorded BEFORE the staging
+    /// marker and the staged rows are deleted. A counter failure therefore
+    /// leaves the marker (and the rows) intact — a fresh marker keeps a retried
+    /// scoped write on its own id — and a successful recording makes
+    /// `generation_is_closed` durable even if a later delete fails.
+    #[tokio::test]
+    async fn an_abort_counter_failure_keeps_the_staging_marker_and_protects_live_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        let generation = store.begin_generation("alpha", "source-a").await.unwrap();
+        // Model a generation whose only allocation evidence is the marker and
+        // the source pointer (allocated by an older binary): no namespace
+        // counter row proves it.
+        store
+            .with_conn(|conn| {
+                conn.query("MATCH (g:IngestGeneration) WHERE g.id = 'alpha' DELETE g")?;
+                Ok(())
+            })
+            .await
+            .expect("the namespace counter row is removed");
+        assert!(
+            !generation_closed(&store, "alpha", generation).await,
+            "without allocation evidence the generation reads as open"
+        );
+
+        let staged_id =
+            crate::parser::ingest::generation_scoped_id("alpha", generation, "src/main.rs");
+        store
+            .upsert("alpha", &staged_id, vec![0.0; DIMS], row_payload("staged"))
+            .await
+            .expect("the staged write lands");
+
+        let faults = FaultGuard::arm(&store, &[fault_injection::Fault::AbortCounterRecord]);
+        let error = store
+            .abort_generation("alpha", "source-a", generation)
+            .await
+            .expect_err("the counter cannot be recorded");
+        assert!(
+            error
+                .to_string()
+                .contains("injected counter record failure"),
+            "unexpected error: {error}"
+        );
+
+        let marker = store
+            .with_conn(move |conn| staging_marker_state(conn, "alpha", generation))
+            .await
+            .expect("marker state");
+        assert!(
+            matches!(marker, StagingMarkerState::Fresh),
+            "the staging marker must survive a failed counter record"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:StagingGeneration) RETURN count(s)".to_string()
+            )
+            .await,
+            1
+        );
+        let staged_prefix = escape_ladybug_string(&crate::parser::ingest::generation_scoped_id(
+            "alpha", generation, "",
+        ));
+        assert_eq!(
+            query_count(
+                &store,
+                format!(
+                    "MATCH (m:Memory) WHERE m.namespace = 'alpha' AND m.id STARTS WITH '{staged_prefix}' RETURN count(m)"
+                )
+            )
+            .await,
+            1,
+            "the staged row is still present"
+        );
+
+        // The fresh marker keeps the retried write on its scoped id, so the
+        // live bare row is untouched even though the generation looks open.
+        store
+            .upsert(
+                "alpha",
+                &staged_id,
+                vec![0.0; DIMS],
+                row_payload("retried while the abort is incomplete"),
+            )
+            .await
+            .expect("the retried write lands");
+        let (_, bare) = store
+            .get("alpha", "src/main.rs")
+            .await
+            .expect("bare lookup")
+            .expect("the legacy row exists");
+        assert_eq!(
+            bare.content, "content-src/main.rs",
+            "a failed abort must not expose the live bare row"
+        );
+
+        drop(faults);
+        store
+            .abort_generation("alpha", "source-a", generation)
+            .await
+            .expect("the abort completes once recording works");
+        assert!(generation_closed(&store, "alpha", generation).await);
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:StagingGeneration) RETURN count(s)".to_string()
+            )
+            .await,
+            0,
+            "the successful abort removes the marker"
+        );
+
+        store
+            .upsert(
+                "alpha",
+                &staged_id,
+                vec![0.0; DIMS],
+                row_payload("retried after abort"),
+            )
+            .await
+            .expect("the retried write lands");
+        let (_, bare) = store
+            .get("alpha", "src/main.rs")
+            .await
+            .expect("bare lookup")
+            .expect("the legacy row exists");
+        assert_eq!(
+            bare.content, "content-src/main.rs",
+            "a closed generation must not mutate the live bare row"
+        );
+    }
+
+    /// `#12`: multi-source pointers keep the live generation open and the
+    /// aborted one closed.
+    #[tokio::test]
+    async fn a_multi_source_store_closes_only_the_aborted_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LadybugStore::for_testing(dir.path().join("multi.lbug"), DIMS).unwrap();
+        store.init("alpha").await.unwrap();
+
+        let first = store.begin_generation("alpha", "source-a").await.unwrap();
+        let staged_id = crate::parser::ingest::generation_scoped_id("alpha", first, "src/a.rs");
+        store
+            .upsert(
+                "alpha",
+                &staged_id,
+                vec![0.0; DIMS],
+                row_payload("source a"),
+            )
+            .await
+            .unwrap();
+        store
+            .publish_generation("alpha", "source-a", first)
+            .await
+            .unwrap();
+
+        let second = store.begin_generation("alpha", "source-b").await.unwrap();
+        assert_eq!(second, first + 1);
+        store
+            .abort_generation("alpha", "source-b", second)
+            .await
+            .unwrap();
+
+        assert!(!generation_closed(&store, "alpha", first).await);
+        assert!(generation_closed(&store, "alpha", second).await);
+        assert!(!generation_closed(&store, "alpha", second + 1).await);
+    }
+
+    /// `#12`: a store with no `IngestGeneration` table has never begun a
+    /// generation, so nothing is closed.
+    #[tokio::test]
+    async fn a_missing_generation_table_reads_as_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", Some("alpha"), "{}")],
+        );
+
+        let store = open(&db);
+        assert!(!generation_closed(&store, "alpha", 1).await);
+        assert!(!generation_closed(&store, "alpha", 0).await);
+    }
+
+    /// `#17`: a verified pre-init write recovers eligible NULL namespaces
+    /// before aliasing, so the qualified write updates the legacy row in place.
+    #[tokio::test]
+    async fn a_pre_init_write_recovers_null_namespaces_before_aliasing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", None, r#"{"namespace":"alpha"}"#)],
+        );
+
+        let store = open(&db);
+        store
+            .upsert(
+                "alpha",
+                "alpha::src/main.rs",
+                vec![0.0; DIMS],
+                row_payload("pre-init write"),
+            )
+            .await
+            .expect("the pre-init write lands");
+        assert_eq!(
+            stored_namespace(&store, "src/main.rs").await.as_deref(),
+            Some("alpha"),
+            "the NULL namespace is recovered before the alias is used"
+        );
+        assert_eq!(count_memory(&store, "true").await, 1);
+        let (_, row) = store
+            .get("alpha", "src/main.rs")
+            .await
+            .expect("lookup")
+            .expect("the row exists");
+        assert_eq!(row.content, "pre-init write");
+
+        store.init("alpha").await.expect("the later init migrates");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.null_namespace_recovered, 0);
+        assert_eq!(report.quarantined, 0);
+        assert_eq!(count_memory(&store, "true").await, 1, "no duplicate row");
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("src/main.rs")
+        );
+    }
+
+    /// `#17`: an existing (empty or stale) alias table must not suppress NULL
+    /// recovery. A pre-init write still recovers the bare row before aliasing,
+    /// so the qualified write updates it in place instead of duplicating it.
+    #[tokio::test]
+    async fn an_existing_alias_table_still_recovers_pending_null_rows_before_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        // The alias table already exists — exactly what a partially completed
+        // migration leaves behind — but holds no entry for the bare row.
+        let alias_table = "CREATE NODE TABLE LegacyIdAlias (id STRING, namespace STRING, canonical_id STRING, PRIMARY KEY (canonical_id))";
+        seed(
+            &db,
+            alias_table,
+            &[
+                &memory_ddl("id"),
+                &insert_row("src/main.rs", None, r#"{"namespace":"alpha"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        store
+            .upsert(
+                "alpha",
+                "alpha::src/main.rs",
+                vec![0.0; DIMS],
+                row_payload("updated"),
+            )
+            .await
+            .expect("the pre-init write lands");
+        assert_eq!(
+            stored_namespace(&store, "src/main.rs").await.as_deref(),
+            Some("alpha"),
+            "the pending NULL row is recovered even though the alias table exists"
+        );
+        assert_eq!(count_memory(&store, "true").await, 1, "no duplicate row");
+        let (_, row) = store
+            .get("alpha", "src/main.rs")
+            .await
+            .expect("lookup")
+            .expect("the recovered row exists");
+        assert_eq!(row.content, "updated");
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("src/main.rs")
+        );
+
+        store.init("alpha").await.expect("the later init migrates");
+        assert_eq!(
+            count_memory(&store, "true").await,
+            1,
+            "the later init keeps the single recovered row"
+        );
+    }
+
+    /// `#17`: a failed namespace recovery during `init` does not record
+    /// aliases, so the store cannot present an alias table beside recoverable
+    /// NULL rows. The open stays non-blocking, and the next write retries and
+    /// recovers before writing.
+    #[tokio::test]
+    async fn a_failed_init_namespace_recovery_skips_alias_creation_and_recovers_before_next_write()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", None, r#"{"namespace":"alpha"}"#)],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(&store, &[fault_injection::Fault::NullNamespaceRecovery]);
+            store
+                .init("alpha")
+                .await
+                .expect("a failed namespace recovery never blocks the open");
+            let report = store.last_migration_report().expect("migration report");
+            assert!(
+                report
+                    .skipped_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("namespace_recovery_failed"),
+                "unexpected report: {report:?}"
+            );
+            assert!(
+                !table_exists(&store, "LegacyIdAlias").await,
+                "a failed namespace recovery must not record aliases"
+            );
+        }
+
+        store
+            .upsert(
+                "alpha",
+                "alpha::src/main.rs",
+                vec![0.0; DIMS],
+                row_payload("recovered on write"),
+            )
+            .await
+            .expect("the post-init write retries recovery");
+        assert_eq!(
+            stored_namespace(&store, "src/main.rs").await.as_deref(),
+            Some("alpha"),
+            "the next write recovers the NULL row before aliasing"
+        );
+        assert_eq!(count_memory(&store, "true").await, 1, "no duplicate row");
+        let (_, row) = store
+            .get("alpha", "src/main.rs")
+            .await
+            .expect("lookup")
+            .expect("the recovered row exists");
+        assert_eq!(row.content, "recovered on write");
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("src/main.rs")
+        );
+    }
+
+    /// `#17`: a failure partway through alias recording leaves a real but
+    /// incomplete `LegacyIdAlias` table. The open reports it and stays
+    /// non-blocking, but the partial table must never be trusted: a qualified
+    /// write while it is still incomplete fails closed, and once the fault is
+    /// gone the same write records the missing alias and updates in place.
+    #[tokio::test]
+    async fn a_mid_alias_recording_failure_fails_closed_and_recovers_before_next_qualified_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        // Two bare rows in one tenant and zero NULL namespaces: the alias leg
+        // is the only thing that can keep a qualified write from duplicating
+        // the second row.
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("src/a.rs", Some("alpha"), "{}"),
+                &insert_row("src/b.rs", Some("alpha"), "{}"),
+            ],
+        );
+
+        let store = open(&db);
+        let guard = FaultGuard::arm(
+            &store,
+            &[fault_injection::Fault::AliasRecordingAfterFirstInsert],
+        );
+        store
+            .init("alpha")
+            .await
+            .expect("a partial alias pass never blocks the open");
+        let report = store.last_migration_report().expect("migration report");
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("alias_recording_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            table_exists(&store, "LegacyIdAlias").await,
+            "the table exists but is incomplete"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::src/a.rs").await.as_deref(),
+            Some("src/a.rs"),
+            "the first alias landed before the injected failure"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::src/b.rs").await,
+            None,
+            "the second alias never landed"
+        );
+
+        // Still incomplete: a qualified write must fail closed rather than
+        // create the duplicate the missing alias would hide.
+        let error = store
+            .upsert(
+                "alpha",
+                "alpha::src/b.rs",
+                vec![0.0; DIMS],
+                row_payload("must not duplicate"),
+            )
+            .await
+            .expect_err("an incomplete alias table must fail the write closed");
+        assert!(
+            format!("{error}").contains("alias recording failed"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            count_memory(&store, "m.namespace = 'alpha'").await,
+            2,
+            "the refused write created no duplicate"
+        );
+
+        drop(guard);
+
+        store
+            .upsert(
+                "alpha",
+                "alpha::src/b.rs",
+                vec![0.0; DIMS],
+                row_payload("recovered on write"),
+            )
+            .await
+            .expect("the post-recovery write lands");
+        assert_eq!(
+            count_memory(&store, "m.namespace = 'alpha'").await,
+            2,
+            "the recovered write updates the bare row in place"
+        );
+        let (_, row) = store
+            .get("alpha", "alpha::src/b.rs")
+            .await
+            .expect("lookup")
+            .expect("the row exists");
+        assert_eq!(row.content, "recovered on write");
+        assert_eq!(
+            alias_target(&store, "alpha::src/b.rs").await.as_deref(),
+            Some("src/b.rs")
+        );
+        assert_eq!(
+            alias_migration_state(&store).await.as_deref(),
+            Some("complete"),
+            "the reconciled pass records durable completion"
+        );
+    }
+
+    /// `#17`: the `schema_ready` fast path retries a migration leg that failed
+    /// on the first open, so the partial alias table is reconciled before any
+    /// qualified write can read it.
+    #[tokio::test]
+    async fn schema_ready_fast_path_retries_after_alias_recording_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("src/a.rs", Some("alpha"), "{}"),
+                &insert_row("src/b.rs", Some("alpha"), "{}"),
+            ],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::AliasRecordingAfterFirstInsert],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("a partial alias pass never blocks the open");
+            let report = store.last_migration_report().expect("migration report");
+            assert!(
+                report
+                    .skipped_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("alias_recording_failed"),
+                "unexpected report: {report:?}"
+            );
+            assert!(
+                store
+                    .schema_ready
+                    .load(std::sync::atomic::Ordering::Acquire),
+                "the failed leg does not block the schema"
+            );
+        }
+
+        store.init("alpha").await.expect("the fast path retries");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(
+            report.skipped_reason, None,
+            "the retried open completes every leg"
+        );
+        assert_eq!(report.aliases_recorded, 1, "only the missing alias is new");
+        assert_eq!(
+            alias_target(&store, "alpha::src/b.rs").await.as_deref(),
+            Some("src/b.rs")
+        );
+
+        store
+            .upsert(
+                "alpha",
+                "alpha::src/b.rs",
+                vec![0.0; DIMS],
+                row_payload("updated in place"),
+            )
+            .await
+            .expect("the qualified write updates the reconciled row");
+        assert_eq!(count_memory(&store, "m.namespace = 'alpha'").await, 2);
+        let (_, row) = store
+            .get("alpha", "alpha::src/b.rs")
+            .await
+            .expect("lookup")
+            .expect("the row exists");
+        assert_eq!(row.content, "updated in place");
+    }
+
+    /// `#17`: a pre-init write refuses a legacy primary key (or a pending
+    /// rebuild) instead of building aliases from a half-migrated catalog.
+    #[tokio::test]
+    async fn a_pre_init_write_refuses_a_legacy_primary_key_without_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("name"),
+            &[&insert_row("legacy-file", Some("alpha"), "{}")],
+        );
+        let store = open(&db);
+        let error = store
+            .upsert(
+                "alpha",
+                "alpha::legacy-file",
+                vec![0.0; DIMS],
+                row_payload("must refuse"),
+            )
+            .await
+            .expect_err("a legacy primary key refuses the lazy alias load");
+        assert!(
+            error
+                .downcast_ref::<LegacyPrimaryKeyMigrationError>()
+                .is_some(),
+            "unexpected error: {error}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pending.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                rebuild_state_ddl(),
+                &rebuild_state_row("Memory__rebuild408", "Memory", "scratch"),
+                &insert_row("legacy-file", Some("alpha"), "{}"),
+            ],
+        );
+        let store = open(&db);
+        let error = store
+            .upsert(
+                "alpha",
+                "alpha::legacy-file",
+                vec![0.0; DIMS],
+                row_payload("must refuse"),
+            )
+            .await
+            .expect_err("a pending rebuild refuses the lazy alias load");
+        assert!(
+            error
+                .downcast_ref::<LegacyPrimaryKeyMigrationError>()
+                .is_some(),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// `#17`, `#8`, `#15`: an unverified recovery open never mutates persistent
+    /// state from its unauthenticated view, and a qualified write that would
+    /// depend on a migration it did not run fails closed.
+    #[tokio::test]
+    async fn an_unverified_pre_init_open_does_not_mutate_aliases_or_null_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", None, r#"{"namespace":"alpha"}"#)],
+        );
+
+        let store = open(&db).with_open_provenance_for_test(OpenProvenance::ChecksumConfigMismatch);
+        store
+            .load_legacy_aliases()
+            .await
+            .expect("the lazy load answers empty");
+        assert!(!table_exists(&store, "LegacyIdAlias").await);
+        assert_eq!(stored_namespace(&store, "src/main.rs").await, None);
+
+        // A qualified write must not migrate the unauthenticated view, and it
+        // must not create a duplicate beside the unmigrated NULL row either.
+        store
+            .upsert(
+                "alpha",
+                "alpha::src/main.rs",
+                vec![0.0; DIMS],
+                row_payload("unverified"),
+            )
+            .await
+            .expect_err("unverified write must refuse pending legacy migration");
+        assert_eq!(
+            count_memory(&store, "true").await,
+            1,
+            "the refused write left exactly the seeded row"
+        );
+        assert!(!table_exists(&store, "LegacyIdAlias").await);
+        assert_eq!(stored_namespace(&store, "src/main.rs").await, None);
+    }
+
+    /// `#8`/`#15`: an interrupted alias migration leaves `LegacyIdAlias` partial
+    /// and the ledger `in_progress`. A later unverified recovery open must refuse
+    /// to publish that partial map and must fail a qualified write closed instead
+    /// of duplicating the row the missing alias would hide.
+    #[tokio::test]
+    async fn an_unverified_open_refuses_incomplete_alias_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("src/a.rs", Some("alpha"), "{}"),
+                &insert_row("src/b.rs", Some("alpha"), "{}"),
+            ],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::AliasRecordingAfterFirstInsert],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("a partial alias pass never blocks the open");
+        }
+        assert_eq!(
+            alias_migration_state(&store).await.as_deref(),
+            Some("in_progress"),
+            "the interrupted pass left the ledger unfinished"
+        );
+        drop(store);
+
+        let store = open(&db).with_open_provenance_for_test(OpenProvenance::ChecksumConfigMismatch);
+        let error = store
+            .load_legacy_aliases()
+            .await
+            .expect_err("an unverified open must refuse a partial alias map");
+        assert!(
+            format!("{error}").contains("incomplete"),
+            "unexpected error: {error:?}"
+        );
+
+        let error = store
+            .upsert(
+                "alpha",
+                "alpha::src/b.rs",
+                vec![0.0; DIMS],
+                row_payload("must not duplicate"),
+            )
+            .await
+            .expect_err("an incomplete alias ledger must fail the write closed");
+        assert!(
+            format!("{error}").contains("incomplete"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            count_memory(&store, "m.namespace = 'alpha'").await,
+            2,
+            "the refused write created no duplicate"
+        );
+    }
+
+    /// `#9`: a forged `metadata.namespace` in a multi-tenant store is
+    /// quarantined, never exposed under the tenant it names.
+    #[tokio::test]
+    async fn a_forged_metadata_namespace_is_quarantined_on_a_multi_tenant_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("victim-row", Some("victim"), "{}"),
+                &insert_row("attacker-row", Some("attacker"), "{}"),
+                &insert_row("forged-row", None, r#"{"namespace":"victim"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        store
+            .init("alpha")
+            .await
+            .expect("migration never blocks open");
+        assert_eq!(
+            stored_namespace(&store, "forged-row").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert!(store
+            .get("victim", "forged-row")
+            .await
+            .expect("victim lookup")
+            .is_none());
+        assert!(store
+            .get_quarantined("forged-row")
+            .await
+            .expect("recovery lookup")
+            .is_some());
+    }
+
+    /// `#9`: two sibling tenants are ambiguity, even when the metadata claim
+    /// names one of them.
+    #[tokio::test]
+    async fn ambiguous_siblings_quarantine_even_a_matching_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("src/main.rs", None, r#"{"namespace":"beta"}"#),
+                &insert_row("alpha::5::src/main.rs", Some("alpha"), "{}"),
+                &insert_row("beta::5::src/main.rs", Some("beta"), "{}"),
+            ],
+        );
+
+        let store = open(&db);
+        store
+            .init("alpha")
+            .await
+            .expect("migration never blocks open");
+        assert_eq!(
+            stored_namespace(&store, "src/main.rs").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert!(store
+            .get("beta", "src/main.rs")
+            .await
+            .expect("beta lookup")
+            .is_none());
+    }
+
+    /// `#9`: a two-segment namespace prefix is structural evidence, so a
+    /// conflicting metadata claim is quarantined rather than trusted.
+    #[tokio::test]
+    async fn a_two_segment_prefix_does_not_authenticate_a_conflicting_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("alpha-tenant", Some("alpha"), "{}"),
+                &insert_row_with_location(
+                    "alpha::src/main.rs",
+                    None,
+                    r#"{"namespace":"beta"}"#,
+                    "src/main.rs",
+                ),
+            ],
+        );
+
+        let store = open(&db);
+        store
+            .init("alpha")
+            .await
+            .expect("migration never blocks open");
+        assert_eq!(
+            stored_namespace(&store, "alpha::src/main.rs")
+                .await
+                .as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert!(store
+            .get("beta", "alpha::src/main.rs")
+            .await
+            .expect("beta lookup")
+            .is_none());
+    }
+
+    /// `#9`: pass 1 recovers a scoped row first; pass 2 then sees it as
+    /// structural evidence and quarantines the conflicting bare claim. The
+    /// store is a genuine pre-namespace-column one, which is the only reason
+    /// pass 1 may recover the scoped id without an independent edge.
+    #[tokio::test]
+    async fn pass_one_recovers_before_pass_two_quarantines_the_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl_without_namespace(),
+            &[
+                "CREATE (:Memory {id: 'alpha::7::src/a.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/a.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
+                "CREATE (:Memory {id: 'src/a.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/a.rs', location_lines: '', metadata: '{\"namespace\":\"beta\"}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
+            ],
+        );
+
+        let store = open(&db);
+        store
+            .init("alpha")
+            .await
+            .expect("migration never blocks open");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.null_namespace_recovered, 1);
+        assert_eq!(report.quarantined, 1);
+
+        assert_eq!(
+            stored_namespace(&store, "alpha::7::src/a.rs")
+                .await
+                .as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+    }
+
+    /// `#9`: a tenant recovered in pass 1 is durable evidence that this is not
+    /// a pristine pre-namespace-column store, so an *unrelated* bare row's
+    /// uncorroborated metadata claim is quarantined in pass 2. The old flag was
+    /// snapshotted before pass 1 and stayed `false`, exposing `beta`.
+    #[tokio::test]
+    async fn pass_one_recovery_blocks_unrelated_forged_metadata_in_pass_two() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl_without_namespace(),
+            &[
+                "CREATE (:Memory {id: 'alpha::7::src/a.rs', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'src/a.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
+                "CREATE (:Memory {id: 'forged-row', content: 'c', user_id: 'auto-ingestor', memory_type: 'file', agent_name: 'unknown', location: 'forged-row', location_lines: '', metadata: '{\"namespace\":\"beta\"}', embedding: [0.0,0.0,0.0,0.0], name: 'n'})",
+            ],
+        );
+
+        let store = open(&db);
+        store
+            .init("alpha")
+            .await
+            .expect("migration never blocks open");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.null_namespace_recovered, 1);
+        assert_eq!(report.quarantined, 1);
+        assert_eq!(
+            stored_namespace(&store, "alpha::7::src/a.rs")
+                .await
+                .as_deref(),
+            Some("alpha"),
+            "pass 1 recovers the generation-scoped row"
+        );
+        assert_eq!(
+            stored_namespace(&store, "forged-row").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE),
+            "a tenant exists now, so the unrelated claim is not exposed"
+        );
+        assert!(store
+            .get("beta", "forged-row")
+            .await
+            .expect("beta lookup")
+            .is_none());
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): recovery's pristine evidence is
+    /// destroyed by its own first write, so an interrupted pass used to read
+    /// "not pristine" on retry and quarantine the metadata-only rows an
+    /// uninterrupted pass recovers. Two unrelated bare rows that both name
+    /// `alpha` recover cleanly uninterrupted; this is the interrupted variant,
+    /// on the genuine pre-namespace-column store the exception exists for. The
+    /// eligibility is persisted before the first column or row mutation, the
+    /// open stays non-blocking and reports the retry, and the retry finishes
+    /// with zero quarantine.
+    #[tokio::test]
+    async fn an_interrupted_recovery_keeps_metadata_eligibility_for_the_original_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl_without_namespace(),
+            &[
+                &insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+                &insert_row("src/b.rs", None, r#"{"namespace":"alpha"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::NamespaceRecoveryAfterFirstRowMutation],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted recovery never blocks the open");
+            let report = store.last_migration_report().expect("migration report");
+            assert!(
+                report
+                    .skipped_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("namespace_recovery_failed"),
+                "unexpected report: {report:?}"
+            );
+            // The injected crash landed after exactly one row moved.
+            assert_eq!(
+                count_memory(&store, "m.namespace = 'alpha'").await,
+                1,
+                "the interrupted pass recovers exactly one row"
+            );
+            assert_eq!(count_memory(&store, "m.namespace IS NULL").await, 1);
+            assert_eq!(
+                namespace_recovery_state(&store).await.as_deref(),
+                Some("in_progress"),
+                "the interrupted pass leaves its eligibility durable"
+            );
+            assert!(
+                namespace_recovery_payload(&store)
+                    .await
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(r#""has_namespace_column":false"#),
+                "the ledger keeps the pre-column store's original shape"
+            );
+            assert!(
+                !table_exists(&store, "LegacyIdAlias").await,
+                "a failed namespace leg records no aliases"
+            );
+        }
+
+        store.init("alpha").await.expect("the retry completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered, 1,
+            "the retry recovers the remaining original row: {report:?}"
+        );
+        assert_eq!(
+            report.quarantined, 0,
+            "restored eligibility quarantines nothing: {report:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await.as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/b.rs").await.as_deref(),
+            Some("alpha"),
+            "the second metadata-only row is recovered, not quarantined"
+        );
+        assert_eq!(count_memory(&store, "m.namespace IS NULL").await, 0);
+        assert_eq!(
+            count_memory(&store, &format!("m.namespace = '{QUARANTINE_NAMESPACE}'")).await,
+            0
+        );
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("complete"),
+            "the finished pass spends its eligibility"
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the restored eligibility covers
+    /// only the rows that were pending when it was captured. A NULL row inserted
+    /// between the interrupted pass and its retry has no structural evidence, so
+    /// it must be quarantined rather than inherit the interrupted pristine
+    /// verdict.
+    #[tokio::test]
+    async fn a_null_row_inserted_between_recovery_attempts_does_not_inherit_the_exception() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+                &insert_row("src/b.rs", None, r#"{"namespace":"alpha"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::NamespaceRecoveryAfterFirstRowMutation],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted recovery never blocks the open");
+            assert_eq!(
+                namespace_recovery_state(&store).await.as_deref(),
+                Some("in_progress")
+            );
+        }
+
+        // A row that appears after the interruption, claiming the same tenant
+        // with nothing structural behind the claim.
+        let inserted = insert_row("src/c.rs", None, r#"{"namespace":"alpha"}"#);
+        store
+            .with_conn(move |conn| {
+                conn.query(&inserted)?;
+                Ok(())
+            })
+            .await
+            .expect("the late NULL row lands");
+
+        store.init("alpha").await.expect("the retry completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered, 1,
+            "only the original pending row is left to recover: {report:?}"
+        );
+        assert_eq!(
+            report.quarantined, 1,
+            "the late row gets no inherited exception: {report:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/b.rs").await.as_deref(),
+            Some("alpha"),
+            "the original metadata-only row is still recovered"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/c.rs").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE),
+            "a row that appeared after the interruption is not covered"
+        );
+        assert!(store
+            .get("alpha", "src/c.rs")
+            .await
+            .expect("alpha lookup")
+            .is_none());
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the eligibility ledger is only
+    /// read or written when it proves it belongs to this migration. A table that
+    /// collides on the name is left untouched and the recovery leg fails closed
+    /// instead of retrying on evidence it cannot trust.
+    #[tokio::test]
+    async fn a_foreign_namespace_recovery_ledger_is_refused_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#);
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                "CREATE NODE TABLE LegacyNamespaceRecoveryState (id STRING, payload STRING, PRIMARY KEY (id))",
+                "CREATE (:LegacyNamespaceRecoveryState {id: '__legacy_namespace_recovery__', payload: 'user-data'})",
+                legacy_row.as_str(),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("namespace_recovery_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("incompatible schema"),
+            "unexpected report: {report:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await,
+            None,
+            "the refused pass mutates no row"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:LegacyNamespaceRecoveryState {id: '__legacy_namespace_recovery__'}) WHERE s.payload = 'user-data' RETURN count(s)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "the user-owned table is untouched"
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU9h`): a crash after the final row
+    /// mutation but before the ledger settles leaves `in_progress` beside a
+    /// fully recovered store. The retry sees no pending row, so it must still
+    /// settle that ledger instead of returning early and leaving the store
+    /// permanently retryable.
+    #[tokio::test]
+    async fn an_interrupted_recovery_after_its_final_mutation_is_settled_by_the_next_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#)],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::NamespaceRecoveryBeforeComplete],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted recovery never blocks the open");
+            let report = store.last_migration_report().expect("migration report");
+            assert!(
+                report
+                    .skipped_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("namespace_recovery_failed"),
+                "unexpected report: {report:?}"
+            );
+            // Every row is already recovered; only the ledger is unfinished.
+            assert_eq!(
+                stored_namespace(&store, "src/a.rs").await.as_deref(),
+                Some("alpha")
+            );
+            assert_eq!(count_memory(&store, "m.namespace IS NULL").await, 0);
+            assert_eq!(
+                namespace_recovery_state(&store).await.as_deref(),
+                Some("in_progress"),
+                "the crash lands between the last mutation and the settlement"
+            );
+        }
+
+        store.init("alpha").await.expect("the retry completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered, 0,
+            "the retry recovers nothing: the work was already done: {report:?}"
+        );
+        assert_eq!(report.quarantined, 0, "unexpected report: {report:?}");
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("complete"),
+            "an empty-pending retry settles the stranded ledger"
+        );
+        assert!(
+            namespace_recovery_chunk_rows(&store).await.is_empty(),
+            "settling the ledger drops its chunk rows"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await.as_deref(),
+            Some("alpha")
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): only an `in_progress` ledger is
+    /// consulted. A completed pass spends its eligibility, so a `NULL` row that
+    /// appears afterwards gets the ordinary structural rules instead of
+    /// inheriting the pristine verdict.
+    #[tokio::test]
+    async fn a_complete_ledger_is_ignored_and_a_later_null_row_does_not_inherit_eligibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+                &insert_row("src/b.rs", None, r#"{"namespace":"alpha"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the first open recovers");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.null_namespace_recovered, 2);
+        assert_eq!(report.quarantined, 0);
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("complete")
+        );
+
+        let inserted = insert_row("src/c.rs", None, r#"{"namespace":"alpha"}"#);
+        store
+            .with_conn(move |conn| {
+                conn.query(&inserted)?;
+                Ok(())
+            })
+            .await
+            .expect("the late NULL row lands");
+
+        drop(store);
+        let store = open(&db);
+        store.init("alpha").await.expect("the reopened store completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered, 0,
+            "no restored eligibility exists to apply: {report:?}"
+        );
+        assert_eq!(
+            report.quarantined, 1,
+            "the late row gets the ordinary rules: {report:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/c.rs").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await.as_deref(),
+            Some("alpha")
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): malformed persisted evidence
+    /// must fail the leg closed through the real reader, not only through its
+    /// payload parser. The rows stay untouched and the report names the reason.
+    #[tokio::test]
+    async fn a_malformed_in_progress_payload_fails_closed_through_the_recovery_leg() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let statements = vec![
+            "CREATE NODE TABLE LegacyNamespaceRecoveryState (id STRING, state STRING, owner STRING, payload STRING, PRIMARY KEY (id))".to_string(),
+            format!(
+                "CREATE (:LegacyNamespaceRecoveryState {{id: '{NAMESPACE_RECOVERY_SENTINEL_ID}', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: 'not-json'}})"
+            ),
+            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+        ];
+        let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &statement_refs);
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        let reason = report.skipped_reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("namespace_recovery_failed"), "{report:?}");
+        assert!(reason.contains("unreadable namespace recovery payload"), "{report:?}");
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await,
+            None,
+            "the refused pass mutates no row"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                format!(
+                    "MATCH (s:LegacyNamespaceRecoveryState {{id: '{NAMESPACE_RECOVERY_SENTINEL_ID}'}}) WHERE s.payload = 'not-json' RETURN count(s)"
+                )
+            )
+            .await,
+            1,
+            "the unreadable ledger is left as it was"
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): ownership is proven per row, not
+    /// just at the sentinel. A forged owner or an extra row under the ledger name
+    /// refuses the leg and leaves the table exactly as found.
+    #[tokio::test]
+    async fn a_forged_owner_or_extra_ledger_row_is_refused_and_left_untouched() {
+        let forged_schema =
+            "CREATE NODE TABLE LegacyNamespaceRecoveryState (id STRING, state STRING, owner STRING, payload STRING, PRIMARY KEY (id))"
+                .to_string();
+        // Subcase A: the sentinel's owner token is not this migration's.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("forged-owner.lbug");
+        let statements = vec![
+            forged_schema.clone(),
+            "CREATE (:LegacyNamespaceRecoveryState {id: '__legacy_namespace_recovery__', state: 'in_progress', owner: 'someone-else', payload: '{}'})".to_string(),
+            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+        ];
+        let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &statement_refs);
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("namespace_recovery_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert_eq!(stored_namespace(&store, "src/a.rs").await, None);
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:LegacyNamespaceRecoveryState) WHERE s.owner = 'someone-else' RETURN count(s)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "the forged ledger is untouched"
+        );
+        drop(store);
+
+        // Subcase B: a correct sentinel plus a row this migration never writes.
+        let db = dir.path().join("extra-row.lbug");
+        let statements = vec![
+            forged_schema,
+            format!(
+                "CREATE (:LegacyNamespaceRecoveryState {{id: '{NAMESPACE_RECOVERY_SENTINEL_ID}', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: '{{\"has_namespace_column\":true,\"pristine_legacy_store\":true,\"saw_scoped_row\":false}}'}})"
+            ),
+            format!(
+                "CREATE (:LegacyNamespaceRecoveryState {{id: 'user-extra', state: 'in_progress', owner: '{NAMESPACE_RECOVERY_OWNER_TOKEN}', payload: '[\"src/a.rs\"]'}})"
+            ),
+            insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+        ];
+        let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &statement_refs);
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("namespace_recovery_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert_eq!(stored_namespace(&store, "src/a.rs").await, None);
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:LegacyNamespaceRecoveryState) RETURN count(s)".to_string()
+            )
+            .await,
+            2,
+            "both foreign rows are untouched"
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the pass-1 evidence a retry
+    /// restores is what the interrupted pass actually decided from. A pending
+    /// generation-scoped row makes the store non-pristine for the
+    /// uncorroborated-metadata path; recomputing that on retry (where the scoped
+    /// row is already namespace'd) would recover a metadata-only row that the
+    /// uninterrupted pass quarantines.
+    #[tokio::test]
+    async fn a_pass_one_retry_keeps_the_scoped_and_precolumn_evidence_it_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl_without_namespace(),
+            &[
+                &insert_row_with_location("alpha::7::src/evil.rs", None, "{}", "src/evil.rs"),
+                &insert_row("src/a.rs", None, r#"{"namespace":"alpha"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::NamespaceRecoveryAfterFirstRowMutation],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted recovery never blocks the open");
+            assert_eq!(
+                stored_namespace(&store, "alpha::7::src/evil.rs")
+                    .await
+                    .as_deref(),
+                Some("alpha"),
+                "pass 1 recovers the scoped row before the injected crash"
+            );
+            let payload = namespace_recovery_payload(&store).await.unwrap_or_default();
+            assert!(
+                payload.contains(r#""saw_scoped_row":true"#),
+                "the scoped-row evidence is durable: {payload}"
+            );
+            assert!(
+                payload.contains(r#""has_namespace_column":false"#),
+                "the pre-column store shape is durable: {payload}"
+            );
+            assert!(
+                payload.contains(r#""pristine_legacy_store":true"#),
+                "the pristine verdict is durable: {payload}"
+            );
+        }
+
+        store.init("alpha").await.expect("the retry completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered, 0,
+            "the restored scoped-row evidence blocks the metadata-only recovery: {report:?}"
+        );
+        assert_eq!(
+            report.quarantined, 1,
+            "the metadata-only row is quarantined as on an uninterrupted pass: {report:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/a.rs").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("complete")
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the sentinel payload carries
+    /// only the three verdicts, and the pending ids travel in bounded chunks, so
+    /// no statement is asked to hold the whole pending set.
+    #[test]
+    fn namespace_recovery_payload_and_chunks_round_trip() {
+        let evidence = NamespaceRecoveryEvidence {
+            has_namespace_column: false,
+            pristine_legacy_store: true,
+            saw_scoped_row: false,
+            eligible_ids: ["b".to_string(), "a".to_string()].into_iter().collect(),
+        };
+        let payload = evidence.to_payload();
+        assert_eq!(
+            NamespaceRecoveryHeader::from_payload(&payload),
+            Some(NamespaceRecoveryHeader {
+                has_namespace_column: false,
+                pristine_legacy_store: true,
+                saw_scoped_row: false,
+            })
+        );
+        assert!(
+            !payload.contains("eligible_ids") && !payload.contains("\"a\""),
+            "the sentinel carries no id payload: {payload}"
+        );
+        let chunks = namespace_recovery_chunk_payloads(&evidence.eligible_ids);
+        assert_eq!(chunks, vec![r#"["a","b"]"#.to_string()]);
+        // A payload that lost a field, or carries the wrong type, is refused
+        // rather than half-restored.
+        assert_eq!(
+            NamespaceRecoveryHeader::from_payload(r#"{"pristine_legacy_store":true}"#),
+            None
+        );
+        assert_eq!(
+            NamespaceRecoveryHeader::from_payload(
+                r#"{"has_namespace_column":false,"pristine_legacy_store":true,"saw_scoped_row":"no"}"#
+            ),
+            None
+        );
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): chunking is what bounds the
+    /// persisted eligibility. Thousands of long ids must produce many chunks,
+    /// none of them near the engine's statement bound, and lose nothing.
+    #[test]
+    fn namespace_recovery_chunks_bound_thousands_of_long_ids() {
+        let ids: BTreeSet<String> = (0..4000)
+            .map(|index| format!("src/{:0>8}/{}.rs", index, "x".repeat(200)))
+            .collect();
+        let chunks = namespace_recovery_chunk_payloads(&ids);
+        assert!(
+            chunks.len() > 100,
+            "4000 long ids must span many chunks, got {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            let literal = escape_ladybug_string(chunk);
+            assert!(
+                literal.len() <= NAMESPACE_RECOVERY_CHUNK_MAX_BYTES,
+                "a chunk payload literal must stay bounded, got {} bytes",
+                literal.len()
+            );
+            let parsed: Vec<String> = serde_json::from_str(chunk).expect("a JSON id array");
+            assert!(!parsed.is_empty(), "no empty chunk is written");
+        }
+        let restored: BTreeSet<String> = chunks
+            .iter()
+            .flat_map(|chunk| serde_json::from_str::<Vec<String>>(chunk).expect("id array"))
+            .collect();
+        assert_eq!(restored, ids, "chunking loses no id and invents none");
+    }
+
+    /// PR #485 review (`PRRT_kwDOSGVZFM69QU8y`): the bounded chunks have to work
+    /// through a real store, not just in memory. A pristine legacy store with
+    /// thousands of long pending ids is interrupted after its first mutation;
+    /// the ledger must hold the ids in many bounded rows and the retry must
+    /// recover every original row with zero quarantine.
+    #[tokio::test]
+    async fn an_interrupted_recovery_chunks_thousands_of_long_ids_and_still_completes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let ids: Vec<String> = (0..2000)
+            .map(|index| format!("src/{:0>8}/{}.rs", index, "x".repeat(180)))
+            .collect();
+        let statements: Vec<String> = ids
+            .iter()
+            .map(|id| insert_row(id, None, r#"{"namespace":"alpha"}"#))
+            .collect();
+        let statement_refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl_without_namespace(), &statement_refs);
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::NamespaceRecoveryAfterFirstRowMutation],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted recovery never blocks the open");
+            let report = store.last_migration_report().expect("migration report");
+            assert!(
+                report
+                    .skipped_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("namespace_recovery_failed"),
+                "unexpected report: {report:?}"
+            );
+        }
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("in_progress")
+        );
+        let chunks = namespace_recovery_chunk_rows(&store).await;
+        assert!(
+            chunks.len() > 20,
+            "the pending set must be spread over many bounded rows, got {}",
+            chunks.len()
+        );
+        let mut ledger_ids: BTreeSet<String> = BTreeSet::new();
+        for (position, (index, payload)) in chunks.iter().enumerate() {
+            assert_eq!(*index, position, "the chunk sequence is contiguous");
+            assert!(
+                escape_ladybug_string(payload).len() <= NAMESPACE_RECOVERY_CHUNK_MAX_BYTES,
+                "chunk {index} exceeds the statement bound"
+            );
+            ledger_ids.extend(serde_json::from_str::<Vec<String>>(payload).expect("id array"));
+        }
+        assert_eq!(
+            ledger_ids,
+            ids.iter().cloned().collect::<BTreeSet<_>>(),
+            "the ledger holds every original id and nothing else"
+        );
+
+        store.init("alpha").await.expect("the retry completes");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
+        assert_eq!(
+            report.null_namespace_recovered,
+            ids.len() - 1,
+            "the retry recovers every remaining original row: {report:?}"
+        );
+        assert_eq!(
+            report.quarantined, 0,
+            "restored eligibility quarantines nothing: {report:?}"
+        );
+        assert_eq!(count_memory(&store, "m.namespace IS NULL").await, 0);
+        assert_eq!(
+            count_memory(&store, &format!("m.namespace = '{QUARANTINE_NAMESPACE}'")).await,
+            0
+        );
+        assert_eq!(
+            namespace_recovery_state(&store).await.as_deref(),
+            Some("complete"),
+            "the finished pass spends its eligibility"
+        );
+        assert!(
+            namespace_recovery_chunk_rows(&store).await.is_empty(),
+            "a complete ledger drops its chunk rows"
+        );
+    }
+
+    /// `#3`: a syntactically valid forged scoped id must not recover a tenant by
+    /// itself. Pass 1 requires independent structural evidence (an incident edge
+    /// or a unique qualified sibling); a forged `victim::<gen>::<path>` row with
+    /// neither is quarantined even when a `victim` tenant and a matching forged
+    /// metadata claim exist.
+    #[tokio::test]
+    async fn pass_one_quarantines_forged_valid_scoped_id_without_corroboration() {
+        // Subcase A: a real multi-tenant store, so the pristine exception can
+        // never apply.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let statements = vec![
+            rel_table_ddl().to_string(),
+            insert_row("victim-row", Some("victim"), "{}"),
+            insert_row("attacker-row", Some("attacker"), "{}"),
+            // A well-formed scoped id and no evidence at all.
+            insert_row_with_location("victim::7::secret", None, "{}", "secret"),
+            // A well-formed scoped id and a matching metadata claim, but still
+            // no independent evidence.
+            insert_row_with_location(
+                "victim::8::forged-meta",
+                None,
+                r#"{"namespace":"victim"}"#,
+                "forged-meta",
+            ),
+            // The positive control: an incident edge pins this row to `victim`.
+            insert_row_with_location("victim::9::real.rs", None, "{}", "real.rs"),
+            "MATCH (a:Memory {id: 'victim::9::real.rs'}), (b:Memory {id: 'victim-row'}) \
+             CREATE (a)-[:RELATES_TO {source: 'victim', valid_to: 0}]->(b)"
+                .to_string(),
+        ];
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+
+        let store = open(&db);
+        store
+            .init("attacker")
+            .await
+            .expect("migration never blocks open");
+        for forged in ["victim::7::secret", "victim::8::forged-meta"] {
+            assert_eq!(
+                stored_namespace(&store, forged).await.as_deref(),
+                Some(QUARANTINE_NAMESPACE),
+                "{forged} has no corroboration and must be quarantined"
+            );
+            assert!(
+                store
+                    .get("victim", forged)
+                    .await
+                    .expect("victim lookup")
+                    .is_none(),
+                "{forged} must never surface under the victim tenant"
+            );
+        }
+        assert_eq!(
+            stored_namespace(&store, "victim::9::real.rs")
+                .await
+                .as_deref(),
+            Some("victim"),
+            "the edge-corroborated row recovers, so the quarantines are not vacuous"
+        );
+
+        // Subcase B: a single-row store that already has a namespace column is
+        // not the pristine fixture either, so an uncorroborated forged scoped id
+        // is quarantined rather than exposed to the tenant it names.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row_with_location(
+                "victim::7::secret",
+                None,
+                "{}",
+                "secret",
+            )],
+        );
+
+        let store = open(&db);
+        store
+            .init("alpha")
+            .await
+            .expect("migration never blocks open");
+        assert_eq!(
+            stored_namespace(&store, "victim::7::secret")
+                .await
+                .as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert!(store
+            .get("victim", "victim::7::secret")
+            .await
+            .expect("victim lookup")
+            .is_none());
+    }
+
+    /// `#9`: a store that already holds only quarantined rows is not a pristine
+    /// pre-namespace-column store either — the quarantine namespace is a
+    /// non-NULL namespace written by a modern binary.
+    #[tokio::test]
+    async fn a_quarantine_only_store_rejects_uncorroborated_metadata_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("prior-orphan", Some(QUARANTINE_NAMESPACE), "{}"),
+                &insert_row("forged-row", None, r#"{"namespace":"beta"}"#),
+            ],
+        );
+
+        let store = open(&db);
+        store
+            .init("alpha")
+            .await
+            .expect("migration never blocks open");
+        assert_eq!(
+            stored_namespace(&store, "prior-orphan").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE)
+        );
+        assert_eq!(
+            stored_namespace(&store, "forged-row").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE),
+            "quarantined rows are durable evidence of a modern store"
+        );
+        assert!(store
+            .get("beta", "forged-row")
+            .await
+            .expect("beta lookup")
+            .is_none());
+    }
+
+    /// `#9`: an edge already incident on another tenant contradicts a
+    /// metadata claim, so the row is quarantined; without the edge the same
+    /// row is recovered.
+    #[tokio::test]
+    async fn an_incident_edge_to_another_tenant_blocks_metadata_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let statements = vec![
+            rel_table_ddl().to_string(),
+            insert_row("beta-tenant", Some("beta"), "{}"),
+            insert_row_with_location("alpha::5::src/c.rs", Some("alpha"), "{}", "src/c.rs"),
+            insert_row_with_location("src/c.rs", None, r#"{"namespace":"alpha"}"#, "src/c.rs"),
+            edge_statement("RELATES_TO", "src/c.rs", "beta-tenant", "beta"),
+            insert_row_with_location("alpha::5::src/d.rs", Some("alpha"), "{}", "src/d.rs"),
+            insert_row_with_location("src/d.rs", None, r#"{"namespace":"alpha"}"#, "src/d.rs"),
+        ];
+        let refs: Vec<&str> = statements.iter().map(String::as_str).collect();
+        seed(&db, &memory_ddl("id"), &refs);
+
+        let store = open(&db);
+        store
+            .init("alpha")
+            .await
+            .expect("migration never blocks open");
+        assert_eq!(
+            stored_namespace(&store, "src/c.rs").await.as_deref(),
+            Some(QUARANTINE_NAMESPACE),
+            "an edge to another tenant contradicts the claim"
+        );
+        assert_eq!(
+            stored_namespace(&store, "src/d.rs").await.as_deref(),
+            Some("alpha"),
+            "the corroborated sibling with no conflicting edge is recovered"
+        );
+    }
+
+    /// `#11`: a legacy bare path that begins with `"alpha::"` is aliased onto
+    /// its doubled qualified id and updated/read through both spellings.
+    #[tokio::test]
+    async fn a_bare_prefixed_identity_is_updated_through_the_qualified_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row_with_location(
+                "alpha::foo",
+                Some("alpha"),
+                "{}",
+                "alpha::foo",
+            )],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            alias_target(&store, "alpha::alpha::foo").await.as_deref(),
+            Some("alpha::foo")
+        );
+
+        store
+            .upsert(
+                "alpha",
+                "alpha::alpha::foo",
+                vec![0.0; DIMS],
+                row_payload("qualified update"),
+            )
+            .await
+            .expect("the qualified write lands");
+        assert_eq!(count_memory(&store, "m.namespace = 'alpha'").await, 1);
+        let (_, by_qualified) = store
+            .get("alpha", "alpha::alpha::foo")
+            .await
+            .expect("qualified lookup")
+            .expect("the row resolves through the alias");
+        assert_eq!(by_qualified.content, "qualified update");
+        let (_, by_bare) = store
+            .get("alpha", "alpha::foo")
+            .await
+            .expect("bare lookup")
+            .expect("the row keeps its stored id");
+        assert_eq!(by_bare.content, "qualified update");
+    }
+
+    /// `#11`: publishing a generation-scoped copy archives the bare prefixed
+    /// row and repoints the doubled identity at the published row.
+    #[tokio::test]
+    async fn publishing_archives_a_bare_prefixed_row_and_repoints_its_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row_with_location(
+                "alpha::foo",
+                Some("alpha"),
+                "{}",
+                "alpha::foo",
+            )],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        let generation = store.begin_generation("alpha", "source-a").await.unwrap();
+        store
+            .upsert(
+                "alpha",
+                "alpha::1::alpha::foo",
+                vec![0.0; DIMS],
+                row_payload("published"),
+            )
+            .await
+            .expect("the staged write lands");
+        store
+            .publish_generation("alpha", "source-a", generation)
+            .await
+            .expect("the generation publishes");
+
+        assert_eq!(
+            alias_target(&store, "alpha::alpha::foo").await.as_deref(),
+            Some("alpha::1::alpha::foo")
+        );
+        assert!(
+            store
+                .get_quarantined("alpha::foo")
+                .await
+                .expect("recovery lookup")
+                .is_some(),
+            "the superseded bare row is archived into quarantine"
+        );
+        assert!(store
+            .get("alpha", "alpha::1::alpha::foo")
+            .await
+            .expect("published lookup")
+            .is_some());
+    }
+
+    /// `#11`: a bare `foo` and a bare `alpha::foo` coexist without either
+    /// being aliased onto the other.
+    #[tokio::test]
+    async fn coexisting_bare_paths_do_not_cross_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row("foo", Some("alpha"), "{}"),
+                &insert_row_with_location("alpha::foo", Some("alpha"), "{}", "alpha::foo"),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert!(
+            alias_target(&store, "alpha::foo").await.is_none(),
+            "the exact qualified id is already owned by a live row"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::alpha::foo").await.as_deref(),
+            Some("alpha::foo")
+        );
+        assert_eq!(count_memory(&store, "m.namespace = 'alpha'").await, 2);
+    }
+
+    /// `#11`: a location-less bare row whose id begins with `"alpha::"` is
+    /// updated in place by a qualified re-ingest, and reads agree.
+    #[tokio::test]
+    async fn a_locationless_prefixed_bare_row_is_updated_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row_with_location(
+                "alpha::bar",
+                Some("alpha"),
+                "{}",
+                "",
+            )],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        store
+            .upsert(
+                "alpha",
+                "alpha::alpha::bar",
+                vec![0.0; DIMS],
+                row_payload("re-ingested"),
+            )
+            .await
+            .expect("the qualified re-ingest lands");
+        assert_eq!(count_memory(&store, "m.namespace = 'alpha'").await, 1);
+        let (_, by_qualified) = store
+            .get("alpha", "alpha::alpha::bar")
+            .await
+            .expect("qualified read")
+            .expect("the read path resolves the same row");
+        assert_eq!(by_qualified.content, "re-ingested");
+        let (_, by_bare) = store
+            .get("alpha", "alpha::bar")
+            .await
+            .expect("bare read")
+            .expect("the row keeps its stored id");
+        assert_eq!(by_bare.content, "re-ingested");
+    }
+
+    /// `#11`: a symbol row under a legacy bare path that begins with
+    /// `"alpha::"` carries the *prefix* as its location
+    /// (`id = "alpha::foo#fn_bar"`, `location = "alpha::foo"`), so a qualified
+    /// re-ingest lands on it instead of adding a duplicate, and the write turn
+    /// records the durable bridge for the reads that follow.
+    #[tokio::test]
+    async fn a_symbol_under_a_prefixed_bare_path_is_updated_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row_with_location("alpha::foo", Some("alpha"), "{}", "alpha::foo"),
+                &insert_row_with_location("alpha::foo#fn_bar", Some("alpha"), "{}", "alpha::foo"),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        // Retire the migration alias so only the writer-turn fallback can
+        // identify the row, exactly as for a bare path an older binary wrote
+        // after `init` last built the alias table.
+        let retire = format!(
+            "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) DELETE a",
+            escape_ladybug_string("alpha::alpha::foo#fn_bar")
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&retire)?;
+                Ok(())
+            })
+            .await
+            .expect("migration alias retired");
+        store.invalidate_legacy_aliases();
+        assert!(alias_target(&store, "alpha::alpha::foo#fn_bar")
+            .await
+            .is_none());
+
+        store
+            .upsert(
+                "alpha",
+                "alpha::alpha::foo#fn_bar",
+                vec![0.0; DIMS],
+                row_payload("symbol update"),
+            )
+            .await
+            .expect("the qualified symbol write lands");
+        assert_eq!(
+            count_memory(&store, "m.namespace = 'alpha'").await,
+            2,
+            "the write lands on the existing symbol row, not a duplicate"
+        );
+        let (_, by_qualified) = store
+            .get("alpha", "alpha::alpha::foo#fn_bar")
+            .await
+            .expect("qualified read")
+            .expect("the bridge resolves the same row");
+        assert_eq!(by_qualified.content, "symbol update");
+        let (_, by_stored) = store
+            .get("alpha", "alpha::foo#fn_bar")
+            .await
+            .expect("stored-id read")
+            .expect("the row keeps its stored id");
+        assert_eq!(by_stored.content, "symbol update");
+        assert_eq!(
+            alias_target(&store, "alpha::alpha::foo#fn_bar")
+                .await
+                .as_deref(),
+            Some("alpha::foo#fn_bar"),
+            "the upsert turn records the durable bridge"
+        );
+    }
+
+    /// `#11`: resolving a prefixed bare row in order to delete it must not
+    /// record a `LegacyIdAlias`; the alias would outlive the row it names and
+    /// every later qualified read would chase a missing id.
+    #[tokio::test]
+    async fn deleting_a_prefixed_bare_row_leaves_no_alias_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row_with_location(
+                "alpha::bar",
+                Some("alpha"),
+                "{}",
+                "",
+            )],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        // A location-less prefixed path is not aliased by migration, so the
+        // delete itself has to resolve the stored row through the fallback.
+        assert!(alias_target(&store, "alpha::alpha::bar").await.is_none());
+
+        store
+            .delete("alpha", "alpha::alpha::bar")
+            .await
+            .expect("the qualified delete resolves and removes the stored row");
+        assert_eq!(count_memory(&store, "m.namespace = 'alpha'").await, 0);
+        assert!(
+            alias_target(&store, "alpha::alpha::bar").await.is_none(),
+            "a delete must not persist an alias to the row it removed"
+        );
+    }
+
+    /// `#11`: a bare `alpha::foo` coexists with the canonical row
+    /// `alpha::alpha::foo`. Migration suppresses the bare alias because the
+    /// canonical identity already has a live owner, so the prefixed fallback
+    /// must not divert a qualified read, write, or delete onto the bare row;
+    /// doing so would overwrite the bare row and leave the canonical row stale.
+    #[tokio::test]
+    async fn prefixed_bare_fallback_preserves_coexisting_canonical_owner_on_upsert_read_and_delete()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row_with_content("alpha::foo", Some("alpha"), "alpha::foo", "bare-content"),
+                &insert_row_with_content(
+                    "alpha::alpha::foo",
+                    Some("alpha"),
+                    "alpha::foo",
+                    "canonical-content",
+                ),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert!(
+            alias_target(&store, "alpha::alpha::foo").await.is_none(),
+            "the canonical owner suppresses the bare alias"
+        );
+        assert_eq!(
+            store
+                .resolve_legacy_alias("alpha", "alpha::alpha::foo")
+                .await
+                .expect("alias resolution"),
+            None,
+            "the fallback must not claim the bare row the canonical owner supersedes"
+        );
+
+        let (_, canonical) = store
+            .get("alpha", "alpha::alpha::foo")
+            .await
+            .expect("canonical read")
+            .expect("the canonical row is the qualified identity");
+        assert_eq!(canonical.content, "canonical-content");
+
+        store
+            .upsert(
+                "alpha",
+                "alpha::alpha::foo",
+                vec![0.0; DIMS],
+                row_payload("updated-canonical"),
+            )
+            .await
+            .expect("the canonical write lands");
+        let (_, updated) = store
+            .get("alpha", "alpha::alpha::foo")
+            .await
+            .expect("canonical read after update")
+            .expect("the canonical row still resolves");
+        assert_eq!(updated.content, "updated-canonical");
+        let (_, bare) = store
+            .get("alpha", "alpha::foo")
+            .await
+            .expect("bare read after update")
+            .expect("the bare row is left in place");
+        assert_eq!(
+            bare.content, "bare-content",
+            "the canonical write must not overwrite the coexisting bare row"
+        );
+
+        store
+            .delete("alpha", "alpha::alpha::foo")
+            .await
+            .expect("the qualified delete removes the canonical row");
+        assert_eq!(
+            count_memory(&store, "m.namespace = 'alpha'").await,
+            1,
+            "only the canonical row is removed"
+        );
+        let (_, remaining) = store
+            .get("alpha", "alpha::foo")
+            .await
+            .expect("bare read after delete")
+            .expect("the bare row survives the canonical delete");
+        assert_eq!(remaining.content, "bare-content");
+    }
+
+    /// `#11`: a bare `alpha::foo` coexists with the generation-scoped owner
+    /// `alpha::7::alpha::foo` of the same canonical identity. Migration
+    /// suppresses the bare alias here too, so the fallback must not divert a
+    /// scoped write onto the bare row.
+    #[tokio::test]
+    async fn prefixed_bare_fallback_preserves_coexisting_scoped_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row_with_content("alpha::foo", Some("alpha"), "alpha::foo", "bare-content"),
+                &insert_row_with_content(
+                    "alpha::7::alpha::foo",
+                    Some("alpha"),
+                    "alpha::foo",
+                    "scoped-content",
+                ),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            store
+                .resolve_legacy_alias("alpha", "alpha::alpha::foo")
+                .await
+                .expect("alias resolution"),
+            None,
+            "the scoped owner suppresses the bare alias for the canonical id"
+        );
+        assert_eq!(
+            store
+                .resolve_legacy_alias("alpha", "alpha::7::alpha::foo")
+                .await
+                .expect("scoped alias resolution"),
+            None,
+            "the scoped request names its own live row, never the bare fallback"
+        );
+
+        store
+            .upsert(
+                "alpha",
+                "alpha::7::alpha::foo",
+                vec![0.0; DIMS],
+                row_payload("updated-scoped"),
+            )
+            .await
+            .expect("the scoped write lands");
+        let (_, scoped) = store
+            .get("alpha", "alpha::7::alpha::foo")
+            .await
+            .expect("scoped read after update")
+            .expect("the scoped row still resolves");
+        assert_eq!(scoped.content, "updated-scoped");
+        let (_, bare) = store
+            .get("alpha", "alpha::foo")
+            .await
+            .expect("bare read after update")
+            .expect("the bare row is left in place");
+        assert_eq!(
+            bare.content, "bare-content",
+            "the scoped write must not overwrite the coexisting bare row"
+        );
+    }
+
+    /// `#2`: a protected row whose namespace is still `NULL` still owns its id.
+    /// The in-turn collision check must treat a `NULL` namespace as a foreign
+    /// owner instead of silently relocating that row into the writing tenant.
+    #[tokio::test]
+    async fn upsert_refuses_a_null_namespace_row_that_owns_the_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row_with_location(
+                "shared-id",
+                None,
+                r#"{"eligibility":"private"}"#,
+                "shared-id",
+            )],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            stored_namespace(&store, "shared-id").await,
+            None,
+            "a protected import keeps its NULL namespace"
+        );
+
+        let error = store
+            .upsert(
+                "alpha",
+                "shared-id",
+                vec![0.0; DIMS],
+                row_payload("must not relocate"),
+            )
+            .await
+            .expect_err("a NULL-namespace row is a cross-namespace collision");
+        assert!(
+            format!("{error}").contains("cross-namespace id collision"),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            stored_namespace(&store, "shared-id").await,
+            None,
+            "the refused write left the namespace untouched"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (m:Memory {id: 'shared-id'}) WHERE m.content = 'content-shared-id' RETURN count(m)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "the refused write left the row's content untouched"
+        );
+    }
+
+    /// `#3`: Pass 1 recovers a generation-scoped `NULL`-namespace row only when
+    /// the scoped namespace can actually name a tenant. An invalid scoped
+    /// namespace (`bad/ns::7::...`) or the reserved quarantine namespace must be
+    /// quarantined (or left untouched when protected), never assigned.
+    #[tokio::test]
+    async fn pass_one_never_recovers_an_invalid_or_reserved_scoped_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let reserved = format!("{QUARANTINE_NAMESPACE}::7::src/b.rs");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                &insert_row_with_location("bad/ns::7::src/a.rs", None, "{}", "src/a.rs"),
+                &insert_row_with_location(&reserved, None, "{}", "src/b.rs"),
+                &insert_row_with_location(
+                    "bad/ns::7::src/c.rs",
+                    None,
+                    r#"{"eligibility":"private"}"#,
+                    "src/c.rs",
+                ),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            split_scoped_id("bad/ns::7::src/a.rs")
+                .expect("the id is generation-scoped")
+                .0,
+            "bad/ns"
+        );
+        assert_eq!(
+            split_scoped_id(&reserved)
+                .expect("the id is generation-scoped")
+                .0,
+            QUARANTINE_NAMESPACE
+        );
+        assert_eq!(
+            stored_namespace(&store, "bad/ns::7::src/a.rs")
+                .await
+                .as_deref(),
+            Some(QUARANTINE_NAMESPACE),
+            "a slash-bearing scoped namespace is never assigned"
+        );
+        assert_eq!(
+            stored_namespace(&store, &reserved).await.as_deref(),
+            Some(QUARANTINE_NAMESPACE),
+            "the reserved scoped namespace is never assigned"
+        );
+        assert_eq!(
+            stored_namespace(&store, "bad/ns::7::src/c.rs").await,
+            None,
+            "a protected import with an invalid claim is left untouched"
+        );
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(report.null_namespace_recovered, 0);
+        assert_eq!(report.quarantined, 2);
+    }
+
+    /// `#4`: the incident-edge `table_info` probe decides whether `r.source` is
+    /// read. A probe failure must abort recovery, not silently omit that
+    /// evidence and recover a row with a conflicting edge `source` into the
+    /// wrong tenant.
+    #[tokio::test]
+    async fn an_incident_edge_probe_failure_aborts_namespace_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                rel_table_ddl(),
+                &insert_row("alpha-node", Some("alpha"), "{}"),
+                &insert_row_with_location("alpha::7::src/main.rs", None, "{}", "src/main.rs"),
+                "MATCH (a:Memory {id: 'alpha::7::src/main.rs'}), (b:Memory {id: 'alpha-node'}) \
+                 CREATE (a)-[:RELATES_TO {source: 'beta'}]->(b)",
+            ],
+        );
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(&store, &[fault_injection::Fault::EdgeTableInfoProbe]);
+            store.init("alpha").await.expect("the open never blocks");
+            let report = store.last_migration_report().expect("migration report");
+            assert!(
+                report
+                    .skipped_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("namespace_recovery_failed"),
+                "unexpected report: {report:?}"
+            );
+            assert_eq!(
+                stored_namespace(&store, "alpha::7::src/main.rs").await,
+                None,
+                "the failed probe must not recover the row"
+            );
+        }
+
+        // With the probe healthy, the conflicting edge `source` is read and the
+        // row is quarantined instead of recovered.
+        store.init("alpha").await.expect("the retry runs");
+        assert_eq!(
+            stored_namespace(&store, "alpha::7::src/main.rs")
+                .await
+                .as_deref(),
+            Some(QUARANTINE_NAMESPACE),
+            "the conflicting edge source quarantines the row"
+        );
+    }
+
+    /// `#5`: a table named like the alias ledger but owned by someone else (or
+    /// written by an incompatible schema) must never be read as the ledger or
+    /// overwritten by the migration.
+    #[tokio::test]
+    async fn an_incompatible_alias_ledger_schema_is_refused_and_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, payload STRING, PRIMARY KEY (id))",
+                "CREATE (:LegacyAliasMigrationState {id: '__legacy_alias_migration__', payload: 'user-data'})",
+                legacy_row.as_str(),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        let reason = report.skipped_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("alias_recording_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            reason.contains("incompatible schema"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            !table_exists(&store, "LegacyIdAlias").await,
+            "the refused leg never creates the alias table"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:LegacyAliasMigrationState {id: '__legacy_alias_migration__'}) WHERE s.payload = 'user-data' RETURN count(s)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "the user-owned ledger row is untouched"
+        );
+    }
+
+    /// `#5`: an *exact-schema* user table is still not migration-owned. The
+    /// ledger only overwrites a table it can prove it wrote — exact columns plus
+    /// a single sentinel row carrying the migration owner token and a legal
+    /// state. A user sentinel with its own state/owner, or a legacy 2-column
+    /// sentinel, must be refused and left byte-for-byte untouched.
+    #[tokio::test]
+    async fn an_exact_schema_user_owned_alias_ledger_sentinel_is_refused_and_left_untouched() {
+        // Subcase A: exactly the 3-column migration schema, but the sentinel
+        // row belongs to a user service.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, state STRING, owner STRING, PRIMARY KEY (id))",
+                "CREATE (:LegacyAliasMigrationState {id: '__legacy_alias_migration__', state: 'user-state', owner: 'user-service'})",
+                legacy_row.as_str(),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        let reason = report.skipped_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("alias_recording_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            !table_exists(&store, "LegacyIdAlias").await,
+            "the refused leg never creates the alias table"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:LegacyAliasMigrationState) WHERE s.state = 'user-state' AND s.owner = 'user-service' RETURN count(s)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "the user-owned sentinel keeps its own state and owner"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:LegacyAliasMigrationState) RETURN count(s)".to_string()
+            )
+            .await,
+            1,
+            "no migration row was merged into the user table"
+        );
+
+        // Subcase B: the pre-ownership 2-column ledger shape is also foreign
+        // now — a user table cannot be adopted by schema coincidence.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, state STRING, PRIMARY KEY (id))",
+                "CREATE (:LegacyAliasMigrationState {id: '__legacy_alias_migration__', state: 'user-state'})",
+                legacy_row.as_str(),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("alias_recording_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            !table_exists(&store, "LegacyIdAlias").await,
+            "the refused leg never creates the alias table"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (s:LegacyAliasMigrationState) WHERE s.state = 'user-state' RETURN count(s)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "the 2-column user sentinel is untouched"
+        );
+    }
+
+    /// The single owned, `complete` sentinel the alias ledger must hold after a
+    /// successful pass (`#16`).
+    async fn assert_single_owned_complete_ledger(store: &LadybugStore) {
+        let sentinel = escape_ladybug_string(ALIAS_MIGRATION_SENTINEL_ID);
+        let owner = escape_ladybug_string(ALIAS_MIGRATION_OWNER_TOKEN);
+        assert_eq!(
+            query_count(
+                store,
+                format!(
+                    "MATCH (s:{ALIAS_MIGRATION_STATE_TABLE}) WHERE s.id = '{sentinel}' \
+                     AND s.state = 'complete' AND s.owner = '{owner}' RETURN count(s)"
+                ),
+            )
+            .await,
+            1,
+            "the ledger holds exactly one owned complete sentinel"
+        );
+        assert_eq!(
+            query_count(
+                store,
+                format!("MATCH (s:{ALIAS_MIGRATION_STATE_TABLE}) RETURN count(s)"),
+            )
+            .await,
+            1,
+            "the ledger holds no other rows"
+        );
+    }
+
+    /// An interrupted first ledger initialization must leave neither a ledger
+    /// nor an alias table, and must still report the failed leg (`#16`).
+    async fn assert_interrupted_alias_ledger_init_leaves_nothing(store: &LadybugStore) {
+        let report = store.last_migration_report().expect("migration report");
+        assert!(
+            report
+                .skipped_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("alias_recording_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            !table_exists(store, ALIAS_MIGRATION_STATE_TABLE).await,
+            "an interrupted staging pass publishes no ledger"
+        );
+        assert!(
+            !table_exists(store, "LegacyIdAlias").await,
+            "the failed leg never creates the alias table"
+        );
+    }
+
+    /// A qualified write over the recovered alias updates the legacy bare row in
+    /// place rather than inserting a duplicate (`#16`).
+    async fn assert_qualified_write_updates_bare_row(store: &LadybugStore) {
+        store
+            .upsert(
+                "alpha",
+                "alpha::src/a.rs",
+                vec![0.0; DIMS],
+                row_payload("updated"),
+            )
+            .await
+            .expect("the qualified write lands through the recovered alias");
+        assert_eq!(
+            count_memory(store, "m.namespace = 'alpha'").await,
+            1,
+            "the qualified write created no duplicate"
+        );
+        let (_, row) = store
+            .get("alpha", "alpha::src/a.rs")
+            .await
+            .expect("lookup")
+            .expect("the bare row still exists");
+        assert_eq!(row.content, "updated", "the bare row was updated in place");
+    }
+
+    /// `#16`: engine DDL is auto-commit, so initializing the alias ledger with a
+    /// bare `CREATE` could leave an empty, unowned table under the ledger name if
+    /// the open died before its sentinel row — and every later retry would then
+    /// refuse that table, blocking the alias leg forever. Initialization is
+    /// staged instead: create a scratch table, commit the sentinel row there, and
+    /// publish it with one atomic rename. An interrupt before the sentinel or
+    /// before the rename must leave no ledger at all, the retry must complete
+    /// with one owned sentinel, and the recovered alias must still let a
+    /// qualified write update the legacy bare row in place.
+    #[tokio::test]
+    async fn an_interrupted_alias_ledger_initialization_recovers_cleanly_on_retry() {
+        // Subcase A: the failure lands after the scratch `CREATE NODE TABLE` and
+        // before the sentinel row is inserted.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
+        seed(&db, &memory_ddl("id"), &[legacy_row.as_str()]);
+
+        let store = open(&db);
+        {
+            let _faults = FaultGuard::arm(
+                &store,
+                &[fault_injection::Fault::AliasLedgerInitBeforeSentinel],
+            );
+            store
+                .init("alpha")
+                .await
+                .expect("an interrupted ledger stage never blocks the open");
+            assert_interrupted_alias_ledger_init_leaves_nothing(&store).await;
+        }
+
+        store.init("alpha").await.expect("the retry stages again");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(
+            report.skipped_reason, None,
+            "the retried open completes every leg"
+        );
+        assert!(
+            report.aliases_recorded >= 1,
+            "the retry records the missing alias: {report:?}"
+        );
+        assert_single_owned_complete_ledger(&store).await;
+        assert_qualified_write_updates_bare_row(&store).await;
+
+        // Subcase B: the failure lands after the sentinel row is committed to
+        // the staging table and before the publish rename.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
+        seed(&db, &memory_ddl("id"), &[legacy_row.as_str()]);
+
+        let store = open(&db);
+        {
+            let _faults =
+                FaultGuard::arm(&store, &[fault_injection::Fault::AliasLedgerPublishRename]);
+            store
+                .init("alpha")
+                .await
+                .expect("an unpublished ledger stage never blocks the open");
+            assert_interrupted_alias_ledger_init_leaves_nothing(&store).await;
+        }
+
+        store.init("alpha").await.expect("the retry stages again");
+        let report = store.last_migration_report().expect("migration report");
+        assert_eq!(
+            report.skipped_reason, None,
+            "the retried open completes every leg"
+        );
+        assert!(
+            report.aliases_recorded >= 1,
+            "the retry records the missing alias: {report:?}"
+        );
+        assert_single_owned_complete_ledger(&store).await;
+        assert_qualified_write_updates_bare_row(&store).await;
+
+        // Subcase C: a pre-existing, empty 3-column table under the ledger name
+        // is still a foreign table — staged creation is only for a name the
+        // catalog does not already own, so the open refuses it untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        let legacy_row = insert_row("src/a.rs", Some("alpha"), "{}");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                "CREATE NODE TABLE LegacyAliasMigrationState (id STRING, state STRING, owner STRING, PRIMARY KEY (id))",
+                legacy_row.as_str(),
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("the open never blocks");
+        let report = store.last_migration_report().expect("migration report");
+        let reason = report.skipped_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("alias_recording_failed"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            reason.contains("incompatible schema"),
+            "unexpected report: {report:?}"
+        );
+        assert!(
+            !table_exists(&store, "LegacyIdAlias").await,
+            "the refused leg never creates the alias table"
+        );
+        assert_eq!(
+            query_count(
+                &store,
+                format!("MATCH (s:{ALIAS_MIGRATION_STATE_TABLE}) RETURN count(s)"),
+            )
+            .await,
+            0,
+            "the pre-existing empty table is left untouched"
+        );
+    }
+
+    /// `#7`: tenant edge cleanup must never strip an edge whose target is a
+    /// quarantined row. The recovery-only relationship stays intact while the
+    /// ordinary cleanup paths still run.
+    #[tokio::test]
+    async fn tenant_edge_cleanup_never_strips_edges_to_quarantined_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        // The `upsert` edge models a modern settled edge (`valid_to: 0`), so
+        // the legacy provenance backfill skips it. The `mention-detector` edge
+        // models a pre-provenance edge (`valid_to` NULL) whose pre-existing
+        // extractor must survive the backfill.
+        let upsert_edge = "MATCH (a:Memory {id: 'alpha-doc'}), (b:Memory {id: 'orphan'}) \
+                           CREATE (a)-[:RELATES_TO {source: 'alpha', valid_from: 0, valid_to: 0, generation: 0, extractor: 'upsert'}]->(b)";
+        let mention_edge = "MATCH (a:Memory {id: 'alpha-doc'}), (b:Memory {id: 'orphan'}) \
+                            CREATE (a)-[:RELATES_TO {source: 'alpha', extractor: 'mention-detector'}]->(b)";
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                rel_table_ddl(),
+                &insert_row("alpha-doc", Some("alpha"), "{}"),
+                &insert_row("orphan", Some(QUARANTINE_NAMESPACE), "{}"),
+                upsert_edge,
+                mention_edge,
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+        assert_eq!(
+            outgoing_edge_count(&store, "RELATES_TO", "alpha-doc").await,
+            2,
+            "both recovery edges are seeded"
+        );
+
+        store
+            .reconcile_declared_edges("alpha", "alpha-doc", "RELATES_TO", &[])
+            .await
+            .expect("declared-edge reconciliation runs");
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (a:Memory {id: 'alpha-doc'})-[r:RELATES_TO]->(b:Memory {id: 'orphan'}) \
+                 WHERE r.extractor = 'upsert' RETURN count(r)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "declared-edge cleanup must not strip the quarantined target's edge"
+        );
+
+        // A re-upsert with no mentions clears stale mention edges only for
+        // ordinary targets, never the quarantined one.
+        let mut payload = row_payload("no mentions");
+        payload.user_id = "agent".to_string();
+        store
+            .upsert("alpha", "alpha-doc", vec![0.0; DIMS], payload)
+            .await
+            .expect("the upsert lands");
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (a:Memory {id: 'alpha-doc'})-[r:RELATES_TO]->(b:Memory {id: 'orphan'}) \
+                 WHERE r.extractor = 'mention-detector' RETURN count(r)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "mention cleanup must not strip the quarantined target's edge"
+        );
+        assert_eq!(
+            outgoing_edge_count(&store, "RELATES_TO", "alpha-doc").await,
+            2,
+            "both edges survive the tenant cleanup passes"
         );
     }
 }
