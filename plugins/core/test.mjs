@@ -8017,7 +8017,7 @@ describe('working-set GC decision and strict state', () => {
     }
   })
 
-  it('rejects corrupt, oversized, mismatched, and symlinked state without overwriting it', async () => {
+  it('rejects corrupt, oversized, mismatched, and symlinked state without overwriting it', async (t) => {
     const root = canonicalTempDir('ns-core-ws-corrupt-')
     const outside = canonicalTempDir('ns-core-ws-outside-')
     try {
@@ -8047,7 +8047,12 @@ describe('working-set GC decision and strict state', () => {
       const external = join(outside, 'active_session.json')
       writeFileSync(external, JSON.stringify({ working_set: state }))
       rmSync(parent)
-      symlinkSync(external, parent)
+      try {
+        symlinkSync(external, parent)
+      } catch (err) {
+        t.skip(`symlink creation not permitted: ${err.message}`)
+        return
+      }
       assert.deepEqual((await loadWorkingSet(scope)).roots, [])
       assert.equal(
         readFileSync(external, 'utf8'),
