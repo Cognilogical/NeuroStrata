@@ -404,6 +404,12 @@ jobs:
         shell: bash
         run: bash scripts/test-task-coverage-gate.sh
 
+      # The version-sync checker is Python: the root Cargo.toml version is
+      # the one version fact, and the synced manifests must match it.
+      - name: Version sync check
+        shell: bash
+        run: python3 tools/check_version_sync.py
+
   # The staged-quality gate is a local pre-commit path. These tests keep the
   # gate honest, and a shell-only run exercises it server-side so `--no-verify`
   # cannot bypass shell syntax/lint checks.
