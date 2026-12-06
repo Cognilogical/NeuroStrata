@@ -774,6 +774,19 @@ function sleepSync(ms) {
 function errnoCode(err) {
     return err?.code;
 }
+/**
+ * Windows only: opening or creating a lock or break entry was denied
+ * (`EPERM`). Windows also reports a file its holder is deleting this way
+ * while another handle is still open, so the acquirer cannot tell a passing
+ * delete from a real refusal: it waits and retries within its deadline, then
+ * gives up with the usual timeout warning. The entry never reads as absent.
+ * The daemon's `lock_entry_is_busy` mirrors this. Node reports a
+ * delete-pending entry as `EPERM` too, so the daemon's separate
+ * `lock_entry_is_deleting` case has no plugin counterpart.
+ */
+function lockEntryIsBusy(err) {
+    return process.platform === 'win32' && errnoCode(err) === 'EPERM';
+}
 function safeUnlink(path) {
     try {
         unlinkSync(path);
@@ -795,6 +808,8 @@ function readLockEntry(path) {
     catch (err) {
         if (errnoCode(err) === 'ENOENT')
             return { kind: 'missing' };
+        if (lockEntryIsBusy(err))
+            return { kind: 'busy' };
         return { kind: 'unsafe', reason: String(err?.message ?? err) };
     }
     if (st.isSymbolicLink() || !st.isFile()) {
@@ -856,6 +871,8 @@ function readLockEntry(path) {
         const code = errnoCode(err);
         if (code === 'ENOENT')
             return { kind: 'missing' };
+        if (lockEntryIsBusy(err))
+            return { kind: 'busy' };
         return {
             kind: 'unsafe',
             reason: code === 'ELOOP'
@@ -1128,6 +1145,10 @@ function postAcquireBarrier(lockPath, breakPath, token, own, deadline, wait) {
             warnSessionFile(`lock-unsafe:${breakPath}`, `refusing the session lock break marker ${breakPath} because it ${entry.reason}; this update was skipped`);
             return 'unsafe';
         }
+        if (entry.kind === 'busy') {
+            wait();
+            continue;
+        }
         if (entry.kind === 'file') {
             if (snapshotIsStale(entry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
                 recoverStaleBreak(breakPath, entry.snapshot)) {
@@ -1226,6 +1247,11 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
             warnSessionFile(`lock-unsafe:${breakPath}`, `refusing the session lock break marker ${breakPath} because it ${breakEntry.reason}; this update was skipped`);
             return null;
         }
+        if (breakEntry.kind === 'busy') {
+            sleepLockBackoff(deadline, attempt);
+            attempt++;
+            continue;
+        }
         if (breakEntry.kind === 'file') {
             if (snapshotIsStale(breakEntry.snapshot, SESSION_LOCK_BREAK_TTL_MS) &&
                 recoverStaleBreak(breakPath, breakEntry.snapshot)) {
@@ -1242,6 +1268,11 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
             const code = errnoCode(err);
             if (code === 'EINTR')
                 continue;
+            if (lockEntryIsBusy(err)) {
+                sleepLockBackoff(deadline, attempt);
+                attempt++;
+                continue;
+            }
             if (code !== 'EEXIST') {
                 warnSessionFile(`lock-error:${sessionPath}`, `could not create the session file lock ${lockPath} (${String(err?.message ?? err)}); this update was skipped`);
                 return null;
@@ -1253,6 +1284,11 @@ function acquireSessionFileLock(sessionPath, timeoutMs = SESSION_LOCK_TIMEOUT_MS
             }
             if (entry.kind === 'missing')
                 continue;
+            if (entry.kind === 'busy') {
+                sleepLockBackoff(deadline, attempt);
+                attempt++;
+                continue;
+            }
             if (snapshotIsStale(entry.snapshot, SESSION_LOCK_STALE_AGE_MS) &&
                 breakStaleSessionLock(lockPath, breakPath, entry.snapshot, deadline)) {
                 continue;
@@ -1573,6 +1609,31 @@ export function resolveHookProjectDir(harness, event = {}, env = process.env, ho
  * on failure the old file stays, the temporary file is removed, and the
  * failure is logged.
  */
+/** How long a Windows rename waits for readers of the target to close it. */
+const RENAME_REPLACE_WAIT_MS = 500;
+/**
+ * `renameSync` over an existing file. Windows refuses to replace a file that
+ * another process has open, even briefly while it reads: `EPERM`, or `EBUSY`
+ * for a reader that does not share delete access. That clears when the
+ * reader closes, so the rename is retried with the session lock's backoff
+ * until a short deadline instead of dropping the write.
+ */
+function renameReplacing(from, to) {
+    const deadline = sessionLockNow() + RENAME_REPLACE_WAIT_MS;
+    for (let attempt = 0;; attempt++) {
+        try {
+            renameSync(from, to);
+            return;
+        }
+        catch (err) {
+            const busy = lockEntryIsBusy(err) ||
+                (process.platform === 'win32' && errnoCode(err) === 'EBUSY');
+            if (!busy || sessionLockNow() >= deadline)
+                throw err;
+            sleepLockBackoff(deadline, attempt);
+        }
+    }
+}
 function writeJsonAtomically(path, value) {
     const tmp = `${path}.tmp-${process.pid}-${Date.now()}-${atomicWriteSeq++}`;
     let fd = null;
@@ -1587,7 +1648,7 @@ function writeJsonAtomically(path, value) {
         }
         closeSync(fd);
         fd = null;
-        renameSync(tmp, path);
+        renameReplacing(tmp, path);
         return true;
     }
     catch (err) {

@@ -3273,9 +3273,13 @@ describe('session file lock protocol', () => {
     try {
       const holder = { pid: process.pid, token: 'denied-holder', created_ms: Date.now() }
       writeLock(f.lockPath, holder)
+      let denied = 0
       __sessionFileLockTest.setHooks({
         beforeLockOpen: ({ path }) => {
-          if (path === f.lockPath) throw eperm(path)
+          if (path === f.lockPath) {
+            denied++
+            throw eperm(path)
+          }
         }
       })
 
@@ -3283,6 +3287,9 @@ describe('session file lock protocol', () => {
       const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
       const elapsed = Date.now() - started
       assert.equal(handle, null, 'a lasting denial never yields the lock')
+      // Busy backs off between attempts. Reading the denial as an absent lock
+      // would retry the create at once and spin through many more opens.
+      assert.ok(denied > 1 && denied < 40, `backed off between attempts: ${denied} opens`)
       assert.ok(elapsed >= 250 && elapsed < 2000, `bounded by the deadline: ${elapsed}ms`)
       assert.equal(JSON.parse(readFileSync(f.lockPath, 'utf8')).token, 'denied-holder')
     } finally {
