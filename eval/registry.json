@@ -860,6 +860,7 @@
         "events::event::tests::every_variant_round_trips_through_its_tagged_wire_form",
         "events::subscribers::mesh_outbox::tests::a_replayed_durable_delivery_does_not_append_a_duplicate_entry",
         "events::subscribers::mesh_outbox::tests::a_replayed_delivery_is_deduped_after_its_entry_was_committed",
+        "events::subscribers::mesh_outbox::tests::a_replayed_supersession_whose_replacement_was_superseded_keeps_its_successor",
         "daemon::tests::the_daemon_bus_attaches_a_durable_outbox_and_replays_it"
       ],
       "thresholds": {

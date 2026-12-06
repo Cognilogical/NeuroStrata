@@ -102,7 +102,7 @@ pub(crate) fn annotate_daemon_memory_error(msg: &str) -> String {
         || lower.contains("out of memory")
         || lower.contains("cannot allocate memory")
     {
-        let advice = " [NEUROSTRATA_ADVICE[daemon_memory]: raise NEUROSTRATA_BUFFER_POOL_MB or storage_hygiene.buffer_pool_mb and restart the daemon]";
+        let advice = " [NEUROSTRATA_ADVICE[daemon_memory]: raise NEUROSTRATA_BUFFER_POOL_BYTES or store.buffer_pool_bytes and restart the daemon]";
         if !msg.contains("NEUROSTRATA_ADVICE[daemon_memory]") {
             return format!("{msg}{advice}");
         }
@@ -447,6 +447,7 @@ async fn _with_watch(
                                 "memory_types": { "type": "array", "items": { "type": "string" }, "description": "Memory types to return. Default [\"rule\",\"fact\",\"procedure\"]." },
                                 "exclude_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional ids to exclude from the results." },
                                 "limit": { "type": "integer", "description": "Max results. Default 5, max 20." },
+                                "max_chars": { "type": "integer", "minimum": 0, "description": "Optional bound on the memories' text, in characters. Memories are never cut: in rank order each one that fits goes in memories whole, and each one that does not goes in not_shown as a pointer (id, memory_type, path, note) to fetch with neurostrata_get_memory. Absent means every memory comes back whole." },
                                 "include_ast_edges": { "type": "boolean", "description": "Also bundle 1-hop related memories (DEPENDS_ON/SUPERSEDES/RELATES_TO) and a compact AST neighborhood summary (symbols/callers/callees/imports/importers/blast_radius_count). Default true." },
                                 "staged_file_count": { "type": "integer", "minimum": 0, "default": 0, "description": "Optional count of files in the current edit scope. At 3 or more, adds a T_DIFF recommendation to neurostrata_diff_tour. Absent means no diff-tour trigger." },
                                 "diff_text": { "type": "string", "description": "Optional staged unified diff text supplied by the caller. When staged_file_count is 3 or more, this is the diff_text bound to the T_DIFF prescription for neurostrata_diff_tour; absent or empty means T_DIFF is withheld with a suppressed_reason rather than dispatching an empty diff." }
@@ -1272,13 +1273,15 @@ async fn _with_watch(
                             "type": "object",
                             "properties": {
                                 "namespace": { "type": "string", "description": "Project namespace." },
-                                "query": { "type": "string", "description": "Optional search query." },
+                                "query": { "type": "string", "description": "Optional search query. Without one (absent or blank) no search runs: the plan holds the requested files' governing rules, facts and procedures, plus memories that cite the files in refs or location." },
+                                "include_code_ast": { "type": "boolean", "default": false, "description": "Let ingested code and document rows (code_ast, doc_section) fill the plan as search hits. Off by default; has no effect without a query." },
                                 "file_path": { "type": "string", "description": "Optional governed file path." },
                                 "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths." },
-                                "max_items": { "type": "integer", "description": "Max items (default 10)." },
-                                "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes)." },
+                                "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
+                                "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown." },
                                 "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
                                 "file_paths": { "type": "array", "items": { "type": "string" }, "description": "Alias for files." },
+                                "project_root": { "type": "string", "description": "Optional absolute path of the caller's worktree, as on neurostrata_memories_for_file: it places absolute file paths and reads each file's governing rules from that worktree's ingest generation." },
                                 "target_namespace": { "type": "string", "description": "Optional cross-scope target namespace when authorized." },
                                 "turn_used": { "type": "integer", "description": "Bytes already used in the current turn budget." },
                                 "session_used": { "type": "integer", "description": "Bytes already used in the current session budget." },
@@ -2536,6 +2539,100 @@ pub(crate) mod context_plan_benchmark_instrumentation {
 #[allow(dead_code)]
 fn handle_context_plan_marker_do_not_remove() {}
 
+/// The freshness of a memory in a context plan, from its metadata: the
+/// stored file hash against the governed file on disk, its verification
+/// and its decision status. One computation for search hits and file
+/// lookup hits, so `exclude_stale` judges both the same way. A relative
+/// governed path is read under `root`, the caller's worktree when it gave
+/// one, so a rule is judged against the checkout it was read from.
+fn context_item_freshness(
+    metadata: &Value,
+    has_governed_path: bool,
+    root: &std::path::Path,
+) -> crate::context::model::Freshness {
+    let sha = |key: &str| metadata.get(key).and_then(|v| v.as_str()).map(String::from);
+    let stored_file_sha256 = sha("file_sha256");
+    // Copying the stored hash into `current_*` compared a value to itself,
+    // so file drift could never be detected. Instead, hash the governed
+    // file fresh off disk when the memory names a real one.
+    let governed_path = metadata
+        .get("file_path")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            metadata
+                .get("location")
+                .and_then(|v| v.as_str())
+                .map(|loc| loc.split(':').next().unwrap_or(loc))
+        })
+        .map(|p| p.to_string())
+        // A virtual symbol URI governs no on-disk file to hash.
+        .filter(|p| !p.contains("://") && !p.starts_with("urn:") && !p.is_empty());
+    let current_file_sha256 = match governed_path {
+        Some(p) if stored_file_sha256.is_some() => {
+            let resolved = if std::path::Path::new(p.as_str()).is_absolute() {
+                std::path::PathBuf::from(p)
+            } else {
+                root.join(p.as_str())
+            };
+            match std::fs::read(&resolved) {
+                Ok(bytes) => Some({
+                    use sha2::{Digest, Sha256};
+                    hex::encode(Sha256::digest(&bytes))
+                }),
+                // A governed file that can no longer be read is honestly
+                // reported as un-hashed (missing), not as unchanged.
+                Err(e) => {
+                    tracing::debug!(
+                        "hash_governed_file failed to read {}: {e}",
+                        resolved.display()
+                    );
+                    None
+                }
+            }
+        }
+        // No governed file path: the stored hash remains the best known
+        // state and currency stays as-is.
+        _ => stored_file_sha256.clone(),
+    };
+    crate::context::freshness::compute_freshness(&crate::context::freshness::FreshnessInputs {
+        stored_file_sha256: stored_file_sha256.clone(),
+        current_file_sha256,
+        stored_span_sha256: sha("span_sha256"),
+        current_span_sha256: metadata
+            .get("span_sha256")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        verification_status: metadata
+            .get("verification")
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        index_coverage: Some(crate::context::model::Coverage::Complete),
+        decision_status: metadata
+            .get("decision")
+            .and_then(|v| v.get("status"))
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        has_governed_path,
+    })
+}
+
+/// What a governing rule hit is attached to, or `None` for a `RELATES_TO`
+/// match, which is related to the file but does not govern it, and for a
+/// citation (`CitesFile`), which names the file without a link to it.
+fn governs_for(
+    kind: crate::graph_read::memories_for_file::GraphMatchKind,
+) -> Option<crate::context::model::Governs> {
+    use crate::context::model::Governs;
+    use crate::graph_read::memories_for_file::GraphMatchKind;
+    match kind {
+        GraphMatchKind::ExactSymbol | GraphMatchKind::SymbolTwoHop => Some(Governs::Symbol),
+        GraphMatchKind::ExactFile | GraphMatchKind::MetadataFallback => Some(Governs::File),
+        GraphMatchKind::AncestorDirectory => Some(Governs::Folder),
+        GraphMatchKind::Related | GraphMatchKind::CitesFile => None,
+    }
+}
+
 async fn handle_context_plan(
     arguments: &Value,
     embedder: Arc<dyn Embedder>,
@@ -2554,6 +2651,15 @@ async fn handle_context_plan(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let file_path = arguments.get("file_path").and_then(|v| v.as_str());
+    // The caller's worktree, as on neurostrata_memories_for_file: it places
+    // absolute paths and pins each file lookup to that worktree's generation.
+    let caller_root = arguments.get("project_root").and_then(|v| v.as_str());
+    // Where relative governed paths are read to judge freshness.
+    let freshness_root: std::path::PathBuf = caller_root
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::daemon::resolve_project_root);
+    let caller_source: Option<String> =
+        caller_root.map(|root| crate::parser::ingest::source_key_for(std::path::Path::new(root)));
     // Dedupe requested work at construction time by the same normalized path
     // key the lookup/form layer uses, keeping first-seen order and the caller's
     // original spelling for the synthetic source item below.
@@ -2617,25 +2723,66 @@ async fn handle_context_plan(
     let effective_ns = target_ns.unwrap_or(namespace);
 
     let mut had_backend_error = false;
-    let vector = match embedder.embed(query).await {
-        Ok(v) => v,
-        Err(e) => {
-            had_backend_error = true;
-            tracing::warn!("context_plan backend error: {e}");
-            vec![0.0f32; embedder.dimensions()]
+    // Ingested code and document rows (code_ast, doc_section) fill the plan
+    // only when the caller asks for them.
+    let include_code_ast = arguments
+        .get("include_code_ast")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // The query's embedding, kept to rank each file's governing rules by
+    // distance. Without a query (or when embedding failed) there is nothing
+    // to rank by, and the fixed order alone decides.
+    let mut query_vector: Option<Vec<f32>> = None;
+    let mut results = Vec::new();
+    // A blank query names nothing to search for, and it embeds to the same
+    // vector on every call, so a search would hand every file the same
+    // nearest rows. Without a query the plan is only what governs the
+    // requested files.
+    if !query.trim().is_empty() {
+        match embedder.embed(query).await {
+            Ok(vector) => {
+                query_vector = Some(vector.clone());
+                let ladybug = crate::traits::VectorStore::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::LadybugStore>();
+                let found = match ladybug {
+                    Some(ls) => {
+                        ls.search_with_code_ast(
+                            effective_ns,
+                            vector,
+                            max_items.max(1),
+                            include_code_ast,
+                        )
+                        .await
+                    }
+                    None => store
+                        .search(effective_ns, vector, max_items.max(1), false, false)
+                        .await
+                        .map(|mut hits| {
+                            if !include_code_ast {
+                                hits.retain(|hit| {
+                                    !matches!(
+                                        hit.payload.memory_type.as_str(),
+                                        "code_ast" | "doc_section"
+                                    )
+                                });
+                            }
+                            hits
+                        }),
+                };
+                match found {
+                    Ok(hits) => results = hits,
+                    Err(e) => {
+                        had_backend_error = true;
+                        tracing::warn!("context_plan backend error: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                had_backend_error = true;
+                tracing::warn!("context_plan backend error: {e}");
+            }
         }
-    };
-    let results = match store
-        .search(effective_ns, vector, max_items.max(1), false, false)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            had_backend_error = true;
-            tracing::warn!("context_plan backend error: {e}");
-            Vec::new()
-        }
-    };
+    }
     let mut items: Vec<ContextItem> = Vec::new();
     let exclude_stale = arguments
         .get("exclude_stale")
@@ -2645,73 +2792,10 @@ async fn handle_context_plan(
         .to_string_lossy()
         .to_string();
     for res in results {
-        let metadata = &res.payload.metadata;
-        let sha = |key: &str| metadata.get(key).and_then(|v| v.as_str()).map(String::from);
-        let stored_file_sha256 = sha("file_sha256");
-        // Copying the stored hash into `current_*` compared a value to itself,
-        // so file drift could never be detected. Instead, hash the governed
-        // file fresh off disk when the memory names a real one.
-        let governed_path = metadata
-            .get("file_path")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                metadata
-                    .get("location")
-                    .and_then(|v| v.as_str())
-                    .map(|loc| loc.split(':').next().unwrap_or(loc))
-            })
-            .map(|p| p.to_string())
-            // A virtual symbol URI governs no on-disk file to hash.
-            .filter(|p| !p.contains("://") && !p.starts_with("urn:") && !p.is_empty());
-        let current_file_sha256 = match governed_path {
-            Some(p) if stored_file_sha256.is_some() => {
-                let resolved = if std::path::Path::new(p.as_str()).is_absolute() {
-                    std::path::PathBuf::from(p)
-                } else {
-                    crate::daemon::resolve_project_root().join(p.as_str())
-                };
-                match std::fs::read(&resolved) {
-                    Ok(bytes) => Some({
-                        use sha2::{Digest, Sha256};
-                        hex::encode(Sha256::digest(&bytes))
-                    }),
-                    // A governed file that can no longer be read is honestly
-                    // reported as un-hashed (missing), not as unchanged.
-                    Err(e) => {
-                        tracing::debug!(
-                            "hash_governed_file failed to read {}: {e}",
-                            resolved.display()
-                        );
-                        None
-                    }
-                }
-            }
-            // No governed file path: the stored hash remains the best known
-            // state and currency stays as-is.
-            _ => stored_file_sha256.clone(),
-        };
-        let freshness = crate::context::freshness::compute_freshness(
-            &crate::context::freshness::FreshnessInputs {
-                stored_file_sha256: stored_file_sha256.clone(),
-                current_file_sha256,
-                stored_span_sha256: sha("span_sha256"),
-                current_span_sha256: metadata
-                    .get("span_sha256")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                verification_status: metadata
-                    .get("verification")
-                    .and_then(|v| v.get("status"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                index_coverage: Some(crate::context::model::Coverage::Complete),
-                decision_status: metadata
-                    .get("decision")
-                    .and_then(|v| v.get("status"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                has_governed_path: !res.payload.location.is_empty(),
-            },
+        let freshness = context_item_freshness(
+            &res.payload.metadata,
+            !res.payload.location.is_empty(),
+            &freshness_root,
         );
         if exclude_stale && crate::context::freshness::is_stale(&freshness) {
             continue;
@@ -2726,8 +2810,12 @@ async fn handle_context_plan(
         });
     }
     // Graph-read enrichment: when the store is LadybugStore, pull the memory
-    // hits governing each requested file path and surface them as plan items.
+    // hits governing each requested file path. Rules that govern a file are
+    // dealt by the planner ahead of the search hits, whole or as pointers;
+    // facts, procedures and RELATES_TO matches join the search hits.
     // `unsupported` backends still yield a plan -- just without this half.
+    let mut governing: Vec<Vec<crate::context::model::GoverningRule>> = Vec::new();
+    let mut governing_cut = false;
     {
         let ladybug = crate::traits::VectorStore::as_any(store.as_ref())
             .downcast_ref::<crate::store::LadybugStore>();
@@ -2747,9 +2835,10 @@ async fn handle_context_plan(
                     std::collections::HashSet::new();
                 for fp in &requested_files {
                     // Same resolution as neurostrata_memories_for_file, but
-                    // against the hoisted registry root. An absolute spelling
-                    // therefore reaches the same relative locations as its
-                    // relative twin and is recognized as the same logical file.
+                    // against the hoisted registry root and the caller's
+                    // root. An absolute spelling therefore reaches the same
+                    // relative locations as its relative twin and is
+                    // recognized as the same logical file.
                     let registry_root = match registry_root_for_lookup(
                         registry_root_read
                             .as_ref()
@@ -2757,7 +2846,7 @@ async fn handle_context_plan(
                             .map_err(|e| anyhow::anyhow!("{e}")),
                         effective_ns,
                         fp,
-                        None,
+                        caller_root,
                     ) {
                         Ok(root) => root,
                         Err(e) => {
@@ -2776,7 +2865,7 @@ async fn handle_context_plan(
                     log_marker_note("context_plan", used.note.as_deref());
                     let (lookup, forms) = match lookup_path_with_registry_root(
                         fp,
-                        None,
+                        caller_root,
                         registry_root.as_deref(),
                         used.spelling,
                         MarkerOrder::First,
@@ -2799,16 +2888,22 @@ async fn handle_context_plan(
                     if !seen_logical_files.insert(logical_key) {
                         continue;
                     }
+                    // A plan item carries a hit's id, type and content only,
+                    // so the bridges, most of a lookup's time, are not read.
                     match memories_for_forms(
                         ls,
                         effective_ns,
-                        None,
+                        caller_source.as_deref(),
                         &forms,
                         None,
                         true,
                         &default_memory_types,
                         &[],
-                        max_items.max(1),
+                        // The file's best-ranked memories, up to the lookup's
+                        // limit, so the planner decides what fits; the plan
+                        // flags truncation when the limit cut some off.
+                        crate::graph_read::memories_for_file::MAX_LIMIT,
+                        false,
                     )
                     .await
                     {
@@ -2820,22 +2915,89 @@ async fn handle_context_plan(
                                     &lookup.path,
                                 );
                             }
+                            // The store stops at MAX_LIMIT per file; a full
+                            // page may have left governing rules out.
+                            governing_cut |= retrieval.candidate_truncated
+                                || hits.len() >= crate::graph_read::memories_for_file::MAX_LIMIT;
+                            let mut file_rules = Vec::new();
                             for hit in hits {
-                                if items.iter().any(|it| it.id == hit.id) {
+                                // Every hit here governs the requested file,
+                                // so its freshness is computed as governing a
+                                // path, whether or not the search also found
+                                // it. A stale hit is left out under
+                                // `exclude_stale` here as in the search, or it
+                                // would come back ahead of the fresh hits.
+                                let freshness =
+                                    context_item_freshness(&hit.metadata, true, &freshness_root);
+                                if exclude_stale && crate::context::freshness::is_stale(&freshness)
+                                {
                                     continue;
                                 }
-                                items.push(ContextItem {
+                                let match_governs = governs_for(hit.match_kind);
+                                // Without a query the plan holds only what
+                                // governs the file: a RELATES_TO match is
+                                // related to it, nothing more. A citation of
+                                // the file stays, as a fill item, not a
+                                // governing rule.
+                                if hit.match_kind
+                                    == crate::graph_read::memories_for_file::GraphMatchKind::Related
+                                    && query.trim().is_empty()
+                                {
+                                    continue;
+                                }
+                                let governs = match_governs.filter(|_| hit.memory_type == "rule");
+                                let freshness = Some(freshness);
+                                let item = ContextItem {
                                     id: hit.id,
                                     memory_type: hit.memory_type,
                                     content: hit.content,
-                                    freshness: None,
-                                });
+                                    freshness,
+                                };
+                                match governs {
+                                    Some(governs) => {
+                                        file_rules.push(crate::context::model::GoverningRule {
+                                            distance: None,
+                                            item,
+                                            file: fp.clone(),
+                                            governs,
+                                        })
+                                    }
+                                    None if items.iter().any(|it| it.id == item.id) => {}
+                                    None => items.push(item),
+                                }
                             }
+                            governing.push(file_rules);
                         }
                         Err(e) => {
                             had_backend_error = true;
                             tracing::warn!("context_plan backend error: {e}");
                             continue;
+                        }
+                    }
+                }
+                // Every governing rule is measured against the query, not
+                // only those the search happened to return: one store read
+                // for at most 20 rules per requested file.
+                if let Some(query_vector) = &query_vector {
+                    let ids: Vec<String> = governing
+                        .iter()
+                        .flatten()
+                        .map(|rule| rule.item.id.clone())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    match ls
+                        .embedding_distances(effective_ns, &ids, query_vector)
+                        .await
+                    {
+                        Ok(distances) => {
+                            for rule in governing.iter_mut().flatten() {
+                                rule.distance = distances.get(&rule.item.id).copied();
+                            }
+                        }
+                        Err(e) => {
+                            had_backend_error = true;
+                            tracing::warn!("context_plan rule distance error: {e}");
                         }
                     }
                 }
@@ -2892,8 +3054,9 @@ async fn handle_context_plan(
     if let Err(reason) = req.policy.enforce() {
         return serde_json::json!({"ok": false, "error": reason}).to_string();
     }
-    let plan = service.plan_with_items(&req, Vec::new(), items, budget, max_items);
+    let plan = service.plan_with_items(&req, governing, items, budget, max_items);
     let mut plan = plan;
+    plan.truncation |= governing_cut;
     plan.schema_version = CONTEXT_PLAN_SCHEMA_VERSION.to_string();
     plan.applied_scope = effective_ns.to_string();
     plan.event_id = "context-plan".into();
@@ -3615,7 +3778,8 @@ fn merge_spelling_results(
 
 /// `memories_for_file` over every spelling in `forms`, as one logical query:
 /// the store collects raw candidates per spelling, merges/ranks/dedups them
-/// globally, caps to `limit`, and enriches bridges exactly once.
+/// globally, caps to `limit`, and enriches bridges exactly once when
+/// `with_bridges` is set.
 #[allow(clippy::too_many_arguments)]
 async fn memories_for_forms(
     store: &crate::store::LadybugStore,
@@ -3627,19 +3791,35 @@ async fn memories_for_forms(
     memory_types: &[String],
     exclude_ids: &[String],
     limit: usize,
+    with_bridges: bool,
 ) -> anyhow::Result<crate::store::ladybug::MultiFormMemoryRetrieval> {
-    store
-        .memories_for_file_forms(
-            namespace,
-            source,
-            forms,
-            symbol,
-            include_ancestors,
-            memory_types,
-            exclude_ids,
-            limit,
-        )
-        .await
+    if with_bridges {
+        store
+            .memories_for_file_forms(
+                namespace,
+                source,
+                forms,
+                symbol,
+                include_ancestors,
+                memory_types,
+                exclude_ids,
+                limit,
+            )
+            .await
+    } else {
+        store
+            .memories_for_file_forms_without_bridges(
+                namespace,
+                source,
+                forms,
+                symbol,
+                include_ancestors,
+                memory_types,
+                exclude_ids,
+                limit,
+            )
+            .await
+    }
 }
 
 /// Union of AST neighborhood results across all equivalent path spellings.
@@ -3923,6 +4103,13 @@ async fn record_graph_query_for_caller_root(
     query_hint: &str,
     caller_root: Option<&str>,
 ) {
+    // Defense in depth: even if a caller reaches this recorder through another
+    // path, never persist a secret-bearing hint in the ledger or task metadata.
+    if crate::secrets::scan_entry_point(query_hint, &serde_json::Value::Null, "graph_query")
+        .is_some()
+    {
+        return;
+    }
     if check_namespace_arg(namespace).is_err() {
         return;
     }
@@ -4054,10 +4241,17 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
         Some(p) => p,
         None => return "Missing 'path' parameter.".to_string(),
     };
+    // A successful lookup stamps this path into the caller's task metadata.
+    // Judge it before the lookup and the stamp so a secret-bearing path is
+    // refused rather than persisted in recent_queries.
+    if let Some(rejection) =
+        crate::secrets::scan_entry_point(path, &serde_json::Value::Null, "memories_for_file")
+    {
+        return rejection.to_string();
+    }
     if let Err(e) = check_namespace_arg(namespace) {
         return e;
     }
-    let namespace = resolve_namespace(&store, namespace).await;
 
     // Spec §6 R6.2: no pre-dispatch ledger write here. Receipts for this tool
     // are written post-dispatch at the MCP tools/call boundary with the REAL
@@ -4167,6 +4361,7 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
         &memory_types,
         &exclude_ids,
         limit,
+        true,
     )
     .await
     {
@@ -4197,12 +4392,39 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
                 crate::rdf::provenance::attach_presentation(&mut value, &hit.metadata, "content");
                 memory_values.push(value);
             }
+            // `max_chars` bounds the text of the reply without cutting a
+            // memory: the ones that do not fit, counted as sent (banner
+            // included), come back as pointers in `not_shown`. Without it
+            // every memory is sent whole, as before.
+            let max_chars = arguments
+                .get("max_chars")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let (memory_values, not_shown) = match max_chars {
+                Some(max) => {
+                    crate::graph_read::memories_for_file::split_whole_within(memory_values, max)
+                }
+                None => (memory_values, Vec::new()),
+            };
             let hit_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
             let mut response = serde_json::json!({
                 "memories": memory_values,
                 "unsupported": false,
                 "path": original_path,
             });
+            if max_chars.is_some() {
+                response["not_shown"] = serde_json::Value::Array(
+                    not_shown
+                        .iter()
+                        .map(|hit| {
+                            crate::graph_read::memories_for_file::not_shown_entry(
+                                hit,
+                                original_path,
+                            )
+                        })
+                        .collect(),
+                );
+            }
             if retrieval.candidate_truncated {
                 response["candidate_truncated"] = serde_json::json!(true);
             }
@@ -6450,10 +6672,14 @@ fn snapshot_valid_from(r: &SearchResult) -> i64 {
         .unwrap_or(0)
 }
 
-/// The snapshot's top-five order: access_count descending, ties kept in read
-/// order (a stable sort).
+/// The snapshot's top-five order: access_count descending, ties by id so the
+/// order does not depend on the store's read order.
 fn sort_snapshot_by_access_count(rows: &mut [SearchResult]) {
-    rows.sort_by_key(|r| std::cmp::Reverse(snapshot_access_count(r)));
+    rows.sort_by(|a, b| {
+        snapshot_access_count(b)
+            .cmp(&snapshot_access_count(a))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// The domain strap's picks from `rows` (already in top-five order): at most
@@ -6525,8 +6751,8 @@ fn select_domain_strap<'a>(
 ///
 /// A left-out row has no access_count and no valid_from, so it counts as 0
 /// for both. The top five cannot reach one when at least five rows outside
-/// community summaries have access_count above 0 (every such row was read,
-/// in read order). The strap cannot reach one when it fills all three places
+/// community summaries have access_count above 0 (every such row was read).
+/// The strap cannot reach one when it fills all three places
 /// from rows with valid_from above 0, which sort before any left-out row.
 fn snapshot_rows_suffice(
     rows: &[SearchResult],
@@ -6706,6 +6932,11 @@ async fn get_snapshot_reading(
             .await
     }
     .map_err(|_| "Failed to list memories or namespace does not exist.".to_string())?;
+    // The store's read order changes from call to call. Every section below
+    // that walks this list in order (conflicts, stale rows, claimed tasks,
+    // the root guess, ties in the top five) must give the same reply each
+    // call, so fix the order once here.
+    all_memories.sort_by(|a, b| a.id.cmp(&b.id));
 
     // Hook hygiene: auto-heal missing/stale pre-push hook (best-effort).
     // When no project_root is available, infer one from directory memories
@@ -6721,7 +6952,7 @@ async fn get_snapshot_reading(
                     .and_then(|v| v.as_str())
             })
             .filter(|p| std::path::Path::new(p).join(".git").exists())
-            .min_by_key(|p| p.len())
+            .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
             .map(|s| s.to_string())
     });
     let hooks_line = inferred_root
@@ -6771,6 +7002,7 @@ async fn get_snapshot_reading(
     if !full_read && !snapshot_rows_suffice(&all_memories, now, mode, &requested_slugs) {
         (all_memories, registered_domains) =
             snapshot_full_rows(&store, namespace, include_archived).await?;
+        all_memories.sort_by(|a, b| a.id.cmp(&b.id));
         full_read = true;
     }
 
@@ -7051,13 +7283,15 @@ async fn get_snapshot_reading(
                     Some(_) => resolvable += 1,
                     None => {
                         missing += 1;
-                        if missing_samples.len() < 3 {
-                            missing_samples.push(edge.target_id.clone());
-                        }
+                        missing_samples.push(edge.target_id.clone());
                     }
                 }
             }
         }
+        // The three smallest, so the sample does not depend on which read
+        // the doctor used or the order the store returned its rows.
+        missing_samples.sort();
+        missing_samples.truncate(3);
         let mut findings: Vec<String> = Vec::new();
         // If version changed, auto-upgrade namespace hygiene.
         if !last_run_version.is_empty() && last_run_version != current_version {
@@ -7248,7 +7482,8 @@ async fn get_snapshot_reading(
                 .unwrap_or(0);
             access_map.insert(r.id.clone(), cnt);
         }
-        // Sort communities by size DESC (spec §5.6: size DESC, community_id ASC for snapshot top-10).
+        // Sort communities by size DESC (spec §5.6: size DESC, community_id ASC for snapshot top-10),
+        // then row id, so summaries tied on both (a missing community_id reads as 0) keep one order.
         let mut sorted: Vec<&crate::traits::SearchResult> = communities_rows.iter().collect();
         sorted.sort_by(|a, b| {
             let size_a = a
@@ -7275,7 +7510,10 @@ async fn get_snapshot_reading(
                 .get("community_id")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            size_b.cmp(&size_a).then_with(|| id_a.cmp(&id_b))
+            size_b
+                .cmp(&size_a)
+                .then_with(|| id_a.cmp(&id_b))
+                .then_with(|| a.id.cmp(&b.id))
         });
         let top10: Vec<&crate::traits::SearchResult> = sorted.into_iter().take(10).collect();
 
@@ -7316,7 +7554,8 @@ async fn get_snapshot_reading(
                 }
             }
             let mut domain_vec: Vec<(String, usize)> = domains.into_iter().collect();
-            domain_vec.sort_by(|a, b| b.1.cmp(&a.1));
+            // `domains` is a HashMap, whose order differs per process.
+            domain_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let mut top_domains: String = domain_vec
                 .iter()
                 .take(3)
@@ -19021,6 +19260,94 @@ mod tests {
         );
     }
 
+    /// max_chars bounds a file lookup without cutting a memory: one that does
+    /// not fit comes back in not_shown as a pointer, with none of its text,
+    /// and without max_chars the reply is the same as before.
+    #[tokio::test]
+    async fn memories_for_file_max_chars_sends_whole_or_pointer_never_cut() {
+        let namespace = "probe";
+        let dir = std::env::temp_dir().join(format!("ns-whole-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init(namespace).await.expect("create the schema");
+        let short = "short rule about podman".to_string();
+        let long = format!("LONG-RULE {}", "y".repeat(400));
+        for (id, content) in [("rule-short", short.clone()), ("rule-long", long.clone())] {
+            let vector = StubEmbedder.embed(&content).await.unwrap();
+            store
+                .upsert(namespace, id, vector, payload(&content))
+                .await
+                .expect("seed rule");
+        }
+        let lb = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        lb.with_conn(move |conn| {
+            conn.query(
+                "CREATE (m:Memory {id: 'src/lib.rs', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 'file', agent_name: 'a', location: 'src/lib.rs', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]})"
+            )?;
+            for rule in ["rule-short", "rule-long"] {
+                conn.query(&format!(
+                    "MERGE (a:Memory {{id: '{rule}'}}), (b:Memory {{id: 'src/lib.rs'}}) MERGE (a)-[r:GOVERNS {{source: 'test', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: 'e', origin: 'local'}}]->(b)"
+                ))?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed file + edges");
+
+        let bounded = handle_memories_for_file(
+            json!({ "namespace": namespace, "path": "src/lib.rs", "include_ast_edges": false, "max_chars": 200 }),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&bounded).expect("valid JSON");
+        let memories = parsed["memories"].as_array().expect("memories");
+        assert_eq!(memories.len(), 1, "{bounded}");
+        assert_eq!(memories[0]["id"], json!("rule-short"));
+        assert_eq!(
+            memories[0]["content"],
+            json!(short),
+            "sent whole: {bounded}"
+        );
+        assert_eq!(
+            parsed["not_shown"],
+            json!([{
+                "id": "rule-long",
+                "memory_type": "rule",
+                "path": "src/lib.rs",
+                "note": crate::graph_read::memories_for_file::NOT_SHOWN_NOTE,
+            }]),
+            "{bounded}"
+        );
+        // Neither the memories nor the pointer carry any text of the left-out
+        // memory. (A conceptual bridge may still name it with its usual
+        // short summary; that is the bridge's design, not file recall.)
+        assert!(
+            !parsed["memories"][0]["content"]
+                .to_string()
+                .contains("LONG-RULE")
+                && !parsed["not_shown"].to_string().contains("LONG-RULE"),
+            "no text of a pointer: {bounded}"
+        );
+        assert_eq!(parsed["status"], json!("success"), "{bounded}");
+
+        let unbounded = handle_memories_for_file(
+            json!({ "namespace": namespace, "path": "src/lib.rs", "include_ast_edges": false }),
+            store,
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&unbounded).expect("valid JSON");
+        assert_eq!(
+            parsed["memories"].as_array().map(Vec::len),
+            Some(2),
+            "{unbounded}"
+        );
+        assert!(parsed.get("not_shown").is_none(), "{unbounded}");
+        assert!(unbounded.contains(&long), "{unbounded}");
+    }
+
     #[tokio::test]
     async fn related_surface_emits_deprecation_presentation() {
         let _related_guard = crate::server::related_traversal_test_lock();
@@ -23691,6 +24018,190 @@ mod tests {
         );
         let result = handle_get_snapshot(serde_json::json!({}), store).await;
         assert!(result.is_err(), "missing namespace should be err");
+    }
+
+    /// The same rows read back in a different order give the same snapshot:
+    /// tied access counts in the top five, two claimed tasks of one priority,
+    /// two stale rows, a community whose member domains tie, and two
+    /// communities tied on size and community_id.
+    #[tokio::test]
+    async fn snapshot_is_the_same_whatever_order_the_store_reads_rows() {
+        fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
+            let mut p = payload(&format!("row {id}"));
+            p.memory_type = memory_type.to_string();
+            p.metadata = metadata;
+            (id.to_string(), p)
+        }
+        let mut rows = vec![
+            row(
+                "r-alpha",
+                "rule",
+                serde_json::json!({ "access_count": 10, "domain": "alpha" }),
+            ),
+            row(
+                "r-beta",
+                "rule",
+                serde_json::json!({ "access_count": 10, "domain": "beta" }),
+            ),
+            row(
+                "community-1",
+                "community_summary",
+                serde_json::json!({
+                    "community_id": 1,
+                    "member_count": 2,
+                    "members": ["r-alpha", "r-beta"],
+                    "hub_id": "r-alpha"
+                }),
+            ),
+        ];
+        // No community_id: both read as 0 and tie on size too.
+        for (id, hub) in [("community-tie-a", "r-t1"), ("community-tie-b", "r-t2")] {
+            rows.push(row(
+                id,
+                "community_summary",
+                serde_json::json!({ "member_count": 1, "members": [], "hub_id": hub }),
+            ));
+        }
+        for id in ["r-t1", "r-t2", "r-t3", "r-t4", "r-t5", "r-t6"] {
+            rows.push(row(id, "rule", serde_json::json!({ "access_count": 3 })));
+        }
+        for id in ["r-stale-1", "r-stale-2"] {
+            rows.push(row(id, "fact", serde_json::json!({ "stale_after": 1 })));
+        }
+        for id in ["task-1", "task-2"] {
+            rows.push(row(
+                id,
+                "task",
+                serde_json::json!({
+                    "task": { "status": "in_progress", "priority": 1, "assignee": "a" }
+                }),
+            ));
+        }
+
+        let mut texts = Vec::new();
+        for reversed in [false, true] {
+            let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+            let ordered: Vec<&(String, MemoryPayload)> = if reversed {
+                rows.iter().rev().collect()
+            } else {
+                rows.iter().collect()
+            };
+            for (id, p) in ordered {
+                store
+                    .upsert("probe", id, vec![0.1, 0.2, 0.3, 0.4], p.clone())
+                    .await
+                    .expect("seed a row");
+            }
+            texts.push(
+                handle_get_snapshot(serde_json::json!({ "namespace": "probe" }), store)
+                    .await
+                    .expect("snapshot"),
+            );
+        }
+        assert!(texts[0].contains("task-1"), "{}", texts[0]);
+        assert!(texts[0].contains("r-stale-2"), "{}", texts[0]);
+        assert!(
+            texts[0].contains("domains: alphax1, betax1"),
+            "{}",
+            texts[0]
+        );
+        // The top five: the two rows read 10 times, then the first three of
+        // the six tied at 3 by id. r-t4..r-t6 tie with them and stay out.
+        // Checked in both read orders, before comparing the two texts.
+        let top_five = ["r-alpha", "r-beta", "r-t1", "r-t2", "r-t3"];
+        for text in &texts {
+            let positions: Vec<usize> = top_five
+                .iter()
+                .map(|id| {
+                    text.find(&format!("\"id\": \"{id}\""))
+                        .unwrap_or_else(|| panic!("{id} in the top five: {text}"))
+                })
+                .collect();
+            assert!(
+                positions.windows(2).all(|w| w[0] < w[1]),
+                "top five out of order: {text}"
+            );
+            let tie_a = text.find("hubs: r-t1").expect("community-tie-a listed");
+            let tie_b = text.find("hubs: r-t2").expect("community-tie-b listed");
+            assert!(tie_a < tie_b, "tied communities out of id order: {text}");
+            for left_out in ["r-t4", "r-t5", "r-t6"] {
+                assert!(
+                    !text.contains(&format!("\"id\": \"{left_out}\"")),
+                    "{left_out} is not in the top five: {text}"
+                );
+            }
+        }
+        assert_eq!(texts[0], texts[1]);
+    }
+
+    /// The doctor names the same three missing targets whichever read it used
+    /// and whatever order the store returned the rows in.
+    #[tokio::test]
+    async fn doctor_samples_are_the_same_whatever_read_or_order() {
+        fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
+            let mut p = payload(&format!("row {id}"));
+            p.memory_type = memory_type.to_string();
+            p.metadata = metadata;
+            (id.to_string(), p)
+        }
+        // Enough counted and dated rows for the narrow read to settle the
+        // top five and the strap, so the doctor reads the namespace itself.
+        let mut rows: Vec<(String, MemoryPayload)> = (0..5)
+            .map(|i| {
+                row(
+                    &format!("k{i}"),
+                    "rule",
+                    serde_json::json!({ "access_count": 50 + i }),
+                )
+            })
+            .collect();
+        for (i, domain) in ["da", "db", "dc"].iter().enumerate() {
+            rows.push(row(
+                &format!("s{i}"),
+                "fact",
+                serde_json::json!({ "domain": domain, "valid_from": 1_000 + i }),
+            ));
+        }
+        // Read order and access order both put miss-d first.
+        for (id, count, target) in [
+            ("g1", 4, "miss-d"),
+            ("g2", 3, "miss-c"),
+            ("g3", 2, "miss-a"),
+            ("g4", 1, "miss-b"),
+        ] {
+            rows.push(row(
+                id,
+                "fact",
+                serde_json::json!({ "access_count": count, "governs": [target] }),
+            ));
+        }
+        for read in [SnapshotRead::Narrow, SnapshotRead::Full] {
+            for reversed in [false, true] {
+                let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+                let ordered: Vec<&(String, MemoryPayload)> = if reversed {
+                    rows.iter().rev().collect()
+                } else {
+                    rows.iter().collect()
+                };
+                for (id, p) in ordered {
+                    store
+                        .upsert("probe", id, vec![0.1, 0.2, 0.3, 0.4], p.clone())
+                        .await
+                        .expect("seed a row");
+                }
+                let text = get_snapshot_reading(
+                    serde_json::json!({ "namespace": "probe" }),
+                    store,
+                    read,
+                )
+                .await
+                .expect("snapshot");
+                assert!(
+                    text.contains("declared targets matching nothing: 4 (e.g. miss-a, miss-b, miss-c)"),
+                    "{read:?} reversed={reversed}: {text}"
+                );
+            }
+        }
     }
 
     // ── Search evidence rendering tests ───────────────────────────────
@@ -29192,6 +29703,173 @@ mod context_plan_tests {
         }
     }
 
+    fn median(mut samples: Vec<f64>) -> f64 {
+        samples.sort_by(f64::total_cmp);
+        samples[samples.len() / 2]
+    }
+
+    /// Prints the time of one per-file lookup per file at limits 5, 10 and
+    /// 20, and of one context_plan over all the files.
+    async fn print_lookup_cost(
+        store: &Arc<dyn VectorStore>,
+        embedder: Arc<dyn Embedder>,
+        namespace: &str,
+        files: &[String],
+    ) {
+        let ls = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        let types: Vec<String> = crate::graph_read::memories_for_file::DEFAULT_MEMORY_TYPES
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        for with_bridges in [true, false] {
+            for limit in [5usize, 10, 20] {
+                let mut hits = 0;
+                let mut samples = Vec::new();
+                for _ in 0..5 {
+                    hits = 0;
+                    let start = std::time::Instant::now();
+                    for file in files {
+                        hits += memories_for_forms(
+                            ls,
+                            namespace,
+                            None,
+                            std::slice::from_ref(file),
+                            None,
+                            true,
+                            &types,
+                            &[],
+                            limit,
+                            with_bridges,
+                        )
+                        .await
+                        .expect("lookup")
+                        .hits
+                        .len();
+                    }
+                    samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+                println!(
+                    "{} file lookups, bridges {with_bridges}, limit {limit}: median {:.1} ms, {hits} hits",
+                    files.len(),
+                    median(samples)
+                );
+            }
+        }
+        for max_items in [10u64, 20] {
+            let args = serde_json::json!({
+                "namespace": namespace,
+                "query": "which rules govern these files",
+                "files": files,
+                "max_items": max_items,
+            });
+            let mut samples = Vec::new();
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let reply = handle_context_plan(&args, embedder.clone(), store.clone()).await;
+                samples.push(start.elapsed().as_secs_f64() * 1000.0);
+                let plan: serde_json::Value = serde_json::from_str(&reply).expect("plan json");
+                assert!(
+                    plan["items"].is_array(),
+                    "a failed plan is not a sample: {plan}"
+                );
+            }
+            let ms = median(samples);
+            println!(
+                "context_plan, {} files, max_items {max_items}: median {ms:.1} ms",
+                files.len()
+            );
+        }
+    }
+
+    /// Per-file lookup and context_plan cost on a seeded store of 1,100
+    /// memories: 5 files governed by 20 rules each, plus 1,000 facts. Run
+    /// with `cargo test context_plan_lookup_cost_seeded -- --ignored
+    /// --nocapture`.
+    #[ignore]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn context_plan_lookup_cost_seeded() {
+        use crate::traits::{MemoryPayload, VectorStore};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"),
+        );
+        store.init("ns").await.expect("init ns");
+        let files: Vec<String> = (0..5).map(|f| format!("src/f{f}.rs")).collect();
+        for (f, file) in files.iter().enumerate() {
+            for i in 0..20 {
+                let id = format!("rule:{f}:{i}");
+                store
+                    .upsert(
+                        "ns",
+                        &id,
+                        vec![f as f32 + 0.5, i as f32 + 0.25, 1.5, 2.5],
+                        MemoryPayload {
+                            content: format!("rule {i} for {file}"),
+                            user_id: "test".to_string(),
+                            memory_type: "rule".to_string(),
+                            agent_name: None,
+                            location: String::new(),
+                            location_lines: String::new(),
+                            metadata: serde_json::json!({"governs": [file]}),
+                        },
+                    )
+                    .await
+                    .expect("upsert rule");
+            }
+        }
+        for i in 0..1000 {
+            store
+                .upsert(
+                    "ns",
+                    &format!("fact:{i}"),
+                    vec![i as f32 + 0.5, 3.5, 0.25, 1.25],
+                    MemoryPayload {
+                        content: format!("background fact {i}"),
+                        user_id: "test".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({}),
+                    },
+                )
+                .await
+                .expect("upsert fact");
+        }
+        print_lookup_cost(&store, Arc::new(LocalStubEmbedder), "ns", &files).await;
+    }
+
+    /// The same measurement on a COPY of a real store, with the real
+    /// embedder. Set NEUROSTRATA_LOOKUP_STORE_COPY to the copied `ladybug.db`
+    /// (its `.wal`, `.tantivy` and `.store-state.json` beside it),
+    /// NEUROSTRATA_LOOKUP_NAMESPACE (default NeuroStrata) and
+    /// NEUROSTRATA_LOOKUP_FILES (comma-separated relative paths). Never point
+    /// it at a live daemon's database: the lookups record graph queries.
+    #[ignore = "needs a copied store: NEUROSTRATA_LOOKUP_STORE_COPY"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn context_plan_lookup_cost_on_a_store_copy() {
+        let db = std::env::var("NEUROSTRATA_LOOKUP_STORE_COPY")
+            .expect("set NEUROSTRATA_LOOKUP_STORE_COPY to a copied ladybug.db");
+        let ns =
+            std::env::var("NEUROSTRATA_LOOKUP_NAMESPACE").unwrap_or_else(|_| "NeuroStrata".into());
+        let files: Vec<String> = std::env::var("NEUROSTRATA_LOOKUP_FILES")
+            .unwrap_or_else(|_| {
+                "src/server.rs,src/store/ladybug.rs,src/task/mod.rs,plugins/core/index.ts,src/daemon.rs"
+                    .into()
+            })
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let embedder = crate::embed::build_embedder().expect("real embedder");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::new(&db, embedder.dimensions()).expect("open store copy"),
+        );
+        print_lookup_cost(&store, embedder, &ns, &files).await;
+    }
+
     #[tokio::test]
     async fn context_plan_hoists_registry_root_dedupes_equivalent_files_and_enriches_once_per_logical_file()
      {
@@ -29261,9 +29939,9 @@ mod context_plan_tests {
         assert_eq!(snap["registry_root_reads_per_request"], 1, "snap={snap}");
         // Absolute and relative spellings collapse to two logical files.
         assert_eq!(snap["logical_files_enriched_per_request"], 2, "snap={snap}");
-        // One enrichment pass per logical file's final merged hit set.
+        // A plan never carries conceptual bridges, so it reads none.
         assert_eq!(
-            snap["bridge_enrichment_passes_per_request"], 2,
+            snap["bridge_enrichment_passes_per_request"], 0,
             "snap={snap}"
         );
         // Two logical files × two distinct forms each (down from 8 before dedupe); no duplicate equivalent-file work.
@@ -29281,6 +29959,1097 @@ mod context_plan_tests {
         assert!(ids.contains(&"rule:one:rel"), "ids={ids:?}");
         assert!(ids.contains(&"rule:one:abs"), "ids={ids:?}");
         assert!(ids.contains(&"rule:two:rel"), "ids={ids:?}");
+    }
+
+    /// A relative governed path is hashed under the root it is given, so
+    /// the same rule is current in the worktree whose file matches its hash
+    /// and stale in another whose file differs.
+    #[test]
+    fn context_item_freshness_reads_the_given_worktree() {
+        use sha2::{Digest, Sha256};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (tmp.path().join("wt-a"), tmp.path().join("wt-b"));
+        for (root, text) in [
+            (
+                &a,
+                "pub fn a() {}
+",
+            ),
+            (
+                &b,
+                "pub fn b() {}
+",
+            ),
+        ] {
+            std::fs::create_dir_all(root.join("src")).expect("src dir");
+            std::fs::write(root.join("src/one.rs"), text).expect("write");
+        }
+        let hash = hex::encode(Sha256::digest(
+            b"pub fn b() {}
+",
+        ));
+        let metadata = serde_json::json!({"file_path": "src/one.rs", "file_sha256": hash});
+        let in_b = super::context_item_freshness(&metadata, true, &b);
+        let in_a = super::context_item_freshness(&metadata, true, &a);
+        assert!(!crate::context::freshness::is_stale(&in_b), "{in_b:?}");
+        assert!(crate::context::freshness::is_stale(&in_a), "{in_a:?}");
+    }
+
+    /// Stores one rule governing `governs`, with `content` and `vector`.
+    async fn seed_rule(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        vector: Vec<f32>,
+        governs: &str,
+        content: &str,
+    ) {
+        store
+            .upsert(
+                "ns",
+                id,
+                vector,
+                crate::traits::MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({"governs": [governs]}),
+                },
+            )
+            .await
+            .expect("upsert rule");
+    }
+
+    async fn test_store(tmp: &tempfile::TempDir) -> Arc<dyn VectorStore> {
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"),
+        );
+        store.init("ns").await.expect("init ns");
+        store
+    }
+
+    async fn plan_for(store: &Arc<dyn VectorStore>, args: serde_json::Value) -> serde_json::Value {
+        let embedder: Arc<dyn Embedder> = Arc::new(LocalStubEmbedder);
+        let result = handle_context_plan(&args, embedder, store.clone()).await;
+        serde_json::from_str(&result).expect("plan json")
+    }
+
+    /// The rules sent whole. Search hits also bring the file's own node,
+    /// which is not a rule.
+    fn item_ids(plan: &serde_json::Value) -> Vec<String> {
+        plan["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .filter(|it| it["memory_type"] == "rule")
+            .filter_map(|it| it["id"].as_str().map(String::from))
+            .collect()
+    }
+
+    fn pointers(plan: &serde_json::Value) -> Vec<serde_json::Value> {
+        plan["not_shown"]
+            .as_array()
+            .unwrap_or_else(|| panic!("not_shown array: {plan}"))
+            .clone()
+    }
+
+    /// A pointer names the rule and how to fetch it; it never carries text.
+    fn assert_pointer_shape(pointer: &serde_json::Value) {
+        let mut keys: Vec<&str> = pointer
+            .as_object()
+            .expect("pointer object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["fetch", "file", "governs", "id", "match", "query_rank"],
+            "pointer={pointer}"
+        );
+        assert_eq!(pointer["fetch"], "neurostrata_get_memory", "{pointer}");
+    }
+
+    /// Broad before deep: with two files of six rules each and room for four,
+    /// each file gets two rules whole and the other eight are pointers.
+    #[tokio::test]
+    async fn context_plan_deals_governing_rules_across_files_in_turns() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        for file in ["one", "two"] {
+            for i in 0..6 {
+                seed_rule(
+                    &store,
+                    &format!("rule:{file}:{i}"),
+                    vec![0.1f32; 4],
+                    &format!("src/{file}.rs"),
+                    &format!("rule {i} for {file}"),
+                )
+                .await;
+            }
+        }
+        let plan = plan_for(
+            &store,
+            serde_json::json!({
+                "namespace": "ns",
+                "query": "rule",
+                "files": ["src/one.rs", "src/two.rs"],
+                "max_items": 4,
+            }),
+        )
+        .await;
+        let ids = item_ids(&plan);
+        let whole = |file: &str| {
+            ids.iter()
+                .filter(|id| id.starts_with(&format!("rule:{file}:")))
+                .count()
+        };
+        assert_eq!((whole("one"), whole("two")), (2, 2), "ids={ids:?}");
+        let not_shown = pointers(&plan);
+        assert_eq!(not_shown.len(), 8, "{plan}");
+        for pointer in &not_shown {
+            assert_pointer_shape(pointer);
+            let id = pointer["id"].as_str().expect("pointer id");
+            assert!(
+                !ids.iter().any(|it| it == id),
+                "{id} both whole and pointer"
+            );
+            let file = id.split(':').nth(1).expect("file part");
+            assert_eq!(pointer["file"], format!("src/{file}.rs"), "{pointer}");
+            assert_eq!(pointer["governs"], "file", "{pointer}");
+        }
+    }
+
+    /// The rule that best matches the query is sent whole even when the
+    /// fixed order (symbol > file > folder) puts it last.
+    #[tokio::test]
+    async fn context_plan_sends_the_rule_that_best_matches_the_query_whole() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let query = "podman";
+        let query_vector = LocalStubEmbedder.embed(query).await.expect("embed");
+        for i in 0..3 {
+            seed_rule(
+                &store,
+                &format!("rule:file:{i}"),
+                vec![0.1f32, 0.0, 0.0, 0.0],
+                "src/one.rs",
+                &format!("file rule {i}"),
+            )
+            .await;
+        }
+        seed_rule(&store, "rule:folder", query_vector, "src/", "use podman").await;
+        let plan = plan_for(
+            &store,
+            serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 1,
+            }),
+        )
+        .await;
+        assert_eq!(item_ids(&plan), vec!["rule:folder"], "{plan}");
+        let not_shown = pointers(&plan);
+        assert_eq!(not_shown.len(), 3, "{plan}");
+        for pointer in &not_shown {
+            assert_pointer_shape(pointer);
+        }
+    }
+
+    /// Without a query the fixed order alone decides: a rule on the file
+    /// comes before a rule on its folder.
+    #[tokio::test]
+    async fn context_plan_without_a_query_keeps_the_fixed_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let folder_vector = LocalStubEmbedder.embed("").await.expect("embed");
+        seed_rule(&store, "rule:folder", folder_vector, "src/", "folder rule").await;
+        for i in 0..3 {
+            seed_rule(
+                &store,
+                &format!("rule:file:{i}"),
+                vec![-1.0f32, 0.0, 0.0, 0.0],
+                "src/one.rs",
+                &format!("file rule {i}"),
+            )
+            .await;
+        }
+        let plan = plan_for(
+            &store,
+            serde_json::json!({
+                "namespace": "ns",
+                "files": ["src/one.rs"],
+                "max_items": 1,
+            }),
+        )
+        .await;
+        let ids = item_ids(&plan);
+        assert_eq!(ids.len(), 1, "{plan}");
+        assert!(ids[0].starts_with("rule:file:"), "{plan}");
+        let folder = pointers(&plan)
+            .into_iter()
+            .find(|p| p["id"] == "rule:folder")
+            .unwrap_or_else(|| panic!("folder rule is a pointer: {plan}"));
+        assert_eq!(folder["governs"], "folder", "{folder}");
+        assert_eq!(folder["query_rank"], "4 of 4", "{folder}");
+    }
+
+    /// Each pointer says how well it matched the query, compared with the
+    /// rules sent whole: `close` at or above the weakest whole rule, `weaker`
+    /// below it, `none` only when there is no query or no embedding. The text format
+    /// names each pointer and the call that fetches it, never its content.
+    #[tokio::test]
+    async fn context_plan_pointers_carry_match_bands_and_no_content() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let query = "rule";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        let long = |tag: &str| format!("{tag} {}", "x".repeat(1000));
+        seed_rule(&store, "rule:a", q.clone(), "src/one.rs", "short rule a").await;
+        seed_rule(&store, "rule:b", q.clone(), "src/one.rs", &long("secret b")).await;
+        let weaker = vec![q[0], q[1], q[2] * 0.2, q[3]];
+        seed_rule(&store, "rule:c", weaker, "src/one.rs", &long("secret c")).await;
+        seed_rule(
+            &store,
+            "rule:d",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "src/one.rs",
+            &long("secret d"),
+        )
+        .await;
+        // 256 bytes is 64 tokens: room for rule a, not for b, c or d.
+        let args = serde_json::json!({
+            "namespace": "ns",
+            "query": query,
+            "files": ["src/one.rs"],
+            "max_items": 4,
+            "max_bytes": 256,
+        });
+        let plan = plan_for(&store, args.clone()).await;
+        assert_eq!(item_ids(&plan), vec!["rule:a"], "{plan}");
+        let not_shown = pointers(&plan);
+        let band = |id: &str| {
+            let p = not_shown
+                .iter()
+                .find(|p| p["id"] == id)
+                .unwrap_or_else(|| panic!("{id} is a pointer: {plan}"));
+            assert_pointer_shape(p);
+            assert_eq!(p["file"], "src/one.rs", "{p}");
+            assert_eq!(p["governs"], "file", "{p}");
+            p["match"].as_str().expect("match").to_string()
+        };
+        // b sits on the query exactly as a does. c and d are farther: every
+        // governing rule's distance is read from its stored embedding, so
+        // they are `weaker`, never `none`.
+        assert_eq!(band("rule:b"), "close");
+        for id in ["rule:c", "rule:d"] {
+            assert_eq!(band(id), "weaker", "{id}");
+        }
+
+        let mut text_args = args;
+        text_args["format"] = serde_json::json!("text");
+        let embedder: Arc<dyn Embedder> = Arc::new(LocalStubEmbedder);
+        let text = handle_context_plan(&text_args, embedder, store.clone()).await;
+        assert!(text.contains("short rule a"), "{text}");
+        for id in ["rule:b", "rule:c", "rule:d"] {
+            let line = text
+                .lines()
+                .find(|l| l.contains(id))
+                .unwrap_or_else(|| panic!("{id} line: {text}"));
+            assert!(line.contains("not shown"), "{line}");
+            assert!(line.contains("neurostrata_get_memory"), "{line}");
+        }
+        assert!(!text.contains("secret"), "{text}");
+    }
+
+    /// `truncation` is true when a governing rule is only a pointer, even
+    /// when no search hit was cut; with room for every rule there are no
+    /// pointers, `not_shown` is an empty list and nothing is truncated.
+    #[tokio::test]
+    async fn context_plan_reports_truncation_when_a_rule_is_a_pointer() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        for i in 0..2 {
+            seed_rule(
+                &store,
+                &format!("rule:{i}"),
+                vec![0.1f32; 4],
+                "src/one.rs",
+                &format!("rule {i}"),
+            )
+            .await;
+        }
+        let args = |max_items: u64| {
+            serde_json::json!({
+                "namespace": "ns",
+                "query": "rule",
+                "files": ["src/one.rs"],
+                "max_items": max_items,
+            })
+        };
+        let plan = plan_for(&store, args(1)).await;
+        assert_eq!(item_ids(&plan).len(), 1, "{plan}");
+        assert_eq!(pointers(&plan).len(), 1, "{plan}");
+        assert_eq!(plan["truncation"], true, "{plan}");
+
+        let plan = plan_for(&store, args(5)).await;
+        assert_eq!(item_ids(&plan).len(), 2, "{plan}");
+        assert!(pointers(&plan).is_empty(), "{plan}");
+        assert_eq!(plan["truncation"], false, "{plan}");
+    }
+
+    /// Stores one memory of `memory_type` with `metadata`.
+    async fn seed_typed(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        vector: Vec<f32>,
+        memory_type: &str,
+        metadata: serde_json::Value,
+        content: &str,
+    ) {
+        store
+            .upsert(
+                "ns",
+                id,
+                vector,
+                crate::traits::MemoryPayload {
+                    content: content.to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: memory_type.to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("upsert {id}: {e}"));
+    }
+
+    fn item_types(plan: &serde_json::Value) -> Vec<String> {
+        plan["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .filter_map(|it| it["memory_type"].as_str().map(String::from))
+            .collect()
+    }
+
+    fn has_item(plan: &serde_json::Value, id: &str) -> bool {
+        plan["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .any(|it| it["id"] == id)
+    }
+
+    /// A file touch carries no query, and an empty query embeds to the same
+    /// vector on every call, so a search would serve the same rows to every
+    /// file. Without a query the plan runs no search: it holds the file's
+    /// governing rules plus its governing facts, never ingested code or
+    /// document rows and never a rule that governs another file or none,
+    /// however near the empty query's vector they sit.
+    #[tokio::test]
+    async fn context_plan_without_a_query_holds_only_what_governs_the_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let empty = LocalStubEmbedder.embed("").await.expect("embed");
+        let far = vec![-1.0f32, 0.0, 0.0, 0.0];
+        seed_rule(&store, "rule:mine", far.clone(), "src/one.rs", "my rule").await;
+        seed_rule(
+            &store,
+            "rule:other",
+            empty.clone(),
+            "src/two.rs",
+            "other rule",
+        )
+        .await;
+        let none = serde_json::json!({});
+        let governs_one = serde_json::json!({"governs": ["src/one.rs"]});
+        seed_typed(
+            &store,
+            "rule:nowhere",
+            empty.clone(),
+            "rule",
+            none.clone(),
+            "loose rule",
+        )
+        .await;
+        seed_typed(&store, "fact:mine", far, "fact", governs_one, "my fact").await;
+        seed_typed(
+            &store,
+            "code:near",
+            empty.clone(),
+            "code_ast",
+            none.clone(),
+            "fn near()",
+        )
+        .await;
+        seed_typed(
+            &store,
+            "doc:near",
+            empty,
+            "doc_section",
+            none,
+            "near section",
+        )
+        .await;
+        // Related to the file, not governing it: the file lookup returns it
+        // with the RELATES_TO match kind.
+        let related = serde_json::json!({"related_to": ["ns::src/one.rs"]});
+        seed_typed(
+            &store,
+            "fact:related",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "fact",
+            related,
+            "related fact",
+        )
+        .await;
+        // Cites the file without a link: a citation is not governance, but
+        // it is no RELATES_TO match either, so it stays as a fill item.
+        let cites_one = serde_json::json!({"refs": [{"file": "src/one.rs"}]});
+        seed_typed(
+            &store,
+            "fact:cites",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "fact",
+            cites_one,
+            "citing fact",
+        )
+        .await;
+        let ls = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        let lookup = ls
+            .memories_for_file(
+                "ns",
+                None,
+                "src/one.rs",
+                None,
+                true,
+                &["fact".to_string()],
+                &[],
+                20,
+            )
+            .await
+            .expect("file lookup");
+        assert!(
+            lookup.iter().any(|hit| hit.id == "fact:related"
+                && hit.match_kind == crate::graph_read::memories_for_file::GraphMatchKind::Related),
+            "{lookup:?}"
+        );
+        for query in [None, Some(""), Some("   ")] {
+            let mut args = serde_json::json!({
+                "namespace": "ns",
+                "files": ["src/one.rs"],
+                "max_items": 10,
+            });
+            if let Some(query) = query {
+                args["query"] = serde_json::json!(query);
+            }
+            let plan = plan_for(&store, args).await;
+            let types = item_types(&plan);
+            assert!(
+                !types.iter().any(|t| t == "code_ast" || t == "doc_section"),
+                "query={query:?} {plan}"
+            );
+            assert_eq!(item_ids(&plan), vec!["rule:mine"], "query={query:?} {plan}");
+            assert!(has_item(&plan, "fact:mine"), "query={query:?} {plan}");
+            assert!(!has_item(&plan, "fact:related"), "query={query:?} {plan}");
+            assert!(has_item(&plan, "fact:cites"), "query={query:?} {plan}");
+            assert!(pointers(&plan).is_empty(), "query={query:?} {plan}");
+        }
+    }
+
+    /// With a query, search hits fill what the governing rules leave, but
+    /// ingested code and document rows only when the caller sets
+    /// `include_code_ast`.
+    #[tokio::test]
+    async fn context_plan_with_a_query_sends_code_and_doc_rows_only_when_asked() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let query = "parser";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        let none = serde_json::json!({});
+        seed_rule(
+            &store,
+            "rule:mine",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "src/one.rs",
+            "my rule",
+        )
+        .await;
+        // The fact is near the query but clearly farther than the code rows,
+        // so a search that let code rows in would rank them all above it.
+        seed_typed(
+            &store,
+            "fact:near",
+            vec![q[0], q[1], 0.0, 0.0],
+            "fact",
+            none.clone(),
+            "parser fact",
+        )
+        .await;
+        seed_typed(
+            &store,
+            "code:near",
+            q.clone(),
+            "code_ast",
+            none.clone(),
+            "fn parser()",
+        )
+        .await;
+        seed_typed(
+            &store,
+            "doc:near",
+            q.clone(),
+            "doc_section",
+            none.clone(),
+            "parser section",
+        )
+        .await;
+        // More code rows on the query than the plan has slots: filtered only
+        // after the search, they would take every search slot and keep the
+        // fact out. The include_code_ast run below shows that they do.
+        for i in 0..12 {
+            let id = format!("code:more:{i:02}");
+            seed_typed(
+                &store,
+                &id,
+                q.clone(),
+                "code_ast",
+                none.clone(),
+                "fn parse()",
+            )
+            .await;
+        }
+        let args = |include: Option<bool>| {
+            let mut args = serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 4,
+            });
+            if let Some(include) = include {
+                args["include_code_ast"] = serde_json::json!(include);
+            }
+            args
+        };
+        for include in [None, Some(false)] {
+            let plan = plan_for(&store, args(include)).await;
+            let types = item_types(&plan);
+            assert!(
+                !types.iter().any(|t| t == "code_ast" || t == "doc_section"),
+                "include={include:?} {plan}"
+            );
+            assert!(has_item(&plan, "fact:near"), "include={include:?} {plan}");
+            assert!(has_item(&plan, "rule:mine"), "include={include:?} {plan}");
+        }
+        let plan = plan_for(&store, args(Some(true))).await;
+        assert!(item_types(&plan).iter().any(|t| t == "code_ast"), "{plan}");
+        assert!(!has_item(&plan, "fact:near"), "{plan}");
+        let mut roomy = args(Some(true));
+        roomy["max_items"] = serde_json::json!(20);
+        let plan = plan_for(&store, roomy).await;
+        assert!(has_item(&plan, "code:near"), "{plan}");
+        assert!(has_item(&plan, "doc:near"), "{plan}");
+        assert!(has_item(&plan, "rule:mine"), "{plan}");
+    }
+
+    /// Every governing rule is ranked by its distance to the query, not only
+    /// the ones inside the plan's search hits. Here a fact takes the only
+    /// search slot, yet the folder rule nearest the query is sent whole ahead
+    /// of the file's own rules, and the rules left out carry a real band.
+    /// When the nearest rule does not fit, its pointer is `close`.
+    #[tokio::test]
+    async fn context_plan_ranks_governing_rules_outside_the_search_hits_by_query() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let query = "podman";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        // The fact sits on the query and takes the single search slot.
+        store
+            .upsert(
+                "ns",
+                "fact:hit",
+                q.clone(),
+                crate::traits::MemoryPayload {
+                    content: "a fact on the query".to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: "fact".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("upsert fact");
+        let near: Vec<f32> = q.iter().map(|x| x * 1.05).collect();
+        for i in 0..2 {
+            seed_rule(
+                &store,
+                &format!("rule:file:{i}"),
+                vec![-1.0f32, 0.5, 0.0, 0.0],
+                "src/one.rs",
+                &format!("file rule {i}"),
+            )
+            .await;
+        }
+        seed_rule(&store, "rule:near", near.clone(), "src/", "use podman").await;
+        let args = serde_json::json!({
+            "namespace": "ns",
+            "query": query,
+            "files": ["src/one.rs"],
+            "max_items": 1,
+        });
+        let plan = plan_for(&store, args).await;
+        assert_eq!(item_ids(&plan), vec!["rule:near"], "{plan}");
+        let not_shown = pointers(&plan);
+        assert_eq!(not_shown.len(), 2, "{plan}");
+        for pointer in &not_shown {
+            assert_eq!(pointer["match"], "weaker", "{pointer}");
+        }
+
+        // Too big to fit: the nearest rule becomes a `close` pointer and
+        // ranks first in its file.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(
+            &store,
+            "rule:file:0",
+            vec![-1.0f32, 0.5, 0.0, 0.0],
+            "src/one.rs",
+            "small",
+        )
+        .await;
+        seed_rule(
+            &store,
+            "rule:near",
+            near,
+            "src/",
+            &format!("use podman {}", "x".repeat(1000)),
+        )
+        .await;
+        let plan = plan_for(
+            &store,
+            serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 4,
+                "max_bytes": 256,
+            }),
+        )
+        .await;
+        assert_eq!(item_ids(&plan), vec!["rule:file:0"], "{plan}");
+        let near = pointers(&plan)
+            .into_iter()
+            .find(|p| p["id"] == "rule:near")
+            .unwrap_or_else(|| panic!("near rule is a pointer: {plan}"));
+        assert_eq!(near["match"], "close", "{near}");
+        assert_eq!(near["query_rank"], "1 of 2", "{near}");
+    }
+
+    /// A governing rule that `exclude_stale` dropped from the search hits
+    /// does not come back through the file lookup, neither whole nor as a
+    /// pointer.
+    #[tokio::test]
+    async fn context_plan_exclude_stale_keeps_stale_governing_rules_out() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let governed = tmp.path().join("one.rs");
+        std::fs::write(&governed, "pub fn one() {}\n").expect("write governed file");
+        let query = "rule";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        // The stored hash no longer matches the file on disk: stale.
+        store
+            .upsert(
+                "ns",
+                "rule:stale",
+                q,
+                crate::traits::MemoryPayload {
+                    content: "stale rule".to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: "src/one.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "governs": ["src/one.rs"],
+                        "file_path": governed.to_string_lossy(),
+                        "file_sha256": "0".repeat(64),
+                    }),
+                },
+            )
+            .await
+            .expect("upsert stale rule");
+        seed_rule(
+            &store,
+            "rule:fresh",
+            vec![-1.0f32, 0.0, 0.0, 0.0],
+            "src/one.rs",
+            "fresh rule",
+        )
+        .await;
+        let args = |exclude_stale: bool| {
+            serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 1,
+                "exclude_stale": exclude_stale,
+            })
+        };
+        let plan = plan_for(&store, args(false)).await;
+        assert_eq!(item_ids(&plan), vec!["rule:stale"], "{plan}");
+
+        let plan = plan_for(&store, args(true)).await;
+        assert_eq!(item_ids(&plan), vec!["rule:fresh"], "{plan}");
+        assert!(
+            !pointers(&plan).iter().any(|p| p["id"] == "rule:stale"),
+            "{plan}"
+        );
+    }
+
+    /// A stale governing rule the search did not return is judged by the
+    /// file lookup the same way: left out under `exclude_stale`.
+    #[tokio::test]
+    async fn context_plan_exclude_stale_judges_rules_only_the_lookup_found() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let governed = tmp.path().join("one.rs");
+        std::fs::write(
+            &governed,
+            "pub fn one() {}
+",
+        )
+        .expect("write governed file");
+        let query = "rule";
+        let q = LocalStubEmbedder.embed(query).await.expect("embed");
+        seed_rule(&store, "rule:fresh", q, "src/one.rs", "fresh rule").await;
+        store
+            .upsert(
+                "ns",
+                "rule:stale",
+                vec![-1.0f32, 0.0, 0.0, 0.0],
+                crate::traits::MemoryPayload {
+                    content: "stale rule".to_string(),
+                    user_id: "test".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: "src/one.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({
+                        "governs": ["src/one.rs"],
+                        "file_path": governed.to_string_lossy(),
+                        "file_sha256": "0".repeat(64),
+                    }),
+                },
+            )
+            .await
+            .expect("upsert stale rule");
+        let args = |exclude_stale: bool| {
+            serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                "max_items": 1,
+                "exclude_stale": exclude_stale,
+            })
+        };
+        let plan = plan_for(&store, args(false)).await;
+        assert_eq!(item_ids(&plan), vec!["rule:fresh"], "{plan}");
+        assert!(
+            pointers(&plan).iter().any(|p| p["id"] == "rule:stale"),
+            "{plan}"
+        );
+
+        let plan = plan_for(&store, args(true)).await;
+        assert_eq!(item_ids(&plan), vec!["rule:fresh"], "{plan}");
+        assert!(pointers(&plan).is_empty(), "{plan}");
+    }
+
+    /// The store returns at most MAX_LIMIT memories per file. When more
+    /// rules govern a file than that, the plan says it was cut instead of
+    /// looking complete.
+    #[tokio::test]
+    async fn context_plan_reports_governing_rules_past_the_store_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let total = crate::graph_read::memories_for_file::MAX_LIMIT + 1;
+        for i in 0..total {
+            seed_rule(
+                &store,
+                &format!("rule:gov:{i:02}"),
+                vec![0.1f32; 4],
+                "src/one.rs",
+                &format!("governing rule {i}"),
+            )
+            .await;
+        }
+        let plan = plan_for(
+            &store,
+            serde_json::json!({
+                "namespace": "ns",
+                "query": "rule",
+                "files": ["src/one.rs"],
+                "max_items": 1,
+            }),
+        )
+        .await;
+        // One slot: the search can add at most one rule, and only as a cut
+        // candidate, so every rule seen came through the file lookup. Its
+        // full page of 20 reaches the planner; the rule past it is missing,
+        // and the plan says so.
+        assert_eq!(item_ids(&plan).len(), 1, "{plan}");
+        assert_eq!(
+            pointers(&plan).len(),
+            crate::graph_read::memories_for_file::MAX_LIMIT - 1,
+            "{plan}"
+        );
+        assert_eq!(plan["truncation"], true, "{plan}");
+    }
+
+    /// Two worktrees of one project can hold different rules for the same
+    /// file. `project_root` pins each requested file to the caller's
+    /// worktree, as it does on neurostrata_memories_for_file.
+    #[tokio::test]
+    async fn context_plan_files_resolve_against_the_callers_worktree() {
+        use crate::traits::{MemoryPayload, VectorStore};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4).expect("open"),
+        );
+        store.init("ns").await.expect("init ns");
+        let root_a = tmp.path().join("wt-a");
+        let root_b = tmp.path().join("wt-b");
+        for root in [&root_a, &root_b] {
+            std::fs::create_dir_all(root.join("src")).expect("create src dir");
+            std::fs::write(root.join("src/one.rs"), "pub fn one() {}\n").expect("write one.rs");
+        }
+        let key_a = crate::parser::ingest::source_key_for(&root_a);
+        let key_b = crate::parser::ingest::source_key_for(&root_b);
+        assert_ne!(key_a, key_b);
+
+        let embedder: Arc<dyn Embedder> = Arc::new(LocalStubEmbedder);
+        let query = "fact";
+        let query_vector = embedder.embed(query).await.expect("embed query");
+        // Each worktree's ingest made its own generation of src/one.rs, and
+        // each holds a rule governing its own copy of the file.
+        let file_a = crate::parser::ingest::generation_scoped_id("ns", 1, "src/one.rs");
+        let file_b = crate::parser::ingest::generation_scoped_id("ns", 2, "src/one.rs");
+        let rule_a = "rule:worktree-a".to_string();
+        let rule_b = "rule:worktree-b".to_string();
+        let mut seed: Vec<(String, &str, Vec<f32>, serde_json::Value, &str)> = vec![
+            (
+                file_a.clone(),
+                "file",
+                vec![0.0f32; 4],
+                serde_json::json!({}),
+                "src/one.rs",
+            ),
+            (
+                file_b.clone(),
+                "file",
+                vec![0.0f32; 4],
+                serde_json::json!({}),
+                "src/one.rs",
+            ),
+            (
+                rule_a.clone(),
+                "rule",
+                vec![0.1f32; 4],
+                serde_json::json!({"governs": [file_a]}),
+                "",
+            ),
+            (
+                rule_b.clone(),
+                "rule",
+                vec![0.1f32; 4],
+                serde_json::json!({"governs": [file_b]}),
+                "",
+            ),
+        ];
+        // Facts on the query vector take every search slot, so a rule can
+        // only enter the plan through the per-file lookup.
+        for i in 0..3 {
+            seed.push((
+                format!("fact:hit:{i}"),
+                "fact",
+                query_vector.clone(),
+                serde_json::json!({}),
+                "",
+            ));
+        }
+        for (id, memory_type, vector, metadata, location) in seed {
+            store
+                .upsert(
+                    "ns",
+                    &id,
+                    vector,
+                    MemoryPayload {
+                        content: format!("content of {id}"),
+                        user_id: "test".to_string(),
+                        memory_type: memory_type.to_string(),
+                        agent_name: None,
+                        location: location.to_string(),
+                        location_lines: String::new(),
+                        metadata,
+                    },
+                )
+                .await
+                .expect("upsert seed");
+        }
+        store
+            .publish_generation("ns", &key_a, 1)
+            .await
+            .expect("publish worktree a");
+        store
+            .publish_generation("ns", &key_b, 2)
+            .await
+            .expect("publish worktree b");
+
+        let result = handle_context_plan(
+            &serde_json::json!({
+                "namespace": "ns",
+                "query": query,
+                "files": ["src/one.rs"],
+                // The older worktree: a lookup that fell back to the newest
+                // generation would return worktree b's rule instead.
+                "project_root": root_a.to_string_lossy(),
+                "max_items": 2,
+            }),
+            embedder.clone(),
+            store.clone(),
+        )
+        .await;
+        let plan: serde_json::Value = serde_json::from_str(&result).expect("plan json");
+        let ids: Vec<&str> = plan["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .filter_map(|it| it["id"].as_str())
+            .collect();
+        assert!(ids.contains(&rule_a.as_str()), "caller's rule: ids={ids:?}");
+        assert!(
+            !ids.contains(&rule_b.as_str()),
+            "other worktree's rule: ids={ids:?}"
+        );
+        let not_shown = plan.get("not_shown").map(|v| v.to_string()).unwrap_or_default();
+        assert!(
+            !not_shown.contains(rule_b.as_str()),
+            "other worktree's rule as a pointer: {not_shown}"
+        );
+    }
+
+    /// Measures what ranking every governing rule by query distance adds:
+    /// one `embedding_distances` read for 5 files x 20 rules, in a store of
+    /// 1,100 memories. Run with `--ignored --nocapture`.
+    #[ignore]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn context_plan_rule_distance_cost_100_rules() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let mut ids = Vec::new();
+        for file in 0..5 {
+            for i in 0..20 {
+                let id = format!("rule:{file}:{i}");
+                let v = vec![file as f32 + 0.5, i as f32 + 0.25, 1.5, 2.5];
+                seed_rule(&store, &id, v, &format!("src/f{file}.rs"), &id).await;
+                ids.push(id);
+            }
+        }
+        for i in 0..1000 {
+            store
+                .upsert(
+                    "ns",
+                    &format!("fact:{i}"),
+                    vec![i as f32 + 0.5, 3.5, 0.25, 1.25],
+                    crate::traits::MemoryPayload {
+                        content: format!("background fact {i}"),
+                        user_id: "test".to_string(),
+                        memory_type: "fact".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({}),
+                    },
+                )
+                .await
+                .expect("upsert fact");
+        }
+        let ls = crate::traits::VectorStore::as_any(store.as_ref())
+            .downcast_ref::<crate::store::LadybugStore>()
+            .expect("ladybug store");
+        let q = LocalStubEmbedder.embed("rule").await.expect("embed");
+        let mut samples = Vec::new();
+        for _ in 0..30 {
+            let start = std::time::Instant::now();
+            let distances = ls
+                .embedding_distances("ns", &ids, &q)
+                .await
+                .expect("distances");
+            samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(distances.len(), ids.len());
+        }
+        samples.sort_by(f64::total_cmp);
+        let files: Vec<String> = (0..5).map(|f| format!("src/f{f}.rs")).collect();
+        let mut plans = Vec::new();
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            plan_for(
+                &store,
+                serde_json::json!({"namespace": "ns", "query": "rule", "files": files}),
+            )
+            .await;
+            plans.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        plans.sort_by(f64::total_cmp);
+        // The per-file lookup the plan already made, at the old per-file
+        // limit (max_items, default 10) and at the store's 20.
+        let types: Vec<String> = crate::graph_read::memories_for_file::DEFAULT_MEMORY_TYPES
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        let mut lookups = Vec::new();
+        for limit in [10usize, 20] {
+            let mut runs = Vec::new();
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                for file in &files {
+                    ls.memories_for_file_forms(
+                        "ns",
+                        None,
+                        std::slice::from_ref(file),
+                        None,
+                        true,
+                        &types,
+                        &[],
+                        limit,
+                    )
+                    .await
+                    .expect("lookup");
+                }
+                runs.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            runs.sort_by(f64::total_cmp);
+            lookups.push(runs[runs.len() / 2]);
+        }
+        println!(
+            "rule distances, 100 ids: median {:.2} ms, max {:.2} ms; whole plan, 5 files: median {:.2} ms; 5 file lookups: limit 10 {:.2} ms, limit 20 {:.2} ms",
+            samples[samples.len() / 2],
+            samples[samples.len() - 1],
+            plans[plans.len() / 2],
+            lookups[0],
+            lookups[1]
+        );
     }
 
     #[ignore]
@@ -29566,21 +31335,14 @@ mod context_plan_tests {
                 counts["logical_files_enriched_per_request"], 100,
                 "counts={counts}; missing={missing:?}"
             );
-            assert!(
-                counts["registry_root_reads_per_request"]
-                    .as_u64()
-                    .is_some_and(|count| count > 0)
-            );
-            assert!(
-                counts["store_memory_multiform_ops_per_request"]
-                    .as_u64()
-                    .is_some_and(|count| count > 0)
-            );
-            assert!(
-                counts["bridge_enrichment_passes_per_request"]
-                    .as_u64()
-                    .is_some_and(|count| count > 0)
-            );
+            assert!(counts["registry_root_reads_per_request"]
+                .as_u64()
+                .is_some_and(|count| count > 0));
+            assert!(counts["store_memory_multiform_ops_per_request"]
+                .as_u64()
+                .is_some_and(|count| count > 0));
+            // A plan never carries conceptual bridges, so it reads none.
+            assert_eq!(counts["bridge_enrichment_passes_per_request"], 0);
             if let Some(expected) = &expected_counts {
                 assert_eq!(&counts, expected, "invocation counts must be deterministic");
             } else {
@@ -29709,14 +31471,14 @@ mod context_plan_tests {
         };
         // Legacy key names from the original schema.
         let legacy = handle_context_plan(
-            &serde_json::json!({"namespace":"test","turn_used": 1_000_000_000u64, "session_used": 1_000_000_000u64}),
+            &serde_json::json!({"namespace":"test","query":"alias seed memory","turn_used": 1_000_000_000u64, "session_used": 1_000_000_000u64}),
             embedder.clone(),
             store.clone(),
         )
         .await;
         // Token-named keys from the newer schema.
         let token_keys = handle_context_plan(
-            &serde_json::json!({"namespace":"test","turn_tokens_used": 1_000_000_000u64, "session_tokens_used": 1_000_000_000u64}),
+            &serde_json::json!({"namespace":"test","query":"alias seed memory","turn_tokens_used": 1_000_000_000u64, "session_tokens_used": 1_000_000_000u64}),
             embedder.clone(),
             store.clone(),
         )
@@ -30212,7 +31974,7 @@ mod snapshot_narrow_read_tests {
             .await;
         }
         // Tie at access_count 3 between a knowledge row and a code row: the
-        // order between them comes from the read order.
+        // order between them is by id, whichever read found them.
         put(
             store,
             "rule-tied",
@@ -31011,8 +32773,7 @@ mod snapshot_narrow_read_tests {
                 failures.push(ns.to_string());
             }
         }
-        // Not asserted: with ties at the top-five cut the whole-namespace
-        // read itself picks by engine order, which varies between calls.
+        // Not asserted: this probe only reports the differences it finds.
         println!("DIFFER_BEYOND_LINE_ORDER {failures:?}");
     }
 }
