@@ -50,6 +50,21 @@ by this plan).
 | #485 | `9ebe75a9` | 3 | E0599 ×3 missing `LadybugStore` methods + E0609 ×2 `StorageHygieneConfig.buffer_pool_mb` (`src/server.rs:3810,2748,2989`, `src/store/ladybug.rs:2050,2054`) |
 | #457 | `28d9c7f9` | 3 | `store::ladybug::tests::data_bearing_initless_vector_paths_refuse_and_unbound_recycle_passes` panics `ladybug.rs:39317` — expects recycle success, gets marker refusal (`BGESmallENV15` vs `GTEBaseENV15`) |
 
+Local baselines (governed `agent-safe`, worktree `ns-wt/460-lexical`, warm
+target dir, 2026-12-06) reproduce the CI evidence:
+
+- **#455 @ `049b8d25`** — `cargo check --locked --all-targets` exit 101:
+  E0061 ×3 at `src/task/mod.rs:18505,18573,18682`, definition at `617`.
+- **#485 @ `9ebe75a9`** — `cargo check --locked --all-targets` exit 101:
+  E0599 ×2 per method (`server.rs:3810,2748,2989`, dyn and concrete store)
+  plus E0609 `buffer_pool_mb` at `store/ladybug.rs:2050` and `2054`.
+- **#457 @ `28d9c7f9`** — targeted test exit 101:
+  `data_bearing_initless_vector_paths_refuse_and_unbound_recycle_passes`
+  panics at `ladybug.rs:39317` with the marker refusal
+  (`BGESmallENV15` vs `GTEBaseENV15`); 3713 filtered out.
+- **#505 @ `a946783b`** — no compile or test baseline to reproduce; green
+  already, approval only.
+
 Root causes, verified by ancestry checks:
 
 - **#455:** `main`'s `store_new_task` carries a 9th `surface: &str` and the
