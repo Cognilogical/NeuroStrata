@@ -2242,6 +2242,22 @@ fn run_session_lock_test_hook(path: &std::path::Path, phase: &str) {
 #[cfg(not(test))]
 fn run_session_lock_test_hook(_path: &std::path::Path, _phase: &str) {}
 
+/// Windows only: the lock or break entry is being deleted (`ERROR_DELETE_PENDING`).
+/// It is on its way out, so readers treat it as absent, like `NotFound`.
+fn lock_entry_is_deleting(err: &std::io::Error) -> bool {
+    cfg!(windows) && err.raw_os_error() == Some(303)
+}
+
+/// Windows only: opening or creating the entry was denied
+/// (`ERROR_ACCESS_DENIED`). Windows also reports a file its holder is
+/// deleting this way while another handle is still open, so the acquirer
+/// cannot tell a passing delete from a real refusal: it waits and retries
+/// within its deadline, then fails with the usual timeout. It never reads the
+/// entry as absent. The plugin's `lockEntryIsBusy` mirrors this.
+fn lock_entry_is_busy(err: &std::io::Error) -> bool {
+    cfg!(windows) && err.raw_os_error() == Some(5)
+}
+
 /// Read a lock or break entry without following a symlink. `Ok(None)` means
 /// the path is absent; a symlink or non-regular entry is an error the caller
 /// rejects fast instead of waiting on or deleting it.
@@ -2261,6 +2277,7 @@ fn read_lock_snapshot(path: &std::path::Path) -> std::io::Result<Option<LockSnap
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if lock_entry_is_deleting(&err) => return Ok(None),
         Err(err) => return Err(err),
     }
     run_session_lock_test_hook(path, "read:before_open");
@@ -2270,6 +2287,7 @@ fn read_lock_snapshot(path: &std::path::Path) -> std::io::Result<Option<LockSnap
         // the same absent state as a missing path, not a fatal read error, so
         // acquisition retries instead of aborting.
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if lock_entry_is_deleting(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
     let meta = file.metadata()?;
@@ -2690,7 +2708,15 @@ impl SessionFileLock {
             // A live breaker owns the stale-lock decision right now. Wait it
             // out (or recover it when provably abandoned) before creating a
             // lock that would race its re-read.
-            match read_lock_snapshot(&break_path)? {
+            let break_entry = match read_lock_snapshot(&break_path) {
+                Err(err) if lock_entry_is_busy(&err) => {
+                    sleep_lock_backoff(deadline, attempt);
+                    attempt += 1;
+                    continue;
+                }
+                read => read?,
+            };
+            match break_entry {
                 Some(current) if snapshot_is_stale(&current, SESSION_LOCK_BREAK_TTL) => {
                     if recover_stale_break(&break_path, &current) {
                         continue;
@@ -2740,6 +2766,11 @@ impl SessionFileLock {
                             release_session_entry(&lock_path, &token);
                             return Err(session_lock_timeout(&lock_path));
                         }
+                        Err(err) if lock_entry_is_busy(&err) => {
+                            release_session_entry(&lock_path, &token);
+                            sleep_lock_backoff(deadline, attempt);
+                            attempt += 1;
+                        }
                         Err(err) => {
                             release_session_entry(&lock_path, &token);
                             return Err(err);
@@ -2747,18 +2778,35 @@ impl SessionFileLock {
                     }
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let Some(current) = read_lock_snapshot(&lock_path)? else {
-                        continue;
+                    let broken = match read_lock_snapshot(&lock_path) {
+                        Ok(None) => continue,
+                        Ok(Some(current)) => {
+                            snapshot_is_stale(&current, SESSION_LOCK_STALE_AGE)
+                                && break_stale_session_lock(
+                                    &lock_path,
+                                    &break_path,
+                                    &current,
+                                    deadline,
+                                )
+                                .or_else(|err| match lock_entry_is_busy(&err) {
+                                    true => Ok(false),
+                                    false => Err(err),
+                                })?
+                        }
+                        Err(err) if lock_entry_is_busy(&err) => false,
+                        Err(err) => return Err(err),
                     };
-                    if snapshot_is_stale(&current, SESSION_LOCK_STALE_AGE)
-                        && break_stale_session_lock(&lock_path, &break_path, &current, deadline)?
-                    {
+                    if broken {
                         continue;
                     }
                     sleep_lock_backoff(deadline, attempt);
                     attempt += 1;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if lock_entry_is_busy(&err) => {
+                    sleep_lock_backoff(deadline, attempt);
+                    attempt += 1;
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -17238,6 +17286,23 @@ exit 0
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn a_denied_or_deleting_lock_entry_is_handled_only_on_windows() {
+        let denied = std::io::Error::from_raw_os_error(5);
+        let deleting = std::io::Error::from_raw_os_error(303);
+        assert_eq!(lock_entry_is_busy(&denied), cfg!(windows));
+        assert_eq!(lock_entry_is_deleting(&deleting), cfg!(windows));
+        // A denial is never read as a delete, nor a delete as a denial.
+        assert!(!lock_entry_is_deleting(&denied));
+        assert!(!lock_entry_is_busy(&deleting));
+        assert!(!lock_entry_is_busy(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        // A refusal this protocol raises itself carries no OS code and stays
+        // a refusal.
+        assert!(!lock_entry_is_busy(&session_lock_denied("is a symlink".to_string())));
     }
 
     /// The stale check and the rename are separated by the `.break` re-read:
