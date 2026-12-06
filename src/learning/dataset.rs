@@ -500,8 +500,8 @@ mod tests {
         // label rules change and absence of follow-up yields no DerivedLabel.
         // (Dataset build is async; test function signature matches the async API.)
         use futures::executor::block_on;
-        let tmpdir = std::env::temp_dir().join("ns_learn_test");
-        let _ = std::fs::remove_dir_all(&tmpdir);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tmpdir = dir.path().join("empty");
         let report =
             block_on(build_dedup_dataset(&tmpdir, &tmpdir.join("out"))).expect("build dataset");
         assert_eq!(report.train_rows, 0);
