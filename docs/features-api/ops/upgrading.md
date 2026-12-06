@@ -78,25 +78,120 @@ current binary can open them; no #68 schema or lifecycle change is assumed.
   row and the other side still bound by its own primary key. A rebuild that
   cannot copy every row or edge, or cannot represent an endpoint, fails loudly
   and leaves the source tables untouched.
-- **NULL namespaces.** `metadata.namespace` is checked first, then the trusted
-  structural owner: a generation-scoped id (`namespace::generation::path`) or
-  the single qualified row that shares its logical path in exactly one
-  namespace. When both exist and disagree, or when only an unverified metadata
-  claim exists against contradicting structural evidence, the row moves to
-  `_quarantine` instead of being exposed under a tenant that never owned it.
-  Imported rows with foreign mesh provenance or private eligibility are never
-  rewritten or quarantined. They participate in recovery only when trusted
-  structural evidence corroborates the metadata-named owner; an unproven or
-  conflicting claim leaves the protected row untouched. A row with no
-  recoverable owner moves to `_quarantine` with `metadata.quarantine` recorded;
-  it is still there, just out of ordinary reads, list, search and export.
+- **NULL namespaces.** Recovery runs in two passes. Pass 1 recovers rows whose
+  own id carries a generation-scoped owner (`namespace::generation::path`), but
+  a well-formed scoped id is not ownership evidence by itself: it is recovered
+  only when independent structural evidence corroborates that owner — an
+  incident edge already pinned to the same tenant, or exactly one qualified
+  sibling that owns the same logical path. An uncorroborated forged scoped id
+  is **quarantined**, never assigned to the tenant it names.
+  Pass 2 then resolves the other bare rows from structural evidence: the
+  unique qualified row that shares the logical path in exactly one namespace, a
+  known two-segment namespace prefix, and the tenant namespaces already
+  incident on the row's edges. A `metadata.namespace` claim is honoured only
+  when that evidence corroborates it. Two different tenants sharing the path is
+  ambiguity, never "no owner", and an edge already pinned to another tenant is
+  a contradiction. Imported rows with foreign mesh provenance or private
+  eligibility are never rewritten or quarantined: they participate in recovery
+  only when structural evidence corroborates the metadata-named owner, and an
+  unproven or conflicting claim leaves the protected row untouched.
+  The one exception is a genuine pre-namespace-column legacy store, where an
+  uncorroborated `metadata.namespace` is still restored (this is the issue
+  #408 upgrade and the `eval/registry.json` fixture). That exception is decided
+  from durable evidence, never from the mere absence of rows: it applies only
+  when the store holds **no** pre-existing non-NULL namespace (the reserved
+  quarantine namespace counts as evidence of a modern write, not as absence),
+  and **no** `IngestGeneration` or `LegacyIdAlias` entry exists. Pass 2 also
+  treats a generation-scoped (`namespace::generation::path`) row that was
+  pending when the pass began — whether the pass went on to recover or
+  quarantine it — as the same disqualifying signal. Any of those
+  requires structural corroboration; otherwise the uncorroborated claim is
+  **quarantined** instead of trusted, so a forged `metadata.namespace` can
+  never surface a row under another tenant. Pass 1 grants the same bounded
+  exception only on such a pristine store, and only when the `namespace` column
+  did not exist yet or the row's own metadata names exactly the scoped tenant,
+  so a forged scoped id gains nothing from it.
+  That eligibility is itself durable. Before it adds a column or mutates a row,
+  the pass records the evidence it decided from in a
+  `LegacyNamespaceRecoveryState` ledger: the original `namespace`-column
+  presence, the pristine verdict, whether a generation-scoped row was pending,
+  and the ids pending at that moment. Recovery would otherwise destroy its own
+  evidence — the first recovered row gives the store a non-NULL namespace — so
+  an interrupted pass
+  used to read "not pristine" on retry and quarantine metadata-only rows that
+  an uninterrupted pass recovers. The open still stays non-blocking and reports
+  the leg as retryable (`namespace_recovery_failed:`); the retry restores the
+  recorded evidence and finishes the original rows with zero quarantine.
+  Restored evidence applies **only** to the ids that were pending when it was
+  recorded: a `NULL` row inserted between attempts gets the ordinary structural
+  rules and is quarantined rather than exposed. A completed pass marks the
+  ledger `complete` and later passes recompute from the store. The ledger is
+  created under a scratch name, given its ownership sentinel there, and
+  published with one atomic rename, exactly like the alias ledger; a table that
+  collides on the name without the exact four-column schema, that sentinel and
+  an owner token on every row is refused untouched and the recovery leg fails
+  closed.
+  The persisted evidence is bounded per statement, so a large store cannot fail
+  recovery on a string or statement limit. The sentinel row carries only the
+  three verdicts; the pending ids are split across ordered
+  `…::chunk::<index>` rows under the same ledger, each a JSON array whose
+  escaped literal stays at or below 4 KiB (an id longer than that gets a row to
+  itself). A gap, a non-contiguous index sequence or an unreadable chunk refuses
+  the leg rather than retrying on a narrowed id set, and a `complete` ledger
+  carries no ids at all — its chunk rows are dropped once the pass settles.
+  The ledger also settles a stranded retry: if a crash lands after the last row
+  mutation but before the ledger is marked `complete`, the next open sees no
+  pending row and still marks that `in_progress` ledger `complete` (reporting
+  zero recovered and zero quarantined), so the store does not stay permanently
+  "retryable" over work that is already done.
+  A row with no recoverable owner moves to the reserved
+  `__neurostrata_migration_quarantine_408_b76e9591` namespace with
+  `metadata.quarantine` recorded; it is still there, just out of ordinary
+  reads, list, search, graph, export and lexical paths. That name is
+  syntactically valid under current namespace validation, but
+  `reject_quarantine_namespace` and the store's ordinary read and mutator guards
+  refuse it, so a quarantined row and its edges cannot be rewritten or deleted
+  as tenant data. A store that already held a genuine tenant literally
+  named `_quarantine` is unaffected: those rows are ordinary tenant rows and
+  stay readable and writable.
 - **Legacy ids.** Rows an older binary wrote as bare ids are recorded in
   `LegacyIdAlias (id, namespace, canonical_id)`. A later re-ingest of the
   qualified id resolves through that alias and updates the existing row in
-  place, so edges stay attached and no duplicate row appears. Protected bare
+  place, so edges stay attached and no duplicate row appears. A legacy bare
+  path may itself begin with `namespace::`; its stored `location` (the bare
+  path, as ingestion writes it) distinguishes it from a genuinely qualified
+  id, and it is aliased to its doubled qualified identity
+  (`alpha::alpha::foo` → `alpha::foo`). Bare ids are never aliased onto a
+  canonical identity that a live qualified row already owns. Protected bare
   rows are aliased for reads too, but the writer turn refuses to overwrite or
   delete them **through that alias**; foreign-surface rows (for example vault
-  imports) keep their own identity and are not aliased.
+  imports) keep their own identity and are not aliased. Recovery is decided by
+  the rows on disk, not by whether the alias table exists: if namespace
+  recovery fails, that open records no aliases and the next verified open or
+  write retries both steps, so an existing alias table can never suppress
+  recovery of a still-NULL row.
+  Alias recording also keeps a durable completion record in
+  `LegacyAliasMigrationState`. The alias table is written one statement at a
+  time, so a failure partway through would otherwise leave a real but
+  incomplete `LegacyIdAlias` behind for later opens to trust. The ledger is
+  marked `in_progress` before the first alias write and `complete` only after
+  the last one; any other state, or a missing ledger, makes the next load
+  rebuild the map instead of serving it. The ledger also records durable
+  ownership metadata — its exact three-column schema plus a sentinel row
+  carrying a migration owner token — and refuses to read or overwrite any table
+  that collides on the name without that proof. A user table is therefore left
+  untouched even when its columns and sentinel id happen to match. The table's
+  first creation is staged as well: it is created under a scratch name, its
+  ownership sentinel row is committed there first, and the table is then
+  renamed to `LegacyAliasMigrationState` in one atomic step — so an interrupted
+  first open never leaves an empty unowned ledger blocking retries, while any
+  pre-existing empty or foreign table under that name is still rejected
+  untouched. A `skipped_reason` of
+  `alias_recording_failed:` or `namespace_recovery_failed:` therefore fails
+  closed: the open still succeeds and keeps serving unrelated work, but a later
+  qualified write first retries the pass, and a retry that fails again refuses
+  the write rather than let it duplicate a row. The next `init` retries on its
+  own, before any qualified write can read the partial table.
 - **Recovery opens.** An unverified recovery open (checksum-config mismatch,
   unverified WAL replay, or a discarded unreadable WAL) skips the migration
   entirely and reports `skipped_reason = "unverified_open"`; a later verified
@@ -105,7 +200,10 @@ current binary can open them; no #68 schema or lifecycle change is assumed.
 The report is available from the store's last open (`MigrationReport`:
 `run`, `pk_rebuilt`, `null_namespace_recovered`, `quarantined`,
 `aliases_recorded`, `skipped_reason`). Re-running an open over an already
-migrated store reports zero changes, so the migration is idempotent.
+migrated store reports zero changes, so the migration is idempotent. A
+`skipped_reason` naming a failed recovery leg is not a permanent state: the
+next `init` retries that leg and replaces the report, so an open that could not
+finish recovery repairs itself without operator action.
 
 ## How Zero-Touch Upgrades Work
 
