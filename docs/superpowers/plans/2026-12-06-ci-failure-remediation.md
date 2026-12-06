@@ -25,7 +25,7 @@ Two branches carry content that `main` has and they no longer do. Both look like
 
 **#455.** At the merge base `4d372786` (equal to `main`), `src/task/mod.rs` has twelve `secrets::scan_entry_point` call sites, the helpers `scan_resolved_scope` and `scan_raw_task_args`, and `store_new_task` taking nine arguments with a trailing `surface: &str`. At head `049b8d25` it has one `scan_entry_point` call, neither helper, an eight-argument `store_new_task`, and twenty fewer `#[tokio::test]` functions (144 against 164). The tests that still pass `"test_follow_up"` as the ninth argument are the surviving evidence of the #449 secret-refusal funnel, not stale code. The same head also writes an `eval/registry.json` that does not parse: `jq empty` fails at line 864, column 26.
 
-**#485.** At `4d372786`, `src/store/ladybug.rs` defines all three methods the build says are missing, and has no `buffer_pool_mb`. At head `9ebe75a9` the three definitions are gone and `buffer_pool_mb` appears 27 times in that file, while the callers in `src/server.rs:2748,3810` and the config mapping still reference the newer shape. The branch is one day of `main` behind (`ff4420c4`, `b77307b2`, `505520d8`, all web-ui dependency bumps), so merging `main` again will not fix it: git already considers those paths merged.
+**#485.** At `4d372786`, `src/store/ladybug.rs` defines all three methods the build says are missing, and has no `buffer_pool_mb`. At head `9ebe75a9` the three definitions are gone and `buffer_pool_mb` matches 27 lines of that file, while the callers in `src/server.rs:2748,3810` and the config mapping still reference the newer shape. The branch is one day of `main` behind (`ff4420c4`, `b77307b2`, `505520d8`, all web-ui dependency bumps), so merging `main` again will not fix it: git already considers those paths merged.
 
 Consequence for both: the repair is a reconciliation against `main` for the touched file, not the deletion of the argument or the re-addition of three methods.
 
@@ -122,7 +122,7 @@ Governed Cargo runs come from a fresh ungoverned shell via `~/.local/bin/agent-s
   - `git merge-base --is-ancestor 4477482 9ebe75a9` returns true.
   - `git log --oneline cognilogical/main..9ebe75a9` lists ten commits, with the three conflict-resolution merges authored by the maintainer.
   - `git rev-list --count 9ebe75a9..cognilogical/main` returns 3, and those three commits touch no `src/` file.
-  - `git grep -c 'fn memories_for_file_forms_without_bridges' 9ebe75a9 -- src/store/ladybug.rs` returns no match while the same command on `4d372786` returns 2.
+  - `git grep -c 'fn memories_for_file_forms_without_bridges' 9ebe75a9 -- src/store/ladybug.rs` returns no match while the same command on `4d372786` returns 1.
 - **RED:** the head moved and the file lost `main` content, so establish what the branch now contains before editing.
 - **Recommended decision:** keep `9ebe75a9`. `4477482` is an ancestor, so no earlier work is lost, and the three commits behind `main` are web-ui dependency bumps. The file needs reconciliation, not history rewriting.
 - **Gate:** user confirms the head, and a backup ref is created before any rewrite.
@@ -133,7 +133,7 @@ Governed Cargo runs come from a fresh ungoverned shell via `~/.local/bin/agent-s
 - **PR:** #485, fresh governed worktree at the chosen head.
 - **Eval contract:**
   - `cargo check --offline --locked` exits 0.
-  - `git grep -c 'fn memories_for_file_forms_without_bridges' src/store/ladybug.rs` returns 2, and the same for `search_with_code_ast` and `embedding_distances` returns 1 each.
+  - `git grep -c 'fn memories_for_file_forms_without_bridges' src/store/ladybug.rs` returns 1, and the same command for `fn search_with_code_ast` and `fn embedding_distances` returns 1 each.
   - `git grep -c 'buffer_pool_mb' src/store/` returns no match.
   - `cargo test --offline --locked --bin neurostrata-mcp store::ladybug::tests::a_legacy_bare_id_is_found_by_identity_after_migration_not_duplicated -- --exact --test-threads=1` passes.
   - `cargo test --offline --locked --bin neurostrata-mcp store::ladybug::tests::migration_is_idempotent_across_two_opens -- --exact --test-threads=1` passes.
@@ -197,7 +197,7 @@ Stop and hand back when: the reviewer returns HOLD or REJECT; RED or GREEN evide
 
 | Milestone | PR | State | RED | GREEN | Reviewer | Next |
 |---|---|---|---|---|---|---|
-| M0 | docs branch | eval contracts rewritten | n/a | scope and registry checks pass | REJECT at first pass, re-dispatch pending | M1 |
+| M0 | docs branch | eval contracts rewritten | n/a | scope and registry checks pass | REJECT, then HOLD at second pass, both fixed, re-dispatch pending | M1 |
 | M1 | #455 | ready | `E0061`, funnel loss, invalid registry | not captured | not dispatched | M2 |
 | M2 | #457 | ready | panic at 39317 | not captured | not dispatched | M3 |
 | M3 | #505 | gate-receipt green at `51d19fa2` | none current | partial | not dispatched | M4A |
