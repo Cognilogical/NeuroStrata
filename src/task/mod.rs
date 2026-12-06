@@ -12970,6 +12970,9 @@ exit 0
     /// and the rename note that quotes a title stored before redaction.
     #[tokio::test]
     async fn every_task_write_path_stores_text_redacted() {
+        // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
+        // it is set; sibling tests set it under this lock.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let key = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef123456";
         let store = temp_store().await;
         let reply = handle_bootstrap(
@@ -15687,7 +15690,9 @@ exit 0
         let watched = break_path.clone();
         set_session_lock_test_hook(Some(Box::new(move |path, phase| {
             if path == watched.as_path() && phase == "break:before_recheck" {
-                std::fs::write(&watched, b"").unwrap();
+                // Set the new mtime explicitly: on NTFS, rewriting an empty
+                // file with no bytes leaves its modified time unchanged.
+                write_raw_stale_entry(&watched, b"", std::time::Duration::ZERO);
             }
         })));
         let _guard = SessionLockTestHookGuard;
@@ -17603,6 +17608,1128 @@ exit 0
         assert_eq!(status_of(&store, "MyProj", &id).await, Status::InProgress);
     }
 
+    // ── secret refusal on every task write surface ─────────────────────
+    //
+    // The scanner fixture is assembled at runtime so no literal secret lives
+    // in the source tree: an ingest of this file must never find one.
+    fn scanner_fixture() -> String {
+        format!("ghp_{}", "Ab1".repeat(12))
+    }
+
+    fn assert_security_refusal(reply: &str) {
+        assert!(reply.contains("ERROR [SECURITY]"), "{}", reply);
+        assert!(reply.contains("github_pat"), "{}", reply);
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_create_description_is_redacted() {
+        let store = store_with_namespace("MyProj").await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let token = scanner_fixture();
+
+        let reply = handle_task_create(
+            json!({
+                "namespace": "MyProj",
+                "title": "wire the release",
+                "description": format!("push with {token}"),
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+
+        assert_eq!(parsed["redactions"][0]["category"], "github_pat", "{reply}");
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before + 1,
+            "a redacted create still writes the task"
+        );
+        let (_, payload) = store
+            .get("MyProj", parsed["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let description = payload.metadata["task"]["description"].as_str().unwrap();
+        assert_eq!(description, "push with [REDACTED:github_pat]");
+        assert!(!description.contains(&token), "{description}");
+        assert!(!reply.contains(&token), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_update_note_is_redacted() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let token = scanner_fixture();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "note": format!("deployed with {token}"),
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+
+        assert_eq!(parsed["redactions"][0]["category"], "github_pat", "{reply}");
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Open);
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let history = payload.metadata["task"]["history"].as_array().unwrap();
+        assert_eq!(history.len(), 1, "the redacted note is still recorded");
+        assert_eq!(history[0]["note"], "deployed with [REDACTED:github_pat]");
+        assert!(!serde_json::to_string(history).unwrap().contains(&token));
+        assert!(!reply.contains(&token), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn secret_in_follow_up_task_is_redacted() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let token = scanner_fixture();
+
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "memory": { "content": "a clean lesson worth keeping" },
+                "follow_up_tasks": [
+                    { "title": "clean child" },
+                    { "title": "dirty child", "description": format!("use {token}") },
+                ],
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("a secret in free text is redacted, not refused");
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+
+        assert!(
+            parsed["redactions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["category"] == "github_pat"),
+            "{reply}"
+        );
+        let children = parsed["follow_up_tasks_created"].as_array().unwrap();
+        assert_eq!(children.len(), 2, "both follow-ups are still created");
+        let (_, child) = store
+            .get("MyProj", children[1].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let row = child.metadata.to_string();
+        assert!(row.contains("use [REDACTED:github_pat]"), "{row}");
+        assert!(!row.contains(&token), "{row}");
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
+        assert!(!reply.contains(&token), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn secret_in_bootstrap_description_is_redacted() {
+        // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
+        // it is set; sibling tests set it under this lock.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let root =
+            std::env::temp_dir().join(format!("ns-bootstrap-secret-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = temp_store().await;
+        let token = scanner_fixture();
+
+        let reply = handle_bootstrap(
+            json!({
+                "namespace": "BootProj",
+                "project_root": root.to_string_lossy(),
+                "project_description": format!("deploy with {token}"),
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+
+        assert_eq!(parsed["redactions"][0]["category"], "github_pat", "{reply}");
+        let rows = store.list("BootProj", None, None).await.unwrap_or_default();
+        let row = rows
+            .iter()
+            .find(|r| r.payload.memory_type == "task")
+            .unwrap();
+        assert_eq!(
+            row.payload.metadata["task"]["description"]
+                .as_str()
+                .unwrap(),
+            "deploy with [REDACTED:github_pat]"
+        );
+        assert!(!reply.contains(&token), "{reply}");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn secret_in_blocked_by_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let token = scanner_fixture();
+
+        // Create surface: blocked_by rides in the task metadata.
+        let reply = handle_task_create(
+            json!({
+                "namespace": "MyProj",
+                "title": "blocked work",
+                "blocked_by": [format!("myproj-{token}")],
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before
+        );
+
+        // Update surface: blocked_by is a field mutation.
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "blocked_by": [format!("myproj-{token}")],
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before
+        );
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert!(
+            payload.metadata["task"].get("blocked_by").is_none(),
+            "a refused update stores no blocked_by"
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_completion_reason_is_redacted() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let token = scanner_fixture();
+
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "reason": format!("shipped with {token}"),
+                "memory": { "content": "a clean lesson worth keeping" },
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("a secret in the close reason is redacted, not refused");
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+
+        assert_eq!(parsed["redactions"][0]["category"], "github_pat", "{reply}");
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
+        let history =
+            store.get("MyProj", &id).await.unwrap().unwrap().1.metadata["task"]["history"].clone();
+        assert!(
+            history
+                .to_string()
+                .contains("shipped with [REDACTED:github_pat]"),
+            "{history}"
+        );
+        assert!(!history.to_string().contains(&token), "{history}");
+        assert!(!reply.contains(&token), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_complete_session_id_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let before: Vec<(String, String)> = store
+            .list("MyProj", None, None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.id.clone(), serde_json::to_string(&r.payload).unwrap()))
+            .collect();
+        let token = scanner_fixture();
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": token,
+                "memory": { "content": "a clean lesson worth keeping" },
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("a secret session_id must refuse before any write");
+        assert_security_refusal(&err);
+        let after: Vec<(String, String)> = store
+            .list("MyProj", None, None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.id.clone(), serde_json::to_string(&r.payload).unwrap()))
+            .collect();
+        assert_eq!(after, before, "refusal leaves every store row unchanged");
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::InProgress);
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_complete_memory_type_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let token = scanner_fixture();
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "memory": { "content": "a clean lesson worth keeping", "memory_type": token },
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("a secret memory_type must refuse before the row is written");
+        assert_security_refusal(&err);
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before,
+            "no extraction row is written"
+        );
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::InProgress);
+    }
+
+    #[tokio::test]
+    async fn secret_after_intent_marker_in_memory_gets_security_refusal_not_excerpt() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+        let token = scanner_fixture();
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "memory": { "content": format!("TODO: follow up with {token}") },
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("a secret in inline memory must refuse before intent detection");
+        assert_security_refusal(&err);
+        assert!(
+            !err.contains(&token),
+            "the refusal must not echo the secret: {}",
+            err
+        );
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::InProgress);
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_claim_assignee_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let token = scanner_fixture();
+
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": token.clone(),
+                "session_id": "ses_a",
+            }),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": "agent-a",
+                "session_id": token,
+            }),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before
+        );
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Open);
+    }
+
+    #[tokio::test]
+    async fn clean_content_passes_all_surfaces() {
+        let store = store_with_namespace("MyProj").await;
+        let blocker = create_task(&store, "MyProj", "blocking work", 1).await;
+
+        let reply = handle_task_create(
+            json!({
+                "namespace": "MyProj",
+                "title": "clean work",
+                "description": "wire the release without any credentials",
+                "blocked_by": [blocker.clone()],
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&reply).expect("clean create succeeds");
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "note": "deployed through the release pipeline",
+                "add_labels": ["release"],
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.contains("ERROR"), "{}", reply);
+        // A success reply alone would pass a handler that silently drops
+        // the update: read the row back and assert both fields persisted.
+        let (_, updated) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert!(
+            updated.metadata["task"]["labels"]
+                .as_array()
+                .map(|labels| labels.iter().any(|l| l.as_str() == Some("release")))
+                .unwrap_or(false),
+            "the clean label is persisted: {}",
+            updated.metadata
+        );
+        assert!(
+            updated.metadata["task"]["history"]
+                .as_array()
+                .map(|history| {
+                    history.iter().any(|entry| {
+                        entry
+                            .to_string()
+                            .contains("deployed through the release pipeline")
+                    })
+                })
+                .unwrap_or(false),
+            "the clean note is persisted in history: {}",
+            updated.metadata
+        );
+
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": "agent-a",
+                "session_id": "ses_a",
+            }),
+            store.clone(),
+        )
+        .await;
+        assert!(reply.contains("in_progress"), "{}", reply);
+
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "reason": "shipped through the release pipeline",
+                "memory": { "content": "clean content passes every task surface" },
+                "follow_up_tasks": [{ "title": "clean follow-up" }],
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("clean content completes");
+        assert!(
+            reply.contains("\"status\": \"done\""),
+            "clean completion: {}",
+            reply
+        );
+        assert_eq!(
+            status_of(&store, "MyProj", &id).await,
+            Status::Done,
+            "the parent reaches done"
+        );
+        let follow_ups = store.list("MyProj", None, None).await.unwrap();
+        assert!(
+            follow_ups.iter().any(|r| r
+                .payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("spawned_from"))
+                .and_then(|v| v.as_str())
+                == Some(id.as_str())),
+            "the clean follow-up is created"
+        );
+    }
+
+    fn receipt_present(session: &str, task: &str, event: &str) -> bool {
+        super::TASK_RECEIPTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session, task, event)
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_create_identity_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let token = scanner_fixture();
+
+        for field in ["user_id", "agent_name"] {
+            let mut args = json!({
+                "namespace": "MyProj",
+                "title": "wire the release",
+            });
+            args[field] = json!(token);
+            let reply = handle_task_create(args, emb(), store.clone()).await;
+            assert_security_refusal(&reply);
+            assert_eq!(
+                store.list("MyProj", None, None).await.unwrap().len(),
+                before,
+                "a secret in {} writes no row",
+                field
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_claim_scope_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let token = scanner_fixture();
+        let session = "ses_scope";
+
+        // branch
+        let id = create_task(&store, "MyProj", "branch scope", 2).await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": "agent-a",
+                "session_id": session,
+                "branch": token,
+            }),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Open);
+        assert!(!receipt_present(session, &id, &format!("claim-{}", id)));
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before
+        );
+
+        // worktree
+        let id = create_task(&store, "MyProj", "worktree scope", 2).await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": "agent-a",
+                "session_id": session,
+                "worktree": token,
+            }),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Open);
+        assert!(!receipt_present(session, &id, &format!("claim-{}", id)));
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before
+        );
+
+        // event_id (persisted on the claim receipt)
+        let id = create_task(&store, "MyProj", "event scope", 2).await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let reply = handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": "agent-a",
+                "session_id": session,
+                "event_id": token,
+            }),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Open);
+        assert!(
+            !receipt_present(session, &id, &token),
+            "a refused claim records no receipt"
+        );
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_update_scope_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let token = scanner_fixture();
+        let session = "ses_upd";
+
+        // branch (persisted when the update claims the task)
+        let id = create_task(&store, "MyProj", "branch update", 2).await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": session,
+                "status": "in_progress",
+                "branch": token,
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Open);
+        assert!(!receipt_present(session, &id, &format!("update-{}", id)));
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before
+        );
+
+        // worktree (persisted when the update claims the task)
+        let id = create_task(&store, "MyProj", "worktree update", 2).await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": session,
+                "status": "in_progress",
+                "worktree": token,
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Open);
+        assert!(!receipt_present(session, &id, &format!("update-{}", id)));
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before
+        );
+
+        // event_id (persisted on the update receipt)
+        let id = create_task(&store, "MyProj", "event update", 2).await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": session,
+                "note": "clean progress note",
+                "event_id": token,
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert!(!receipt_present(session, &id, &token));
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before
+        );
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let history = payload
+            .metadata
+            .get("task")
+            .and_then(|t| t.get("history"))
+            .and_then(|h| h.as_array())
+            .map_or(0, Vec::len);
+        assert_eq!(history, 0, "a refused update appends no history");
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_complete_identity_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let token = scanner_fixture();
+
+        for field in ["user_id", "agent_name"] {
+            let id = create_task(&store, "MyProj", "complete identity", 2).await;
+            claim(&store, &id).await;
+            let before = store.list("MyProj", None, None).await.unwrap().len();
+            let mut args = json!({
+                "namespace": "MyProj",
+                "id": id,
+                "memory": { "content": "a clean lesson worth keeping" },
+            });
+            args[field] = json!(token);
+
+            let err = handle_task_complete(args, emb(), store.clone(), None, quiet_bus())
+                .await
+                .expect_err("a secret identity must refuse the whole completion");
+
+            assert_security_refusal(&err);
+            assert_eq!(status_of(&store, "MyProj", &id).await, Status::InProgress);
+            assert_eq!(
+                store.list("MyProj", None, None).await.unwrap().len(),
+                before,
+                "a refused completion writes no extraction and no follow-up"
+            );
+            assert!(
+                !receipt_present("ses_a", &id, &format!("complete-{}", id)),
+                "a refused completion records no receipt"
+            );
+        }
+    }
+
+    /// Wraps a real store and fails the upsert of one follow-up row, so a
+    /// mid-loop failure can be injected deterministically.
+    struct FollowUpFailingStore {
+        inner: Arc<dyn VectorStore>,
+        fail_title: String,
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for FollowUpFailingStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            let is_follow_up = payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("spawned_from"))
+                .is_some();
+            if is_follow_up && payload.content == self.fail_title {
+                anyhow::bail!("injected follow-up write failure");
+            }
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for FollowUpFailingStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn task_complete_rolls_back_partial_follow_ups() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+        let store: Arc<dyn VectorStore> = Arc::new(FollowUpFailingStore {
+            inner: inner.clone(),
+            fail_title: "explode child".to_string(),
+        });
+
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "memory": { "content": "a clean lesson worth keeping" },
+                "follow_up_tasks": [
+                    { "title": "clean child" },
+                    { "title": "explode child" },
+                ],
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("the injected follow-up failure aborts the completion");
+
+        assert!(
+            err.contains("injected follow-up write failure"),
+            "the original failure is reported: {}",
+            err
+        );
+        assert_eq!(
+            status_of(&inner, "MyProj", &id).await,
+            Status::InProgress,
+            "the parent is not marked done when a follow-up fails"
+        );
+        let rows = inner.list("MyProj", None, None).await.unwrap();
+        let partial: Vec<&str> = rows
+            .iter()
+            .filter(|r| {
+                r.payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("spawned_from"))
+                    .and_then(|v| v.as_str())
+                    == Some(id.as_str())
+            })
+            .map(|r| r.id.as_str())
+            .collect();
+        assert!(
+            partial.is_empty(),
+            "a mid-loop failure leaves zero partial follow-ups: {:?}",
+            partial
+        );
+    }
+
+    #[tokio::test]
+    async fn uncommitted_follow_up_is_not_claimable_or_ready() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        claim(&store, &parent).await;
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        let mut top_level = Map::new();
+        top_level.insert("related_to".to_string(), json!([parent]));
+        let (child, _) = store_new_task(
+            &store,
+            &emb(),
+            "MyProj",
+            "uncommitted child",
+            "unknown",
+            None,
+            task_meta,
+            top_level,
+            "test_follow_up",
+        )
+        .await
+        .expect("a follow-up row can be staged");
+
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": child, "session_id": "other-session" }),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            reply.contains("not claimable"),
+            "an uncommitted follow-up refuses the claim: {}",
+            reply
+        );
+        let ordinary = handle_task_list(json!({ "namespace": "MyProj" }), store.clone()).await;
+        assert!(
+            !ordinary.contains(&child),
+            "an uncommitted follow-up is hidden from ordinary listings: {}",
+            ordinary
+        );
+        let list = handle_task_list(json!({ "namespace": "MyProj", "ready": true }), store).await;
+        assert!(
+            !list.contains(&child),
+            "an uncommitted follow-up is not offered as ready work: {}",
+            list
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_in_task_claim_namespace_is_refused_before_resolution() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "claim me", 1).await;
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let reply = handle_task_claim(
+            json!({
+                "namespace": format!("Ns-{}", scanner_fixture()),
+                "id": id,
+                "session_id": "ses_x",
+            }),
+            store.clone(),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert_eq!(status_of(&store, "MyProj", &id).await, Status::Open);
+        assert_eq!(
+            store.list("MyProj", None, None).await.unwrap().len(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_follow_up_mutation_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        claim(&store, &parent).await;
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        let (child, _) = store_new_task(
+            &store,
+            &emb(),
+            "MyProj",
+            "staged child",
+            "unknown",
+            None,
+            task_meta,
+            Map::new(),
+            "test_follow_up",
+        )
+        .await
+        .expect("staged child");
+        let before = store
+            .get("MyProj", &child)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .clone();
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": child, "note": "handoff" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            reply.contains("staged follow-up"),
+            "a staged child refuses mutation until its parent commits: {}",
+            reply
+        );
+        let after = store.get("MyProj", &child).await.unwrap().unwrap().1;
+        assert_eq!(
+            serde_json::to_string(&after).unwrap(),
+            serde_json::to_string(&before).unwrap(),
+            "a refused staged update leaves the child payload and history untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn committed_follow_up_survives_parent_reopen() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        claim(&store, &parent).await;
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": parent,
+                "memory": { "content": "lesson from the parent" },
+                "follow_up_tasks": [{ "title": "child work" }],
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("completion");
+        let parsed: Value = serde_json::from_str(&reply).unwrap();
+        let child = parsed["follow_up_tasks_created"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let reopened = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": parent,
+                "status": "open",
+                "note": "regression: reopened parent",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            reopened.contains("\"status\": \"open\""),
+            "parent reopened: {}",
+            reopened
+        );
+        let list = handle_task_list(
+            json!({ "namespace": "MyProj", "ready": true }),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            list.contains(&child),
+            "committed child stays ready: {}",
+            list
+        );
+        let claimed = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": child, "session_id": "ses_child" }),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            claimed.contains("in_progress"),
+            "committed child stays claimable: {}",
+            claimed
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_reuses_a_staged_follow_up() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        claim(&store, &parent).await;
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        store_new_task(
+            &store,
+            &emb(),
+            "MyProj",
+            "child work",
+            "unknown",
+            None,
+            task_meta,
+            Map::new(),
+            "test_follow_up",
+        )
+        .await
+        .expect("staged child from a crashed attempt");
+        let reply = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": parent,
+                "memory": { "content": "lesson from the parent" },
+                "follow_up_tasks": [{ "title": "child work" }],
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("completion");
+        let parsed: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            parsed["follow_up_tasks_created"].as_array().unwrap().len(),
+            1,
+            "the retry reports one child: {}",
+            reply
+        );
+        let children = store
+            .list("MyProj", None, None)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("spawned_from"))
+                    .and_then(Value::as_str)
+                    == Some(parent.as_str())
+            })
+            .count();
+        assert_eq!(children, 1, "the retry creates no duplicate child");
+    }
+
     #[tokio::test]
     async fn completing_an_already_done_task_is_refused_clearly() {
         let store = store_with_namespace("MyProj").await;
@@ -18415,6 +19542,9 @@ exit 0
 
     #[tokio::test]
     async fn bootstrap_creates_the_first_task_and_returns_the_instructions() {
+        // Bootstrap checks project_root against NEUROSTRATA_PROJECT_ROOT when
+        // it is set; sibling tests set it under this lock.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let store = temp_store().await;
         let reply = handle_bootstrap(
             json!({ "namespace": "MyProj", "project_root": "/tmp" }),
@@ -18711,6 +19841,9 @@ exit 0
 
     #[tokio::test]
     async fn setup_detects_a_legacy_hook_and_beads_and_creates_the_migration_tasks() {
+        // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
+        // set; sibling tests set it under this lock.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let root = std::env::temp_dir().join(format!("ns-setup-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(root.join(".beads")).unwrap();
@@ -18822,6 +19955,9 @@ exit 0
 
     #[tokio::test]
     async fn setup_on_a_clean_project_suggests_the_plain_hook_and_flags_the_seeded_overlap() {
+        // Setup checks project_root against NEUROSTRATA_PROJECT_ROOT when it is
+        // set; sibling tests set it under this lock.
+        let _env_guard = crate::daemon::project_root_env_test_lock();
         let root = std::env::temp_dir().join(format!("ns-setup-clean-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
         std::fs::write(root.join("package.json"), "{}").unwrap();

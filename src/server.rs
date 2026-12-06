@@ -216,7 +216,7 @@ async fn _with_watch(
                 "tools": [
                     {
                         "name": "neurostrata_add_memory",
-                        "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
+                        "description": "Store a domain fact, knowledge-base entry, architectural rule, project pattern, procedure, or task insight. NeuroStrata is a general-purpose, project-oriented memory and ontology system — memories do not require code or documents and can capture pure conversational or domain knowledge. Keep one topic per memory, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact; those belong in your task or progress tracking, not in memories. Task recognition: if the content contains a task-shaped statement (TODO:, 'we should also', 'later we need to', 'remaining work:', 'defer'/'deferred'), consider neurostrata_task_create instead of or in addition to storing it as a memory.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -493,7 +493,7 @@ async fn _with_watch(
                             "properties": {
                                 "id": { "type": "string", "description": "The id of the memory being corrected. Get it from a search result or neurostrata_get_memory." },
                                 "namespace": { "type": "string", "description": "The namespace the memory lives in." },
-                                "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it." },
+                                "content": { "type": "string", "description": "The corrected text, written in full. It replaces the old wording rather than being appended to it. As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out status, next steps, ids, dates and history, unless they are part of the fact." },
                                 "governs": { "type": "array", "items": { "type": "string" }, "description": "Replacement structural pointers. Passed = replaces the inherited value wholesale; absent = the old value carries over and the reply names it." },
                                 "related_to": { "type": "array", "items": { "type": "string" }, "description": "Replacement related_to ids. Passed = replaces; absent = carries over and is reported." },
                                 "contained_by": { "type": "array", "items": { "type": "string" }, "description": "Replacement contained_by ids. Passed = replaces; absent = carries over and is reported." },
@@ -637,7 +637,7 @@ async fn _with_watch(
                                     "type": "object",
                                     "description": "Write the extraction inline; it lands with the completion, through the same pipeline as neurostrata_add_memory.",
                                     "properties": {
-                                        "content": { "type": "string", "description": "What did you learn? What rule does this task prove?" },
+                                        "content": { "type": "string", "description": "What did you learn? What rule does this task prove? One topic, with its conditions and reason; leave out what was done, status, dates and ids, unless they are part of the fact (those go in the task notes)." },
                                         "memory_type": { "type": "string", "description": "Defaults to 'fact'." },
                                         "metadata": { "type": "object", "description": "Optional key-value map persisted exactly as neurostrata_add_memory persists one (e.g. source {kind, ref, captured_at} for a Source-necessary rule); extracted_from is stamped with this task if absent." },
                                         "locations": { "type": "array", "items": { "type": "object" }, "description": "Optional file/symbol location anchors (same as neurostrata_add_memory; omit for conversational or documentless knowledge-base memories)." }
@@ -24231,6 +24231,58 @@ mod tests {
         );
         let reason = abstained["suppressed_reason"].as_str().unwrap_or("");
         assert!(reason.contains("diff_text"), "reason was {reason:?}");
+    }
+
+    /// The two places an agent writes a memory say what to keep and what to
+    /// leave out. The pointer for status is tool-neutral: a project that tracks
+    /// work outside NeuroStrata tasks must not be sent to create tasks.
+    #[tokio::test]
+    async fn memory_writing_tools_ask_for_one_topic_without_status() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"].as_array().expect("tools array");
+        let tool = |name: &str| tools.iter().find(|t| t["name"] == name).expect("tool listed");
+        let add = tool("neurostrata_add_memory")["description"].as_str().unwrap();
+        assert!(
+            add.contains(
+                "Keep one topic per memory, with its conditions, exceptions and reason; leave out status, \
+                 next steps, ids, dates and history, unless they are part of the fact; those belong in your task \
+                 or progress tracking, not in memories."
+            ),
+            "{add}"
+        );
+        assert!(add.starts_with("Store a domain fact, knowledge-base entry"), "scope unchanged: {add}");
+        assert!(add.contains("Task recognition:"), "task recognition kept: {add}");
+        let complete = tool("neurostrata_task_complete")["inputSchema"]["properties"]["memory"]["properties"]
+            ["content"]["description"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            complete,
+            "What did you learn? What rule does this task prove? One topic, with its conditions and reason; \
+             leave out what was done, status, dates and ids, unless they are part of the fact (those go in the \
+             task notes)."
+        );
+        let supersede = tool("neurostrata_supersede_memory")["inputSchema"]["properties"]["content"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            supersede.ends_with(
+                "As in neurostrata_add_memory: one topic, with its conditions, exceptions and reason; leave out \
+                 status, next steps, ids, dates and history, unless they are part of the fact."
+            ),
+            "{supersede}"
+        );
+        assert!(supersede.starts_with("The corrected text, written in full."), "{supersede}");
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 // ──────────────────────────────────────────────────────────────────────
 // Configuration
 // ──────────────────────────────────────────────────────────────────────
@@ -206,6 +206,15 @@ function isHostAbsolute(p) {
 /** Absolute on any host, for paths git wrote into `.git` and `commondir`. */
 function isAbsoluteAny(p) {
     return p.startsWith('/') || p.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(p);
+}
+/**
+ * A tool call's file path made absolute against the folder the agent works
+ * in. The daemon resolves a relative path against the project root, which is
+ * the wrong file when the agent works in a subfolder. The path is prefixed,
+ * not normalized: `..` after a symlink is left for the daemon to resolve.
+ */
+function absoluteToolPath(p, baseDir) {
+    return isAbsoluteAny(p) ? p : `${baseDir}${sep}${p}`;
 }
 /** The canonical spelling of an existing path, as Rust's `dunce` gives it. */
 function canonicalPath(p) {
@@ -1747,30 +1756,16 @@ function loadPluginConfigFromDisk(projectRoot) {
     }
     return {};
 }
+/** The folder an in-process host's agent works in; tool paths start there. */
+function agentDirFromCtx(ctx) {
+    return (asString(ctx?.location?.directory) ??
+        asString(ctx?.directory) ??
+        asString(ctx?.cwd) ??
+        process.cwd());
+}
 /** Effective project root for reading .NeuroStrata state files. */
 function effectiveProjectRoot(config) {
     return config.projectRoot ?? resolveProjectRoot();
-}
-/**
- * Make a touched-file path relative to the project root when it lives under
- * it, so the injected `[NeuroStrata File Context — <relPath>]` block is
- * stable and short. Falls back to the raw path otherwise.
- */
-function pathRelativeToProjectRoot(filePath, config) {
-    const root = effectiveProjectRoot(config);
-    try {
-        // Resolve a relative filePath against the project root (not process.cwd())
-        // so the startsWith check below is meaningful when cwd != projectRoot.
-        const resolved = resolve(root, filePath);
-        const rootWithSep = root.endsWith('/') ? root : root + '/';
-        if (resolved === root || resolved.startsWith(rootWithSep)) {
-            return resolved.slice(root.length).replace(/^\/+/, '');
-        }
-    }
-    catch {
-        // fall through to the raw path
-    }
-    return filePath;
 }
 // ──────────────────────────────────────────────────────────────────────
 // Credential
@@ -5389,6 +5384,7 @@ function parseRawFileRecallEntries(text, normalized) {
 /**
  * Recall governing memories for a touched file. LRU path dedup (no re-query within the
  * window) and injectedMemoryIds dedup (each memory injected once per session).
+ * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
  */
 export async function prefetchMemoriesForFile(namespace, filePath, opts) {
     const normalized = filePath.trim();
@@ -5409,6 +5405,16 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
             max_chars: PREFETCH_MAX_CHARS
         });
         recordPrefetchedPath(key);
+        if (opts?.resolved) {
+            try {
+                const resolved = JSON.parse(text).resolved_path;
+                if (typeof resolved === 'string' && resolved !== '')
+                    opts.resolved.path = resolved;
+            }
+            catch {
+                // a reply that is not JSON has no resolved_path
+            }
+        }
         // Persist conceptual bridges from the hits into active_session.json so
         // sessionContextHandler can inject them as [NeuroStrata Conceptual Bridges].
         const projectRoot = opts?.projectRoot ?? opts?.recordLedgerDir;
@@ -6577,22 +6583,23 @@ const executeAfterHandler = async (output, secondArg) => {
             suffixParts.push(`[NeuroStrata Plugin — TASK INTENT DETECTED]\nDetected intent markers: ${markerList} — consider creating a task to track this work.`);
         }
     }
-    // 3. JIT file-touch recall (deduplicated per sessionId:epoch:normalizedPath).
+    // 3. JIT file-touch recall (deduplicated per sessionId:epoch:absolutePath).
     if (toolName !== '' && isFileTouchTool(toolName)) {
         const filePath = event?.args?.path ??
             event?.args?.filePath ??
             event?.input?.path ??
             event?.toolInput?.path;
         if (filePath) {
-            const fp = String(filePath);
-            const normalizedPath = pathRelativeToProjectRoot(fp, config);
-            const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${normalizedPath}`;
+            const fp = absoluteToolPath(String(filePath), agentDirFromCtx(pluginCtx));
+            const resolved = {};
+            const dedupKey = `${sessionId ?? '__no_session__'}:${epoch}:${fp}`;
             const seen = sessionSeenFiles(sessionId);
             if (!seen.has(dedupKey)) {
                 let snippets = [];
                 try {
                     snippets = await prefetchMemoriesForFile(config.namespace, fp, {
-                        recordLedgerDir: config.projectRoot
+                        recordLedgerDir: config.projectRoot,
+                        resolved
                     });
                     // Only mark the path as seen once the prefetch has actually run;
                     // a failed/empty prefetch leaves the path unmarked so a retry
@@ -6604,7 +6611,7 @@ const executeAfterHandler = async (output, secondArg) => {
                 }
                 if (snippets.length > 0) {
                     confirmPrefetchDelivery(config.namespace, fp);
-                    let block = `[NeuroStrata File Context — ${normalizedPath}]\n${snippets.join('\n')}`;
+                    let block = `[NeuroStrata File Context — ${resolved.path ?? fp}]\n${snippets.join('\n')}`;
                     if (scope)
                         block = await dehydrateWorkingSetRecall(scope, block);
                     suffixParts.push(block);
@@ -6784,13 +6791,17 @@ const executeBeforeHandler = async (input) => {
     // Bug 5: file-touch recall.
     let snippets = [];
     let filePath;
+    let recallPath;
+    const resolved = {};
     if (isFileTouchTool(toolName)) {
         filePath = extractFilePath(args, altArgs, input?.input);
         if (filePath) {
+            recallPath = absoluteToolPath(filePath, agentDirFromCtx(pluginCtx));
             try {
-                snippets = await prefetchMemoriesForFile(config.namespace, filePath, {
+                snippets = await prefetchMemoriesForFile(config.namespace, recallPath, {
                     recordLedgerDir: config.projectRoot,
-                    projectRoot: config.projectRoot
+                    projectRoot: config.projectRoot,
+                    resolved
                 });
             }
             catch {
@@ -6799,8 +6810,8 @@ const executeBeforeHandler = async (input) => {
         }
     }
     let block;
-    if (snippets.length > 0 && filePath) {
-        block = formatFileTouchRecallBlock(filePath, snippets);
+    if (snippets.length > 0 && recallPath) {
+        block = formatFileTouchRecallBlock(resolved.path ?? recallPath, snippets);
         input.additionalContext = block;
         input.neurostrataContext = block;
     }
@@ -6808,8 +6819,8 @@ const executeBeforeHandler = async (input) => {
     if (snippets.length > 0 && !isMutatingTool(toolName)) {
         if (block)
             enqueuePendingRecall(block, asRecord(input), args);
-        if (filePath)
-            confirmPrefetchDelivery(config.namespace, filePath);
+        if (recallPath)
+            confirmPrefetchDelivery(config.namespace, recallPath);
         return { additionalContext: block, neurostrataContext: block, snippets };
     }
     // Mutating tool guard (fail closed). A provably read-only / verification
@@ -6868,8 +6879,8 @@ const executeBeforeHandler = async (input) => {
                 // The recall block never reaches the caller on a rejection, so the
                 // prefetch dedup state is rolled back: an allowed retry must still
                 // see the governing rules.
-                if (filePath)
-                    restorePrefetchDelivery(config.namespace, filePath);
+                if (recallPath)
+                    restorePrefetchDelivery(config.namespace, recallPath);
                 if (message.includes('Zero-Action Start violation:') ||
                     message.includes('Guard rejected'))
                     throw err;
@@ -6879,8 +6890,8 @@ const executeBeforeHandler = async (input) => {
         if (!shellExempt)
             mutationsSinceNote++;
     }
-    if (filePath)
-        confirmPrefetchDelivery(config.namespace, filePath);
+    if (recallPath)
+        confirmPrefetchDelivery(config.namespace, recallPath);
     if (block) {
         enqueuePendingRecall(block, asRecord(input), args);
         return { additionalContext: block, neurostrataContext: block, snippets };
@@ -7070,11 +7081,12 @@ export async function handleHookEvent(event) {
         if (isFileTouchTool(toolNameRaw)) {
             const filePath = extractFilePath(toolInput, undefined, toolInputRaw);
             if (filePath) {
-                recalledFilePath = filePath;
+                recalledFilePath = absoluteToolPath(filePath, asString(event.cwd) ?? process.cwd());
                 try {
-                    const snippets = await prefetchMemoriesForFile(config.namespace, filePath);
+                    const resolved = {};
+                    const snippets = await prefetchMemoriesForFile(config.namespace, recalledFilePath, { resolved });
                     if (snippets.length > 0)
-                        recallBlock = formatFileTouchRecallBlock(filePath, snippets);
+                        recallBlock = formatFileTouchRecallBlock(resolved.path ?? recalledFilePath, snippets);
                 }
                 catch {
                     // prefetch failures are fail-soft
