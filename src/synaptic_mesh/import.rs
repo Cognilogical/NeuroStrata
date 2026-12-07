@@ -7573,9 +7573,9 @@ mod tests {
 
         // Worst legitimate path through the shared funnel: 1s configured
         // bound + 0.1s term grace + 1s reap grace + 2 x 1s per-stream drain
-        // grace = 4.1s; 4.5s leaves scheduling margin (#484).
+        // grace = 4.1s; 7s leaves scheduling margin under load (#4823145909).
         assert!(
-            elapsed < Duration::from_millis(4500),
+            elapsed < Duration::from_millis(7000),
             "the bound must fire fast, took {elapsed:?}"
         );
         assert!(

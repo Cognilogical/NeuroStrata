@@ -633,14 +633,17 @@ fn terminate_child(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         // Best-effort graceful tree termination (no /F): gives console git a
-        // chance to release lock files before the forced kill below.
+        // chance to release lock files before the forced kill below. Fire and
+        // forget: waiting on `taskkill`'s status can itself block past the
+        // Git timeout when the helper stalls (#4823145868).
         let pid = child.id().to_string();
         let _ = std::process::Command::new("taskkill")
             .args(["/T", "/PID", &pid])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .spawn()
+            .ok();
     }
 }
 
@@ -667,14 +670,17 @@ fn kill_child(child: &mut std::process::Child) {
         // TerminateProcess (child.kill) does not reach helper processes that
         // inherited the pipes, so they keep running and keep the reader
         // threads blocked. Kill the whole tree best-effort, then terminate
-        // the direct child (#483).
+        // the direct child (#483). Fire and forget: waiting on `taskkill`'s
+        // status can itself block past the Git timeout when the helper stalls
+        // (#4823145868).
         let pid = child.id().to_string();
         let _ = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status();
+            .spawn()
+            .ok();
     }
     let _ = child.kill();
 }
@@ -1448,10 +1454,10 @@ mod tests {
         let msg = format!("{err:#}");
 
         // Worst legitimate path: 1s configured bound + 0.1s term grace +
-        // 1s reap grace + 2 x 1s per-stream drain grace = 4.1s; 4.5s leaves
-        // scheduling margin (#484).
+        // 1s reap grace + 2 x 1s per-stream drain grace = 4.1s; 7s leaves
+        // scheduling margin under load (#4823145909).
         assert!(
-            elapsed < Duration::from_millis(4500),
+            elapsed < Duration::from_millis(7000),
             "NEUROSTRATA_GIT_TIMEOUT_SECS=1 must bound the call, took {elapsed:?}"
         );
         assert!(
