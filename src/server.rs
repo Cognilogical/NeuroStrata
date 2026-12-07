@@ -4134,10 +4134,7 @@ async fn record_graph_query_for_caller_root(
             .and_then(|v| v.as_str())
     }
     let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
-    let session = std::env::var("OPENCODE_SESSION_ID")
-        .ok()
-        .or_else(|| std::env::var("NEUROSTRATA_SESSION_ID").ok())
-        .filter(|s| !s.trim().is_empty() && s != "unknown");
+    let session = crate::task::host_session_id();
 
     // Specificity: root+session > root > session > lowest-id fallback. The last
     // tier keeps the one-task (no worktree stamped) case working.
@@ -6863,13 +6860,7 @@ async fn get_snapshot_reading(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| {
-            std::env::var("OPENCODE_SESSION_ID")
-                .ok()
-                .or_else(|| std::env::var("NEUROSTRATA_SESSION_ID").ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty() && s != "unknown")
-        });
+        .or_else(crate::task::host_session_id);
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments
