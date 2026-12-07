@@ -55,13 +55,19 @@ cargo places build outputs is still decided by cargo's normal target-dir
 resolution.
 
 On Windows and macOS, the Bash wrapper cannot execute the repo script (Windows
-cannot run Bash; macOS CI runner images ship no `flock`). The CI jobs and
-`scripts/build.ps1` clear `RUSTC_WRAPPER` to an empty value, which overrides the
-config wrapper and disables it; `jobs = 2` still applies. Direct Cargo users on
-Windows or macOS must do the same before running Cargo. In PowerShell:
+cannot run Bash; macOS CI runner images ship no `flock`). The CI jobs clear
+`RUSTC_WRAPPER` to an empty value, which overrides the config wrapper and
+disables it; `jobs = 2` still applies. `scripts/build.ps1` passes
+`--config "build.rustc-wrapper=''"` to Cargo instead, because assigning `''` to
+`$env:RUSTC_WRAPPER` deletes the variable in Windows PowerShell 5.1 and Cargo
+then runs the config wrapper. Direct Cargo users on Windows or macOS must
+disable the wrapper too. In PowerShell, remove any inherited `RUSTC_WRAPPER` and
+`CARGO_BUILD_RUSTC_WRAPPER` (they outrank `--config`) and pass the override on
+each call:
 
 ```powershell
-$env:RUSTC_WRAPPER = ''
+Remove-Item Env:RUSTC_WRAPPER, Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction SilentlyContinue
+cargo --config "build.rustc-wrapper=''" build --release
 ```
 
 In a macOS shell:
