@@ -2328,7 +2328,12 @@ fn acquire_cap_lock_exclusive(
         .read(true)
         .write(true)
         .open(lock_path)?;
-    let deadline = std::time::Instant::now() + budget;
+    // MEDIUM 4822961571: extreme budget values (e.g. huge
+    // NEUROSTRATA_WRITE_TIMEOUT_SECS) make `Instant::now() + budget` overflow
+    // and panic. Use checked_add; on overflow treat the deadline as unbounded.
+    let deadline = std::time::Instant::now()
+        .checked_add(budget)
+        .unwrap_or_else(std::time::Instant::now);
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
@@ -8051,12 +8056,23 @@ impl LadybugStore {
         let cap_lock_path = incoming_bytes.map(|_| cap_lock_path_for(&local_path));
         let dirty = Arc::clone(&self.dirty);
 
+        // MEDIUM 4822961524: pass the *remaining* time from the outer deadline
+        // into the spawn_blocking cap-lock acquisition instead of starting a fresh
+        // budget, so the worker can't outlive the outer deadline.
+        let outer_deadline = std::time::Instant::now()
+            .checked_add(budget)
+            .unwrap_or(std::time::Instant::now());
+
         // One deadline covers both the wait for the writer's turn and the
         // statement itself. A caller that cannot get the turn hears that the
         // store is busy; a caller that gives up after the statement was
         // dispatched still leaves the dirty mark behind, because the mark is
         // owned by the blocking task rather than by this future.
-        let outcome = bounded(what, budget, true, async move {
+        let outcome = bounded(
+            what,
+            outer_deadline.saturating_duration_since(std::time::Instant::now()),
+            true,
+            async move {
             // One writer at a time, because the engine refuses the second
             // rather than making it wait. The deadline covers this queue too:
             // a caller stuck behind a stalled write hears that the database is
@@ -8077,8 +8093,12 @@ impl LadybugStore {
             // cap-lock would leak a stuck blocking thread past the write budget.
             // Try-lock + short sleeps keeps the guard lifetime semantics while
             // guaranteeing the blocking task exits by the deadline (#515).
+            // MEDIUM 4822961524: use remaining time from outer deadline for cap-lock
+            // acquisition so the blocking task cannot outlive the write turn budget.
             let cap_guard = if let Some(lock_path) = cap_lock_path {
-                let cap_budget = write_turn_budget();
+                let cap_budget = outer_deadline.saturating_duration_since(std::time::Instant::now());
+                // Capture the display path before the closure moves lock_path.
+                let lock_path_display = lock_path.display().to_string();
                 match tokio::task::spawn_blocking(move || {
                     acquire_cap_lock_exclusive(&lock_path, cap_budget)
                 })
@@ -8086,13 +8106,16 @@ impl LadybugStore {
                 {
                     Ok(Ok(file)) => Some(std::sync::Arc::new(file)),
                     Ok(Err(e)) => {
+                        // MEDIUM 4822961546: lock timeout is a busy/timeout condition,
+                        // not store full. Use a distinct error so callers can distinguish.
                         return Err(anyhow::anyhow!(
-                            "ERROR [STORE_FULL]: cannot hold the cross-process cap lock ({e})"
+                            "ERROR [CAP_LOCK_BUSY]: cannot hold cross-process cap lock for {} ({e})",
+                            lock_path_display
                         ))
                     }
                     Err(e) => {
                         return Err(anyhow::anyhow!(
-                            "ERROR [STORE_FULL]: the cap-lock task failed ({e})"
+                            "ERROR [CAP_LOCK_TASK_FAILED]: cap-lock spawn_blocking failed ({e})"
                         ))
                     }
                 }
@@ -26684,7 +26707,9 @@ fn write_timeout() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|s| *s > 0)
         .unwrap_or(30);
-    std::time::Duration::from_secs(secs)
+    // MEDIUM 4822961571: cap at u32::MAX seconds so `Instant::checked_add` in
+    // acquire_cap_lock_exclusive can never overflow when adding this budget.
+    std::time::Duration::from_secs(secs.min(u32::MAX as u64))
 }
 
 /// How long a full-store migration may wait. A migration runs the whole store
