@@ -2848,7 +2848,7 @@ dependencies = [
  "sparesults",
  "spareval",
  "spargebra",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2885,7 +2885,7 @@ dependencies = [
  "oxiri 0.2.11",
  "oxrdf",
  "ryu-js",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2900,7 +2900,7 @@ dependencies = [
  "oxsdatatypes",
  "rand 0.8.8",
  "sha2 0.11.1",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2913,7 +2913,7 @@ dependencies = [
  "oxrdf",
  "oxrdfxml",
  "oxttl",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2926,7 +2926,7 @@ dependencies = [
  "oxiri 0.2.11",
  "oxrdf",
  "quick-xml 0.37.5",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2936,7 +2936,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "034779b2d182d5069cd28b1f921ba334cad708ab1340db9776312464b6874b78"
 dependencies = [
  "js-sys",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2949,7 +2949,7 @@ dependencies = [
  "oxilangtag",
  "oxiri 0.2.11",
  "oxrdf",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3489,9 +3489,9 @@ dependencies = [
 
 [[package]]
 name = "reasonable"
-version = "0.5.0-a1"
+version = "0.5.0-a2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "965d17ee1023d898854c5cc671b0831d504e8e1303fd19d06d08d134574f23bb"
+checksum = "b2da46193ee1445c7eb56812df8c84eeb4e7b47376d088cdce5881299d01d8a7"
 dependencies = [
  "datafrog",
  "disjoint-sets",
@@ -4378,7 +4378,7 @@ dependencies = [
  "memchr",
  "oxrdf",
  "quick-xml 0.37.5",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4401,7 +4401,7 @@ dependencies = [
  "sparesults",
  "spargebra",
  "sparopt",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4415,7 +4415,7 @@ dependencies = [
  "oxrdf",
  "peg",
  "rand 0.8.8",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
