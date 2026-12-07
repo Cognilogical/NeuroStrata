@@ -1798,10 +1798,10 @@ mod tests {
 
         assert!(!exists, "a timed-out probe must answer false");
         // Worst legitimate path through the shared funnel: 1s configured
-        // bound + 1s reap grace + 2 x 1s per-stream drain grace = 4s; 5s
-        // leaves 1s of scheduling margin.
+        // bound + 0.1s term grace + 1s reap grace + 2 x 1s per-stream drain
+        // grace = 4.1s; 4.5s leaves scheduling margin (#484).
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_millis(4500),
             "the shared bound must fire fast, took {elapsed:?}"
         );
         assert_reaped(read_pid(&pid_file));
