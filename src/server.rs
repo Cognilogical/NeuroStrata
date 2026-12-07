@@ -31396,9 +31396,9 @@ mod context_plan_tests {
         let args_json =
             serde_json::json!({"namespace":"test","max_items":2,"format":"json","query":"test"});
         let embedder = Arc::new(LocalStubEmbedder);
+        let dir = tempfile::tempdir().expect("temp dir");
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(std::env::temp_dir().join("plan-test"), 4)
-                .expect("open"),
+            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4).expect("open"),
         );
         store.init("test").await.unwrap();
         let seed = vec![0.1f32; 4];
@@ -31436,12 +31436,9 @@ mod context_plan_tests {
     async fn test_handle_context_plan_honors_legacy_and_token_key_aliases() {
         use crate::traits::MemoryPayload;
         let embedder = Arc::new(LocalStubEmbedder);
+        let dir = tempfile::tempdir().expect("temp dir");
         let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
-            crate::store::LadybugStore::for_testing(
-                std::env::temp_dir().join("plan-alias-test"),
-                4,
-            )
-            .expect("open"),
+            crate::store::LadybugStore::for_testing(dir.path().join("db"), 4).expect("open"),
         );
         store.init("test").await.unwrap();
         let seed = vec![0.1f32; 4];
