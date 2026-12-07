@@ -38,7 +38,6 @@ where
     }
 }
 
-
 /// Parse metadata JSON string with error handling and logging
 fn parse_metadata_or_warn(raw: &str, context: &str) -> Value {
     if raw.trim().is_empty() {
@@ -3139,7 +3138,11 @@ mod checkpoint_latch_tests {
         store
             .with_conn(move |conn| {
                 let mut rows = conn.query(&format!("CALL current_setting('{name}') RETURN *"))?;
-                let row = rows.next().expect("current_setting returns one row").row_result().expect("current_setting row");
+                let row = rows
+                    .next()
+                    .expect("current_setting returns one row")
+                    .row_result()
+                    .expect("current_setting row");
                 Ok(format!("{}", row[0]).to_lowercase())
             })
             .await
@@ -5608,10 +5611,14 @@ fn audit_row_identity_page(
 /// the keyset audit. `None` when the count query yields no row.
 fn memory_row_count(conn: &Connection) -> Result<Option<i64>> {
     let mut rows = conn.query("MATCH (m:Memory) RETURN count(m)")?;
-    Ok(rows.next().map(|row| row.row_result()).transpose()?.and_then(|row| match row.get(0) {
-        Some(lbug::Value::Int64(count)) => Some(*count),
-        _ => None,
-    }))
+    Ok(rows
+        .next()
+        .map(|row| row.row_result())
+        .transpose()?
+        .and_then(|row| match row.get(0) {
+            Some(lbug::Value::Int64(count)) => Some(*count),
+            _ => None,
+        }))
 }
 
 /// A string cell (or `None` for a `NULL`/missing cell).
@@ -10496,7 +10503,9 @@ fn create_missing_edges(
                 "MATCH (m:Memory) WHERE m.namespace = '{safe_ns}' AND m.id = '{safe_id}' RETURN m.metadata"
             );
             let mut rows = conn.query(&read)?;
-            let Some(row) = rows.next().map(|r| r.row_result()).transpose()? else { continue };
+            let Some(row) = rows.next().map(|r| r.row_result()).transpose()? else {
+                continue;
+            };
             let lbug::Value::String(meta_str) = &row[0] else {
                 continue;
             };
@@ -14312,7 +14321,12 @@ fn namespace_recovery_evidence(conn: &Connection) -> Result<Option<NamespaceReco
         "MATCH (s:{NAMESPACE_RECOVERY_STATE_TABLE} {{id: '{}'}}) RETURN s.state, s.payload LIMIT 1",
         escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
     );
-    let Some(row) = conn.query(&query)?.next().map(|r| r.row_result()).transpose()? else {
+    let Some(row) = conn
+        .query(&query)?
+        .next()
+        .map(|r| r.row_result())
+        .transpose()?
+    else {
         return Ok(None);
     };
     if migration_value_string(row.get(0)).as_deref() != Some("in_progress") {
@@ -16982,7 +16996,11 @@ fn inspect_memory_embedding_and_count(conn: &Connection) -> Result<MemoryCatalog
         embedding = row.get(2).cloned();
     }
     let mut count_rows = conn.query("MATCH (m:Memory) RETURN count(m)")?;
-    let count = count_rows.next().map(|row| row.row_result()).transpose()?.and_then(|row| row.get(0).cloned());
+    let count = count_rows
+        .next()
+        .map(|row| row.row_result())
+        .transpose()?
+        .and_then(|row| row.get(0).cloned());
     Ok(MemoryCatalogFacts { embedding, count })
 }
 
@@ -21017,19 +21035,22 @@ impl VectorStore for LadybugStore {
                          RETURN m.metadata, m.location, m.location_lines, m.content"
                     );
                         let mut rows = conn.query(&query)?;
-                        rows.next().map(|row| row.row_result()).transpose()?.map(|row| {
-                            let metadata = match &row[0] {
-                                lbug::Value::String(raw) => serde_json::from_str(raw)
-                                    .unwrap_or_else(|_| serde_json::json!({})),
-                                _ => serde_json::json!({}),
-                            };
-                            EdgeProvenanceSource::from_row(
-                                &metadata,
-                                &format!("{}", row[1]),
-                                &format!("{}", row[2]),
-                                &format!("{}", row[3]),
-                            )
-                        })
+                        rows.next()
+                            .map(|row| row.row_result())
+                            .transpose()?
+                            .map(|row| {
+                                let metadata = match &row[0] {
+                                    lbug::Value::String(raw) => serde_json::from_str(raw)
+                                        .unwrap_or_else(|_| serde_json::json!({})),
+                                    _ => serde_json::json!({}),
+                                };
+                                EdgeProvenanceSource::from_row(
+                                    &metadata,
+                                    &format!("{}", row[1]),
+                                    &format!("{}", row[2]),
+                                    &format!("{}", row[3]),
+                                )
+                            })
                     };
                     let now = chrono::Utc::now().timestamp();
                     let mut created = 0usize;
@@ -48384,7 +48405,12 @@ eurostrata\src\daemon.rs",
                 let mut rows = conn.query(
                     "MATCH (s:StagingGeneration) WHERE s.namespace = 'gen' RETURN count(s)",
                 )?;
-                Ok(rows.next().map(|r| r.row_result()).transpose()?.map(|r| format!("{}", r[0])).unwrap_or_default())
+                Ok(rows
+                    .next()
+                    .map(|r| r.row_result())
+                    .transpose()?
+                    .map(|r| format!("{}", r[0]))
+                    .unwrap_or_default())
             })
             .await
             .unwrap();
@@ -54362,7 +54388,8 @@ mod store_migration {
                 let mut rows = conn.query(&query)?;
                 Ok(rows
                     .next()
-                    .map(|row| row.row_result()).transpose()?
+                    .map(|row| row.row_result())
+                    .transpose()?
                     .and_then(|row| match row.first() {
                         Some(lbug::Value::Int64(n)) => Some(*n),
                         _ => None,
@@ -54382,10 +54409,14 @@ mod store_migration {
                     escape_ladybug_string(&id)
                 );
                 let mut rows = conn.query(&query)?;
-                Ok(rows.next().map(|row| row.row_result()).transpose()?.and_then(|row| match row.first() {
-                    Some(lbug::Value::String(ns)) => Some(ns.clone()),
-                    _ => None,
-                }))
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::String(ns)) => Some(ns.clone()),
+                        _ => None,
+                    }))
             })
             .await
             .expect("namespace query")
@@ -54400,10 +54431,14 @@ mod store_migration {
                     escape_ladybug_string(&id)
                 );
                 let mut rows = conn.query(&query)?;
-                Ok(rows.next().map(|row| row.row_result()).transpose()?.and_then(|row| match row.first() {
-                    Some(lbug::Value::String(metadata)) => Some(metadata.clone()),
-                    _ => None,
-                }))
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::String(metadata)) => Some(metadata.clone()),
+                        _ => None,
+                    }))
             })
             .await
             .expect("metadata query")
@@ -54436,10 +54471,14 @@ mod store_migration {
                     escape_ladybug_string(&canonical_id)
                 );
                 let mut rows = conn.query(&query)?;
-                Ok(rows.next().map(|row| row.row_result()).transpose()?.and_then(|row| match row.first() {
-                    Some(lbug::Value::String(id)) => Some(id.clone()),
-                    _ => None,
-                }))
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::String(id)) => Some(id.clone()),
+                        _ => None,
+                    }))
             })
             .await
             .expect("alias query")
@@ -54466,10 +54505,14 @@ mod store_migration {
                     escape_ladybug_string(ALIAS_MIGRATION_SENTINEL_ID)
                 );
                 let mut rows = conn.query(&query)?;
-                Ok(rows.next().map(|row| row.row_result()).transpose()?.and_then(|row| match row.first() {
-                    Some(lbug::Value::String(state)) => Some(state.clone()),
-                    _ => None,
-                }))
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::String(state)) => Some(state.clone()),
+                        _ => None,
+                    }))
             })
             .await
             .expect("alias migration state query")
@@ -54486,10 +54529,14 @@ mod store_migration {
                     escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
                 );
                 let mut rows = conn.query(&query)?;
-                Ok(rows.next().map(|row| row.row_result()).transpose()?.and_then(|row| match row.first() {
-                    Some(lbug::Value::String(state)) => Some(state.clone()),
-                    _ => None,
-                }))
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::String(state)) => Some(state.clone()),
+                        _ => None,
+                    }))
             })
             .await
             .expect("namespace recovery state query")
@@ -54505,10 +54552,14 @@ mod store_migration {
                     escape_ladybug_string(NAMESPACE_RECOVERY_SENTINEL_ID)
                 );
                 let mut rows = conn.query(&query)?;
-                Ok(rows.next().map(|row| row.row_result()).transpose()?.and_then(|row| match row.first() {
-                    Some(lbug::Value::String(payload)) => Some(payload.clone()),
-                    _ => None,
-                }))
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::String(payload)) => Some(payload.clone()),
+                        _ => None,
+                    }))
             })
             .await
             .expect("namespace recovery payload query")
@@ -54754,10 +54805,15 @@ mod store_migration {
         let mut count = conn
             .query("MATCH (m:Memory) RETURN count(m)")
             .expect("count");
-        let row_count = count.next().map(|row| row.row_result()).transpose().expect("count row").and_then(|row| match row.first() {
-            Some(lbug::Value::Int64(n)) => Some(*n),
-            _ => None,
-        });
+        let row_count = count
+            .next()
+            .map(|row| row.row_result())
+            .transpose()
+            .expect("count row")
+            .and_then(|row| match row.first() {
+                Some(lbug::Value::Int64(n)) => Some(*n),
+                _ => None,
+            });
         assert_eq!(row_count, Some(1));
     }
 
@@ -56533,10 +56589,14 @@ mod store_migration {
         store
             .with_conn(move |conn| {
                 let mut rows = conn.query(&query)?;
-                Ok(rows.next().map(|row| row.row_result()).transpose()?.and_then(|row| match row.first() {
-                    Some(lbug::Value::String(value)) => Some(value.clone()),
-                    _ => None,
-                }))
+                Ok(rows
+                    .next()
+                    .map(|row| row.row_result())
+                    .transpose()?
+                    .and_then(|row| match row.first() {
+                        Some(lbug::Value::String(value)) => Some(value.clone()),
+                        _ => None,
+                    }))
             })
             .await
             .expect("string query")
