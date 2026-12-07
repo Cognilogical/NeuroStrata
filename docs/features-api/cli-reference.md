@@ -182,6 +182,8 @@ Idempotently imports legacy JSONL task records into the Central Executive store.
 neurostrata-mcp task import <namespace> --from-beads <path>
 ```
 
+On success it prints one summary line: `Imported {created} new task(s) into '{namespace}'; skipped {skipped_existing} already imported; {non_issue_lines} non-issue line(s), {malformed_lines} malformed line(s); {redactions} secret(s) redacted.` The trailing redaction count is the number of secrets the scanner stripped from the imported records before they were written.
+
 ### `hooks install`
 
 Installs `.git/hooks/pre-push` (strict task gate) and `.git/hooks/pre-commit` (graph-query ledger) plus detected agent harness plugins.
