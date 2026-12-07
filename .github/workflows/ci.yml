@@ -331,6 +331,11 @@ jobs:
         shell: bash
         run: node --version
 
+      # Rebuild tracked plugin bundles and fail on stale dist drift (issue #535).
+      - name: Check plugin dist drift
+        shell: bash
+        run: bash scripts/check-plugin-dist-drift.sh
+
       # From the repository root: the suite resolves plugins/... and
       # scripts/... relative to the working directory.
       - name: Test

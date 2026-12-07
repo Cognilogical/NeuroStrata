@@ -5212,6 +5212,12 @@ export const injectedMemoryIds = new Set();
  * already marked as delivered and returns no snippets at all.
  */
 const pendingPrefetchDeliveries = new Map();
+// #534: shared ownership so a denied overlapping prefetch does not strip
+// another file's already-delivered recall. pendingIdOwners counts pending
+// prefetches that claimed an id; confirmedInjectedIds pins ids that were
+// handed to a caller at least once.
+const pendingIdOwners = new Map();
+const confirmedInjectedIds = new Set();
 function recordPrefetchedPath(key) {
     prefetchedPaths.set(key, Date.now());
     if (prefetchedPaths.size > PREFETCH_LRU_CAP) {
@@ -5519,11 +5525,21 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
         const added = [];
         for (const entry of entries) {
             if (entry.dedupKey) {
-                if (injectedMemoryIds.has(entry.dedupKey))
+                if (injectedMemoryIds.has(entry.dedupKey)) {
+                    // #534: already injected this session. Share ownership only while
+                    // another prefetch still holds a pending (unconfirmed) claim, so a
+                    // denial of that prefetch cannot strip this file's recall.
+                    const owners = pendingIdOwners.get(entry.dedupKey) ?? 0;
+                    if (owners > 0 && !entry.pointer) {
+                        pendingIdOwners.set(entry.dedupKey, owners + 1);
+                        added.push(entry.dedupKey);
+                    }
                     continue;
+                }
                 // A pointer is not the memory: a later touch may still send it whole.
                 if (!entry.pointer) {
                     injectedMemoryIds.add(entry.dedupKey);
+                    pendingIdOwners.set(entry.dedupKey, (pendingIdOwners.get(entry.dedupKey) ?? 0) + 1);
                     added.push(entry.dedupKey);
                 }
             }
@@ -5545,7 +5561,19 @@ export function confirmPrefetchDelivery(namespace, filePath) {
     const normalized = filePath.trim();
     if (!normalized)
         return;
-    pendingPrefetchDeliveries.delete(`${namespace}:${normalized}`);
+    const key = `${namespace}:${normalized}`;
+    const added = pendingPrefetchDeliveries.get(key);
+    if (added !== undefined) {
+        for (const id of added) {
+            const n = (pendingIdOwners.get(id) ?? 1) - 1;
+            if (n <= 0)
+                pendingIdOwners.delete(id);
+            else
+                pendingIdOwners.set(id, n);
+            confirmedInjectedIds.add(id);
+        }
+    }
+    pendingPrefetchDeliveries.delete(key);
 }
 /**
  * Roll back the dedup state of a prefetch whose recall was never delivered
@@ -5563,8 +5591,19 @@ export function restorePrefetchDelivery(namespace, filePath) {
     // A path whose recall was already delivered keeps its dedup state.
     if (added === undefined)
         return;
-    for (const id of added)
-        injectedMemoryIds.delete(id);
+    for (const id of added) {
+        const n = (pendingIdOwners.get(id) ?? 1) - 1;
+        if (n <= 0) {
+            pendingIdOwners.delete(id);
+            // #534: only strip the session dedup when no other prefetch still owns
+            // the id and no prefetch has already delivered it to a caller.
+            if (!confirmedInjectedIds.has(id))
+                injectedMemoryIds.delete(id);
+        }
+        else {
+            pendingIdOwners.set(id, n);
+        }
+    }
     pendingPrefetchDeliveries.delete(key);
     prefetchedPaths.delete(key);
 }
@@ -5993,6 +6032,9 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
         cachedTaskInjection.clear();
         prefetchedPaths.clear();
         injectedMemoryIds.clear();
+        pendingPrefetchDeliveries.clear();
+        pendingIdOwners.clear();
+        confirmedInjectedIds.clear();
         subagentFileRecallCache.clear();
         return;
     }
@@ -6024,6 +6066,9 @@ export function resetState() {
     pendingPrefetchDeliveries.clear();
     prefetchedPaths.clear();
     injectedMemoryIds.clear();
+    pendingPrefetchDeliveries.clear();
+    pendingIdOwners.clear();
+    confirmedInjectedIds.clear();
     resetAllSessionEpochs();
 }
 export function resetClientForTesting() {
@@ -6793,6 +6838,9 @@ const executeBeforeHandler = async (input) => {
             cachedTaskInjection.clear();
             prefetchedPaths.clear();
             injectedMemoryIds.clear();
+            pendingPrefetchDeliveries.clear();
+            pendingIdOwners.clear();
+            confirmedInjectedIds.clear();
             subagentFileRecallCache.clear();
         }
         for (const fp of inspection.queriedFiles) {
@@ -6814,6 +6862,9 @@ const executeBeforeHandler = async (input) => {
         cachedTaskInjection.clear();
         prefetchedPaths.clear();
         injectedMemoryIds.clear();
+        pendingPrefetchDeliveries.clear();
+        pendingIdOwners.clear();
+        confirmedInjectedIds.clear();
         subagentFileRecallCache.clear();
     }
     // Enhancement 1: resolve active task from daemon before subagent injection & mutating guard.
@@ -7112,6 +7163,9 @@ export async function handleHookEvent(event) {
                 cachedTaskInjection.clear();
                 prefetchedPaths.clear();
                 injectedMemoryIds.clear();
+                pendingPrefetchDeliveries.clear();
+                pendingIdOwners.clear();
+                confirmedInjectedIds.clear();
                 subagentFileRecallCache.clear();
             }
             for (const fp of inspection.queriedFiles) {

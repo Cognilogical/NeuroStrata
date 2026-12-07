@@ -6331,6 +6331,12 @@ export const injectedMemoryIds = new Set<string>()
  * already marked as delivered and returns no snippets at all.
  */
 const pendingPrefetchDeliveries = new Map<string, string[]>()
+// #534: shared ownership so a denied overlapping prefetch does not strip
+// another file's already-delivered recall. pendingIdOwners counts pending
+// prefetches that claimed an id; confirmedInjectedIds pins ids that were
+// handed to a caller at least once.
+const pendingIdOwners = new Map<string, number>()
+const confirmedInjectedIds = new Set<string>()
 
 function recordPrefetchedPath(key: string): void {
   prefetchedPaths.set(key, Date.now())
@@ -6676,10 +6682,21 @@ export async function prefetchMemoriesForFile(
     const added: string[] = []
     for (const entry of entries) {
       if (entry.dedupKey) {
-        if (injectedMemoryIds.has(entry.dedupKey)) continue
+        if (injectedMemoryIds.has(entry.dedupKey)) {
+          // #534: already injected this session. Share ownership only while
+          // another prefetch still holds a pending (unconfirmed) claim, so a
+          // denial of that prefetch cannot strip this file's recall.
+          const owners = pendingIdOwners.get(entry.dedupKey) ?? 0
+          if (owners > 0 && !entry.pointer) {
+            pendingIdOwners.set(entry.dedupKey, owners + 1)
+            added.push(entry.dedupKey)
+          }
+          continue
+        }
         // A pointer is not the memory: a later touch may still send it whole.
         if (!entry.pointer) {
           injectedMemoryIds.add(entry.dedupKey)
+          pendingIdOwners.set(entry.dedupKey, (pendingIdOwners.get(entry.dedupKey) ?? 0) + 1)
           added.push(entry.dedupKey)
         }
       }
@@ -6703,7 +6720,17 @@ export function confirmPrefetchDelivery(
 ): void {
   const normalized = filePath.trim()
   if (!normalized) return
-  pendingPrefetchDeliveries.delete(`${namespace}:${normalized}`)
+  const key = `${namespace}:${normalized}`
+  const added = pendingPrefetchDeliveries.get(key)
+  if (added !== undefined) {
+    for (const id of added) {
+      const n = (pendingIdOwners.get(id) ?? 1) - 1
+      if (n <= 0) pendingIdOwners.delete(id)
+      else pendingIdOwners.set(id, n)
+      confirmedInjectedIds.add(id)
+    }
+  }
+  pendingPrefetchDeliveries.delete(key)
 }
 
 /**
@@ -6723,7 +6750,17 @@ export function restorePrefetchDelivery(
   // Only a prefetch that is still pending was consumed but not delivered.
   // A path whose recall was already delivered keeps its dedup state.
   if (added === undefined) return
-  for (const id of added) injectedMemoryIds.delete(id)
+  for (const id of added) {
+    const n = (pendingIdOwners.get(id) ?? 1) - 1
+    if (n <= 0) {
+      pendingIdOwners.delete(id)
+      // #534: only strip the session dedup when no other prefetch still owns
+      // the id and no prefetch has already delivered it to a caller.
+      if (!confirmedInjectedIds.has(id)) injectedMemoryIds.delete(id)
+    } else {
+      pendingIdOwners.set(id, n)
+    }
+  }
   pendingPrefetchDeliveries.delete(key)
   prefetchedPaths.delete(key)
 }
@@ -7237,6 +7274,9 @@ function trackNativeTaskToolCall(
     cachedTaskInjection.clear()
     prefetchedPaths.clear()
     injectedMemoryIds.clear()
+    pendingPrefetchDeliveries.clear()
+    pendingIdOwners.clear()
+    confirmedInjectedIds.clear()
     subagentFileRecallCache.clear()
     return
   }
@@ -7269,6 +7309,9 @@ export function resetState(): void {
   pendingPrefetchDeliveries.clear()
   prefetchedPaths.clear()
   injectedMemoryIds.clear()
+  pendingPrefetchDeliveries.clear()
+  pendingIdOwners.clear()
+  confirmedInjectedIds.clear()
   resetAllSessionEpochs()
 }
 
@@ -8181,6 +8224,9 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       cachedTaskInjection.clear()
       prefetchedPaths.clear()
       injectedMemoryIds.clear()
+      pendingPrefetchDeliveries.clear()
+      pendingIdOwners.clear()
+      confirmedInjectedIds.clear()
       subagentFileRecallCache.clear()
     }
     for (const fp of inspection.queriedFiles) {
@@ -8203,6 +8249,9 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     cachedTaskInjection.clear()
     prefetchedPaths.clear()
     injectedMemoryIds.clear()
+    pendingPrefetchDeliveries.clear()
+    pendingIdOwners.clear()
+    confirmedInjectedIds.clear()
     subagentFileRecallCache.clear()
   }
 
@@ -8570,6 +8619,9 @@ export async function handleHookEvent(
         cachedTaskInjection.clear()
         prefetchedPaths.clear()
         injectedMemoryIds.clear()
+        pendingPrefetchDeliveries.clear()
+        pendingIdOwners.clear()
+        confirmedInjectedIds.clear()
         subagentFileRecallCache.clear()
       }
       for (const fp of inspection.queriedFiles) {

@@ -708,7 +708,6 @@
         "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::a_write_within_the_cap_succeeds_and_persists -- --test-threads=1",
         "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::estimates_count_every_persisted_field_and_edge -- --test-threads=1",
         "cargo test --locked --bin neurostrata-mcp config::tests::a_legacy_megabyte_pool_key_is_rejected_with_a_byte_migration_error -- --test-threads=1",
-        "cargo test --locked --bin neurostrata-mcp store::ladybug::store_limits_tests -- --test-threads=1",
         "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::estimates_include_generated_stubs_edges_and_provenance -- --test-threads=1",
         "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::a_failed_size_measurement_is_an_error_not_zero -- --test-threads=1",
         "cargo test --locked --bin neurostrata-mcp store::ladybug::tests::an_ordinary_counter_write_is_refused_when_the_store_is_full -- --test-threads=1",

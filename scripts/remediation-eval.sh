@@ -180,7 +180,17 @@ if [ -n "$out" ]; then
     "$root_abs"|"$root_abs"/*)
       relative_out=${out_abs#"$root_abs"/}
       if [ -e "$out_abs" ] || git -C "$root" ls-files --error-unmatch -- "$relative_out" >/dev/null 2>&1; then
-        reject_output "tracked or existing repository file"
+        # #491: allow rerunning to the same in-checkout path when it already
+        # holds a remediation-eval receipt this script wrote on a previous run.
+        own_receipt=0
+        if [ -f "$out_abs" ] && [ ! -L "$out_abs" ]; then
+          if jq -e '(.run_id|type=="string") and (.suite|type=="string") and (.verdict|type=="string") and (.commit|type=="string") and (.expected|type=="array")' "$out_abs" >/dev/null 2>&1; then
+            own_receipt=1
+          fi
+        fi
+        if [ "$own_receipt" -ne 1 ]; then
+          reject_output "tracked or existing repository file"
+        fi
       fi
       ;;
   esac
