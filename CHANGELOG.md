@@ -4,6 +4,15 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **`lbug` (LadybugDB) 0.22.3 → 0.23.1 (`Cargo.toml`, `Cargo.lock`, `crates/ontobug/Cargo.toml`).** In 0.23.1 a query result row is fallible: iterating a `QueryResult` yields `Result<Vec<Value>, ConversionError>` where 0.22.3 yielded `Vec<Value>` and unwrapped inside the iterator, so a row that failed to materialize panicked. The row-consumption adaptation for that API landed separately in #562 (the `RowResult` seam, with per-site dispositions); this change is the pin itself and touches no Rust source. The lockfile diff is the single `lbug` hunk (version and checksum); the package count is unchanged.
+  - **CI and release builds pin the engine archive to match (`.github/workflows/ci.yml`, `nightly.yml`, `release.yml`).** `LBUG_VERSION` moves 0.22.3 → 0.23.1 on every build/test job, per the standing rule recorded with the 0.22.3 bump: the engine the lbug build script downloads matches the crate version in `Cargo.lock`.
+
+---
+
 ## [1.19.1] - 2026-11-24
 
 ### Added
