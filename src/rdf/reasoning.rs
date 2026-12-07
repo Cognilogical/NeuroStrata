@@ -497,6 +497,20 @@ pub enum Owl2RlRuleId {
     /// typing plus subPropertyOf rdfs:member). One premise: the usage triple.
     #[serde(rename = "rdfs-container-membership")]
     RdfsContainer,
+    /// scm-spo: transitive rdfs:subPropertyOf closure.
+    /// (?p1 rdfs:subPropertyOf ?p2) ^ (?p2 rdfs:subPropertyOf ?p3)
+    /// => (?p1 rdfs:subPropertyOf ?p3)
+    #[serde(rename = "scm-spo")]
+    ScmSpo,
+    /// scm-eqp1: equivalentProperty implies mutual subPropertyOf links.
+    /// (?p1 owl:equivalentProperty ?p2)
+    /// => (?p1 rdfs:subPropertyOf ?p2), (?p2 rdfs:subPropertyOf ?p1)
+    #[serde(rename = "scm-eqp1")]
+    ScmEqp1,
+    /// cls-oo: oneOf enumeration member is an instance of the enumeration class.
+    /// (?c owl:oneOf ?list) ^ LIST[?list, ..., ?y, ...] => (?y rdf:type ?c)
+    #[serde(rename = "cls-oo")]
+    ClsOo,
 }
 
 impl Owl2RlRuleId {
@@ -528,6 +542,9 @@ impl Owl2RlRuleId {
             Self::ClsInt2 => "cls-int2",
             Self::ClsUni => "cls-uni",
             Self::RdfsContainer => "rdfs-container-membership",
+            Self::ScmSpo => "scm-spo",
+            Self::ScmEqp1 => "scm-eqp1",
+            Self::ClsOo => "cls-oo",
         }
     }
 
@@ -536,8 +553,8 @@ impl Owl2RlRuleId {
     pub fn min_premise_count(&self) -> usize {
         match self {
             Self::OwlUniverse => 0,
-            Self::ScmEqc | Self::EqSym => 1,
-            Self::PrpTrp | Self::PrpSpo2 | Self::ClsHv | Self::ClsSvf => 3,
+            Self::ScmEqc | Self::EqSym | Self::ScmEqp1 => 1,
+            Self::PrpTrp | Self::PrpSpo2 | Self::ClsHv | Self::ClsSvf | Self::ClsOo => 3,
             Self::CaxDwViolation => 3,
             Self::ClsAvf | Self::ClsInt1 | Self::ClsInt2 | Self::ClsUni => 4,
             Self::RdfsContainer => 1,
@@ -574,6 +591,9 @@ impl Owl2RlRuleId {
             Self::ClsInt2 => 23,
             Self::ClsUni => 24,
             Self::RdfsContainer => 25,
+            Self::ScmSpo => 26,
+            Self::ScmEqp1 => 27,
+            Self::ClsOo => 28,
         }
     }
 }
@@ -823,6 +843,7 @@ const OWL_CLASS: &str = "http://www.w3.org/2002/07/owl#Class";
 const OWL_SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 const OWL_INTERSECTION_OF: &str = "http://www.w3.org/2002/07/owl#intersectionOf";
 const OWL_UNION_OF: &str = "http://www.w3.org/2002/07/owl#unionOf";
+const OWL_ONE_OF: &str = "http://www.w3.org/2002/07/owl#oneOf";
 
 /// Deterministic audit index over `base ∪ inferred`, keyed by predicate IRI.
 struct AuditGraph {
@@ -1072,10 +1093,7 @@ fn audit_prp_eqp(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
 }
 
 fn audit_prp_inv(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
-    let t_obj_nb = match term_to_nb(&t.object) {
-        Some(nb) => nb,
-        None => return None,
-    };
+    let t_obj_nb = term_to_nb(&t.object)?;
     let mut cand = Vec::new();
     for ax in g.triples_with_pred(OWL_INVERSE_OF) {
         // t=(y, P, x). Case 1: ax=(q, inverseOf, P); m=(x, q, y).
@@ -1138,9 +1156,8 @@ fn audit_prp_trp(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             if member_nb(m1) != &t.subject {
                 continue;
             }
-            let mid = match term_to_nb(&m1.object) {
-                Some(nb) => nb,
-                None => continue,
+            let Some(mid) = term_to_nb(&m1.object) else {
+                continue;
             };
             for m2 in g.triples_with_pred(p) {
                 if member_nb(m2) == &mid && m2.object == t.object {
@@ -1190,10 +1207,8 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
                 (Some(f), Some(r)) => (f, r),
                 _ => return None, // malformed list – not a usable chain axiom
             };
-            match term_named(&first.object) {
-                Some(pi) => chain.push(pi.as_str().to_string()),
-                None => return None,
-            }
+            let pi = term_named(&first.object)?;
+            chain.push(pi.as_str().to_string());
             cells.push(first);
             cells.push(rest.clone());
             cur = rest.object;
@@ -1226,13 +1241,11 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             }
             match best {
                 Some(m) => {
-                    cur_nb = match term_to_nb(&m.object) {
-                        Some(nb) => nb,
-                        None => {
-                            ok = false;
-                            break;
-                        }
+                    let Some(nb) = term_to_nb(&m.object) else {
+                        ok = false;
+                        break;
                     };
+                    cur_nb = nb;
                     members.push(m);
                 }
                 None => {
@@ -1283,10 +1296,10 @@ fn audit_cls_hv(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
                 if ax1.subject != ax2.subject {
                     continue;
                 }
-                let p1 = match term_named(&ax1.object) {
-                    Some(n) => n.as_str().to_string(),
-                    None => continue,
+                let Some(p1n) = term_named(&ax1.object) else {
+                    continue;
                 };
+                let p1 = p1n.as_str().to_string();
                 for m in g.triples_with_pred(&p1) {
                     if member_nb(m) == &t.subject && m.object == y {
                         cand.push(vec![ax1.clone(), ax2.clone(), m.clone()]);
@@ -1321,9 +1334,8 @@ fn audit_cls_svf(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
                 if member_nb(m1) != &t.subject {
                     continue;
                 }
-                let filler = match term_to_nb(&m1.object) {
-                    Some(nb) => nb,
-                    None => continue,
+                let Some(filler) = term_to_nb(&m1.object) else {
+                    continue;
                 };
                 for m2 in g.triples_with_pred(RDF_TYPE) {
                     if member_nb(m2) == &filler && m2.object == c2 {
@@ -1345,10 +1357,10 @@ fn audit_cls_svf(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             if ax1.subject != ax2.subject {
                 continue;
             }
-            let p1 = match term_named(&ax1.object) {
-                Some(n) => n.as_str().to_string(),
-                None => continue,
+            let Some(p1n) = term_named(&ax1.object) else {
+                continue;
             };
+            let p1 = p1n.as_str().to_string();
             for m in g.triples_with_pred(&p1) {
                 if member_nb(m) == &t.subject {
                     cand.push(vec![ax1.clone(), ax2.clone(), m.clone()]);
@@ -1422,10 +1434,8 @@ fn walk_list(
             (Some(f), Some(r)) => (f, r),
             _ => return None,
         };
-        match term_named(&first.object) {
-            Some(pi) => members.push(pi.clone()),
-            None => return None,
-        }
+        let pi = term_named(&first.object)?;
+        members.push(pi.clone());
         cells.push(first);
         cells.push(rest.clone());
         cur = rest.object;
@@ -1454,6 +1464,27 @@ fn audit_scm_eqc(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     pick_minimal_step(Owl2RlRuleId::ScmEqc, cand, t)
 }
 
+/// scm-eqp1: EQP(p1,p2) -> SPO(p1,p2) and SPO(p2,p1). One premise.
+fn audit_scm_eqp1(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    if t.predicate.as_str() != RDFS_SUBPROP_OF {
+        return None;
+    }
+    let t_subject_term = nb_to_term(&t.subject);
+    let mut cand = Vec::new();
+    for ax in g.triples_with_pred(OWL_EQUIV_PROP) {
+        // EQP(a,b) -> SPO(a,b): t = (a SPO b)
+        if nb_to_term(&ax.subject) == t_subject_term && ax.object == t.object {
+            cand.push(vec![ax.clone()]);
+            continue;
+        }
+        // EQP(b,a) -> SPO(a,b): t = (a SPO b) with premise EQP(b,a)
+        if nb_to_term(&ax.subject) == t.object && ax.object == t_subject_term {
+            cand.push(vec![ax.clone()]);
+        }
+    }
+    pick_minimal_step(Owl2RlRuleId::ScmEqp1, cand, t)
+}
+
 /// rdfs11-subClassOf: SCO(A,B) ^ SCO(B,C) => SCO(A,C) (A==C allowed).
 fn audit_rdfs11(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     if t.predicate.as_str() != RDFS_SUBCLASS_OF {
@@ -1464,9 +1495,8 @@ fn audit_rdfs11(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         if ax1.subject != t.subject {
             continue;
         }
-        let mid = match term_to_nb(&ax1.object) {
-            Some(nb) => nb,
-            None => continue,
+        let Some(mid) = term_to_nb(&ax1.object) else {
+            continue;
         };
         for ax2 in g.triples_with_pred(RDFS_SUBCLASS_OF) {
             if ax2.subject == mid && ax2.object == t.object {
@@ -1475,6 +1505,28 @@ fn audit_rdfs11(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         }
     }
     pick_minimal_step(Owl2RlRuleId::RdfsScoTrans, cand, t)
+}
+
+/// scm-spo: SPO(p1,p2) ^ SPO(p2,p3) => SPO(p1,p3) (p1==p3 allowed).
+fn audit_scm_spo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    if t.predicate.as_str() != RDFS_SUBPROP_OF {
+        return None;
+    }
+    let mut cand = Vec::new();
+    for ax1 in g.triples_with_pred(RDFS_SUBPROP_OF) {
+        if ax1.subject != t.subject {
+            continue;
+        }
+        let Some(mid) = term_to_nb(&ax1.object) else {
+            continue;
+        };
+        for ax2 in g.triples_with_pred(RDFS_SUBPROP_OF) {
+            if ax2.subject == mid && ax2.object == t.object {
+                cand.push(vec![ax1.clone(), ax2.clone()]);
+            }
+        }
+    }
+    pick_minimal_step(Owl2RlRuleId::ScmSpo, cand, t)
 }
 
 /// eq-sym: sameAs(x,y) => sameAs(y,x). One premise.
@@ -1503,9 +1555,8 @@ fn audit_eq_trans(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         if nb_to_term(&ax1.subject) != nb_to_term(&t.subject) {
             continue;
         }
-        let mid = match term_to_nb(&ax1.object) {
-            Some(nb) => nb,
-            None => continue,
+        let Some(mid) = term_to_nb(&ax1.object) else {
+            continue;
         };
         for ax2 in g.triples_with_pred(OWL_SAME_AS) {
             if ax2.subject == mid && ax2.object == t.object {
@@ -1528,9 +1579,8 @@ fn audit_eq_rep_s(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         } else {
             continue;
         };
-        let other_nb = match term_to_nb(&other) {
-            Some(nb) => nb,
-            None => continue,
+        let Some(other_nb) = term_to_nb(&other) else {
+            continue;
         };
         for m in g.triples_with_pred(t.predicate.as_str()) {
             if m.subject == other_nb && m.object == t.object {
@@ -1553,10 +1603,10 @@ fn audit_eq_rep_p(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         } else {
             continue;
         };
-        let p1 = match term_named(&other) {
-            Some(p1) => p1.as_str().to_string(),
-            None => continue,
+        let Some(p1n) = term_named(&other) else {
+            continue;
         };
+        let p1 = p1n.as_str().to_string();
         for m in g.triples_with_pred(&p1) {
             if m.subject == t.subject && m.object == t.object {
                 cand.push(vec![ax.clone(), m.clone()]);
@@ -1684,6 +1734,70 @@ fn audit_cls_uni(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     pick_minimal_step(Owl2RlRuleId::ClsUni, cand, t)
 }
 
+/// cls-oo: T(c owl:oneOf L) ^ yi in L => T(yi rdf:type c).
+fn audit_cls_oo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    if t.predicate.as_str() != RDF_TYPE {
+        return None;
+    }
+    let t_subject_term = nb_to_term(&t.subject);
+    let mut cand = Vec::new();
+    for ax in g.triples_with_pred(OWL_ONE_OF) {
+        if nb_to_term(&ax.subject) != t.object {
+            continue;
+        }
+        // Walk list, accepting IRI/blank node members.
+        let mut cells = Vec::new();
+        let mut cur = ax.object.clone();
+        let fuel = g.all.len() + 1;
+        let mut visited: HashSet<oxrdf::Term> = HashSet::new();
+        let mut found = false;
+        let mut ok = true;
+        for _ in 0..fuel {
+            if cur == named_term(RDF_NIL) {
+                break;
+            }
+            if !visited.insert(cur.clone()) {
+                ok = false;
+                break;
+            }
+            let cur_nb = match term_to_nb(&cur) {
+                Some(nb) => nb,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            let first = g
+                .triples_with_pred(RDF_FIRST)
+                .find(|c| c.subject == cur_nb)
+                .cloned();
+            let rest = g
+                .triples_with_pred(RDF_REST)
+                .find(|c| c.subject == cur_nb)
+                .cloned();
+            let (first, rest) = match (first, rest) {
+                (Some(f), Some(r)) => (f, r),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            if first.object == t_subject_term {
+                found = true;
+            }
+            cells.push(first);
+            cells.push(rest.clone());
+            cur = rest.object;
+        }
+        if ok && found {
+            let mut premises = vec![ax.clone()];
+            premises.extend(cells);
+            cand.push(premises);
+        }
+    }
+    pick_minimal_step(Owl2RlRuleId::ClsOo, cand, t)
+}
+
 /// Zero-premise universe axioms emitted by the engine (owl:Thing / owl:Class /
 /// True for `rdf:_1`, `rdf:_2`, ... container-membership predicate IRIs.
 fn is_container_membership_iri(s: &str) -> bool {
@@ -1779,8 +1893,11 @@ fn audit_step(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     push(21, audit_cls_int2(g, t));
     push(22, audit_cls_uni(g, t));
     push(23, audit_rdfs_container(g, t));
+    push(24, audit_scm_spo(g, t));
+    push(25, audit_scm_eqp1(g, t));
+    push(26, audit_cls_oo(g, t));
     // Universe is axiomatically last: a genuine rule derivation wins on ties.
-    push(24, audit_owl_universe(g, t));
+    push(27, audit_owl_universe(g, t));
 
     steps
         .into_iter()
@@ -1800,9 +1917,8 @@ fn audit_disjointness_violations(g: &AuditGraph) -> Vec<DerivationStep> {
     let mut out = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for ax in g.triples_with_pred(OWL_DISJOINT_WITH) {
-        let c2 = match term_to_nb(&ax.object) {
-            Some(nb) => nb,
-            None => continue,
+        let Some(c2) = term_to_nb(&ax.object) else {
+            continue;
         };
         let c1 = ax.subject.clone();
         let c1_t = nb_to_term(&c1);
@@ -2114,7 +2230,7 @@ impl ReasoningAdapter {
             .into_iter()
             .filter(|t| !base_nt.contains(&nt_triple(t)))
             .collect();
-        inferred.sort_by(|a, b| nt_triple(a).cmp(&nt_triple(b)));
+        inferred.sort_by_key(nt_triple);
         inferred.dedup();
 
         let mut audit_graph_triples = base_triples.to_vec();
@@ -2930,18 +3046,17 @@ mod tests {
     }
 
     #[test]
-    fn i4_rdfs5_emits_no_subproperty_transitivity() {
-        assert_no_characteristic_entailment(
-            "rdfs5",
-            vec![
-                ex_tb("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
-                ex_tb("http://ex.org/p2", RDFS_SUBPROP_OF, "http://ex.org/p3"),
-            ],
-            vec![ex_tb(
-                "http://ex.org/p1",
-                RDFS_SUBPROP_OF,
-                "http://ex.org/p3",
-            )],
+    fn i4_rdfs5_subproperty_transitivity_is_certified() {
+        // reasonable 0.5.0-a2 (scm-spo) entails transitive subPropertyOf; the
+        // derived schema link must be certified, not rejected as unavailable.
+        let base = vec![
+            ex_tb("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+            ex_tb("http://ex.org/p2", RDFS_SUBPROP_OF, "http://ex.org/p3"),
+        ];
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p3"),
+            Owl2RlRuleId::ScmSpo,
         );
     }
 
@@ -3014,6 +3129,25 @@ mod tests {
             &base,
             &ex_tb("http://ex.org/B", EX_SCO, "http://ex.org/A"),
             Owl2RlRuleId::ScmEqc,
+        );
+    }
+
+    #[test]
+    fn i5_scm_eqp1_certifies_bidirectional_subproperty() {
+        let base = vec![ex_tb(
+            "http://ex.org/p1",
+            OWL_EQUIV_PROP,
+            "http://ex.org/p2",
+        )];
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+            Owl2RlRuleId::ScmEqp1,
+        );
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/p2", RDFS_SUBPROP_OF, "http://ex.org/p1"),
+            Owl2RlRuleId::ScmEqp1,
         );
     }
 
@@ -3140,6 +3274,22 @@ mod tests {
             &base,
             &ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/U"),
             Owl2RlRuleId::ClsUni,
+        );
+    }
+
+    #[test]
+    fn i5_cls_oo_certifies_one_of_membership() {
+        let mut base = list_triples("http://ex.org/L", &["http://ex.org/a", "http://ex.org/b"]);
+        base.push(ex_tb("http://ex.org/C", OWL_ONE_OF, "http://ex.org/L_c0"));
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/a", RDF_TYPE, "http://ex.org/C"),
+            Owl2RlRuleId::ClsOo,
+        );
+        assert_certified_rule(
+            &base,
+            &ex_tb("http://ex.org/b", RDF_TYPE, "http://ex.org/C"),
+            Owl2RlRuleId::ClsOo,
         );
     }
 

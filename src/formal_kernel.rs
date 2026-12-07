@@ -1647,11 +1647,14 @@ pub enum KernelOwl2RlRuleId {
     ClsInt2,
     ClsUni,
     RdfsContainer,
+    ScmSpo,
+    ScmEqp1,
+    ClsOo,
 }
 
 impl KernelOwl2RlRuleId {
     /// All rules, in canonical tag order. Tag index == position in this array.
-    pub const ALL: [KernelOwl2RlRuleId; 26] = [
+    pub const ALL: [KernelOwl2RlRuleId; 29] = [
         KernelOwl2RlRuleId::PrpDom,
         KernelOwl2RlRuleId::PrpRng,
         KernelOwl2RlRuleId::PrpTrp,
@@ -1678,6 +1681,9 @@ impl KernelOwl2RlRuleId {
         KernelOwl2RlRuleId::ClsInt2,
         KernelOwl2RlRuleId::ClsUni,
         KernelOwl2RlRuleId::RdfsContainer,
+        KernelOwl2RlRuleId::ScmSpo,
+        KernelOwl2RlRuleId::ScmEqp1,
+        KernelOwl2RlRuleId::ClsOo,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1708,6 +1714,9 @@ impl KernelOwl2RlRuleId {
             KernelOwl2RlRuleId::ClsInt2 => "cls-int2",
             KernelOwl2RlRuleId::ClsUni => "cls-uni",
             KernelOwl2RlRuleId::RdfsContainer => "rdfs-container-membership",
+            KernelOwl2RlRuleId::ScmSpo => "scm-spo",
+            KernelOwl2RlRuleId::ScmEqp1 => "scm-eqp1",
+            KernelOwl2RlRuleId::ClsOo => "cls-oo",
         }
     }
 
@@ -1720,13 +1729,16 @@ impl KernelOwl2RlRuleId {
     pub const fn min_premise_count(self) -> u8 {
         match self {
             KernelOwl2RlRuleId::OwlUniverse => 0,
-            KernelOwl2RlRuleId::ScmEqc | KernelOwl2RlRuleId::EqSym => 1,
+            KernelOwl2RlRuleId::ScmEqc
+            | KernelOwl2RlRuleId::EqSym
+            | KernelOwl2RlRuleId::ScmEqp1 => 1,
             KernelOwl2RlRuleId::RdfsContainer => 1,
             KernelOwl2RlRuleId::PrpTrp
             | KernelOwl2RlRuleId::PrpSpo2
             | KernelOwl2RlRuleId::ClsHv
             | KernelOwl2RlRuleId::ClsSvf
-            | KernelOwl2RlRuleId::CaxDwViolation => 3,
+            | KernelOwl2RlRuleId::CaxDwViolation
+            | KernelOwl2RlRuleId::ClsOo => 3,
             KernelOwl2RlRuleId::ClsAvf => 4,
             KernelOwl2RlRuleId::ClsInt1
             | KernelOwl2RlRuleId::ClsInt2
