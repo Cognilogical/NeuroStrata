@@ -7666,6 +7666,11 @@ mod tests {
         let shim = GitShim::install("cursor-pin-ls", &pid_file);
         let _path = shim.activate();
         let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "1");
+        // `scan_bundles_and_patches` skips its `git ls-files` probe entirely
+        // when `bundles/` is absent, so the hang below would never fire and the
+        // expected failure path would not be exercised. Create the dir so the
+        // ls-files failure is the actual abort reason.
+        std::fs::create_dir_all(mesh.root().join("bundles")).unwrap();
         // Only hang ls-files (bundle scan); diff/rev-parse still work.
         std::fs::write(mesh.root().join(".hang-ls-files-git"), b"").unwrap();
 

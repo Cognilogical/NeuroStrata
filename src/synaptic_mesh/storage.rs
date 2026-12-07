@@ -462,8 +462,8 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
     let reader_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
-    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<StreamEnd>();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<StreamEnd>();
     // Builder::spawn, not thread::spawn: a failed reader spawn must not
     // panic past the child — the already-spawned git is killed and reaped
     // (bounded) before the error returns, never left running unowned.
@@ -471,23 +471,28 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
     let stdout_cancel = std::sync::Arc::clone(&reader_cancel);
     if let Err(error) = std::thread::Builder::new().spawn(move || {
         let mut chunk = [0u8; 16 * 1024];
-        loop {
+        let end = loop {
             if stdout_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+                break StreamEnd::Cancelled;
             }
             match child_stdout.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => break StreamEnd::Eof,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(GIT_POLL_INTERVAL)
                 }
-                Err(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    // A signal interrupted the read; retry instead of treating
+                    // it as end-of-stream, which would truncate the capture.
+                    continue;
+                }
+                Err(_) => break StreamEnd::Error,
                 Ok(read) => stdout_sink
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .extend_from_slice(&chunk[..read]),
             }
-        }
-        let _ = stdout_tx.send(());
+        };
+        let _ = stdout_tx.send(end);
     }) {
         kill_child(&mut child);
         reap_within(child, GIT_DRAIN_GRACE);
@@ -498,23 +503,28 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
     let stderr_cancel = std::sync::Arc::clone(&reader_cancel);
     if let Err(error) = std::thread::Builder::new().spawn(move || {
         let mut chunk = [0u8; 16 * 1024];
-        loop {
+        let end = loop {
             if stderr_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+                break StreamEnd::Cancelled;
             }
             match child_stderr.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => break StreamEnd::Eof,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(GIT_POLL_INTERVAL)
                 }
-                Err(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    // A signal interrupted the read; retry instead of treating
+                    // it as end-of-stream, which would truncate the capture.
+                    continue;
+                }
+                Err(_) => break StreamEnd::Error,
                 Ok(read) => stderr_sink
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .extend_from_slice(&chunk[..read]),
             }
-        }
-        let _ = stderr_tx.send(());
+        };
+        let _ = stderr_tx.send(end);
     }) {
         reader_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         kill_child(&mut child);
@@ -676,7 +686,15 @@ fn terminate_then_kill_child(child: &mut std::process::Child) {
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return,
+            // The direct child exited inside the grace window, but a descendant
+            // in its process group can still be alive (e.g. a helper ignoring
+            // SIGTERM). Always force-kill the group so no descendant outlives
+            // the timed-out call: returning here would leave it running with the
+            // inherited pipes still open.
+            Ok(Some(_)) => {
+                kill_child(child);
+                return;
+            }
             Ok(None) if started.elapsed() < GIT_TERM_GRACE => std::thread::sleep(GIT_POLL_INTERVAL),
             _ => {
                 kill_child(child);
@@ -717,14 +735,30 @@ fn reap_within(mut child: std::process::Child, bound: Duration) -> bool {
     }
 }
 
+/// Why a reader thread stopped: only `Eof` proves the stream was fully read.
+/// `Cancelled` means the bounded-drain budget fired and the reader stopped
+/// cleanly after appending every byte already read — nothing was lost, only the
+/// trailing EOF a grandchild refuses to close is missing, so the capture is
+/// still complete. Only `Error` (or the reader never reporting) means bytes may
+/// actually be missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamEnd {
+    Eof,
+    Cancelled,
+    Error,
+}
+
 /// Wait at most [`GIT_DRAIN_GRACE`] for **each** drained stream to reach EOF
 /// (their threads keep running if they do not) and return whatever arrived
 /// plus an explicit completeness signal per stream (#481). A per-stream budget
 /// keeps a grandchild holding stdout from starving the stderr capture, and
-/// vice versa.
+/// vice versa. A stream is complete when its reader reached [`StreamEnd::Eof`]
+/// or was cancelled by the bounded-drain budget ([`StreamEnd::Cancelled`]);
+/// only a reader-reported read error ([`StreamEnd::Error`]) or the reader never
+/// reporting in time is treated as truncated.
 fn drain_within(
-    stdout_rx: &std::sync::mpsc::Receiver<()>,
-    stderr_rx: &std::sync::mpsc::Receiver<()>,
+    stdout_rx: &std::sync::mpsc::Receiver<StreamEnd>,
+    stderr_rx: &std::sync::mpsc::Receiver<StreamEnd>,
     stdout_buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     stderr_buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     reader_cancel: &std::sync::atomic::AtomicBool,
@@ -732,8 +766,14 @@ fn drain_within(
     // Wait for EOF only within the grace, but never discard bytes already
     // read: a grandchild can hold the pipe open after the direct child has
     // written the output we need.
-    let mut stdout_complete = stdout_rx.recv_timeout(GIT_DRAIN_GRACE).is_ok();
-    let mut stderr_complete = stderr_rx.recv_timeout(GIT_DRAIN_GRACE).is_ok();
+    let mut stdout_complete = matches!(
+        stdout_rx.recv_timeout(GIT_DRAIN_GRACE),
+        Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+    );
+    let mut stderr_complete = matches!(
+        stderr_rx.recv_timeout(GIT_DRAIN_GRACE),
+        Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+    );
     // The drain budget is spent: cancel any reader still blocked on a pipe a
     // descendant holds open, so the threads exit and release their
     // descriptors instead of accumulating across mesh attempts.
@@ -743,14 +783,16 @@ fn drain_within(
     // chunk cannot be missing from the returned snapshot. Nonblocking readers
     // observe cancel within one poll interval; a killed-tree reader sees EOF.
     if !stdout_complete {
-        stdout_complete = stdout_rx
-            .recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4))
-            .is_ok();
+        stdout_complete = matches!(
+            stdout_rx.recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4)),
+            Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+        );
     }
     if !stderr_complete {
-        stderr_complete = stderr_rx
-            .recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4))
-            .is_ok();
+        stderr_complete = matches!(
+            stderr_rx.recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4)),
+            Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+        );
     }
     // Take the captured bytes out of the shared buffers instead of cloning
     // them: the clone doubled the peak footprint of every drained call
