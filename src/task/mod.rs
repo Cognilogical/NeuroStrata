@@ -2788,9 +2788,11 @@ impl SessionFileLock {
                                     &current,
                                     deadline,
                                 )
-                                .or_else(|err| match lock_entry_is_busy(&err) {
-                                    true => Ok(false),
-                                    false => Err(err),
+                                .or_else(|err| {
+                                    match lock_entry_is_busy(&err) {
+                                        true => Ok(false),
+                                        false => Err(err),
+                                    }
                                 })?
                         }
                         Err(err) if lock_entry_is_busy(&err) => false,
@@ -16143,7 +16145,11 @@ exit 0
 
         let reads = lock_free.lock().unwrap().clone();
         // Three entries read before the lock, then the one stale entry again.
-        assert_eq!(reads, vec![true, true, true, false], "lock free per row read");
+        assert_eq!(
+            reads,
+            vec![true, true, true, false],
+            "lock free per row read"
+        );
         assert_eq!(
             stored_session(root.path())["sessions"],
             json!({
@@ -17302,7 +17308,9 @@ exit 0
         )));
         // A refusal this protocol raises itself carries no OS code and stays
         // a refusal.
-        assert!(!lock_entry_is_busy(&session_lock_denied("is a symlink".to_string())));
+        assert!(!lock_entry_is_busy(&session_lock_denied(
+            "is a symlink".to_string()
+        )));
     }
 
     /// The stale check and the rename are separated by the `.break` re-read:

@@ -490,7 +490,13 @@ fn split_whole_within_keeps_room_for_the_pointers_after_it() {
     let (whole, not_shown) = split_whole_within(rows, budget);
     let sent: usize = whole
         .iter()
-        .map(|r| recall_line_chars("rule", r["id"].as_str().unwrap(), r["content"].as_str().unwrap()))
+        .map(|r| {
+            recall_line_chars(
+                "rule",
+                r["id"].as_str().unwrap(),
+                r["content"].as_str().unwrap(),
+            )
+        })
         .chain(
             not_shown
                 .iter()

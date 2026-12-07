@@ -14238,7 +14238,12 @@ fn validate_namespace_recovery_state_table(conn: &Connection) -> Result<()> {
             matches!(row.get(4), Some(lbug::Value::Bool(true))),
         ));
     }
-    let expected = [("id", true), ("state", false), ("owner", false), ("payload", false)];
+    let expected = [
+        ("id", true),
+        ("state", false),
+        ("owner", false),
+        ("payload", false),
+    ];
     let matches_expected = columns.len() == expected.len()
         && expected.iter().all(|(expected_name, expected_pk)| {
             columns.iter().any(|(name, ty, is_pk)| {
@@ -22603,8 +22608,6 @@ impl crate::traits::AsAny for LadybugStore {
     }
 }
 
-
-
 /// A zero vector of `dimensions` floats, decimal-formatted for the engine's
 /// `ARRAY_DISTANCE` binder (R16) -- the shape structural nodes store.
 fn zero_vector_str(dimensions: usize) -> String {
@@ -23207,9 +23210,8 @@ fn read_metadata_fallback_rows(
                 .filter_map(Value::as_str)
                 .map(|declared| match pinned_to_live(declared) {
                     true => declared,
-                    false => {
-                        crate::parser::ingest::own_namespace_path(safe_ns, declared).unwrap_or(declared)
-                    }
+                    false => crate::parser::ingest::own_namespace_path(safe_ns, declared)
+                        .unwrap_or(declared),
                 })
                 .map(crate::parser::ingest::normalize_node_path)
                 .collect(),
@@ -27066,9 +27068,9 @@ eurostrata\src\daemon.rs",
                 offset: Some(offset),
             })
         };
-        let ids = |r: crate::task::intake::IntakeListResponse<crate::task::intake::IntakeCandidate>| {
-            r.items.into_iter().map(|c| c.id).collect::<Vec<_>>()
-        };
+        let ids = |r: crate::task::intake::IntakeListResponse<
+            crate::task::intake::IntakeCandidate,
+        >| { r.items.into_iter().map(|c| c.id).collect::<Vec<_>>() };
         let all = ids(page(0, 10).await.unwrap());
         assert_eq!(all, ["cand-1", "cand-2", "cand-3", "cand-4", "cand-5"]);
         let mut paged = ids(page(0, 2).await.unwrap());
@@ -47340,7 +47342,6 @@ eurostrata\src\daemon.rs",
         }
     }
 
-
     #[tokio::test]
     async fn a_colliding_owner_cannot_replace_another_pointers_generation() {
         let root = tempfile::tempdir().unwrap();
@@ -47386,7 +47387,10 @@ eurostrata\src\daemon.rs",
             .await
             .unwrap();
         assert_eq!(
-            store.recover_pending_relink("probe", "sub::src").await.unwrap(),
+            store
+                .recover_pending_relink("probe", "sub::src")
+                .await
+                .unwrap(),
             0,
             "the next ingest must not be refused by the aborted generation's lease"
         );
@@ -47406,7 +47410,12 @@ eurostrata\src\daemon.rs",
         let a_generation = store.begin_generation("probe", "aba").await.unwrap();
         let a_pub = store
             .publish_generation_cas_versioned(
-                "probe", "aba", first, first_pub.1, a_generation, true,
+                "probe",
+                "aba",
+                first,
+                first_pub.1,
+                a_generation,
+                true,
             )
             .await
             .unwrap()
@@ -47414,21 +47423,29 @@ eurostrata\src\daemon.rs",
         let b_generation = store.begin_generation("probe", "aba").await.unwrap();
         let b_pub = store
             .publish_generation_cas_versioned(
-                "probe", "aba", a_generation, a_pub.1, b_generation, true,
+                "probe",
+                "aba",
+                a_generation,
+                a_pub.1,
+                b_generation,
+                true,
             )
             .await
             .unwrap()
             .unwrap();
         store
             .publish_generation_cas_versioned(
-                "probe", "aba", b_generation, b_pub.1, a_generation, true,
+                "probe",
+                "aba",
+                b_generation,
+                b_pub.1,
+                a_generation,
+                true,
             )
             .await
             .unwrap();
         let stale = store
-            .publish_generation_cas_versioned(
-                "probe", "aba", a_generation, a_pub.1, first, false,
-            )
+            .publish_generation_cas_versioned("probe", "aba", a_generation, a_pub.1, first, false)
             .await
             .unwrap();
         assert!(
@@ -60642,7 +60659,10 @@ mod store_migration {
 
         drop(store);
         let store = open(&db);
-        store.init("alpha").await.expect("the reopened store completes");
+        store
+            .init("alpha")
+            .await
+            .expect("the reopened store completes");
         let report = store.last_migration_report().expect("migration report");
         assert_eq!(report.skipped_reason, None, "unexpected report: {report:?}");
         assert_eq!(
@@ -60685,7 +60705,10 @@ mod store_migration {
         let report = store.last_migration_report().expect("migration report");
         let reason = report.skipped_reason.as_deref().unwrap_or_default();
         assert!(reason.contains("namespace_recovery_failed"), "{report:?}");
-        assert!(reason.contains("unreadable namespace recovery payload"), "{report:?}");
+        assert!(
+            reason.contains("unreadable namespace recovery payload"),
+            "{report:?}"
+        );
         assert_eq!(
             stored_namespace(&store, "src/a.rs").await,
             None,
@@ -62604,15 +62627,11 @@ mod store_identity {
 
     // removed incompatible legacy test row_identity_audit_reports_a_scoped_id_under_the_wrong_namespace after main validation merge
 
-
     // removed incompatible legacy test row_identity_audit_reports_an_unqualified_ingested_row after main validation merge
-
 
     // removed incompatible legacy test audit_at_init_never_blocks_open after main validation merge
 
-
     // removed incompatible legacy test audit_caps_retained_findings_but_counts_them_all after main validation merge
-
 
     #[tokio::test]
     async fn an_edge_only_batch_ignores_a_marker_disagreement() {

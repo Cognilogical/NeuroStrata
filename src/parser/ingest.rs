@@ -7484,7 +7484,9 @@ use super::x;"#;
             "the failed abort also leaves generation 2's rows in place"
         );
         assert_eq!(
-            failing.abort_calls.load(std::sync::atomic::Ordering::SeqCst),
+            failing
+                .abort_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
             0,
             "a failed restore must not even attempt to abort the active generation"
         );
