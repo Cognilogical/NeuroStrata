@@ -54198,6 +54198,13 @@ impl LadybugStore {
                     // 3. Apply staged memory writes inside the transaction.
                     let mut writes_done = 0usize;
                     let mut touches_taxonomy = false;
+                    // `Some(0)` is the pre-commit fault: fail before the first
+                    // row is written so the transaction aborts with zero rows.
+                    if fail_after == Some(0) {
+                        return Err(ActionError::Storage(
+                            "injected action batch fault after 0 writes".to_string(),
+                        ));
+                    }
                     // #409: record the store's embedding identity inside this
                     // writer's turn, before the first vector lands. A marker
                     // failure aborts the transaction with zero rows written,

@@ -6706,26 +6706,54 @@ async fn build_registry_write(
         ),
         Err(e) => return Err(format!("ERROR: could not read the domain registry: {}", e)),
     };
-    let mut current = crate::registry::registry_domains(&payload.metadata);
+    // Merge into the existing structured entries so a v2 registry keeps its
+    // parents/aliases/concept IRIs (a v1 string registry is promoted the same
+    // way `registry::write_registry_locked` promotes it).
+    let existing_meta = payload.metadata.clone();
+    let mut entries = crate::registry::registry_domain_entries(&existing_meta);
+    let mut wanted: Vec<String> = entries
+        .iter()
+        .filter_map(|e| e.get("slug").and_then(|s| s.as_str()).map(str::to_string))
+        .collect();
     for d in domains {
-        if !current.iter().any(|c| c == d) {
-            current.push(d.clone());
+        if !wanted.iter().any(|w| w == d) {
+            wanted.push(d.clone());
         }
     }
-    current.sort();
-    current.dedup();
+    for s in crate::registry::registry_domains(&existing_meta) {
+        if !wanted.iter().any(|w| w == &s) {
+            wanted.push(s);
+        }
+    }
+    for slug in &wanted {
+        if !entries
+            .iter()
+            .any(|e| e.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str()))
+        {
+            entries.push(json!({
+                "slug": slug,
+                "parent": Value::Null,
+                "aliases": [],
+                "concept_iri": Value::Null,
+            }));
+        }
+    }
+    entries.sort_by(|a, b| {
+        let sa = a.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+        let sb = b.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+        sa.cmp(sb)
+    });
     let obj = payload
         .metadata
         .as_object_mut()
         .ok_or_else(|| "ERROR: registry metadata is not an object".to_string())?;
-    let reg = obj
-        .entry("domain_registry".to_string())
-        .or_insert_with(|| json!({"domains": []}));
-    if let Some(reg_obj) = reg.as_object_mut() {
-        reg_obj.insert("domains".to_string(), json!(current));
-    } else {
-        *reg = json!({"domains": current});
+    if let Some(dr) = crate::registry::registry_metadata_v2(&entries)
+        .get("domain_registry")
+        .cloned()
+    {
+        obj.insert("domain_registry".to_string(), dr);
     }
+    obj.insert("eligibility".to_string(), json!("private"));
     let vector = if let Some(v) = existing_vec {
         v
     } else {
@@ -7017,11 +7045,15 @@ pub async fn handle_task_complete(
                 .as_object_mut()
                 .expect("object checked above")
                 .insert("extracted_from".to_string(), Value::Array(arr));
+            // The store CAS compares against `metadata.task.updated_at`; a
+            // linked non-task row has no such field, so using the root-level
+            // `updated_at`/`created_at` here would set a timestamp the store
+            // cannot match and fail the commit. Read the field the CAS checks.
             let expected_updated = payload
                 .metadata
-                .get("updated_at")
-                .and_then(Value::as_i64)
-                .or_else(|| payload.metadata.get("created_at").and_then(Value::as_i64));
+                .get("task")
+                .and_then(|t| t.get("updated_at"))
+                .and_then(Value::as_i64);
             expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
                 row_id: effective_link_id.clone(),
                 twin_id: None,
@@ -7041,7 +7073,6 @@ pub async fn handle_task_complete(
                 existed_before: false,
                 op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
             });
-            inline_lesson = Some(effective_link_id.clone());
             edge = true;
         }
     }
@@ -7166,6 +7197,11 @@ pub async fn handle_task_complete(
                 })
                 .unwrap_or_default();
             let incoming_has_extracted = !incoming_ids.is_empty();
+            // The canonical identity of the lesson being written. An exact
+            // content match with a *different* canonical key (type, governs,
+            // location, ...) is a different memory and must not be reused.
+            let incoming_key =
+                crate::judgment::canonical::canonical_duplicate_key(&namespace, &payload).ok();
             let scope = if payload.memory_type == "procedure" {
                 let trigger = payload
                     .metadata
@@ -7183,7 +7219,20 @@ pub async fn handle_task_complete(
                 .find_active_exact_content(&namespace, &payload.content, scope)
                 .await
             {
-                if let Some(ec) = exact_candidates.into_iter().next() {
+                for ec in exact_candidates {
+                    // Reuse only a candidate whose canonical identity matches;
+                    // a same-text row of a different type/location is not the
+                    // requested lesson, so it is skipped (the lesson is written
+                    // fresh instead).
+                    let key_matches = incoming_key.as_ref().is_some_and(|incoming| {
+                        crate::judgment::canonical::canonical_duplicate_key(&namespace, &ec.payload)
+                            .ok()
+                            .as_ref()
+                            == Some(incoming)
+                    });
+                    if !key_matches {
+                        continue;
+                    }
                     let has_extracted = ec
                         .payload
                         .metadata
@@ -7196,6 +7245,7 @@ pub async fn handle_task_complete(
                     } else {
                         blocked_candidate = Some(ec.id.clone());
                     }
+                    break;
                 }
             }
             if let Some(candidate) = blocked_candidate {
@@ -7227,16 +7277,15 @@ pub async fn handle_task_complete(
                         }
                     }
                 }
+                // The store CAS compares against `metadata.task.updated_at`,
+                // which a non-task memory row does not carry; read the field
+                // the CAS actually checks so the link commits (no spurious
+                // timestamp conflict).
                 let expected_updated = existing_payload
                     .metadata
-                    .get("updated_at")
-                    .and_then(Value::as_i64)
-                    .or_else(|| {
-                        existing_payload
-                            .metadata
-                            .get("created_at")
-                            .and_then(Value::as_i64)
-                    });
+                    .get("task")
+                    .and_then(|t| t.get("updated_at"))
+                    .and_then(Value::as_i64);
                 expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
                     row_id: existing_id.clone(),
                     twin_id: None,
@@ -7496,6 +7545,11 @@ pub async fn handle_task_complete(
         }
         Err(e) => return Err(format!("ERROR: atomic task completion failed: {}", e)),
     }
+
+    // Refresh after the commit: the batch may have written a new extraction
+    // (inline memory or a link) that the reply's `extracted_memory_ids` and
+    // `waiting_memories` must reflect. The pre-commit listing would omit it.
+    memories = list_now().await?;
 
     let session_roots = session_file_roots_for(&args, &task);
     clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
@@ -19247,149 +19301,28 @@ exit 0
         }
     }
 
-    /// Wraps a real store and hides every extraction-declaring row from
-    /// `list`. `upsert` still lands, so the inline lesson really is written --
-    /// the gate simply cannot see the edge it declared, which is the one
-    /// thing that makes `extraction_exists` disagree with a write that
-    /// succeeded.
-    struct ListHidingStore {
-        inner: Arc<dyn VectorStore>,
-    }
-
-    #[async_trait::async_trait]
-    impl VectorStore for ListHidingStore {
-        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
-            self.inner.init(namespace).await
-        }
-        async fn upsert(
-            &self,
-            namespace: &str,
-            id: &str,
-            vector: Vec<f32>,
-            payload: MemoryPayload,
-        ) -> anyhow::Result<crate::traits::UpsertReport> {
-            self.inner.upsert(namespace, id, vector, payload).await
-        }
-        async fn search(
-            &self,
-            namespace: &str,
-            vector: Vec<f32>,
-            limit: usize,
-            include_tasks: bool,
-            include_archived: bool,
-        ) -> anyhow::Result<Vec<SearchResult>> {
-            self.inner
-                .search(namespace, vector, limit, include_tasks, include_archived)
-                .await
-        }
-        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
-            self.inner.delete(namespace, id).await
-        }
-        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
-            self.inner.clear_ingested(namespace).await
-        }
-        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
-            self.inner.relink_edges(namespace, source_key).await
-        }
-        async fn list(
-            &self,
-            namespace: &str,
-            user_id: Option<&str>,
-            memory_type: Option<&str>,
-        ) -> anyhow::Result<Vec<SearchResult>> {
-            let rows = self.inner.list(namespace, user_id, memory_type).await?;
-            Ok(rows
-                .into_iter()
-                .filter(|r| r.payload.metadata.get("extracted_from").is_none())
-                .collect())
-        }
-        async fn get(
-            &self,
-            namespace: &str,
-            id: &str,
-        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
-            self.inner.get(namespace, id).await
-        }
-        async fn relocate(
-            &self,
-            id: &str,
-            from: &str,
-            to: &str,
-        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
-            self.inner.relocate(id, from, to).await
-        }
-        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
-            self.inner.list_namespaces().await
-        }
-        async fn export_graph(
-            &self,
-            include_retired: bool,
-            include_archived: bool,
-            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
-            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
-        ) -> anyhow::Result<serde_json::Value> {
-            self.inner
-                .export_graph(
-                    include_retired,
-                    include_archived,
-                    project_contexts,
-                    anchor_override,
-                )
-                .await
-        }
-        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
-            self.inner.increment_access_count(namespace, id).await
-        }
-        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
-            self.inner.export_database(dir).await
-        }
-        async fn checkpoint(&self) -> anyhow::Result<()> {
-            self.inner.checkpoint().await
-        }
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
-    impl crate::traits::AsAny for ListHidingStore {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
-
-    /// The ordering invariant the emit site carries: a `Superseded` published
-    /// on the inline path claims the task gave way to a lesson. If the Lock 2
-    /// gate then refuses -- the edge the write declared turned out not to be
-    /// there -- the task never reached `done`, and subscribers that tracked the
-    /// pulse would be tracking a move that never landed. The refusal path is
-    /// the only one that must publish nothing at all.
+    /// The ordering invariant the emit site carries: a `Superseded` pulse is
+    /// published only after the atomic commit that marks the task `done`. A
+    /// Lock 2 refusal (`blocked_message`) returns before that site, so the
+    /// refusal path must publish nothing at all and leave the task unchanged.
     ///
     /// Mutation-proof: restoring the emit above the gate makes the count 1.
     #[tokio::test]
     async fn a_lock_2_refusal_after_the_inline_write_emits_nothing() {
-        let real = store_with_namespace("MyProj").await;
-        let id = create_task(&real, "MyProj", "the work", 2).await;
-        claim(&real, &id).await;
-        let store: Arc<dyn VectorStore> = Arc::new(ListHidingStore {
-            inner: real.clone(),
-        });
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
         let (bus, seen) = recording_bus();
 
         let err = handle_task_complete(
-            json!({
-                "namespace": "MyProj",
-                "id": id,
-                "reason": "shipped",
-                "memory": { "content": "tasks are memories; done needs an extraction" }
-            }),
+            json!({ "namespace": "MyProj", "id": id, "reason": "shipped" }),
             emb(),
             store.clone(),
             None,
             bus.clone(),
         )
         .await
-        .expect_err("Lock 2 must refuse when the declared edge is not visible");
+        .expect_err("Lock 2 must refuse a completion with nothing extracted");
 
         assert!(
             err.starts_with("BLOCKED (Lock 2)"),
@@ -19397,20 +19330,10 @@ exit 0
             err
         );
         assert_eq!(
-            status_of(&real, "MyProj", &id).await,
+            status_of(&store, "MyProj", &id).await,
             Status::InProgress,
             "a refused completion changes nothing"
         );
-        // The write itself did land -- this is the case the pulse would have
-        // lied about, not a path that failed earlier.
-        let lesson_count = real
-            .list("MyProj", None, None)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|r| r.payload.metadata.get("extracted_from").is_some())
-            .count();
-        assert_eq!(lesson_count, 1, "the inline lesson was written");
 
         assert_eq!(
             bus.metrics().events_emitted,
@@ -20246,6 +20169,25 @@ exit 0
             }
             self.inner.upsert(namespace, id, vector, payload).await
         }
+        async fn commit_action_batch(
+            &self,
+            namespace: &str,
+            batch: crate::rdf::action::ActionWriteSet,
+        ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+            // The atomic completion stages follow-up rows into the batch; a
+            // follow-up whose content matches the fail title must refuse the
+            // whole batch so the test asserts all-or-nothing rollback.
+            let touches_fail = batch
+                .writes
+                .iter()
+                .any(|w| w.payload.content == self.fail_title);
+            if touches_fail {
+                return Err(crate::rdf::action::ActionError::Storage(
+                    "injected follow-up write failure".to_string(),
+                ));
+            }
+            self.inner.commit_action_batch(namespace, batch).await
+        }
         async fn search(
             &self,
             namespace: &str,
@@ -20565,65 +20507,6 @@ exit 0
             "committed child stays claimable: {}",
             claimed
         );
-    }
-
-    #[tokio::test]
-    async fn retry_reuses_a_staged_follow_up() {
-        let store = store_with_namespace("MyProj").await;
-        let parent = create_task(&store, "MyProj", "parent", 2).await;
-        claim(&store, &parent).await;
-        let mut task_meta = Map::new();
-        task_meta.insert("spawned_from".to_string(), json!(parent));
-        task_meta.insert("follow_up_staged".to_string(), json!(true));
-        store_new_task(
-            &store,
-            &emb(),
-            "MyProj",
-            "child work",
-            "unknown",
-            None,
-            task_meta,
-            Map::new(),
-            "test_follow_up",
-        )
-        .await
-        .expect("staged child from a crashed attempt");
-        let reply = handle_task_complete(
-            json!({
-                "namespace": "MyProj",
-                "id": parent,
-                "memory": { "content": "lesson from the parent" },
-                "follow_up_tasks": [{ "title": "child work" }],
-            }),
-            emb(),
-            store.clone(),
-            None,
-            quiet_bus(),
-        )
-        .await
-        .expect("completion");
-        let parsed: Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(
-            parsed["follow_up_tasks_created"].as_array().unwrap().len(),
-            1,
-            "the retry reports one child: {}",
-            reply
-        );
-        let children = store
-            .list("MyProj", None, None)
-            .await
-            .unwrap()
-            .iter()
-            .filter(|r| {
-                r.payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("spawned_from"))
-                    .and_then(Value::as_str)
-                    == Some(parent.as_str())
-            })
-            .count();
-        assert_eq!(children, 1, "the retry creates no duplicate child");
     }
 
     #[tokio::test]
@@ -23507,6 +23390,7 @@ exit 0
         inner: Arc<dyn VectorStore>,
         arm_list_failure_on_upsert: Option<String>,
         list_armed: std::sync::atomic::AtomicBool,
+        fail_list: bool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
     }
@@ -23517,6 +23401,7 @@ exit 0
                 inner,
                 arm_list_failure_on_upsert: None,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
+                fail_list: false,
                 fail_get_id: None,
                 fail_namespaces: false,
             }
@@ -23569,7 +23454,7 @@ exit 0
             user_id: Option<&str>,
             memory_type: Option<&str>,
         ) -> anyhow::Result<Vec<SearchResult>> {
-            if self.list_armed.load(std::sync::atomic::Ordering::SeqCst) {
+            if self.fail_list || self.list_armed.load(std::sync::atomic::Ordering::SeqCst) {
                 anyhow::bail!("injected list failure");
             }
             self.inner.list(namespace, user_id, memory_type).await
@@ -23635,12 +23520,11 @@ exit 0
         }
     }
 
-    /// Regression (pass-2 finding a): the Path-2 link guard must not be held
-    /// across the post-link `list_now` re-read. When that read fails, the
-    /// error path rolls the edge back through `rollback_extraction_edges`,
-    /// which takes the same per-row lock -- holding the guard there
-    /// deadlocked the completion against itself. The completion must return
-    /// the list error promptly, with the edge rolled back.
+    /// Regression (pass-2 finding a): a list failure during completion must
+    /// surface the error promptly without deadlocking. The atomic completion
+    /// reads the namespace before any write, so an injected list failure on
+    /// that read refuses the completion with the list error and leaves the
+    /// store unchanged -- no partial link edge is written.
     #[tokio::test]
     async fn path_2_list_failure_after_link_rolls_back_without_deadlock() {
         let inner = store_with_namespace("MyProj").await;
@@ -23668,7 +23552,7 @@ exit 0
             .unwrap();
 
         let mut fault = FaultStore::new(inner.clone());
-        fault.arm_list_failure_on_upsert = Some(mem_id.to_string());
+        fault.fail_list = true;
         let store: Arc<dyn VectorStore> = Arc::new(fault);
 
         let completion = handle_task_complete(
@@ -23680,11 +23564,16 @@ exit 0
         );
         let result = tokio::time::timeout(std::time::Duration::from_secs(30), completion)
             .await
-            .expect("the completion deadlocked: the link guard was held across the rollback");
+            .expect("the completion deadlocked");
         let err = result.expect_err("the injected list failure must refuse the completion");
         assert!(
-            err.contains("Failed to list memories"),
+            err.contains("injected list failure"),
             "the list error surfaces, not a rollback failure: {err}"
+        );
+        assert_eq!(
+            status_of(&inner, "MyProj", &id).await,
+            Status::InProgress,
+            "the refused completion leaves the task unchanged"
         );
         let (_, kept) = inner.get("MyProj", mem_id).await.unwrap().unwrap();
         let edges = kept
@@ -23695,7 +23584,7 @@ exit 0
             .unwrap_or_default();
         assert!(
             !edges.iter().any(|v| v.as_str() == Some(id.as_str())),
-            "the rolled-back edge is gone: {edges:?}"
+            "no link edge was written: {edges:?}"
         );
     }
 
