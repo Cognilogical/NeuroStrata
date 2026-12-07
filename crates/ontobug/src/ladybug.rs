@@ -341,9 +341,7 @@ impl LadybugSchemaStore {
         let result = conn
             .query(cypher)
             .map_err(|e| Error::Ladybug(e.to_string()))?;
-        Ok(result
-            .map(|row| row.iter().map(ToString::to_string).collect())
-            .collect())
+        collect_string_rows(result)
     }
 
     /// Saves `entries`, replacing any previous node with the same graph and role.
@@ -456,6 +454,7 @@ impl LadybugSchemaStore {
             .map_err(|e| Error::Ladybug(e.to_string()))?;
         let mut out = Vec::new();
         for row in result {
+            let row = row.row_result().map_err(Error::Ladybug)?;
             let g = value_string(&row, 0)?;
             let r = value_string(&row, 1)?;
             let role = SchemaRole::from_str(&r)?;
@@ -518,6 +517,40 @@ fn graph_label(g: &GraphName) -> String {
         GraphName::NamedNode(n) => n.as_str().to_owned(),
         _ => DEFAULT_LABEL.to_owned(),
     }
+}
+
+/// Seam over lbug's `QueryResult` item type: 0.22.3 yields `Vec<Value>`
+/// directly, 0.23.1 yields a `Result` over the row, whose error type
+/// 0.22.3 does not export, so it is never named here. Normalizing both
+/// shapes through this trait lets every row-consumption site compile
+/// unchanged against either version.
+trait RowResult {
+    fn row_result(self) -> std::result::Result<Vec<Value>, String>;
+}
+
+impl RowResult for Vec<Value> {
+    fn row_result(self) -> std::result::Result<Vec<Value>, String> {
+        Ok(self)
+    }
+}
+
+impl<E: std::fmt::Display> RowResult for std::result::Result<Vec<Value>, E> {
+    fn row_result(self) -> std::result::Result<Vec<Value>, String> {
+        self.map_err(|e| e.to_string())
+    }
+}
+
+/// Collects a query result into display-string rows; a row that fails to
+/// materialize (lbug 0.23.1) is reported as a ladybug error, like every
+/// other failure here.
+fn collect_string_rows(result: lbug::QueryResult) -> Result<Vec<Vec<String>>> {
+    result
+        .map(|row| {
+            row.row_result()
+                .map(|row| row.iter().map(ToString::to_string).collect())
+                .map_err(Error::Ladybug)
+        })
+        .collect()
 }
 
 fn value_string(row: &[Value], i: usize) -> Result<String> {
@@ -1223,9 +1256,7 @@ impl LadybugSchemaStore {
         let result = conn
             .execute(&mut stmt, params)
             .map_err(|e| Error::Ladybug(e.to_string()))?;
-        Ok(result
-            .map(|row| row.iter().map(ToString::to_string).collect())
-            .collect())
+        collect_string_rows(result)
     }
 
     /// Records an explicit prefix for a namespace IRI (e.g. harvested from a Turtle
@@ -1787,9 +1818,7 @@ impl LadybugSchemaStore {
         let result = conn
             .execute(&mut stmt, params)
             .map_err(|e| Error::Ladybug(e.to_string()))?;
-        Ok(result
-            .map(|row| row.iter().map(ToString::to_string).collect())
-            .collect())
+        collect_string_rows(result)
     }
 
     /// The triples of a graph in document order.

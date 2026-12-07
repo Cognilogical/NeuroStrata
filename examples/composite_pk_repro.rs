@@ -60,10 +60,29 @@ fn run(conn: &Connection, q: &str) -> Result<(), String> {
     conn.query(q).map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Row normalization so this probe compiles against both lbug 0.22.3
+/// (rows are `Vec<Value>`) and 0.23.1 (rows are a `Result` over the row,
+/// whose error type 0.22.3 does not export, so it is never named here).
+trait RowResult {
+    fn row_result(self) -> Result<Vec<lbug::Value>, String>;
+}
+
+impl RowResult for Vec<lbug::Value> {
+    fn row_result(self) -> Result<Vec<lbug::Value>, String> {
+        Ok(self)
+    }
+}
+
+impl<E: std::fmt::Display> RowResult for Result<Vec<lbug::Value>, E> {
+    fn row_result(self) -> Result<Vec<lbug::Value>, String> {
+        self.map_err(|e| e.to_string())
+    }
+}
+
 fn count(conn: &Connection, q: &str) -> Result<i64, String> {
     let mut r = conn.query(q).map_err(|e| e.to_string())?;
     match r.next() {
-        Some(row) => match &row[0] {
+        Some(row) => match &row.row_result()?[0] {
             lbug::Value::Int64(n) => Ok(*n),
             other => Err(format!("unexpected count value: {:?}", other)),
         },
