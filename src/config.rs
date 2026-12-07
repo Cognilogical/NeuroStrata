@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Provider selection mode for deduplication.
-#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DedupProviderMode {
+    #[default]
     Auto,
     Heuristic,
     LayaLocal,
@@ -65,12 +66,6 @@ fn default_cb_backoff_initial() -> u64 {
 }
 fn default_cb_backoff_max() -> u64 {
     3600
-}
-
-impl Default for DedupProviderMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl Default for DeduplicationConfig {
@@ -1060,6 +1055,9 @@ mod tests {
     /// Explicit `jev` with an env var reference.
     #[test]
     fn dedup_provider_config_explicit_jev_with_env_key() {
+        let _env = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         std::env::set_var("TYPESAFE_API_KEY", "env-key-123");
         let config: Config = serde_json::from_str(
             r#"{"db_path":"test.db","deduplication":{"provider":"jev","judgment_api_key_env":"TYPESAFE_API_KEY"}}"#,
@@ -1076,6 +1074,9 @@ mod tests {
     /// Explicit `jev` without a key must NOT auto-failover.
     #[test]
     fn dedup_provider_config_jev_without_key_does_not_failover() {
+        let _env = crate::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         std::env::remove_var("TYPESAFE_API_KEY");
         let config: Config =
             serde_json::from_str(r#"{"db_path":"test.db","deduplication":{"provider":"jev"}}"#)
