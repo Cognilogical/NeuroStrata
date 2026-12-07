@@ -924,7 +924,7 @@ pub fn redact(text: &str) -> (String, Vec<&'static str>) {
                 .rev()
                 .find(|&(_, c)| c.is_whitespace())
             {
-                end = ws + c.len_utf8();
+                end = assignment_block_end(rest, ws, c);
             }
         }
         let mut block = rest[..end].to_string();
@@ -946,6 +946,79 @@ pub fn redact(text: &str) -> (String, Vec<&'static str>) {
         rest = &rest[end..];
     }
     (out, found)
+}
+
+/// The byte index just past the value that begins at `value_start` in `text`.
+/// A quoted value runs to its closing quote (a backslash-escaped quote does not
+/// close it, and a value may span lines) or to the end of the line when there
+/// is none; an unquoted value runs to the next whitespace or structural
+/// terminator. Mirrors the value-extension logic in `whole_value_span`.
+fn value_end_after(text: &str, value_start: usize) -> usize {
+    let after = &text[value_start..];
+    let line_end = after.find(['\n', '\r']).unwrap_or(after.len());
+    let end = match after.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let mut escaped = false;
+            after[quote.len_utf8()..]
+                .char_indices()
+                .find(|&(_, ch)| {
+                    let closes = ch == quote && !escaped;
+                    escaped = ch == '\\' && !escaped;
+                    closes
+                })
+                .map_or(line_end, |(i, ch)| quote.len_utf8() + i + ch.len_utf8())
+        }
+        _ => after
+            .char_indices()
+            .find(|&(_, ch)| ch.is_whitespace() || matches!(ch, ',' | ';' | '}' | ']'))
+            .map_or(after.len(), |(i, _)| i),
+    };
+    value_start + end
+}
+
+/// Adjust a whitespace boundary so a `key = value` / `key: value` assignment
+/// never splits across `redact` blocks. `ws` is the last whitespace before the
+/// cut and `c` its character. Returns the block end (a char boundary at most
+/// `rest.len()`).
+fn assignment_block_end(rest: &str, ws: usize, c: char) -> usize {
+    let before = rest[..ws].trim_end();
+    let after_ws = ws + c.len_utf8();
+    let after = rest[after_ws..].trim_start();
+
+    // A cut that would split the assignment puts the separator either just
+    // before this whitespace (`key =| value`) or just after it (`key | = value`).
+    // Only those two cuts need extending; any other whitespace is an ordinary
+    // safe boundary.
+    let sep_before = before.ends_with('=') || before.ends_with(':');
+    let sep_after = after.starts_with('=') || after.starts_with(':');
+    if !sep_before && !sep_after {
+        return after_ws;
+    }
+
+    // The separator is one ASCII byte; the value begins after it, skipping any
+    // whitespace.
+    let sep_pos = if sep_before {
+        before.len() - 1
+    } else {
+        after_ws + (rest[after_ws..].len() - after.len())
+    };
+    let value_start = rest[sep_pos + 1..]
+        .char_indices()
+        .find(|&(_, ch)| !ch.is_whitespace())
+        .map_or(rest.len(), |(i, _)| sep_pos + 1 + i);
+    let value_end = value_end_after(rest, value_start);
+
+    // A single unbroken value may be huge; cap the block at two chunks so a
+    // pathological value cannot grow the scanned block unboundedly, while a
+    // normal secret (far shorter than one chunk) is still captured whole. Keep
+    // the cut on a character boundary.
+    let mut end = value_end
+        .min(rest.len())
+        .min(MAX_SCAN_BYTES.saturating_mul(2));
+    while end > after_ws && !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 /// Scan user-controlled content + metadata at an entry point.
@@ -1456,6 +1529,49 @@ mod tests {
         let (scrubbed, found) = redact(glued);
         assert_eq!(found, vec!["password"]);
         assert_eq!(scrubbed, "password=[REDACTED:password]");
+    }
+
+    /// A `key = value` assignment with a space after `=` must be seen whole
+    /// even when the block cut lands inside the separation: `hunter22` is
+    /// redacted to `[REDACTED:password]` and never leaked.
+    #[test]
+    fn redact_space_separated_key_value_split_across_block() {
+        let sep = "password= "; // 10 bytes incl. trailing space
+        let filler = "x".repeat(MAX_SCAN_BYTES - sep.len());
+        let text = format!("{filler}{sep}hunter22");
+        let (scrubbed, found) = redact(&text);
+        assert_eq!(found, vec!["password"]);
+        assert!(scrubbed.contains("[REDACTED:password]"));
+        assert!(!scrubbed.contains("hunter22"));
+    }
+
+    /// The cut lands on the space *before* `=`: the key stays in the first
+    /// block while `= hunter22` would open the next. The block must extend past
+    /// the separator so the value is redacted, not leaked.
+    #[test]
+    fn redact_key_split_before_separator_across_block() {
+        let prefix = "password "; // 9 bytes, space before `=`
+        let filler = "x".repeat(MAX_SCAN_BYTES - prefix.len());
+        let text = format!("{filler}{prefix}= hunter22");
+        let (scrubbed, found) = redact(&text);
+        assert_eq!(found, vec!["password"]);
+        assert!(scrubbed.contains("[REDACTED:password]"), "{scrubbed}");
+        assert!(!scrubbed.contains("hunter22"), "{scrubbed}");
+    }
+
+    /// A quoted value whose interior contains a space would otherwise be cut at
+    /// that space, leaving the tail of the credential in the next block. The
+    /// block must extend through the closing quote.
+    #[test]
+    fn redact_quoted_value_split_across_block() {
+        let prefix = "password= "; // 10 bytes
+        let filler = "x".repeat(MAX_SCAN_BYTES - prefix.len());
+        let text = format!("{filler}{prefix}\"abcd efgh\" done");
+        let (scrubbed, found) = redact(&text);
+        assert_eq!(found, vec!["password"]);
+        assert!(scrubbed.contains("[REDACTED:password]"), "{scrubbed}");
+        assert!(!scrubbed.contains("abcd"), "{scrubbed}");
+        assert!(!scrubbed.contains("efgh"), "{scrubbed}");
     }
 
     #[test]

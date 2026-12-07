@@ -10037,12 +10037,13 @@ async fn run() -> anyhow::Result<()> {
                     };
                     let get = |k: &str| summary_json.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
                     println!(
-                        "Imported {} new task(s) into '{}'; skipped {} already imported; {} non-issue line(s), {} malformed line(s).",
+                        "Imported {} new task(s) into '{}'; skipped {} already imported; {} non-issue line(s), {} malformed line(s); {} secret(s) redacted.",
                         get("created"),
                         namespace,
                         get("skipped_existing"),
                         get("non_issue_lines"),
-                        get("malformed_lines")
+                        get("malformed_lines"),
+                        get("redactions")
                     );
                     if get("created") > 0 {
                         println!(

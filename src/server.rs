@@ -4103,13 +4103,11 @@ async fn record_graph_query_for_caller_root(
     query_hint: &str,
     caller_root: Option<&str>,
 ) {
-    // Defense in depth: even if a caller reaches this recorder through another
-    // path, never persist a secret-bearing hint in the ledger or task metadata.
-    if crate::secrets::scan_entry_point(query_hint, &serde_json::Value::Null, "graph_query")
-        .is_some()
-    {
-        return;
-    }
+    // A search hint is free text: redact it before it is stamped into the
+    // task's recent_queries or the session ledger, so a pasted credential
+    // cannot survive either write. The redacted form is what gets recorded,
+    // mirroring the task-side recorder.
+    let hint = crate::secrets::redact(query_hint).0;
     if check_namespace_arg(namespace).is_err() {
         return;
     }
@@ -4215,7 +4213,7 @@ async fn record_graph_query_for_caller_root(
             recent.push(format!(
                 "{}:{}",
                 tool_name,
-                query_hint.chars().take(80).collect::<String>()
+                hint.chars().take(80).collect::<String>()
             ));
             if recent.len() > 10 {
                 let drop_n = recent.len() - 10;
@@ -18517,6 +18515,52 @@ mod tests {
         assert!(
             report.starts_with("domain filter: applied (domain)"),
             "the report says the filter chose the rows: {report}"
+        );
+    }
+
+    /// #527: a graph-query hint carrying a secret is redacted into the
+    /// caller-root task stamp instead of dropping the whole record, so the
+    /// dispatch still lands in `recent_queries` and `graph_queries_count`.
+    #[tokio::test]
+    async fn graph_query_caller_root_redacts_a_free_text_hint_without_dropping_the_write() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        let ns = "CallerRootQueryRedaction";
+        let vector = StubEmbedder.embed("seed").await.unwrap();
+        let mut task = payload("a task");
+        task.memory_type = "task".to_string();
+        task.metadata =
+            serde_json::json!({ "task": { "status": "in_progress", "title": "a task" } });
+        store
+            .upsert(ns, "task-a", vector, task)
+            .await
+            .expect("seed task");
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let caller_root = tmp.path().to_str().unwrap().to_string();
+        let key = format!("ghp_{}", "Ab1".repeat(12));
+
+        record_graph_query_for_caller_root(
+            &store,
+            ns,
+            "neurostrata_memories_for_file",
+            &format!("find {key}"),
+            Some(&caller_root),
+        )
+        .await;
+
+        let row = store.get(ns, "task-a").await.unwrap().unwrap().1;
+        let recent = row.metadata["task"]["recent_queries"]
+            .as_array()
+            .expect("recent_queries written");
+        assert_eq!(recent.len(), 1, "the redacted query is still recorded");
+        let stamped = recent[0].as_str().unwrap();
+        assert!(!stamped.contains(&key), "{stamped}");
+        assert!(stamped.contains("[REDACTED:github_pat]"), "{stamped}");
+        assert_eq!(
+            row.metadata["task"]["graph_queries_count"].as_i64(),
+            Some(1),
+            "the dispatch is still counted, not dropped"
         );
     }
 
