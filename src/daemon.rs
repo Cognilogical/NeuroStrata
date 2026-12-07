@@ -625,6 +625,10 @@ fn register_default_subscribers(
                 );
             }
         });
+    } else {
+        tracing::warn!(
+            "no current tokio runtime; skipping startup recovery loop (pending completion events and staged follow-up activation will not be replayed in this process)"
+        );
     }
 }
 

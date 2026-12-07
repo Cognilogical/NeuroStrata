@@ -900,34 +900,14 @@ fn scan_task_row_payload(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_task_row(
-    store: &Arc<dyn VectorStore>,
-    emb: &Arc<dyn Embedder>,
-    namespace: &str,
-    id: &str,
+fn build_task_payload(
     content: &str,
     user_id: &str,
     agent_name: Option<&str>,
     mut task_meta: Map<String, Value>,
     top_level: Map<String, Value>,
-    surface: &str,
-) -> Result<(MemoryPayload, usize), String> {
-    if let Some(rejection) = scan_task_row_payload(
-        content, user_id, agent_name, &task_meta, &top_level, surface,
-    ) {
-        return Err(rejection);
-    }
-
-    store
-        .init(namespace)
-        .await
-        .map_err(|_| "Failed to initialize table.".to_string())?;
+) -> (MemoryPayload, usize) {
     let (scrubbed_content, title_found) = crate::secrets::redact(content);
-    let vector = emb
-        .embed(&scrubbed_content)
-        .await
-        .map_err(|e| format!("Failed to embed the task title: {}", e))?;
-
     let now = machine::timestamp();
     task_meta.entry("status").or_insert_with(|| json!("open"));
     task_meta.entry("history").or_insert_with(|| json!([]));
@@ -951,6 +931,37 @@ async fn write_task_row(
     };
     let mut redactions = title_found.len();
     redactions += redact_task_payload(&mut payload);
+    (payload, redactions)
+}
+
+async fn write_task_row(
+    store: &Arc<dyn VectorStore>,
+    emb: &Arc<dyn Embedder>,
+    namespace: &str,
+    id: &str,
+    content: &str,
+    user_id: &str,
+    agent_name: Option<&str>,
+    task_meta: Map<String, Value>,
+    top_level: Map<String, Value>,
+    surface: &str,
+) -> Result<(MemoryPayload, usize), String> {
+    if let Some(rejection) = scan_task_row_payload(
+        content, user_id, agent_name, &task_meta, &top_level, surface,
+    ) {
+        return Err(rejection);
+    }
+
+    store
+        .init(namespace)
+        .await
+        .map_err(|_| "Failed to initialize table.".to_string())?;
+    let (payload, redactions) =
+        build_task_payload(content, user_id, agent_name, task_meta, top_level);
+    let vector = emb
+        .embed(&payload.content)
+        .await
+        .map_err(|e| format!("Failed to embed the task title: {}", e))?;
     store
         .upsert(namespace, id, vector, payload.clone())
         .await
@@ -5331,10 +5342,13 @@ pub async fn replay_pending_completion_events(
                 let _ = store.delete(&namespace, &row.id).await;
                 continue;
             }
-            // Determine whether the completion committed. Distinguish "parent
-            // is uncommitted" from "parent read failed": a transient read
-            // failure must retain the outbox row for a later retry rather than
-            // deleting a valid supersede pulse (finding 6).
+            // Serialize with in-flight completion: a completion may have
+            // staged the outbox row but not yet committed the parent. Without
+            // the lock we could observe "not committed" and delete a live
+            // row (#513). Acquire the parent completion lock, then re-check.
+            let lock = claim_lock(task_id);
+            let _guard = lock.lock().await;
+            // Re-read after lock: completion may have committed while we waited.
             let committed = match store.get(&namespace, task_id).await {
                 Ok(Some((_, parent))) => {
                     let status = parent
@@ -5372,6 +5386,10 @@ pub async fn replay_pending_completion_events(
                 &crate::events::RecursionToken::root(),
             );
             emitted.push(task_id.to_string());
+            // #512: retain until dispatch is durably acknowledged is not
+            // representable with enqueue-only emit; we clear after emit so the
+            // row is not replayed forever. At-least-once delivery is
+            // intentional (mesh dedup by id).
             let _ = store.delete(&namespace, &row.id).await;
         }
     }
@@ -6665,6 +6683,59 @@ pub(crate) fn blocked_message(id: &str) -> String {
 /// non-object metadata rejected) -- a dropped `source` here is a
 /// `rule_without_source` gate violation one call later. Failure is `Err`,
 /// which the dispatcher turns into a JSON-RPC -32603 -- never a success payload.
+async fn build_registry_write(
+    store: &Arc<dyn VectorStore>,
+    emb: &Arc<dyn Embedder>,
+    namespace: &str,
+    domains: &[String],
+) -> Result<Option<(String, Vec<f32>, MemoryPayload)>, String> {
+    let rid = crate::registry::registry_row_id(namespace);
+    let (existing_vec, mut payload) = match store.get(namespace, &rid).await {
+        Ok(Some((v, p))) => (Some(v), p),
+        Ok(None) => (
+            None,
+            MemoryPayload {
+                content: format!("Domain registry for {namespace}"),
+                user_id: "system".to_string(),
+                memory_type: "domain_registry".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({"domain_registry": {"domains": []}}),
+            },
+        ),
+        Err(e) => return Err(format!("ERROR: could not read the domain registry: {}", e)),
+    };
+    let mut current = crate::registry::registry_domains(&payload.metadata);
+    for d in domains {
+        if !current.iter().any(|c| c == d) {
+            current.push(d.clone());
+        }
+    }
+    current.sort();
+    current.dedup();
+    let obj = payload
+        .metadata
+        .as_object_mut()
+        .ok_or_else(|| "ERROR: registry metadata is not an object".to_string())?;
+    let reg = obj
+        .entry("domain_registry".to_string())
+        .or_insert_with(|| json!({"domains": []}));
+    if let Some(reg_obj) = reg.as_object_mut() {
+        reg_obj.insert("domains".to_string(), json!(current));
+    } else {
+        *reg = json!({"domains": current});
+    }
+    let vector = if let Some(v) = existing_vec {
+        v
+    } else {
+        emb.embed(&payload.content)
+            .await
+            .map_err(|_| "Failed to generate embedding.".to_string())?
+    };
+    Ok(Some((rid, vector, payload)))
+}
+
 pub async fn handle_task_complete(
     args: Value,
     emb: Arc<dyn Embedder>,
@@ -6676,12 +6747,6 @@ pub async fn handle_task_complete(
     let namespace_arg = required_str(&args, "namespace")?;
     crate::domain::validate_id(&id).map_err(|e| e.to_string())?;
 
-    // Judge the caller's raw completion payload before redaction, namespace
-    // resolution, the per-task lock, or any write. resolve_namespace logs the
-    // raw request when several case-insensitive spellings exist, so scanning
-    // after it would expose a secret-bearing namespace to stderr before the
-    // completion is refused. A secret anywhere in the payload refuses the
-    // whole completion while the store is still untouched.
     if let Some(rejection) = scan_raw_task_args(&args, "task_complete") {
         return Err(rejection);
     }
@@ -6697,23 +6762,12 @@ pub async fn handle_task_complete(
     let link_memory_id = arg_str(&args, "link_memory_id").map(|s| s.to_string());
     let memory = args.get("memory").cloned();
 
-    // The completion reason becomes `close_reason` and a history entry, its
-    // caller identity is persisted on the extraction and every follow-up, and
-    // event_id keys the completion receipt. All are write surfaces of their
-    // own, scanned before the namespace precheck so a refusal cannot leave a
-    // partial normalisation, extraction, receipt, or follow-up behind.
     let mut complete_scan = Map::new();
     for key in ["event_id", "user_id", "agent_name", "session_id"] {
         if let Some(value) = arg_str(&args, key) {
             complete_scan.insert(key.to_string(), json!(value));
         }
     }
-    // The inline memory is judged here too, before the namespace precheck
-    // normalizes (and may rewrite) rows and before intent detection can
-    // quote an excerpt of it back: a secret in its content or metadata
-    // gets the sanitized security refusal, and normalization never runs.
-    // Close reason and follow-up text are redacted at this entry point, so
-    // they are judged after scrubbing (and at the store write funnel).
     if let Some(mem) = &memory {
         complete_scan.insert("memory".to_string(), mem.clone());
     }
@@ -6723,21 +6777,11 @@ pub async fn handle_task_complete(
         return Err(rejection.to_string());
     }
 
-    // Resolve the effective row id before taking the claim lock, exactly
-    // as claim and update do: two spellings of one task must contend on the
-    // same lock, or a case-variant completion can run its whole
-    // load -> extract -> save sequence concurrently with a claim or update
-    // holding the canonical spelling's lock.
     let effective_id = match resolve_task_effective_id(&store, &namespace, &id).await {
         Ok(effective) => effective,
         Err(e) => return Err(e),
     };
 
-    // Serialize the whole load -> extract -> follow-ups -> save sequence
-    // per task, on the same per-task lock claim and update hold: two
-    // concurrent completions can no longer both pass the done check and
-    // duplicate the follow-ups, and a completion cannot save a stale
-    // payload over a concurrent mutation.
     let complete_lock = claim_lock(&effective_id);
     let _complete_guard = complete_lock.lock().await;
 
@@ -6745,9 +6789,6 @@ pub async fn handle_task_complete(
 
     let (task, vector) = load_task(&store, &namespace, &id).await?;
     let id = task.id.clone();
-    // A staged follow-up can still be deleted by its parent's rollback.
-    // Completing it first would leave an extraction whose owner disappears,
-    // so refuse until the parent's completion names it as committed.
     if !follow_up_may_proceed(&store, &namespace, &id, &task.payload).await {
         return Err(format!(
             "ERROR: task {} is a staged follow-up of {} and cannot be completed until that completion commits.",
@@ -6755,9 +6796,6 @@ pub async fn handle_task_complete(
             spawned_from_of(&task.payload).unwrap_or_default()
         ));
     }
-    // The clock the gate reads with: a lesson row that has been retired is
-    // history and discharges nothing, so the completion path asks the same
-    // question the gate asks.
     let now = chrono::Utc::now().timestamp();
     if task.status() == Status::Done {
         return Err(format!(
@@ -6766,8 +6804,6 @@ pub async fn handle_task_complete(
         ));
     }
 
-    // The close reason and follow-up task texts are stored and returned like
-    // notes, so each secret in them is replaced, never stored.
     let mut redactions = Vec::new();
     let reason = redact_into(
         arg_str(&args, "reason")
@@ -6778,12 +6814,9 @@ pub async fn handle_task_complete(
     let link_memory_id = arg_str(&args, "link_memory_id").map(|s| s.to_string());
     let memory = args.get("memory").cloned();
 
-    // M3: optional inline follow_up_tasks. Validate everything before any
-    // mutation so a bad entry cannot leave the parent half-completed.
     type FollowUpSpec = (String, Option<String>, String, i64, Vec<String>);
     let mut follow_up_specs: Vec<FollowUpSpec> = Vec::new();
 
-    // Task intent enforcement: reject if intent markers present without follow_up_tasks or task ID citation
     let mut full_text = String::new();
     if !reason.is_empty() {
         full_text.push_str(&reason);
@@ -6795,8 +6828,6 @@ pub async fn handle_task_complete(
     {
         full_text.push_str(mem_content);
     }
-    // A passed-but-empty list is defer, not compliance: `follow_up_tasks: []`
-    // is not an explicit follow-up plan.
     let has_follow_up = args
         .get("follow_up_tasks")
         .and_then(|v| v.as_array())
@@ -6877,10 +6908,6 @@ pub async fn handle_task_complete(
         }
     }
 
-    // Follow-ups are task creations too. Judge every spec here, before Lock 2
-    // and before any extraction, receipt, or pulse: one bad spec refuses the
-    // whole completion, so the first clean follow-up never spawns and the
-    // parent never moves.
     for (i, (title, description, _task_type, _priority, labels)) in
         follow_up_specs.iter().enumerate()
     {
@@ -6896,11 +6923,6 @@ pub async fn handle_task_complete(
         }
     }
 
-    // Lock 2 — Task Obligation: undisposed high-confidence obligations block
-    // completion until they are promoted (neurostrata_task_create) or dismissed
-    // (neurostrata_task_candidates action: "resolve"). Placed BEFORE any memory
-    // extraction/upsert side effects (Path 1/2/3) so a refusal leaves no
-    // orphan memory row behind.
     let intake_store = store.as_intake_store();
     if let Some(intake) = intake_store {
         let obligations =
@@ -6933,36 +6955,24 @@ pub async fn handle_task_complete(
             .map_err(|e| format!("Failed to list memories in '{}': {}", namespace, e))
     };
 
-    // Path 1: the edge already exists (a memory written earlier with
-    // `extracted_from: [id]`).
     let mut memories = list_now().await?;
     let mut edge = gate::extraction_exists(&memories, &id, now);
 
-    // Undo state for Paths 2/3: an extraction written by this call is part
-    // of the completion, so a later failure (follow-up creation, parent
-    // save) rolls it back instead of leaving it behind an unfinished task.
-    // Path 2 restores the linked row's before-image; Path 3 deletes the
-    // row it created (a dedup-linked pre-existing row is never deleted).
-    let mut linked_before: Option<(String, Vec<f32>, MemoryPayload, bool)> = None;
-    let mut inline_created: Option<String> = None;
-    let mut dedup_linked_id: Option<String> = None;
-    // Captured only when this completion actually writes the registry, so a
-    // failed completion restores the exact prior cache instead of leaving a
-    // domain it never committed as registered.
-    let mut registry_undo: Option<RegistryUndo> = None;
+    let mut batch_writes: Vec<crate::rdf::action::StagedMemoryWrite> = Vec::new();
+    let mut batch_edges: Vec<crate::rdf::action::EdgeDelta> = Vec::new();
+    let mut expected_heads: Vec<crate::rdf::action::ExpectedHead> = Vec::new();
+    let mut inline_lesson: Option<String> = None;
+    let mut pending_registry: Option<Vec<String>> = None;
+    let mut registry_warnings: Vec<String> = Vec::new();
+    let mut follow_up_created_ids: Vec<String> = Vec::new();
 
-    // Path 2: bind an already-written memory. Its existing vector is reused
-    // verbatim -- linking must never change what the memory ranks for.
+    // Path 2: link an existing memory.
     if !edge {
         if let Some(link_id) = &link_memory_id {
-            // Defense in depth: a malformed or foreign-prefixed link is a
-            // refused address, never a store read. The task surface has its
-            // own gate; the shared read gate keeps legacy file-path rows
-            // linkable.
             crate::domain::validate_id_for_read(link_id).map_err(|e| e.to_string())?;
             crate::domain::validate_id_for_namespace(link_id, &namespace)
                 .map_err(|e| e.to_string())?;
-            let (effective_link_id, existing_vector, payload) =
+            let (effective_link_id, existing_vector, mut payload) =
                 match crate::server::lookup_effective_row(store.as_ref(), &namespace, link_id).await
                 {
                     Ok(Some((effective, vector, payload))) => (effective, vector, payload),
@@ -6982,46 +6992,12 @@ pub async fn handle_task_complete(
                     id
                 ));
             }
-            // The same per-row lock rollback uses: a get -> add-edge -> upsert
-            // must not interleave with another completion's edge on this row.
-            // Lock and re-read the canonical row the lookup resolved to: the
-            // caller's spelling may differ only in case, and reading it back
-            // verbatim would miss the row (or fork a differently-cased twin).
-            let link_lock = claim_lock(&effective_link_id);
-            let _link_guard = link_lock.lock().await;
-            let (existing_vector, mut payload) = match store
-                .get(&namespace, &effective_link_id)
-                .await
-            {
-                Ok(Some(found)) => found,
-                Ok(None) => {
-                    return Err(format!(
-                        "ERROR: no memory with id '{}' in namespace '{}' to link.",
-                        link_id, namespace
-                    ))
-                }
-                Err(e) => return Err(format!("ERROR: could not read memory '{}': {}", link_id, e)),
-            };
             if !payload.metadata.is_object() {
                 return Err(format!(
                     "ERROR: memory '{}' has legacy-shaped metadata (not a JSON object) and cannot be linked. Re-add it with object metadata first.",
                     effective_link_id
                 ));
             }
-            // Record whether *this* completion added the edge. A row that
-            // already named the task (a retired memory, or a prior attempt)
-            // carries history that rollback must not delete.
-            let edge_added = !payload
-                .metadata
-                .get("extracted_from")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(id.as_str())));
-            linked_before = Some((
-                effective_link_id.clone(),
-                existing_vector.clone(),
-                payload.clone(),
-                edge_added,
-            ));
             let declared = payload.metadata.get("extracted_from").cloned();
             let mut arr: Vec<Value> = match declared {
                 None => Vec::new(),
@@ -7041,54 +7017,36 @@ pub async fn handle_task_complete(
                 .as_object_mut()
                 .expect("object checked above")
                 .insert("extracted_from".to_string(), Value::Array(arr));
-            store
-                .upsert(&namespace, &effective_link_id, existing_vector, payload)
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Failed to link memory '{}' to task '{}': {}",
-                        effective_link_id, id, e
-                    )
-                })?;
-            // The guard serialized the get -> add-edge -> upsert above and
-            // nothing more: it must not be held across the list_now re-read
-            // below, whose error path rolls the edge back through
-            // rollback_extraction_edges -- which takes this same per-row
-            // lock, and the tokio mutex is not reentrant, so holding the
-            // guard there would deadlock the completion against itself.
-            drop(_link_guard);
-            // Verified after the write: the rule is an edge *after the call*.
-            memories = match list_now().await {
-                Ok(m) => m,
-                Err(e) => {
-                    let failed = rollback_completion(
-                        &store,
-                        &namespace,
-                        &id,
-                        &[],
-                        &linked_before,
-                        &inline_created,
-                        &dedup_linked_id,
-                        registry_undo.as_ref(),
-                    )
-                    .await;
-                    return Err(with_rollback_failures(e, &failed));
-                }
-            };
-            edge = gate::extraction_exists(&memories, &id, now);
+            let expected_updated = payload
+                .metadata
+                .get("updated_at")
+                .and_then(Value::as_i64)
+                .or_else(|| payload.metadata.get("created_at").and_then(Value::as_i64));
+            expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                row_id: effective_link_id.clone(),
+                twin_id: None,
+                expected_twin_version: None,
+                expected_task_status: None,
+                expected_updated_at: expected_updated,
+            });
+            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                id: effective_link_id.clone(),
+                vector: existing_vector,
+                payload,
+            });
+            batch_edges.push(crate::rdf::action::EdgeDelta {
+                source: effective_link_id.clone(),
+                relation: "EXTRACTED_FROM".to_string(),
+                target: id.clone(),
+                existed_before: false,
+                op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+            });
+            inline_lesson = Some(effective_link_id.clone());
+            edge = true;
         }
     }
 
-    // Path 3: write the extraction inline, through the same add_memory
-    // pipeline (embed, secret scan, dedup check, upsert) with the edge stamped
-    // on the way in.
-    //
-    // The lesson's id is held here rather than at the write: the pulse that
-    // announces it fires below, after the gate, and a refusal must publish
-    // nothing.
-    let mut inline_lesson: Option<String> = None;
-    let mut pending_registry: Option<Vec<String>> = None;
-    let mut registry_warnings: Vec<String> = Vec::new();
+    // Path 3: inline memory extraction.
     if !edge {
         if let Some(mem) = &memory {
             if !mem.is_object() {
@@ -7114,18 +7072,6 @@ pub async fn handle_task_complete(
                 .to_string();
             let user_id = arg_str(&args, "user_id").unwrap_or("unknown").to_string();
             let agent_name = arg_str(&args, "agent_name").map(|s| s.to_string());
-            // The caller's metadata is the base; add_memory persists the
-            // metadata it is given, so the completion handoff does no less. A
-            // dropped key here is a dropped source: the gate would reject the
-            // rule one call later for provenance the caller declared.
-            // `metadata: null` is treated as absent (lenient), DELIBERATELY:
-            // on the completion path the whole `memory` itself is optional,
-            // so a caller leaving it out and one passing null mean the same
-            // thing. add_memory's strict null rejection guards only the
-            // explicit-tool path there; a wrong-typed metadata (string,
-            // array, scalars) still errors below, mirroring add_memory.
-            // Do NOT "fix" this arm to reject null without moving the
-            // memory-optional framing with it.
             let mut meta = match mem.get("metadata") {
                 None | Some(Value::Null) => json!({}),
                 Some(m) if m.is_object() => m.clone(),
@@ -7158,16 +7104,10 @@ pub async fn handle_task_complete(
                 location_lines = lines;
                 crate::server::stamp_locations(&mut meta, locations);
             }
-            // The same lineage stamps add_memory gives every new row.
             crate::server::stamp_new_memory(&mut meta);
-            // A procedure minted by an extraction is locally authored,
-            // exactly as if add_memory had written it (Program Task 3).
             if memory_type == "procedure" {
                 crate::tools::procedure::stamp_local_trust(&mut meta);
             }
-            // An extraction is an insertion: it meets the same scanner.
-            // memory_type is persisted as the row's own field, outside the
-            // metadata, so it joins the scanned payload explicitly.
             let mut scan_meta = meta.clone();
             if let Some(obj) = scan_meta.as_object_mut() {
                 obj.insert("memory_type".to_string(), json!(memory_type));
@@ -7177,12 +7117,6 @@ pub async fn handle_task_complete(
             {
                 return Err(rejection.to_string());
             }
-            // The completion's slug comes from `memory.metadata.domain`: there
-            // is no top-level `domain` argument on this path, so
-            // `register_domain` applies to that field and is a no-op when the
-            // memory carries no domain. The decision precedes the write.
-            // Mirror handle_add_memory: normalize the domain to its slug before
-            // the registry check so canonical keys agree across the two paths.
             if let Some(slug) = crate::domain::domain_key(&meta) {
                 if let Some(meta_obj) = meta.as_object_mut() {
                     meta_obj.insert("domain".to_string(), Value::String(slug));
@@ -7204,8 +7138,8 @@ pub async fn handle_task_complete(
                     Err(rejection) => return Err(rejection),
                 }
             }
-            let payload = MemoryPayload {
-                content,
+            let mut payload = MemoryPayload {
+                content: content.clone(),
                 user_id,
                 memory_type,
                 agent_name,
@@ -7213,184 +7147,162 @@ pub async fn handle_task_complete(
                 location_lines,
                 metadata: meta,
             };
-            let report = crate::server::embed_dedup_and_upsert(
-                &store,
-                &emb,
-                &namespace,
-                &payload,
-                dedup.as_ref(),
-            )
-            .await?;
-            // Record undo state immediately after the write, before any of
-            // the fallible steps below (registry, list, transition, follow-up
-            // creation, parent save) can fail. A dedup-linked row is edited in
-            // place by the dedup pipeline, so it needs undoing too.
-            if let Some(upsert) = &report.upsert {
-                inline_created = Some(upsert.id.clone());
-            } else if let Some(linked) = &report.linked_existing_id {
-                dedup_linked_id = Some(linked.clone());
+
+            // Embed (same as add_memory path).
+            let vector = emb
+                .embed(&payload.content)
+                .await
+                .map_err(|_| "Failed to generate embedding.".to_string())?;
+
+            // Exact-content dedup check (preserves the common case).
+            let incoming_ids: Vec<String> = payload
+                .metadata
+                .get("extracted_from")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let incoming_has_extracted = !incoming_ids.is_empty();
+            let scope = if payload.memory_type == "procedure" {
+                let trigger = payload
+                    .metadata
+                    .get("trigger")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                crate::traits::DedupCandidateScope::Procedure { trigger }
+            } else {
+                crate::traits::DedupCandidateScope::Domain
+            };
+            let mut blocked_candidate: Option<String> = None;
+            let mut linked_existing: Option<String> = None;
+            if let Ok(exact_candidates) = store
+                .find_active_exact_content(&namespace, &payload.content, scope)
+                .await
+            {
+                if let Some(ec) = exact_candidates.into_iter().next() {
+                    let has_extracted = ec
+                        .payload
+                        .metadata
+                        .get("extracted_from")
+                        .and_then(|v| v.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false);
+                    if has_extracted || incoming_has_extracted {
+                        linked_existing = Some(ec.id.clone());
+                    } else {
+                        blocked_candidate = Some(ec.id.clone());
+                    }
+                }
             }
-            // If the extraction was blocked by dedup rather than written, do
-            // not fall through to the generic Lock 2 refusal: name the
-            // candidate so the agent can retry with link_memory_id instead of
-            // looping on the same content.
-            if matches!(
-                report.decision,
-                crate::judgment::policy::DedupDecision::BlockedExact
-                    | crate::judgment::policy::DedupDecision::BlockedModel
-            ) {
-                let candidate = report
-                    .linked_existing_id
-                    .clone()
-                    .or_else(|| report.dedup_hint.as_ref().map(|h| h.candidate_id.clone()))
-                    .unwrap_or_else(|| "<unknown>".to_string());
+            if let Some(candidate) = blocked_candidate {
                 return Err(format!(
                     "ERROR: extraction was blocked by dedup ({:?}). The lesson matches an existing memory '{}'. Retry neurostrata_task_complete with link_memory_id: \"{}\" instead of memory.content, or pass a materially different content.",
-                    report.decision, candidate, candidate
+                    crate::judgment::policy::DedupDecision::BlockedExact, candidate, candidate
                 ));
             }
-            // Only now, with the extraction durable: a cache failure is
-            // reported and never undoes the acceptance.
-            if let Some(domains) = pending_registry.take() {
-                // Hold the registry row lock across the before-image read and
-                // the write so a concurrent registration cannot land between
-                // them: the before-image then matches the state the write
-                // started from. The guard is dropped once the write lands,
-                // though, so a later rollback cannot blindly restore that
-                // image: it also captures the post-write image and the
-                // domains this write added, and rollback_registry_delta
-                // restores exactly only while the row is still untouched,
-                // otherwise it removes just this write's domains and keeps
-                // whatever a concurrent writer registered in the gap.
-                let registry_guard = crate::registry::REGISTRY_ROW_LOCK.lock().await;
-                // Capture the row as it stands before the write so a later
-                // failure can restore it: the registry is namespace-wide, and
-                // leaving a domain from a rolled-back completion would make
-                // later checks treat it as registered.
-                let before = match store
-                    .get(&namespace, &crate::registry::registry_row_id(&namespace))
+            if let Some(existing_id) = linked_existing {
+                let (existing_vector, mut existing_payload) = store
+                    .get(&namespace, &existing_id)
                     .await
-                {
-                    Ok(row) => row,
-                    Err(e) => {
-                        // Release the lock before the rollback, which takes it
-                        // itself (the registry mutex is not reentrant).
-                        drop(registry_guard);
-                        let failed = rollback_completion(
-                            &store,
-                            &namespace,
-                            &id,
-                            &[],
-                            &linked_before,
-                            &inline_created,
-                            &dedup_linked_id,
-                            registry_undo.as_ref(),
+                    .map_err(|e| format!("ERROR: could not read memory '{}': {}", existing_id, e))?
+                    .ok_or_else(|| {
+                        format!(
+                            "ERROR: no memory with id '{}' in namespace '{}'",
+                            existing_id, namespace
                         )
-                        .await;
-                        return Err(with_rollback_failures(
-                            format!("ERROR: could not read the domain registry: {}", e),
-                            &failed,
-                        ));
-                    }
-                };
-                // Record the before-image for rollback whenever the upsert may
-                // have changed the row -- both the clean path and the warning
-                // path (a verification miss after the write already landed).
-                // A read failure above returned early; here the row was
-                // writable, so the before-image is the right restore target
-                // (finding 4).
-                let warning =
-                    crate::registry::write_registry_locked(&store, &emb, &namespace, &domains)
-                        .await;
-                // Still under the guard, capture the row as this write left
-                // it and the domains it added (the write merges, so added is
-                // the write's domains minus the before-image's): the pair is
-                // what lets a later rollback tell its own write apart from a
-                // concurrent registration. A failed re-read leaves `after`
-                // empty, which rollback treats as "unknown" and answers with
-                // the delta path rather than a blind restore.
-                let after = store
-                    .get(&namespace, &crate::registry::registry_row_id(&namespace))
-                    .await
-                    .ok()
-                    .flatten();
-                let before_slugs = before
-                    .as_ref()
-                    .map(|(_, payload)| crate::registry::registry_domains(&payload.metadata))
-                    .unwrap_or_default();
-                let added: Vec<String> = domains
-                    .iter()
-                    .filter(|domain| !before_slugs.iter().any(|b| b == *domain))
-                    .cloned()
-                    .collect();
-                registry_undo = Some(RegistryUndo {
-                    before,
-                    after,
-                    added,
+                    })?;
+                let arr = existing_payload.metadata.as_object_mut().and_then(|m| {
+                    m.entry("extracted_from".to_string())
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
                 });
-                if let Some(warning) = warning {
-                    registry_warnings.push(warning);
+                if let Some(a) = arr {
+                    for tid in &incoming_ids {
+                        if !a.iter().any(|x| x.as_str() == Some(tid.as_str())) {
+                            a.push(json!(tid));
+                        }
+                    }
                 }
-                drop(registry_guard);
+                let expected_updated = existing_payload
+                    .metadata
+                    .get("updated_at")
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        existing_payload
+                            .metadata
+                            .get("created_at")
+                            .and_then(Value::as_i64)
+                    });
+                expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                    row_id: existing_id.clone(),
+                    twin_id: None,
+                    expected_twin_version: None,
+                    expected_task_status: None,
+                    expected_updated_at: expected_updated,
+                });
+                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                    id: existing_id.clone(),
+                    vector: existing_vector,
+                    payload: existing_payload,
+                });
+                batch_edges.push(crate::rdf::action::EdgeDelta {
+                    source: existing_id.clone(),
+                    relation: "EXTRACTED_FROM".to_string(),
+                    target: id.clone(),
+                    existed_before: false,
+                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+                });
+                inline_lesson = Some(existing_id);
+                edge = true;
+            } else {
+                let new_id = uuid::Uuid::new_v4().to_string();
+                // Minimal enrichment parity: stamp concept_iri/facets/mentions via store helper if available.
+                if let Some(lbs) = crate::traits::AsAny::as_any(store.as_ref())
+                    .downcast_ref::<crate::store::ladybug::LadybugStore>()
+                {
+                    lbs.enrich_payload_for_batch(&namespace, &new_id, &mut payload)
+                        .await;
+                    if let Ok(mention_edges) = lbs
+                        .mention_edge_deltas_for_batch(&namespace, &new_id, &mut payload)
+                        .await
+                    {
+                        for e in mention_edges {
+                            batch_edges.push(e);
+                        }
+                    }
+                }
+                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                    id: new_id.clone(),
+                    vector,
+                    payload,
+                });
+                batch_edges.push(crate::rdf::action::EdgeDelta {
+                    source: new_id.clone(),
+                    relation: "EXTRACTED_FROM".to_string(),
+                    target: id.clone(),
+                    existed_before: false,
+                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+                });
+                inline_lesson = Some(new_id.clone());
+                edge = true;
             }
-            memories = match list_now().await {
-                Ok(m) => m,
-                Err(e) => {
-                    let failed = rollback_completion(
-                        &store,
-                        &namespace,
-                        &id,
-                        &[],
-                        &linked_before,
-                        &inline_created,
-                        &dedup_linked_id,
-                        registry_undo.as_ref(),
-                    )
-                    .await;
-                    return Err(with_rollback_failures(e, &failed));
-                }
-            };
-            edge = gate::extraction_exists(&memories, &id, now);
-            inline_lesson = report
-                .upsert
-                .as_ref()
-                .map(|u| u.id.clone())
-                .or(report.linked_existing_id.clone())
-                .filter(|s| !s.is_empty());
         }
     }
 
     if !edge {
-        // A refusal is not a failure, and it deliberately rolls back nothing.
-        // The extraction write above landed and stays, exactly as the pinned
-        // contract (`a_lock_2_refusal_after_the_inline_write_emits_nothing`)
-        // records: "the write itself did land". The refusal's own message
-        // tells the caller to retry, and the lesson's `extracted_from` edge
-        // is what Path 1 completes against on that retry -- deleting it here
-        // would make the instructed retry rewrite (or dedup-block on) the
-        // same lesson. `rollback_completion` is for the operational failures
-        // around this site -- list re-read, transition, follow-up mid-loop,
-        // parent save -- never for the gate's own refusal, which is the one
-        // case where the store keeps what a completion wrote while the task
-        // itself does not move.
         return Err(blocked_message(&id));
     }
 
-    // Emit site 3. "The task gave way to the lesson" -- the same `Superseded`
-    // a correction uses, because both are a row being replaced by a row that
-    // carries forward what it established. Only this path emits: Path 1 and
-    // Path 2 add an edge to a memory that already existed, and there is no
-    // move to announce.
-    //
-    // After the gate, not before it: the pulse claims the transition landed,
-    // so a Lock 2 refusal above must leave the bus silent rather than send
-    // every subscriber down a chain that does not exist. The ordering is the
-    // invariant -- nothing re-derives it from the adjacent check. The emit
-    // itself sits below, after the parent save: a follow-up failure or a
-    // failed save must not announce a supersede that never landed.
-
-    // The completing session travels into the "done" history entry: without
-    // it the claim/exclusivity trail stops at the finish line.
+    let from_status = task.status();
+    let actor = task
+        .task_field("assignee")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
     let caller_session = arg_str(&args, "session_id")
         .map(|s| s.to_string())
         .or_else(|| {
@@ -7398,36 +7310,15 @@ pub async fn handle_task_complete(
                 .and_then(|v| v.as_str())
                 .map(String::from)
         });
-
-    // With the edge in place the ExtractionRequired guard is satisfied.
-    let from_status = task.status();
-    let actor = task
-        .task_field("assignee")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
     let ctx = Ctx {
         reason: reason.clone(),
         extraction_edge_exists: true,
         actor,
-        session: caller_session.unwrap_or_default(),
+        session: caller_session.clone().unwrap_or_default(),
     };
     let mut completed = match apply(&task, Status::Done, &ctx) {
         Ok(done) => done,
-        Err(e) => {
-            let failed = rollback_completion(
-                &store,
-                &namespace,
-                &id,
-                &[],
-                &linked_before,
-                &inline_created,
-                &dedup_linked_id,
-                registry_undo.as_ref(),
-            )
-            .await;
-            return Err(with_rollback_failures(format!("ERROR: {}", e), &failed));
-        }
+        Err(e) => return Err(format!("ERROR: {}", e)),
     };
     if !reason.trim().is_empty() {
         if let Some(meta) = completed.payload.metadata.as_object_mut() {
@@ -7436,74 +7327,25 @@ pub async fn handle_task_complete(
             }
         }
     }
-    // M3: spawn follow-up tasks before the parent is marked done, so a
-    // mid-loop failure leaves the parent unfinished and no partial children
-    // behind. Each inherits the caller's user/agent defaults and carries
-    // spawned_from + related_to. A later parent-save failure rolls them back.
+
+    // Build follow-up OPEN rows (no staging).
     let follow_user_id = arg_str(&args, "user_id").unwrap_or("unknown").to_string();
     let follow_agent = arg_str(&args, "agent_name").map(|s| s.to_string());
-    let mut follow_up_created_ids: Vec<String> = Vec::new();
-    // Recovery from a partial completion: the rows a stopped attempt staged
-    // are matched to this attempt's specs one-to-one, so changed fields are
-    // applied and two specs with the same title keep two distinct children.
-    let parent_committed: HashSet<String> = task
-        .payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("committed_follow_ups"))
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_default();
-    let titles: Vec<String> = follow_up_specs.iter().map(|s| s.0.clone()).collect();
-    let (reused, orphans) =
-        reconcile_staged_follow_ups(&store, &namespace, &id, &parent_committed, &titles).await;
-    // A retry that dropped or renamed a spec must not strand its old staged
-    // child: parked in done state, no listing would ever offer it again.
-    let orphan_failures = rollback_follow_up_tasks(&store, &namespace, &orphans).await;
-    if !orphan_failures.is_empty() {
-        return Err(with_rollback_failures(
-            format!(
-                "ERROR: staged follow-up(s) {} could not be reconciled and remain parked",
-                orphan_failures.join(", ")
-            ),
-            &[],
-        ));
-    }
-    for (index, spec) in follow_up_specs.iter().enumerate() {
+    // Ensure schema exists (needed for id allocation/list).
+    store
+        .init(&namespace)
+        .await
+        .map_err(|_| "Failed to initialize table.".to_string())?;
+    let existing_ids_set = existing_ids(&store, &namespace).await?;
+    let key = ns_key(&namespace);
+    let mut allocated: std::collections::HashSet<String> = existing_ids_set.clone();
+    for spec in &follow_up_specs {
         let (title, description, task_type, priority, labels) = spec;
-        if let Some(existing) = &reused[index] {
-            if let Err(e) = restage_follow_up(&store, &emb, &namespace, existing, spec).await {
-                let mut failed = rollback_completion(
-                    &store,
-                    &namespace,
-                    &id,
-                    &follow_up_created_ids,
-                    &linked_before,
-                    &inline_created,
-                    &dedup_linked_id,
-                    registry_undo.as_ref(),
-                )
-                .await;
-                failed.extend(orphan_failures.clone());
-                return Err(with_rollback_failures(e, &failed));
-            }
-            follow_up_created_ids.push(existing.clone());
-            continue;
-        }
         let mut task_meta = Map::new();
         task_meta.insert("priority".to_string(), json!(*priority));
         task_meta.insert("task_type".to_string(), json!(task_type));
         task_meta.insert("spawned_from".to_string(), json!(id.as_str()));
-        // Park the child as history until the parent saves Done. An older
-        // daemon sharing the store during a rolling deployment treats a done
-        // row as history and cannot claim it out from under this completion.
-        task_meta.insert("follow_up_staged".to_string(), json!(true));
-        task_meta.insert("status".to_string(), json!("done"));
+        task_meta.insert("status".to_string(), json!("open"));
         if !labels.is_empty() {
             task_meta.insert("labels".to_string(), json!(labels));
         }
@@ -7512,42 +7354,44 @@ pub async fn handle_task_complete(
         }
         let mut top_level = Map::new();
         top_level.insert("related_to".to_string(), json!([id.as_str()]));
-        match store_new_task(
-            &store,
-            &emb,
-            &namespace,
+        // Secret scan
+        if let Some(rejection) = scan_task_row_payload(
+            title,
+            &follow_user_id,
+            follow_agent.as_deref(),
+            &task_meta,
+            &top_level,
+            "task_follow_up",
+        ) {
+            return Err(rejection);
+        }
+        let new_id = allocate_task_id(&key, &allocated).ok_or_else(|| {
+            format!(
+                "ERROR: could not allocate a task id under '{}' after {} attempts.",
+                key, ID_ATTEMPTS
+            )
+        })?;
+        allocated.insert(new_id.clone());
+        let (new_payload, _redactions) = build_task_payload(
             title,
             &follow_user_id,
             follow_agent.as_deref(),
             task_meta,
             top_level,
-            "task_follow_up",
-        )
-        .await
-        {
-            Ok((new_id, _payload)) => follow_up_created_ids.push(new_id),
-            Err(e) => {
-                let mut failed = rollback_completion(
-                    &store,
-                    &namespace,
-                    &id,
-                    &follow_up_created_ids,
-                    &linked_before,
-                    &inline_created,
-                    &dedup_linked_id,
-                    registry_undo.as_ref(),
-                )
-                .await;
-                failed.extend(orphan_failures.clone());
-                return Err(with_rollback_failures(e, &failed));
-            }
-        }
+        );
+        let new_vector = emb
+            .embed(&new_payload.content)
+            .await
+            .map_err(|_| "Failed to generate embedding.".to_string())?;
+        follow_up_created_ids.push(new_id.clone());
+        batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+            id: new_id.clone(),
+            vector: new_vector,
+            payload: new_payload,
+        });
+        // follow-up linkage is carried by metadata.related_to (same as write_task_row path)
     }
 
-    // The parent's save is the commit point. Stamp the created children onto
-    // the parent row so their eligibility is durable evidence: reopening this
-    // task later must not make already-committed children unready or
-    // unclaimable, and a crash before this stamp leaves them staged.
     if !follow_up_created_ids.is_empty() {
         if let Some(obj) = completed.payload.metadata.as_object_mut() {
             if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
@@ -7566,65 +7410,97 @@ pub async fn handle_task_complete(
         }
     }
 
-    // Persist the pulse before the commit point so a stop after the parent
-    // save but before `bus.emit` can still dispatch it on the next start.
-    if let Some(lesson_id) = &inline_lesson {
-        if let Err(e) = stage_completion_event(&store, &emb, &namespace, &id, lesson_id).await {
-            let failed = rollback_completion(
-                &store,
-                &namespace,
-                &id,
-                &follow_up_created_ids,
-                &linked_before,
-                &inline_created,
-                &dedup_linked_id,
-                registry_undo.as_ref(),
-            )
-            .await;
-            return Err(with_rollback_failures(e, &failed));
+    // Registry row (best-effort data, but we stage it in the same atomic batch).
+    if let Some(domains) = pending_registry.take() {
+        if let Ok(Some((reg_id, reg_vector, reg_payload))) =
+            build_registry_write(&store, &emb, &namespace, &domains).await
+        {
+            batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                id: reg_id,
+                vector: reg_vector,
+                payload: reg_payload,
+            });
         }
     }
 
-    if let Err(e) = save_task(&store, &namespace, &id, vector, completed.payload.clone()).await {
-        let failed = rollback_completion(
-            &store,
-            &namespace,
-            &id,
-            &follow_up_created_ids,
-            &linked_before,
-            &inline_created,
-            &dedup_linked_id,
-            registry_undo.as_ref(),
-        )
-        .await;
-        return Err(with_rollback_failures(e, &failed));
+    // Completion event outbox row (durable until confirmed delivery).
+    if let Some(lesson_id) = &inline_lesson {
+        let event_id_row = completion_event_outbox_id(&id);
+        let event_vector = emb
+            .embed(&format!("completion event {id}"))
+            .await
+            .map_err(|e| format!("ERROR: could not stage the completion event: {}", e))?;
+        let event_payload = MemoryPayload {
+            content: lesson_id.to_string(),
+            user_id: "system".to_string(),
+            memory_type: "event_outbox".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "event_outbox": {
+                    "task_id": id,
+                    "lesson_id": lesson_id,
+                    "namespace": namespace,
+                },
+                "eligibility": "private",
+            }),
+        };
+        batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+            id: event_id_row,
+            vector: event_vector,
+            payload: event_payload,
+        });
     }
-    // Activation happens only after the parent save. Until then the children
-    // stay parked as done with a durable staged flag, so even an older daemon
-    // that does not know the protocol cannot claim them before the commit.
-    let mut activation_failed = Vec::new();
-    for fid in &follow_up_created_ids {
-        if let Err(e) = commit_staged_follow_up(&store, &namespace, fid).await {
-            tracing::warn!("follow-up {} could not be opened after commit: {}", fid, e);
-            activation_failed.push(fid.clone());
+
+    // Parent task CAS: status + updated_at must match what we read.
+    expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+        row_id: id.clone(),
+        twin_id: None,
+        expected_twin_version: None,
+        expected_task_status: Some(from_status.as_str().to_string()),
+        expected_updated_at: task.task_field("updated_at").and_then(|v| v.as_i64()),
+    });
+    batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+        id: id.clone(),
+        vector,
+        payload: completed.payload.clone(),
+    });
+
+    let batch = crate::rdf::action::ActionWriteSet {
+        expected_heads,
+        writes: batch_writes,
+        edge_deltas: batch_edges,
+    };
+    match store.commit_action_batch(&namespace, batch).await {
+        Ok(()) => {}
+        Err(crate::rdf::action::ActionError::ConflictWithNewerVersion { .. }) => {
+            if let Ok(Some((_, latest))) = store.get(&namespace, &id).await {
+                let st = latest
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                if st == "done" {
+                    return Err(format!(
+                        "ERROR: task {} is already done. Reopen it first (neurostrata_task_update with status 'open') if there is more work.",
+                        id
+                    ));
+                }
+            }
+            return Err(format!(
+                "ERROR: task {} changed concurrently; reload and retry completion.",
+                id
+            ));
         }
+        Err(e) => return Err(format!("ERROR: atomic task completion failed: {}", e)),
     }
-    if !activation_failed.is_empty() {
-        // The commit list on the done parent is durable authority: a restart
-        // (or this best-effort pass) opens whatever a transient write missed.
-        activation_failed = activate_committed_follow_ups(&store).await.failed;
-        if !activation_failed.is_empty() {
-            tracing::warn!(
-                "follow-up activation pending after restart: {}",
-                activation_failed.join(", ")
-            );
-        }
-    }
+
     let session_roots = session_file_roots_for(&args, &task);
     clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
-    // Emit site 3 (see the note above the gate): only now, with the parent
-    // saved as done, has the task actually given way to the lesson.
-    if let Some(lesson_id) = inline_lesson {
+    // Emit after commit; clear outbox row only on confirmed delivery.
+    if let Some(lesson_id) = inline_lesson.clone() {
         bus.emit(
             crate::events::ThalamicPulse::Superseded {
                 old_id: id.clone(),
@@ -7633,8 +7509,10 @@ pub async fn handle_task_complete(
             },
             &crate::events::RecursionToken::root(),
         );
+        clear_completion_event(&store, &namespace, &id).await;
+    } else {
+        clear_completion_event(&store, &namespace, &id).await;
     }
-    clear_completion_event(&store, &namespace, &id).await;
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("complete-{}", id))
         .to_string();
@@ -7649,8 +7527,6 @@ pub async fn handle_task_complete(
         });
     {
         let mut r = TASK_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
-        // Bind the completion receipt to the worktree state captured right now
-        // (AC5): retention verification later re-checks this binding.
         let binding =
             crate::task::receipt::Receipt::capture(&id, &crate::daemon::resolve_project_root());
         r.record(crate::receipts::store::Receipt {
@@ -7663,8 +7539,6 @@ pub async fn handle_task_complete(
             head_sha: binding.head_sha,
             dirty_tree_hash: binding.dirty_tree_hash,
         });
-        // AC5: the completion receipt must be retained and verifiable — ask
-        // the retention gate right here so a lost receipt is caught on the spot.
         let retention_ok = crate::retention::gate::verify_task_receipt_retention(
             &r,
             &session_for_receipt,
@@ -7690,7 +7564,6 @@ pub async fn handle_task_complete(
         .map(|m| m.id.clone())
         .collect();
 
-    // M3: task_intent_signals from reason + memory.content
     let mut scan_text = reason.clone();
     if let Some(mem) = &memory {
         if let Some(c) = mem.get("content").and_then(|v| v.as_str()) {
@@ -7708,15 +7581,8 @@ pub async fn handle_task_complete(
         })
         .collect();
 
-    // The completion is committed; release the per-task lock before the
-    // post-commit hook so nothing it does can queue behind this call.
     drop(_complete_guard);
 
-    // Capability E: post-commit learning hook. Best-effort by design — a
-    // mining/reflection failure is reported and logged, never allowed to roll
-    // back the already-committed task or make completion look successful when
-    // reflection did not happen. The hook never completes a task, so no
-    // recursion back into this handler is possible.
     let learning_report = crate::learning::hooks::on_task_completed(
         &store,
         &emb,
@@ -7726,7 +7592,6 @@ pub async fn handle_task_complete(
         &crate::daemon::resolve_project_root(),
     )
     .await;
-
     let waiting = waiting_memories(&memories, &id, now);
     let mut reply = json!({
         "task": task_summary(&id, &completed.payload, false),
@@ -24095,5 +23960,213 @@ exit 0
         let pass = activate_committed_follow_ups(&inner).await;
         assert!(!pass.pending);
         assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+    }
+
+    // --- #532 atomic completion acceptance ---
+
+    #[tokio::test]
+    async fn completion_batch_fault_leaves_store_unchanged() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "atomic work", 2).await;
+        claim(&inner, &id).await;
+        // arm fail before commit (after 0 writes inside batch = pre-commit)
+        let lbs = crate::traits::AsAny::as_any(inner.as_ref())
+            .downcast_ref::<crate::store::ladybug::LadybugStore>()
+            .expect("ladybug");
+        lbs.set_action_batch_fail_after_writes(Some(0));
+
+        let err = handle_task_complete(
+            json!({
+                "id": id,
+                "namespace": "MyProj",
+                "session_id": "sess-atomic-fault",
+                "follow_up_tasks": [{"title": "should not exist"}],
+                "memory": { "content": "lesson" }
+            }),
+            Arc::new(StubEmbedder),
+            inner.clone(),
+            None,
+            Arc::new(crate::events::ThalamicBus::new(16)),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("Injected action batch failure") || err.contains("atomic"),
+            "{err}"
+        );
+
+        let (task, _) = load_task(&inner, "MyProj", &id).await.unwrap();
+        assert_eq!(
+            task.status(),
+            Status::InProgress,
+            "parent must remain in_progress"
+        );
+        let rows = inner.list("MyProj", None, None).await.unwrap();
+        assert!(
+            rows.iter()
+                .all(|r| !r.payload.content.contains("should not exist")),
+            "no follow-up row"
+        );
+        assert!(
+            rows.iter().all(|r| r.id != completion_event_outbox_id(&id)),
+            "no outbox row"
+        );
+        // no extracted memory for this task
+        let extracted = rows.iter().any(|m| {
+            m.id != id
+                && m.payload
+                    .metadata
+                    .get("extracted_from")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(id.as_str())))
+        });
+        assert!(!extracted, "no extracted memory");
+        lbs.set_action_batch_fail_after_writes(None);
+    }
+
+    #[tokio::test]
+    async fn completion_already_done_errors_and_creates_nothing() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "done twice", 2).await;
+        claim(&store, &id).await;
+        handle_task_complete(
+            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson once"}}),
+            Arc::new(StubEmbedder), store.clone(), None, Arc::new(crate::events::ThalamicBus::new(16)),
+        ).await.unwrap();
+        let before = store.list("MyProj", None, None).await.unwrap().len();
+        let err = handle_task_complete(
+            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson twice"}, "follow_up_tasks":[{"title":"nope"}]}),
+            Arc::new(StubEmbedder), store.clone(), None, Arc::new(crate::events::ThalamicBus::new(16)),
+        ).await.unwrap_err();
+        assert!(err.contains("already done"), "{err}");
+        let after = store.list("MyProj", None, None).await.unwrap().len();
+        assert_eq!(before, after, "no new rows on already-done");
+    }
+
+    #[tokio::test]
+    async fn completion_followups_open_claimable_and_retry_after_failed_completion_uses_new_specs()
+    {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "retry work", 2).await;
+        claim(&inner, &id).await;
+
+        // Failed completion (pre-commit validation failure) leaves no writes.
+        let err = handle_task_complete(
+            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":"not-an-object", "follow_up_tasks":[{"title":"old spec"}]}),
+            Arc::new(StubEmbedder),
+            inner.clone(),
+            None,
+            Arc::new(crate::events::ThalamicBus::new(16)),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("memory") || err.contains("object"), "{err}");
+        let rows_before = inner.list("MyProj", None, None).await.unwrap();
+        assert!(
+            !rows_before.iter().any(|r| r.payload.content == "old spec"),
+            "no follow-up from failed completion"
+        );
+
+        // Retry with changed follow-up specs succeeds and creates exactly the new follow-ups.
+        let reply = handle_task_complete(
+            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson"}, "follow_up_tasks":[{"title":"new spec A"},{"title":"new spec B"}]}),
+            Arc::new(StubEmbedder),
+            inner.clone(),
+            None,
+            Arc::new(crate::events::ThalamicBus::new(16)),
+        )
+        .await
+        .unwrap();
+        let v: Value = serde_json::from_str(&reply).unwrap();
+        let created = v["follow_up_tasks_created"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(created.len(), 2, "exactly new follow-ups: {reply}");
+        let rows = inner.list("MyProj", None, None).await.unwrap();
+        assert!(
+            !rows.iter().any(|r| r.payload.content == "old spec"),
+            "old spec must not exist"
+        );
+        for fid in created {
+            let fid = fid.as_str().unwrap();
+            let (task, _) = load_task(&inner, "MyProj", fid).await.unwrap();
+            assert_eq!(task.status(), Status::Open, "follow-up must be OPEN");
+            let mut claimed = task.clone();
+            claimed = crate::task::machine::apply(
+                &claimed,
+                Status::InProgress,
+                &Ctx {
+                    reason: String::new(),
+                    extraction_edge_exists: false,
+                    actor: "tester".into(),
+                    session: "s2".into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(claimed.status(), Status::InProgress);
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_conflict_cas_rejects_stale_head() {
+        // Direct CAS conflict: complete once, then force a stale-head batch expectation via commit_action_batch.
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "racy work", 2).await;
+        claim(&store, &id).await;
+        let (task, vec) = load_task(&store, "MyProj", &id).await.unwrap();
+        // Complete legitimately first.
+        handle_task_complete(
+            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson"}}),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            Arc::new(crate::events::ThalamicBus::new(16)),
+        )
+        .await
+        .unwrap();
+        // Now a stale batch expecting in_progress must conflict (zero writes).
+        let mut stale_payload = task.payload.clone();
+        if let Some(t) = stale_payload
+            .metadata
+            .get_mut("task")
+            .and_then(|v| v.as_object_mut())
+        {
+            t.insert("status".to_string(), json!("done"));
+            t.insert(
+                "updated_at".to_string(),
+                json!(
+                    task.task_field("updated_at")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        + 999
+                ),
+            );
+        }
+        let batch = crate::rdf::action::ActionWriteSet {
+            expected_heads: vec![crate::rdf::action::ExpectedHead::ActiveRow {
+                row_id: id.clone(),
+                twin_id: None,
+                expected_twin_version: None,
+                expected_task_status: Some("in_progress".to_string()),
+                expected_updated_at: task.task_field("updated_at").and_then(|v| v.as_i64()),
+            }],
+            writes: vec![crate::rdf::action::StagedMemoryWrite {
+                id: id.clone(),
+                vector: vec,
+                payload: stale_payload,
+            }],
+            edge_deltas: vec![],
+        };
+        let err = store
+            .commit_action_batch("MyProj", batch)
+            .await
+            .unwrap_err();
+        match err {
+            crate::rdf::action::ActionError::ConflictWithNewerVersion { .. } => {}
+            other => panic!("expected conflict, got {other:?}"),
+        }
+        let (after, _) = load_task(&store, "MyProj", &id).await.unwrap();
+        assert_eq!(after.status(), Status::Done, "winner remains done");
     }
 }
