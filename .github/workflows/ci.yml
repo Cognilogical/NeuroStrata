@@ -77,6 +77,11 @@ jobs:
         run: |
           echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
           echo "C:/Program Files/NASM" >> "$GITHUB_PATH"
+          # lbug 0.23.1's FFI shim calls std::numeric_limits<uint64_t>::max();
+          # the Windows SDK min/max macros (pulled in transitively by the
+          # amalgamated lbug.hpp) clobber `::max`, so define NOMINMAX before
+          # any <windows.h>. The cc crate forwards CXXFLAGS to the cxx build.
+          echo "CXXFLAGS=-DNOMINMAX" >> "$GITHUB_ENV"
 
       # Cargo on Windows and macOS cannot run the repo's Bash rustc-memory-guard.sh
       # semaphore (macOS runner images ship no flock). Override RUSTC_WRAPPER to
@@ -282,6 +287,8 @@ jobs:
         run: |
           echo "OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe" >> "$GITHUB_ENV"
           echo "C:/Program Files/NASM" >> "$GITHUB_PATH"
+          # Same lbug 0.23.1 NOMINMAX workaround as the build job (see above).
+          echo "CXXFLAGS=-DNOMINMAX" >> "$GITHUB_ENV"
 
       - name: Guard include_str targets
         shell: bash
