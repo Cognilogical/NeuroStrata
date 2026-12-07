@@ -1733,6 +1733,7 @@ export function stampHarnessSessionId(toolName, args, sessionId) {
         return false;
     const tool = canonicalToolName(toolName);
     const stamp = tool === 'neurostrata_task_claim' ||
+        tool === 'neurostrata_get_snapshot' ||
         (tool === 'neurostrata_task_update' &&
             asString(args.session_id) !== undefined);
     if (!stamp || args.session_id === sessionId)
@@ -4407,19 +4408,41 @@ function wsActiveParent(scope) {
  */
 export function sessionOwnParent(parent, sessionId) {
     const own = sessionOwnClaim(parent, sessionId);
-    if (!own)
-        return parent;
-    const view = {
-        ...parent,
-        task_id: own.taskId,
-        status: own.status ?? 'in_progress',
-        session_id: sessionId
-    };
-    delete view.active_task_id;
-    // The saved task block belongs to the top-level task.
-    if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+    if (own) {
+        const view = {
+            ...parent,
+            task_id: own.taskId,
+            status: own.status ?? 'in_progress',
+            session_id: sessionId
+        };
+        delete view.active_task_id;
+        // The saved task block belongs to the top-level task.
+        if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+            delete view.subagent_prompt_injection;
+        return view;
+    }
+    // No own map entry. Only surface the top-level task when it is not known to
+    // belong to another session (safe no-match for spoof/foreign-session cases).
+    const topSession = asString(parent.session_id);
+    if (sessionId && topSession && topSession !== sessionId) {
+        const view = { ...parent };
+        delete view.task_id;
+        delete view.active_task_id;
+        delete view.status;
         delete view.subagent_prompt_injection;
-    return view;
+        delete view.session_id;
+        return view;
+    }
+    // Unknown caller session cannot safely claim an unstamped/foreign top-level task.
+    if (!sessionId && topSession) {
+        const view = { ...parent };
+        delete view.task_id;
+        delete view.active_task_id;
+        delete view.status;
+        delete view.subagent_prompt_injection;
+        return view;
+    }
+    return parent;
 }
 /** This session's own entry in the session file's `sessions` map, if any. */
 function sessionOwnClaim(parent, sessionId) {

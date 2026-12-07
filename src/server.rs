@@ -272,6 +272,7 @@ async fn _with_watch(
                                 "namespace": { "type": "string", "description": "The exact project name (e.g., 'NeuroStrata') or 'global'." },
                                 "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain slug(s) to surface in the domain strap, regardless of access_count." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
+                                "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
                                 "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
                                 "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
                                 "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
@@ -6856,6 +6857,19 @@ async fn get_snapshot_reading(
     }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
+    let session_id = arguments
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("OPENCODE_SESSION_ID")
+                .ok()
+                .or_else(|| std::env::var("NEUROSTRATA_SESSION_ID").ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "unknown")
+        });
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments
@@ -7068,8 +7082,13 @@ async fn get_snapshot_reading(
                     .and_then(|v| v.as_str())
                     == Some("in_progress")
         };
-        let active_task = crate::task::active_task_for_root(&all_memories, root_str, is_active)
-            .map(|m| m.id.clone());
+        let active_task = crate::task::active_task_for_root(
+            &all_memories,
+            root_str,
+            session_id.as_deref(),
+            is_active,
+        )
+        .map(|m| m.id.clone());
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
         crate::task::refresh_active_session_file(
