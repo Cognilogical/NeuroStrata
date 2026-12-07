@@ -3959,6 +3959,17 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         report.scanned += 1;
         let now_ts = chrono::Utc::now().timestamp();
 
+        // Private rows are sovereign: never rewrite a row carrying mesh
+        // provenance we did not write (foreign / mesh-import). Migration retires
+        // the legacy row and would edit a row this process does not own.
+        if crate::store::ladybug::has_foreign_mesh_origin(&payload.metadata) {
+            report.skipped += 1;
+            report.details.push(format!(
+                "skip {id}: foreign mesh provenance — not ours to migrate"
+            ));
+            continue;
+        }
+
         if !is_legacy_taxonomy_row_id(&id) {
             report.skipped += 1;
             report
@@ -3967,12 +3978,13 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             continue;
         }
 
-        let is_active = payload
-            .metadata
-            .get("valid_to")
-            .and_then(|v| v.as_i64())
-            .map(|vt| vt > now_ts)
-            .unwrap_or(true);
+        // Activity is judged by the same predicate the taxonomy uses everywhere
+        // else (`is_active_payload`), not by `valid_to` alone: a zero `valid_to`
+        // is active, and a row retired only by a nonempty `superseded_by` (or
+        // `archived`/conflict markers) is inactive. Checking `valid_to` in
+        // isolation skips zero-expiry rows that are still live and resurrects
+        // rows whose canonical copy later drops the superseded marker.
+        let is_active = is_active_payload(&payload, now_ts);
         if !is_active {
             report.skipped += 1;
             report.details.push(format!(
@@ -4027,12 +4039,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             .await
             .map_err(|e| format!("get canonical {canonical_id} failed: {e}"))?
         {
-            let existing_active = existing_payload
-                .metadata
-                .get("valid_to")
-                .and_then(|v| v.as_i64())
-                .map(|vt| vt > now_ts)
-                .unwrap_or(true);
+            let existing_active = is_active_payload(&existing_payload, now_ts);
             if existing_active {
                 let legacy_fp = fingerprint_live_row(Some(&payload), now_ts);
                 let mut retired = payload.clone();
@@ -4297,6 +4304,30 @@ mod tests {
             })
             .await
             .expect("seed the raw taxonomy row");
+    }
+
+    async fn seed_raw_taxonomy_row_with_metadata(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        memory_type: &str,
+        metadata: serde_json::Value,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'seeded {}', user_id: 'alice', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+            crate::store::ladybug::escape_ladybug_string(id),
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            memory_type,
+            memory_type,
+            crate::store::ladybug::escape_ladybug_string(&metadata.to_string()),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the raw taxonomy row (custom metadata)");
     }
 
     fn concept_batch(_namespace: &str, id: &str, slug: &str) -> ActionWriteSet {
@@ -4577,6 +4608,112 @@ mod tests {
         assert_eq!(old.metadata["superseded_by"], canonical2);
         assert_eq!(old.metadata["migrated_to_canonical_id"], canonical2);
         assert!(old.metadata.get("valid_to").is_some());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_uses_activity_predicate_not_valid_to_alone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        // `valid_to: 0` means "never expires" under `is_active_payload`; the old
+        // valid_to-only check skipped it, stranding the tilde ID. It must migrate.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "thesis-team~2eproj--v1",
+            "thesis",
+            json!({"thesis_version": 1, "valid_from": 0, "valid_to": 0}),
+        )
+        .await;
+
+        // A nonempty `superseded_by` marks the row inactive; the old valid_to-only
+        // check migrated it, then the canonical copy dropped the marker and
+        // resurrected the historical row. It must be skipped.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "thesis-team~2eproj--v2",
+            "thesis",
+            json!({"thesis_version": 2, "valid_from": 0, "superseded_by": "thesis-team.2e.proj--v99"}),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.skipped, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+
+        let canonical = thesis_row_id(ns, 1);
+        assert!(store.get(ns, &canonical).await.unwrap().is_some());
+        let (_, old) = store
+            .get(ns, "thesis-team~2eproj--v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.metadata["superseded_by"], canonical);
+        assert_eq!(old.metadata["migrated_to_canonical_id"], canonical);
+
+        // The superseded-by row was left untouched: no canonical copy, no retire.
+        let (_, retired) = store
+            .get(ns, "thesis-team~2eproj--v2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            retired.metadata["superseded_by"],
+            "thesis-team.2e.proj--v99"
+        );
+        assert!(retired.metadata.get("migrated_to_canonical_id").is_none());
+        assert!(store
+            .get(ns, &thesis_row_id(ns, 2))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_skips_foreign_mesh_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        // A legacy tilde thesis row carrying foreign mesh provenance is not ours
+        // to rewrite: migration must skip it, not retire it or copy it.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "thesis-team~2eproj--v1",
+            "thesis",
+            json!({"thesis_version": 1, "valid_from": 0, "mesh": {"origin": "foreign"}}),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 0, "{:?}", report.details);
+        assert_eq!(report.skipped, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+
+        // Row untouched: still active, no canonical successor, no retire markers.
+        let (_, row) = store
+            .get(ns, "thesis-team~2eproj--v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.metadata.get("superseded_by").is_none());
+        assert!(row.metadata.get("migrated_to_canonical_id").is_none());
+        assert!(store
+            .get(ns, &thesis_row_id(ns, 1))
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
