@@ -8676,7 +8676,15 @@ impl HygieneView for LiveView<'_, '_> {
             escape_ladybug_string(to)
         );
         match self.conn.query(&q) {
-            Ok(mut res) => res.next().is_some(),
+            Ok(mut res) => match res.next() {
+                // A row that fails to materialize is not proof the edge exists:
+                // fail closed the same way a failed query does.
+                Some(row) => row.row_result().map(|_| true).unwrap_or_else(|e| {
+                    self.fail("looking up an edge", e);
+                    true
+                }),
+                None => false,
+            },
             Err(e) => {
                 self.fail("looking up an edge", e);
                 true
@@ -9049,7 +9057,7 @@ fn hygiene_repair_chunk(
                             continue;
                         }
                         Ok(mut res) => {
-                            if res.next().is_none() {
+                            if res.next().map(|r| r.row_result()).transpose()?.is_none() {
                                 continue;
                             }
                         }
@@ -9061,7 +9069,7 @@ fn hygiene_repair_chunk(
                         continue;
                     }
                     Ok(mut res) => {
-                        if res.next().is_none() {
+                        if res.next().map(|r| r.row_result()).transpose()?.is_none() {
                             continue;
                         }
                     }
@@ -9097,7 +9105,7 @@ fn exact_target_exists(conn: &Connection, id: &str) -> Result<bool> {
         non_quarantine_predicate("b")
     );
     let mut rows = conn.query(&query)?;
-    Ok(rows.next().is_some())
+    Ok(rows.next().map(|r| r.row_result()).transpose()?.is_some())
 }
 
 /// Whether a declared target is this namespace's `ns::path` spelling: own
@@ -9148,7 +9156,7 @@ fn exact_target_in_namespace_exists(conn: &Connection, namespace: &str, id: &str
         escape_ladybug_string(id)
     );
     let mut rows = conn.query(&query)?;
-    Ok(rows.next().is_some())
+    Ok(rows.next().map(|r| r.row_result()).transpose()?.is_some())
 }
 
 /// The generation currently active for one source (`0` = none published).
@@ -9386,9 +9394,12 @@ pub(crate) fn active_generations_by_source_of(
                 let row = match row.row_result() {
                     Ok(row) => row,
                     Err(e) => {
-                        // Disposition: mirror this query's failure handling (warn, report none).
+                        // A row that fails to materialize reports the same empty
+                        // state as a failed query: a partial pointer set would
+                        // let generation filters hide current rows or expose
+                        // superseded ones.
                         tracing::warn!("active_generations_by_source_of query failed: {e}");
-                        return (by_source, active_set, max_non_doc);
+                        return (HashMap::new(), std::collections::HashSet::new(), None);
                     }
                 };
                 let source_key = format!("{}", row[0]);
@@ -9843,9 +9854,12 @@ fn all_active_generations(conn: &Connection) -> std::collections::HashSet<(Strin
                 let row = match row.row_result() {
                     Ok(row) => row,
                     Err(e) => {
-                        // Disposition: mirror this query's failure handling (warn, report none).
+                        // A row that fails to materialize reports the same empty
+                        // state as a failed query: a partial pair set would let
+                        // generation filters hide current rows or expose
+                        // superseded ones.
                         tracing::warn!("all_active_generations query failed: {e}");
-                        return pairs;
+                        return std::collections::HashSet::new();
                     }
                 };
                 let ns = if let lbug::Value::String(s) = &row[0] {
@@ -11528,8 +11542,10 @@ impl LadybugStore {
                     );
                     if let Ok(mut res) = conn.query(&q) {
                         while let Some(row) = res.next() {
-                            // Disposition: mirror this query's failure handling (this table's rows are skipped on failure; a failed row stops its scan the same way).
-                            let Ok(row) = row.row_result() else { break };
+                            // A failed row is a failed scan: returning a partial
+                            // edge set would let the repair treat missing edges
+                            // as absent and re-create them.
+                            let row = row.row_result()?;
                             out.insert((format!("{}", row[0]), format!("{}", row[1]), rel));
                         }
                     }
@@ -12751,14 +12767,7 @@ impl LadybugStore {
                 match conn.query(&eq) {
                     Ok(erows) => {
                         for erow in erows {
-                            let erow = match erow.row_result() {
-                                Ok(erow) => erow,
-                                Err(e) => {
-                                    // Disposition: mirror this query's failure handling (warn, no further rows).
-                                    tracing::warn!("export_wasm_snapshot edge query failed: {e}");
-                                    break;
-                                }
-                            };
+                            let erow = erow.row_result()?;
                             let from = format!("{}", erow[0]);
                             let to = format!("{}", erow[1]);
                             let src_str = format!("{}", erow[2]);
@@ -13354,7 +13363,7 @@ fn legacy_alias_exists(conn: &Connection, canonical_id: &str) -> Result<bool> {
         "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) RETURN a.id LIMIT 1",
         escape_ladybug_string(canonical_id)
     )) {
-        Ok(mut rows) => Ok(rows.next().is_some()),
+        Ok(mut rows) => Ok(rows.next().map(|r| r.row_result()).transpose()?.is_some()),
         Err(error) => {
             let message = error.to_string().to_lowercase();
             if message.contains("does not exist") || message.contains("not found") {
@@ -14716,7 +14725,7 @@ fn validate_alias_migration_state_table(conn: &Connection) -> Result<()> {
     };
     // More than one row means the table holds rows this migration did not
     // write, even when the first one looks like the sentinel.
-    if !owned || ledger.next().is_some() {
+    if !owned || ledger.next().map(|r| r.row_result()).transpose()?.is_some() {
         return Err(incompatible());
     }
     Ok(())
@@ -16991,10 +17000,10 @@ fn store_has_real_vector(conn: &Connection) -> Result<bool> {
         ))?
         .enumerate()
     {
-        let row = row.row_result()?;
         if seen >= PROBE_LIMIT {
             return Ok(true);
         }
+        let row = row.row_result()?;
         if let Some(lbug::Value::Array(_, vals) | lbug::Value::List(_, vals)) = row.first() {
             for value in vals {
                 match value {
@@ -18218,7 +18227,7 @@ fn legacy_row_still_present(conn: &Connection, namespace: &str, id: &str) -> Res
         escape_ladybug_string(namespace)
     );
     let mut result = conn.query(&query)?;
-    Ok(result.next().is_some())
+    Ok(result.next().map(|r| r.row_result()).transpose()?.is_some())
 }
 
 impl LadybugStore {
@@ -20337,10 +20346,10 @@ impl VectorStore for LadybugStore {
             let result = conn.query(&search_query)?;
             let mut out = Vec::new();
             for row in result {
-                let row = row.row_result()?;
                 if out.len() >= limit {
                     break;
                 }
+                let row = row.row_result()?;
                 let id: String = format!("{}", row[0]);
                 let distance: f32 = match &row[1] {
                     lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
@@ -20767,7 +20776,7 @@ impl VectorStore for LadybugStore {
             );
             let present = {
                 let mut rows = conn.query(&exists_query)?;
-                rows.next().is_some()
+                rows.next().map(|r| r.row_result()).transpose()?.is_some()
             };
             if !present {
                 return Ok(RelocateOutcome::NotFound);
@@ -21829,7 +21838,7 @@ impl VectorStore for LadybugStore {
                     conn.query(&restore)
                         .map_err(anyhow::Error::from)
                         .and_then(|mut rows| {
-                            if rows.next().is_some() {
+                            if rows.next().map(|r| r.row_result()).transpose()?.is_some() {
                                 Ok(())
                             } else {
                                 Err(anyhow::anyhow!(
@@ -22402,7 +22411,9 @@ impl VectorStore for LadybugStore {
         );
         self.with_conn(move |conn| {
             let mut rows = conn.query(&query)?;
-            Ok(Some(rows.next().is_some()))
+            Ok(Some(
+                rows.next().map(|r| r.row_result()).transpose()?.is_some(),
+            ))
         })
         .await
     }
@@ -22891,7 +22902,13 @@ fn materialize_stub_file_node(
         safe_id,
         escape_ladybug_string(QUARANTINE_NAMESPACE)
     );
-    if conn.query(&quarantine_probe)?.next().is_some() {
+    if conn
+        .query(&quarantine_probe)?
+        .next()
+        .map(|r| r.row_result())
+        .transpose()?
+        .is_some()
+    {
         anyhow::bail!(
             "refusing to materialise stub '{stub_id}': that id belongs to a quarantined row"
         );
@@ -26316,7 +26333,7 @@ impl crate::traits::IntakeStore for LadybugStore {
                     safe_task_id, safe_ns
                 );
                 let mut task_result = conn.query(&task_check)?;
-                if task_result.next().is_none() {
+                if task_result.next().map(|r| r.row_result()).transpose()?.is_none() {
                     return Err(anyhow::anyhow!(
                         "task_id '{}' does not refer to an existing task in namespace '{}'",
                         task_id_for_closure.as_deref().unwrap_or(""),
@@ -26333,7 +26350,7 @@ impl crate::traits::IntakeStore for LadybugStore {
             );
             let mut result = conn.query(&query)?;
 
-            if result.next().is_none() {
+            if result.next().map(|r| r.row_result()).transpose()?.is_none() {
                 // Check if candidate exists but version mismatch
                 let check_query = format!(
                     "MATCH (c:IntakeCandidate) WHERE c.id = '{}' AND c.namespace = '{}' RETURN c.cas_version",
@@ -32546,7 +32563,8 @@ eurostrata\src\daemon.rs",
                 let count = |query: &str| -> Result<usize> {
                     let mut res = conn.query(query)?;
                     let mut count = 0usize;
-                    while res.next().is_some() {
+                    while let Some(row) = res.next() {
+                        row.row_result()?;
                         count += 1;
                     }
                     Ok(count)
@@ -32667,7 +32685,8 @@ eurostrata\src\daemon.rs",
                 let count = |query: &str| -> Result<usize> {
                     let mut res = conn.query(query)?;
                     let mut count = 0usize;
-                    while res.next().is_some() {
+                    while let Some(row) = res.next() {
+                        row.row_result()?;
                         count += 1;
                     }
                     Ok(count)
@@ -40076,7 +40095,14 @@ eurostrata\src\daemon.rs",
             panic!("expected a row write")
         };
         let matched = store
-            .with_conn(move |conn| Ok(conn.query(&meta_q)?.next().is_some()))
+            .with_conn(move |conn| {
+                Ok(conn
+                    .query(&meta_q)?
+                    .next()
+                    .map(|r| r.row_result())
+                    .transpose()?
+                    .is_some())
+            })
             .await
             .unwrap();
         assert!(!matched, "a stale plan must not match the changed row");
@@ -40137,8 +40163,16 @@ eurostrata\src\daemon.rs",
         let (edited_matched, blank_matched) = store
             .with_conn(move |conn| {
                 Ok((
-                    conn.query(&edited_q)?.next().is_some(),
-                    conn.query(&blank_q)?.next().is_some(),
+                    conn.query(&edited_q)?
+                        .next()
+                        .map(|r| r.row_result())
+                        .transpose()?
+                        .is_some(),
+                    conn.query(&blank_q)?
+                        .next()
+                        .map(|r| r.row_result())
+                        .transpose()?
+                        .is_some(),
                 ))
             })
             .await
@@ -52846,8 +52880,9 @@ impl LadybugStore {
                 );
                 if let Ok(mut rows) = conn.query(&query) {
                     while let Some(row) = rows.next() {
-                        // Disposition: mirror this query's failure handling (skipped on failure; a failed row stops the scan the same way).
-                        let Ok(row) = row.row_result() else { break };
+                        // A failed row is a failed scan: a truncated edge list
+                        // would project an incomplete graph.
+                        let row = row.row_result()?;
                         let from = format!("{}", row[0]);
                         let to = format!("{}", row[1]);
                         let source = match format!("{}", row[2]).as_str() {
@@ -52941,10 +52976,7 @@ impl LadybugStore {
                     );
                     if let Ok(rows) = conn.query(&action_query) {
                         for row in rows {
-                            let Ok(row) = row.row_result() else {
-                                // Disposition: mirror this query's failure handling (its rows are skipped).
-                                break;
-                            };
+                            let row = row.row_result()?;
                             let id = format!("{}", row[0]);
                             let content = format!("{}", row[1]);
                             let user_id = format!("{}", row[2]);
@@ -52982,10 +53014,7 @@ impl LadybugStore {
                     );
                     if let Ok(rows) = conn.query(&concept_query) {
                         for row in rows {
-                            let Ok(row) = row.row_result() else {
-                                // Disposition: mirror this query's failure handling (its rows are skipped).
-                                break;
-                            };
+                            let row = row.row_result()?;
                             let id = format!("{}", row[0]);
                             let content = format!("{}", row[1]);
                             let user_id = format!("{}", row[2]);
@@ -53182,7 +53211,7 @@ impl LadybugStore {
                 escape_ladybug_string(&ns)
             );
             let mut res = conn.query(&q)?;
-            Ok(res.next().is_some())
+            Ok(res.next().map(|r| r.row_result()).transpose()?.is_some())
         })
         .await
     }
@@ -53830,7 +53859,12 @@ impl LadybugStore {
                                 let mut res = conn
                                     .query(&q)
                                     .map_err(|e| ActionError::Storage(e.to_string()))?;
-                                let exists = res.next().is_some();
+                                let exists = res
+                                    .next()
+                                    .map(|r| r.row_result())
+                                    .transpose()
+                                    .map_err(|e| ActionError::Storage(e.to_string()))?
+                                    .is_some();
                                 if exists != *expected_exists {
                                     return Err(ActionError::ConflictWithNewerVersion {
                                         receipt_id: format!("{source}-[{relation}]->{target}"),
