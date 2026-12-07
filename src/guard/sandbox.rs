@@ -51,6 +51,9 @@ const SANDBOX_PER_RUN_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 const SANDBOX_TOTAL_MEMORY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 /// Writable scratch is a bounded tmpfs, never the container's root overlay.
 const SANDBOX_TMPFS_SIZE: &str = "64m";
+/// Every sandbox container name shares this prefix, so a restarted process can
+/// rediscover containers a prior process may have left behind.
+const SANDBOX_CONTAINER_PREFIX: &str = "neurostrata-sandbox-";
 
 static SANDBOX_CONCURRENCY: std::sync::OnceLock<tokio::sync::Semaphore> =
     std::sync::OnceLock::new();
@@ -67,6 +70,11 @@ fn sandbox_concurrency() -> &'static tokio::sync::Semaphore {
 static SANDBOX_QUARANTINE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::OnceLock::new();
+
+/// One-time discovery gate: on the first drain, containers left by a prior
+/// process (a restart) are parked so the drain treats them exactly like a
+/// failure recorded in this process.
+static SANDBOX_DISCOVERY: std::sync::Once = std::sync::Once::new();
 
 fn quarantine_registry() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     SANDBOX_QUARANTINE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
@@ -92,11 +100,55 @@ fn quarantine_contains(name: &str) -> bool {
     }
 }
 
+/// Rediscover sandbox containers a prior process left behind (a restart, or a
+/// second process sharing the engine) and return their names. Best-effort: an
+/// unavailable engine or a failed `podman ps` returns no names, and the normal
+/// quarantine path still applies to names recorded in this process.
+fn discover_sandbox_containers(engine: &str) -> Vec<String> {
+    let filter = format!("name={SANDBOX_CONTAINER_PREFIX}");
+    let Ok(output) = std::process::Command::new(engine)
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            filter.as_str(),
+            "--format",
+            "{{.Names}}",
+        ])
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 /// Drain the quarantine registry before a new run acquires a permit: re-attempt
 /// the bounded removal of every parked container and drop the names that
 /// clear. Returns a refusal reason when a parked container will not clear, so
 /// the caller rejects the launch rather than starting beside the orphan.
-fn drain_sandbox_quarantine(engine: &str) -> Option<String> {
+/// Blocking subprocess work runs on the blocking pool, never a Tokio worker.
+async fn drain_sandbox_quarantine(engine: &str) -> Option<String> {
+    // Once per process, park containers a prior process left behind (e.g. after
+    // a restart) so they go through the same drain path as a fresh failure.
+    let engine_owned = engine.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        SANDBOX_DISCOVERY.call_once(|| {
+            for name in discover_sandbox_containers(&engine_owned) {
+                quarantine_record(&name);
+            }
+        });
+    })
+    .await;
+
     let names: Vec<String> = {
         let Ok(set) = quarantine_registry().lock() else {
             return Some(
@@ -107,7 +159,18 @@ fn drain_sandbox_quarantine(engine: &str) -> Option<String> {
         set.iter().cloned().collect()
     };
     for name in names {
-        let result = remove_container_sync(engine, &name, Duration::from_secs(2));
+        let engine_owned = engine.to_string();
+        let name_for_removal = name.clone();
+        let result = match tokio::task::spawn_blocking(move || {
+            remove_container_sync(&engine_owned, &name_for_removal, Duration::from_secs(2))
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(join_err) => Err(std::io::Error::other(format!(
+                "cleanup task join error: {join_err}"
+            ))),
+        };
         if sync_cleanup_failure(result, &name).is_none() {
             quarantine_forget(&name);
         } else {
@@ -619,7 +682,7 @@ async fn evaluate_with_timeout(
     // A prior run's cleanup may have failed and left its container alive; a
     // new run must not stack beside the orphan, so drain the quarantine
     // before acquiring a permit.
-    if let Some(reason) = drain_sandbox_quarantine(engine) {
+    if let Some(reason) = drain_sandbox_quarantine(engine).await {
         return Ok(sandbox_quarantine_reject(reason));
     }
 
@@ -638,6 +701,14 @@ async fn evaluate_with_timeout(
         }
     };
 
+    // Re-drain after acquiring the permit: while this caller queued for it,
+    // another run's cleanup could have failed and parked a still-live
+    // container. Rechecking here, before the cleanup guard takes ownership of
+    // the permit, closes that window instead of starting beside the orphan.
+    if let Some(reason) = drain_sandbox_quarantine(engine).await {
+        return Ok(sandbox_quarantine_reject(reason));
+    }
+
     let cwd_for_mount = match revalidate_mount_cwd(original_cwd, cwd) {
         Ok(path) => path,
         Err(reason) => {
@@ -651,7 +722,7 @@ async fn evaluate_with_timeout(
         }
     };
 
-    let container = format!("neurostrata-sandbox-{}", uuid::Uuid::new_v4());
+    let container = format!("{SANDBOX_CONTAINER_PREFIX}{}", uuid::Uuid::new_v4());
     // If this future is cancelled or dropped, the named container must still
     // be removed: killing the `podman run` client does not stop the container.
     let mut cleanup_guard = ContainerCleanupGuard::new(engine, &container, permit);
@@ -1037,11 +1108,14 @@ fn sync_cleanup_failure(result: std::io::Result<bool>, name: &str) -> Option<Str
     }
 }
 
-/// Bounded synchronous `podman rm -f`, used from the cancellation guard.
-/// Returns whether the removal itself exited successfully.
+/// Bounded synchronous `podman rm -f --ignore`, used from the cancellation
+/// guard. `--ignore` makes removal of an already-gone container a success, so
+/// a cancelled run whose `--rm` already finished (or a drain that raced another
+/// removal) does not park a phantom orphan. Returns whether the removal itself
+/// exited successfully.
 fn remove_container_sync(engine: &str, name: &str, limit: Duration) -> std::io::Result<bool> {
     let mut child = std::process::Command::new(engine)
-        .args(["rm", "-f", name])
+        .args(["rm", "-f", "--ignore", name])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1820,7 +1894,7 @@ mod tests {
         let mut calls = String::new();
         for _ in 0..50 {
             if let Ok(text) = std::fs::read_to_string(&log) {
-                if text.contains("rm -f neurostrata-sandbox-cancelled") {
+                if text.contains("rm -f --ignore neurostrata-sandbox-cancelled") {
                     calls = text;
                     break;
                 }
@@ -1828,7 +1902,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
-            calls.contains("rm -f neurostrata-sandbox-cancelled"),
+            calls.contains("rm -f --ignore neurostrata-sandbox-cancelled"),
             "dropping the run must remove the named container: {calls}"
         );
 
@@ -1990,7 +2064,7 @@ mod tests {
         drop(guard);
         let calls = std::fs::read_to_string(&log).unwrap_or_default();
         assert!(
-            calls.contains("rm -f hold-permit"),
+            calls.contains("rm -f --ignore hold-permit"),
             "guard drop must finish removal before the permit is released: {calls}"
         );
     }
@@ -2021,7 +2095,9 @@ mod tests {
             "a failed cleanup must park the container for the next launch"
         );
 
-        let reason = drain_sandbox_quarantine(&engine.to_string_lossy())
+        let engine_str = engine.to_string_lossy();
+        let reason = drain_sandbox_quarantine(&engine_str)
+            .await
             .expect("a subsequent run beside a still-live container must be refused");
         assert!(
             reason.contains("neurostrata-sandbox-quarantined"),
@@ -2031,9 +2107,44 @@ mod tests {
         // Clear the stale entry so later tests in this binary start clean.
         quarantine_forget("neurostrata-sandbox-quarantined");
         assert!(
-            drain_sandbox_quarantine(&engine.to_string_lossy()).is_none(),
+            drain_sandbox_quarantine(&engine_str).await.is_none(),
             "an empty quarantine set must not refuse a launch"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_path_rejects_beside_a_parked_container() {
+        let _guard = lock_semaphore_async().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = dir.path().join("failing-rm.sh");
+        std::fs::write(&engine, "#!/bin/sh\nexit 1\n").expect("write engine");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod engine");
+
+        // Park a name without going through the guard, as a prior process
+        // restart would; the launch path itself must refuse it.
+        quarantine_record("neurostrata-sandbox-parked");
+
+        let engine_str = engine.to_string_lossy();
+        let cwd = dir.path().to_string_lossy();
+        let verdict = evaluate_with_timeout(
+            &engine_str,
+            &cwd,
+            &cwd,
+            "echo hi",
+            Duration::from_millis(500),
+        )
+        .await
+        .expect("evaluate");
+
+        assert!(
+            matches!(verdict, ValidateVerdict::DeterministicReject { .. }),
+            "a launch beside a parked container must be rejected: {verdict:?}"
+        );
+
+        quarantine_forget("neurostrata-sandbox-parked");
     }
 
     #[cfg(unix)]
