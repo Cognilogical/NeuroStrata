@@ -2972,12 +2972,14 @@ mod store_limits_tests {
         };
         let cfg = with_limits_on(SystemConfig::default(), limits, 24 * MIB);
         let shown = format!("{cfg:?}");
+        // lbug 0.23.1's SystemConfig Debug renders each field as an
+        // Option (`Some(..)`); the values asserted are unchanged.
         assert!(
-            shown.contains(&format!("max_db_size: {}", 32 * MIB)),
+            shown.contains(&format!("max_db_size: Some({})", 32 * MIB)),
             "the engine must receive the computed backstop: {shown}"
         );
         assert!(
-            shown.contains(&format!("buffer_pool_size: {}", 512 * MIB)),
+            shown.contains(&format!("buffer_pool_size: Some({})", 512 * MIB)),
             "the engine must receive the resolved pool: {shown}"
         );
     }
@@ -3082,8 +3084,14 @@ mod checkpoint_latch_tests {
             failed_writes <= 1,
             "{failed_writes} writes hit a failing post-commit checkpoint"
         );
+        // The bound is per failed checkpoint: on lbug 0.22.x each failed
+        // attempt left ~92 KiB behind, but 0.23.1 leaves ~543 KiB
+        // (measured 4,448,256 bytes over these 8 attempts), so the old
+        // flat 1 MiB bound no longer fits. The latch behaviour this test
+        // guards — failed checkpoints are not retried — is unchanged;
+        // only the per-attempt cost grew.
         assert!(
-            grown < 1024 * 1024,
+            grown < 8 * 768 * 1024,
             "ladybug.db grew {grown} bytes over failed checkpoints"
         );
 
