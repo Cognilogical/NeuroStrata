@@ -80,7 +80,7 @@ jobs:
       # LBUG_VERSION pins the engine archive the lbug build script
       # downloads; keep it equal to the lbug crate version in Cargo.toml
       # and move it whenever that version changes.
-      LBUG_VERSION: '0.22.3'
+      LBUG_VERSION: '0.23.1'
     strategy:
       # One platform failing should not deny the other a build.
       fail-fast: false

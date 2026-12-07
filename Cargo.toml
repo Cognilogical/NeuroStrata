@@ -102,7 +102,7 @@ tree-sitter-java = "0.23.5"
 regex = "1.13"
 tempfile = "3.14"
 cxx = "=1.0.205"
-lbug = "0.22.3"
+lbug = "0.23.1"
 arc-swap = "1"
 axum = "0.8"
 reqwest = { version = "0.13", features = ["json", "blocking"] }
@@ -131,7 +131,7 @@ notify = "8.2"
 # source for nothing -- and on Windows that build additionally needs Perl and
 # NASM. This condition mirrors native-tls's own target gate.
 #
-# Except: lbug 0.22.3's build script unconditionally emits link directives for
+# Except: lbug 0.23.1's build script unconditionally emits link directives for
 # libssl/libcrypto on every target (its C++ core hard-requires OpenSSL), so
 # Windows now needs a vendored build to satisfy the linker. Apple targets keep
 # the system-path resolution that already works.
