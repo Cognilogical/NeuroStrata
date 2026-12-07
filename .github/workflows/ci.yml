@@ -377,6 +377,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Install tools
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y jq
+
       - name: Backup script tests
         shell: bash
         run: bash scripts/test-backup.sh
@@ -404,11 +408,17 @@ jobs:
         shell: bash
         run: bash scripts/test-task-coverage-gate.sh
 
-      # The version-sync checker is Python: the root Cargo.toml version is
-      # the one version fact, and the synced manifests must match it.
+      # The version-sync checker is bash + jq + awk: the root Cargo.toml
+      # version is the one version fact, and the synced manifests must match.
       - name: Version sync check
         shell: bash
-        run: python3 tools/check_version_sync.py
+        run: bash tools/check_version_sync.sh
+
+      # The checker's own drift-detection tests run here too, so a regression
+      # that stops detecting mismatches fails CI instead of passing.
+      - name: Version sync self-test
+        shell: bash
+        run: bash tools/test_check_version_sync.sh
 
   # The staged-quality gate is a local pre-commit path. These tests keep the
   # gate honest, and a shell-only run exercises it server-side so `--no-verify`
