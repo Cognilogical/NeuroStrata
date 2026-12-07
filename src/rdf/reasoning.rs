@@ -849,6 +849,11 @@ const OWL_ONE_OF: &str = "http://www.w3.org/2002/07/owl#oneOf";
 struct AuditGraph {
     all: Vec<oxrdf::Triple>,
     by_pred: HashMap<String, Vec<usize>>,
+    /// Subject index: the triples whose subject matches a given node. Lets
+    /// chain-shaped audits (scm-spo) jump straight to the candidate second
+    /// hop instead of rescanning every triple of the relation, keeping a long
+    /// `rdfs:subPropertyOf` chain O(chain) rather than O(chain^2).
+    by_subject: HashMap<oxrdf::NamedOrBlankNode, Vec<usize>>,
     /// Canonical N-Triples of the authoritative base assertions. Used to rank
     /// derivations by grounding: a proof from base facts is preferred over one
     /// that depends on other inferred triples, which breaks equality/subclass
@@ -863,16 +868,19 @@ impl AuditGraph {
 
     fn new_with_base(all: Vec<oxrdf::Triple>, base: Vec<oxrdf::Triple>) -> Self {
         let mut by_pred: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_subject: HashMap<oxrdf::NamedOrBlankNode, Vec<usize>> = HashMap::new();
         for (i, t) in all.iter().enumerate() {
             by_pred
                 .entry(t.predicate.as_str().to_string())
                 .or_default()
                 .push(i);
+            by_subject.entry(t.subject.clone()).or_default().push(i);
         }
         let base_nts = base.iter().map(nt_triple).collect();
         Self {
             all,
             by_pred,
+            by_subject,
             base_nts,
         }
     }
@@ -884,6 +892,16 @@ impl AuditGraph {
     fn triples_with_pred(&self, pred: &str) -> impl Iterator<Item = &oxrdf::Triple> + '_ {
         self.by_pred
             .get(pred)
+            .into_iter()
+            .flat_map(|idxs| idxs.iter().map(|&i| &self.all[i]))
+    }
+
+    fn triples_with_subject(
+        &self,
+        subj: &oxrdf::NamedOrBlankNode,
+    ) -> impl Iterator<Item = &oxrdf::Triple> + '_ {
+        self.by_subject
+            .get(subj)
             .into_iter()
             .flat_map(|idxs| idxs.iter().map(|&i| &self.all[i]))
     }
@@ -1520,8 +1538,11 @@ fn audit_scm_spo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         let Some(mid) = term_to_nb(&ax1.object) else {
             continue;
         };
-        for ax2 in g.triples_with_pred(RDFS_SUBPROP_OF) {
-            if ax2.subject == mid && ax2.object == t.object {
+        // Jump straight to the triples whose subject is the midpoint instead
+        // of rescanning every subPropertyOf triple: a 100-link chain runs
+        // hundreds of millions of scans in the quadratic form.
+        for ax2 in g.triples_with_subject(&mid) {
+            if ax2.predicate.as_str() == RDFS_SUBPROP_OF && ax2.object == t.object {
                 cand.push(vec![ax1.clone(), ax2.clone()]);
             }
         }

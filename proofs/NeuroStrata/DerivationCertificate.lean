@@ -9,6 +9,7 @@ inductive Owl2RlRuleId where
   | caxSco | caxEqc | clsHv | clsSvf | clsAvf | caxDwViolation
   | owlUniverse | scmEqc | rdfsScoTrans | eqSym | eqTrans | eqRepS | eqRepP | eqRepO
   | clsInt1 | clsInt2 | clsUni | rdfsContainer
+  | scmSpo | scmEqp1 | clsOo
   deriving DecidableEq, Repr
 
 def Owl2RlRuleId.asStr : Owl2RlRuleId → String
@@ -38,13 +39,16 @@ def Owl2RlRuleId.asStr : Owl2RlRuleId → String
   | .clsInt2 => "cls-int2"
   | .clsUni => "cls-uni"
   | .rdfsContainer => "rdfs-container-membership"
+  | .scmSpo => "scm-spo"
+  | .scmEqp1 => "scm-eqp1"
+  | .clsOo => "cls-oo"
 
 /-- Minimum number of premises needed to fire this rule. -/
 def minPremiseCount (rule : Owl2RlRuleId) : Nat :=
   match rule with
   | .owlUniverse => 0
-  | .scmEqc | .eqSym | .rdfsContainer => 1
-  | .prpTrp | .prpSpo2 | .clsHv | .clsSvf | .caxDwViolation => 3
+  | .scmEqc | .eqSym | .rdfsContainer | .scmEqp1 => 1
+  | .prpTrp | .prpSpo2 | .clsHv | .clsSvf | .caxDwViolation | .clsOo => 3
   | .clsAvf | .clsInt1 | .clsInt2 | .clsUni => 4
   | _ => 2
 
@@ -151,6 +155,7 @@ def ruleFromTag : Nat → Option Owl2RlRuleId
   | 15 => some .scmEqc | 16 => some .rdfsScoTrans | 17 => some .eqSym | 18 => some .eqTrans
   | 19 => some .eqRepS | 20 => some .eqRepP | 21 => some .eqRepO | 22 => some .clsInt1
   | 23 => some .clsInt2 | 24 => some .clsUni | 25 => some .rdfsContainer
+  | 26 => some .scmSpo | 27 => some .scmEqp1 | 28 => some .clsOo
   | _ => none
 
 /-- Walk every step of a full certificate; no 64-step bypass. -/
