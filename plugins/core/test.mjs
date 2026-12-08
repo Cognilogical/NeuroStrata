@@ -4367,6 +4367,39 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
         0,
         'task_update(note) resets the scoped counter back to 0'
       )
+
+      // #572: omitted worktree and cwd derive from the edited path's checkout
+      // or the host event's cwd, never from the plugin's configured root.
+      const repo = mkdtempSync(join(tmpdir(), 'ns-wt-derive-'))
+      try {
+        mkdirSync(join(repo, '.git'))
+        mkdirSync(join(repo, 'src'))
+        writeFileSync(join(repo, 'src', 'e.rs'), '')
+        writeFileSync(join(repo, 'src', 'f.rs'), '')
+        await beforeHook({
+          tool: 'edit',
+          cwd: repo,
+          args: { path: 'src/e.rs' },
+          session_id: 'ses-1'
+        })
+        await beforeHook({
+          tool: 'edit',
+          cwd: repo,
+          args: { path: 'src/f.rs' },
+          session_id: 'ses-1'
+        })
+        const derived = realpathSync(repo)
+        assert.equal(counters.guardArgs[4].worktree, derived)
+        assert.equal(counters.guardArgs[4].mutations_since_note, 0)
+        assert.equal(counters.guardArgs[5].worktree, derived)
+        assert.equal(
+          counters.guardArgs[5].mutations_since_note,
+          1,
+          'the derived worktree keeps its own Breath counter'
+        )
+      } finally {
+        rmSync(repo, { recursive: true, force: true })
+      }
     } finally {
       server.close()
       resetClientForTesting()
@@ -11308,45 +11341,18 @@ describe("two sessions in one project folder: each frame shows its session's own
     }
   })
 
-  it("a session with no entry of its own falls back to the top-level claim", async () => {
+  it("a session with no entry of its own does not surface another session's task", async () => {
     const root = canonicalTempDir('ns-core-own-task-none-')
     try {
       claimedByAThenB(root)
-      // A session with no own map entry falls back to the folder's latest
-      // top-level claim (#511 reply) instead of being hidden on an ID
-      // mismatch.
+      // With the per-session map present, a session that has no entry of its
+      // own fails closed: the top-level task may belong to another session
+      // and is not surfaced (#517).
       const c = wsScope(root, { sessionId: 'session-c' })
       const frameC = (await runWorkingSetContextCycle(c)).frame
-      assert.ok(
-        frameC.includes('Active Task: task-b [in_progress]'),
-        `got: ${frameC}`
-      )
+      assert.ok(frameC.includes('Active Task: - [-]'), `got: ${frameC}`)
+      assert.ok(!frameC.includes('task-b'), `got: ${frameC}`)
       assert.ok(!frameC.includes('task-a'), `got: ${frameC}`)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it('the frame labels the fallback task as held by another session', async () => {
-    const root = canonicalTempDir('ns-core-own-task-label-')
-    try {
-      claimedByAThenB(root)
-      const label = 'held by another session; claim or create your own'
-      const frameC = (
-        await runWorkingSetContextCycle(
-          wsScope(root, { sessionId: 'session-c' })
-        )
-      ).frame
-      assert.ok(
-        frameC.includes(`Active Task: task-b [in_progress] (${label}`),
-        `got: ${frameC}`
-      )
-      for (const own of ['session-a', 'session-b']) {
-        const frame = (
-          await runWorkingSetContextCycle(wsScope(root, { sessionId: own }))
-        ).frame
-        assert.ok(!frame.includes(label), `${own} got: ${frame}`)
-      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -11418,7 +11424,7 @@ describe("two sessions in one project folder: each frame shows its session's own
     assert.equal(view.subagent_prompt_injection, undefined)
   })
 
-  it("a session with no own entry keeps the top-level claim and its saved block", () => {
+  it("a session with no own entry does not surface another session's task or block", () => {
     const view = sessionOwnParent(
       {
         task_id: 'task-b',
@@ -11429,10 +11435,10 @@ describe("two sessions in one project folder: each frame shows its session's own
       },
       'session-c'
     )
-    assert.equal(view.task_id, 'task-b')
-    assert.equal(view.session_id, 'session-b')
-    assert.equal(view.status, 'in_progress')
-    assert.equal(view.subagent_prompt_injection, "B's block")
+    assert.equal(view.task_id, undefined)
+    assert.equal(view.session_id, undefined)
+    assert.equal(view.status, undefined)
+    assert.equal(view.subagent_prompt_injection, undefined)
   })
 
   it("intake candidates are credited only to this session's own task", () => {
@@ -11441,10 +11447,10 @@ describe("two sessions in one project folder: each frame shows its session's own
       claimedByAThenB(root)
       assert.equal(readActiveTaskId(root, 'session-a'), 'task-a')
       assert.equal(readActiveTaskId(root, 'session-b'), 'task-b')
-      // The map names no claim of session C: the folder's latest top-level
-      // claim is the fallback (#511 reply), as it is for an older daemon.
-      assert.equal(readActiveTaskId(root, 'session-c'), 'task-b')
-      assert.equal(readActiveTaskId(root, undefined), 'task-b')
+      // The map names no claim of session C: the top-level claim may be
+      // another session's, so nothing is surfaced (#517).
+      assert.equal(readActiveTaskId(root, 'session-c'), null)
+      assert.equal(readActiveTaskId(root, undefined), null)
       // A file an older daemon wrote, without the map, keeps the top-level task.
       wsParent(root, wsState(wsScope(root, { sessionId: 'session-b' })), {
         task_id: 'task-b'

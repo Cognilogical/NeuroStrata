@@ -4747,15 +4747,6 @@ function wsGoldenProjection(node: WorkingSetNode, summary: string): string {
   return `  - ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(summary)}\n`
 }
 
-/**
- * The frame header's note for a task this session sees only as the folder's
- * fallback (see [sessionOwnParent]): another session holds it.
- */
-function wsHeldByAnotherNote(parent: Record<string, unknown>): string {
-  return parent.held_by_another_session === true
-    ? ' (held by another session; claim or create your own before editing)'
-    : ''
-}
 /** The handoff note the session file carries, as the first context line. */
 function wsHandoffLine(activeSession: Record<string, unknown>): string {
   const note = wsNormalizedText(asString(activeSession.handoff_note) ?? '').trim()
@@ -4769,7 +4760,7 @@ export function renderWorkingSetFrame(
   activeSession: Record<string, unknown>
 ): { text: string; usedBytes: number; fingerprint: string } {
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
-  const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}]${wsHeldByAnotherNote(activeSession)} | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
+  const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
   const handoff = wsHandoffLine(activeSession)
   const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
   const workingHeading = '[NeuroStrata Working Set]\n'
@@ -5032,7 +5023,7 @@ export function renderWorkingSetDeltaFrame(
 ): { text: string; usedBytes: number; fingerprint: string } {
   const parent = wsRecord(activeSession) ?? {}
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
-  const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}]${wsHeldByAnotherNote(parent)} | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
+  const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
   const tier0Bytes = renderWorkingSetTier0Prefix(state, activeSession).usedBytes
   const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes)
   const budget = Math.min(
@@ -5418,10 +5409,10 @@ function wsActiveParent(scope: WorkingSetScope): Record<string, unknown> {
  * active_session.json is one file per project folder, and its top-level task
  * fields name the latest claim there, whichever session made it. The daemon
  * also keeps each session's own claim under `sessions` (keyed by the claim's
- * session id). A session with its own entry sees that task; a session
- * without one falls back to the folder's latest top-level claim even when
- * its session id differs (#511 reply), as a file without the map (an older
- * daemon) always has.
+ * session id). A session with its own entry sees that task; a session without
+ * one fails closed when the file carries the per-session map, because the
+ * top-level task may belong to another session (#517). A file without the map
+ * (an older daemon) keeps the top-level task, as before the map existed.
  */
 export function sessionOwnParent(
   parent: Record<string, unknown>,
@@ -5441,13 +5432,28 @@ export function sessionOwnParent(
       delete view.subagent_prompt_injection
     return view
   }
-  // No own entry: the folder's latest top-level claim is the fallback
-  // (#511 reply), not a mismatch to hide. When another session holds it, the
-  // frame says so, so this session never reads it as its own claim.
-  const holder = asString(parent.session_id)
-  if (sessionId && holder && holder !== sessionId)
-    return { ...parent, held_by_another_session: true }
+  // No own entry. The per-session map is authoritative: another session's
+  // top-level task must not surface (fail closed). A file without the map
+  // (an older daemon) keeps the top-level task.
+  if (hasSessionsMap(parent)) {
+    const view: Record<string, unknown> = { ...parent }
+    delete view.task_id
+    delete view.active_task_id
+    delete view.status
+    delete view.subagent_prompt_injection
+    delete view.session_id
+    return view
+  }
   return parent
+}
+/** Whether the file carries the daemon's per-session `sessions` map. */
+function hasSessionsMap(
+  parent: Record<string, unknown> | null | undefined
+): boolean {
+  const sessions = parent?.sessions
+  return (
+    typeof sessions === 'object' && sessions !== null && !Array.isArray(sessions)
+  )
 }
 /** This session's own entry in the session file's `sessions` map, if any. */
 function sessionOwnClaim(
@@ -8197,9 +8203,9 @@ const NEUROSTRATA_NATIVE_TOOLS = new Set([
  * Read this session's active task_id from `.NeuroStrata/active_session.json`
  * so the plugin can forward it as parent_task_id on candidate submission,
  * reaching the server-side auto-commit gate (task_id.is_some()) from the live
- * hook. The session's own entry counts first; without one the folder's
- * latest top-level claim is the fallback (#511 reply), as it is for a file
- * an older daemon wrote without the `sessions` map.
+ * hook. The session's own entry counts first; without one, a file carrying the
+ * per-session map yields nothing (#517), and a file an older daemon wrote
+ * without the map keeps the top-level task.
  */
 export function readActiveTaskId(
   projectRoot: string,
@@ -8209,11 +8215,13 @@ export function readActiveTaskId(
   if (!existsSync(sessionPath)) return null
   try {
     const active = asRecord(JSON.parse(readFileSync(sessionPath, 'utf8')))
-    return (
-      sessionOwnClaim(active, sessionId ?? undefined)?.taskId ||
-      asString(active?.task_id ?? active?.active_task_id) ||
-      null
-    )
+    const own = sessionOwnClaim(active, sessionId ?? undefined)?.taskId
+    if (own) return own
+    // The daemon's per-session map is authoritative: with no own entry the
+    // top-level task may belong to another session, so it is not surfaced
+    // (#517). A file without the map (an older daemon) keeps it.
+    if (hasSessionsMap(active)) return null
+    return asString(active?.task_id ?? active?.active_task_id) || null
   } catch {
     return null
   }
@@ -8696,7 +8704,14 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     const guardPayload = rawStringInput ?? payload
     const shellExempt = isZeroActionExemptShellPayload(toolName, payload)
     const projectRoot = effectiveProjectRoot(config)
-    const cwd = asString(args.cwd) ?? asString(args.workdir) ?? projectRoot
+    // The host event's cwd/directory/worktree names where the tool actually
+    // runs; the configured project root is only the last resort (#572).
+    const hostCwd =
+      asString(input?.cwd) ??
+      asString(input?.directory) ??
+      asString(input?.worktree)
+    const cwd =
+      asString(args.cwd) ?? asString(args.workdir) ?? hostCwd ?? projectRoot
     const session_id =
       asString(input?.session_id) ??
       asString(input?.sessionID) ??
@@ -9103,6 +9118,8 @@ export async function handleHookEvent(
         asString(callArgs.cwd) ??
         asString(callArgs.workdir) ??
         asString(event.cwd) ??
+        asString(event.directory) ??
+        asString(event.worktree) ??
         projectRoot
       const session_id =
         asString(callArgs.session_id) ??

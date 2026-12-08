@@ -1604,8 +1604,8 @@ fn persist_active_session_file_with_home(
 /// `{ "<session_id>": { "task_id": "...", "status": "..." } }`. The
 /// top-level task fields name the latest claim written to this folder,
 /// whichever session made it; with two sessions in one folder a plugin shows
-/// each session its own entry here, and the top-level task only to a session
-/// that has none. Entries are added by a claim that carries a session id and
+/// each session its own entry here, and a session with no entry is shown no
+/// top-level task while this map exists (#517). Entries are added by a claim that carries a session id and
 /// removed when that task leaves `in_progress` (complete, release, block) or a
 /// snapshot finds it no longer held (archived, taken over).
 const SESSION_CLAIMS_KEY: &str = "sessions";
@@ -5139,8 +5139,8 @@ pub async fn record_tool_receipt(
     // and always wins. The generic MCP dispatch forwards no task id, but it does
     // carry a session id and a caller root. When no id is supplied, attribute the
     // receipt to the task that actually made the call: with a session, the one
-    // resolver `handle_guard_validate` and the snapshot also ask, then #598's
-    // namespace fallback; without one, worktree > lowest-id, the lowest id
+    // resolver `handle_guard_validate` and the snapshot also ask; without one,
+    // worktree > lowest-id, the lowest id
     // winning within a tier, so attribution stays deterministic regardless of
     // the order `store.list` returned. Receipt attribution is telemetry only (never a
     // gate/quota), so this sharpens accuracy without opening any work.
@@ -5172,7 +5172,6 @@ pub async fn record_tool_receipt(
                     };
                     resolve::active_task_for(&rows, &caller, now, is_active)
                         .map(|resolved| resolved.row)
-                        .or_else(|| resolve::namespace_fallback(&rows, &caller, now, is_active))
                         .map(|r| r.id.clone())
                 }
                 None => worktree
@@ -12960,6 +12959,9 @@ exit 0
                             "title": "active task",
                             "task_type": "task",
                             "priority": 1,
+                            // The dispatch's session: the resolver's own-claim
+                            // tier, so the receipt still attributes here (#603).
+                            "session_id": "ses",
                         }
                     }),
                 },
@@ -13175,11 +13177,12 @@ exit 0
         assert!(recent[1].as_str().unwrap().ends_with(":parser"));
     }
 
-    /// Panel C15: when no caller task context reaches the generic dispatch,
-    /// the first-match fallback must be stable (lowest task id), not whichever
-    /// row `store.list` happened to return first.
+    /// Panel C15, #603: when no caller task context reaches the generic
+    /// dispatch and no task sits in the caller's folder, the receipt is
+    /// unattributed rather than borrowing a namespace task the resolver, the
+    /// snapshot, and the guard would never give this caller.
     #[tokio::test]
-    async fn receipt_fallback_uses_stable_first_in_progress_task() {
+    async fn receipt_credits_no_task_when_no_caller_context_matches() {
         use crate::guard::testkit::MockStore;
         use crate::task::tool_receipts::build_dispatch_receipt;
 
@@ -13231,8 +13234,8 @@ exit 0
         .expect("valid ledger");
         assert_eq!(
             ledger["events"][0]["task_id"].as_str(),
-            Some("a-task"),
-            "fallback must be deterministic (lowest task id), not first insertion"
+            Some(""),
+            "no task is credited when the caller holds none in its folder"
         );
     }
 
@@ -13414,6 +13417,50 @@ exit 0
             receipt_attributed_task(&tmp).as_deref(),
             Some("b-task"),
             "worktree-only match must beat the lowest-id fallback"
+        );
+    }
+
+    /// A task outside the caller's folder is not the caller's task: when the
+    /// caller holds none and no task is in its folder, the receipt stays
+    /// unattributed rather than crediting another session's work elsewhere.
+    /// Lookup credit follows the same resolver rules as the snapshot and the
+    /// guard; there is no namespace-wide last tier (#603).
+    #[tokio::test]
+    async fn receipt_does_not_credit_a_task_outside_the_callers_folder() {
+        use crate::guard::testkit::MockStore;
+        use crate::task::tool_receipts::build_dispatch_receipt;
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "C15ForeignFolderAttribution";
+        seed_attributed_task(
+            &store,
+            ns,
+            "a-task",
+            Some("session-alpha"),
+            Some("other-root"),
+        )
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let caller_root = tmp.path().to_str().unwrap().to_string();
+        let fields = build_dispatch_receipt(
+            "evt-c15-foreign".to_string(),
+            1,
+            "session-beta".to_string(),
+            ns.to_string(),
+            "neurostrata_locate".to_string(),
+            "q",
+            &json!({"memories": [{"id": "m1"}]}).to_string(),
+            false,
+            1,
+        );
+        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+
+        assert_ne!(
+            receipt_attributed_task(&tmp).as_deref(),
+            Some("a-task"),
+            "a task held by another session in another folder must not be credited"
         );
     }
 

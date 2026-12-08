@@ -4159,8 +4159,7 @@ async fn record_graph_query_for_caller_root(
     };
     let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
     // A lookup that names its session is credited to that session's task
-    // (the one resolver); without a session: root > lowest-id fallback. The
-    // last tier keeps the one-task (no worktree stamped) case working.
+    // (the one resolver); without a session: root > lowest-id fallback.
     let session = crate::task::caller_session_id(caller_session);
     let chosen = match session.as_deref() {
         Some(session_id) => {
@@ -4170,9 +4169,6 @@ async fn record_graph_query_for_caller_root(
             };
             crate::task::resolve::active_task_for(&rows, &caller, now, &is_active)
                 .map(|resolved| resolved.row)
-                .or_else(|| {
-                    crate::task::resolve::namespace_fallback(&rows, &caller, now, &is_active)
-                })
         }
         None => root
             .and_then(|w| {

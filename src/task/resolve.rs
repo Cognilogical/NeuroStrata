@@ -140,21 +140,6 @@ pub fn accepts_named(
             .is_some_and(|resolved| resolved.row.id == named_id)
 }
 
-/// #598's last tier for lookup credit and receipts, after [`active_task_for`]
-/// found nothing: the namespace's lowest-id in-progress task that
-/// [`fallback_allowed`] lets the caller see. It keeps a namespace whose tasks
-/// carry no worktree working. The guard and the snapshot never use it.
-pub fn namespace_fallback<'a>(
-    rows: &'a [SearchResult],
-    caller: &Caller<'_>,
-    now: i64,
-    is_active: impl Fn(&SearchResult) -> bool,
-) -> Option<&'a SearchResult> {
-    rows.iter()
-        .filter(|r| is_active(r) && fallback_allowed(r, caller, now))
-        .min_by(|a, b| a.id.cmp(&b.id))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
