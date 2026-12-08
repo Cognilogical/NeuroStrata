@@ -5358,9 +5358,9 @@ function wsActiveParent(scope: WorkingSetScope): Record<string, unknown> {
  * fields name the latest claim there, whichever session made it. The daemon
  * also keeps each session's own claim under `sessions` (keyed by the claim's
  * session id). A session with its own entry sees that task; a session without
- * one sees the top-level fields, as before the map existed, because claims
- * made before the harness's id was stamped, from OpenCode Code Mode, or by
- * OpenCode subagents carry other ids and must not lose their task.
+ * one fails closed when the file carries the per-session map, because the
+ * top-level task may belong to another session. A file without the map (an
+ * older daemon) keeps the top-level task, as before the map existed.
  */
 export function sessionOwnParent(
   parent: Record<string, unknown>,
@@ -5380,25 +5380,21 @@ export function sessionOwnParent(
       delete view.subagent_prompt_injection
     return view
   }
-  // No own map entry. Only surface the top-level task when it is not known to
-  // belong to another session (safe no-match for spoof/foreign-session cases).
-  const topSession = asString(parent.session_id)
-  if (sessionId && topSession && topSession !== sessionId) {
+  // No own entry. When the file carries the daemon's per-session `sessions`
+  // map, another session's top-level task must not surface (fail closed). A
+  // file without the map (an older daemon) keeps the top-level task.
+  const sessions = parent.sessions
+  if (
+    typeof sessions === 'object' &&
+    sessions !== null &&
+    !Array.isArray(sessions)
+  ) {
     const view: Record<string, unknown> = { ...parent }
     delete view.task_id
     delete view.active_task_id
     delete view.status
     delete view.subagent_prompt_injection
     delete view.session_id
-    return view
-  }
-  // Unknown caller session cannot safely claim an unstamped/foreign top-level task.
-  if (!sessionId && topSession) {
-    const view: Record<string, unknown> = { ...parent }
-    delete view.task_id
-    delete view.active_task_id
-    delete view.status
-    delete view.subagent_prompt_injection
     return view
   }
   return parent

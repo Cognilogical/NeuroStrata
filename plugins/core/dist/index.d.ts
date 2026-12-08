@@ -601,9 +601,9 @@ export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boo
  * fields name the latest claim there, whichever session made it. The daemon
  * also keeps each session's own claim under `sessions` (keyed by the claim's
  * session id). A session with its own entry sees that task; a session without
- * one sees the top-level fields, as before the map existed, because claims
- * made before the harness's id was stamped, from OpenCode Code Mode, or by
- * OpenCode subagents carry other ids and must not lose their task.
+ * one fails closed when the file carries the per-session map, because the
+ * top-level task may belong to another session. A file without the map (an
+ * older daemon) keeps the top-level task, as before the map existed.
  */
 export declare function sessionOwnParent(parent: Record<string, unknown>, sessionId: string | undefined): Record<string, unknown>;
 export declare function wsSyncBridges(state: WorkingSetState, parent: Record<string, unknown>): void;
