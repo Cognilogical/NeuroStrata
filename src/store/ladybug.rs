@@ -34611,6 +34611,21 @@ eurostrata\src\daemon.rs",
         );
     }
 
+    /// A `::` inside a legacy absolute path is part of a folder name, not a
+    /// namespace qualifier: no namespace contains a `/`.
+    #[test]
+    fn known_ids_resolve_a_legacy_absolute_path_whose_folder_holds_the_separator() {
+        let known = KnownIds::new(["ns::3::src/x.rs"]);
+        assert_eq!(
+            known.resolve("/home/me/a::b/src/x.rs").as_deref(),
+            Some("ns::3::src/x.rs")
+        );
+        assert_eq!(
+            known.resolve(r"C:\work\a::b\src\x.rs").as_deref(),
+            Some("ns::3::src/x.rs")
+        );
+    }
+
     /// The fallback's counts are the oracle's counts.
     ///
     /// The fallback's fan-out is read in one query now, but the count it
