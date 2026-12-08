@@ -4014,6 +4014,14 @@ fn plan_legacy_taxonomy_migration(
         if crate::store::ladybug::has_foreign_mesh_origin(&row.payload.metadata) {
             continue;
         }
+        // A ReBAC-restricted row has no principal here to evaluate its ACL
+        // against (the migration runs as a trusted operator command), so it is
+        // never auto-migrated: rewriting its id would move content the
+        // operator may not be allowed to read. It stays legacy until an
+        // authorized principal migrates it explicitly.
+        if crate::rebac::is_restricted(&row.payload.metadata) {
+            continue;
+        }
         let active = is_active_payload(&row.payload, now_ts);
         match row.payload.memory_type.as_str() {
             "thesis" => {
@@ -4170,6 +4178,49 @@ fn legacy_edge_deltas(
     out
 }
 
+/// Edges other rows already hold into a legacy id are moved with it: the
+/// legacy row is retired, so an incoming link left on the tilde spelling would
+/// point at history. Edge mutations are not bound to the row being written, so
+/// the remove/re-add pair rides in the legacy row's migration batch. Sources
+/// that are themselves legacy rows are skipped: their own migration rebuilds
+/// their outgoing links from metadata.
+fn incoming_edge_deltas(
+    legacy_id: &str,
+    canonical_id: &str,
+    incoming: &[(String, String)],
+    plan: &LegacyTaxonomyMigrationPlan,
+    seen: &mut BTreeSet<(String, String, String)>,
+) -> Vec<EdgeDelta> {
+    let mut out = Vec::new();
+    for (source, relation) in incoming {
+        if source == legacy_id || plan.canonical_by_legacy.contains_key(source) {
+            continue;
+        }
+        if !seen.insert((source.clone(), relation.clone(), legacy_id.to_string())) {
+            continue;
+        }
+        out.push(EdgeDelta {
+            source: source.clone(),
+            relation: relation.clone(),
+            target: legacy_id.to_string(),
+            existed_before: true,
+            op: EdgeMutationOp::Remove,
+        });
+        // A canonical row that pointed at the legacy row must not end up
+        // pointing at itself once the target moves.
+        if source != canonical_id {
+            out.push(EdgeDelta {
+                source: source.clone(),
+                relation: relation.clone(),
+                target: canonical_id.to_string(),
+                existed_before: false,
+                op: EdgeMutationOp::EnsurePresent,
+            });
+        }
+    }
+    out
+}
+
 /// Migrate legacy tilde-escaped taxonomy thesis/concept row IDs to DR-2-safe
 /// canonical IDs (issue #468).
 ///
@@ -4198,6 +4249,13 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         .map_err(|e| format!("list rows failed: {e}"))?;
     let now_ts = chrono::Utc::now().timestamp();
     let plan = plan_legacy_taxonomy_migration(&rows, namespace, now_ts);
+    let incoming_edges: BTreeMap<String, Vec<(String, String)>> = {
+        let mut map: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (source, relation, target, _) in store.list_edges(namespace).await.unwrap_or_default() {
+            map.entry(target).or_default().push((source, relation));
+        }
+        map
+    };
 
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for row in &rows {
@@ -4218,6 +4276,17 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             report.skipped += 1;
             report.details.push(format!(
                 "skip {id}: foreign mesh provenance — not ours to migrate"
+            ));
+            continue;
+        }
+
+        // Restricted rows are sovereign: without a caller principal the
+        // migration cannot prove it may act for their ACL, so it leaves them
+        // untouched (the taxonomy readers keep filtering them by principal).
+        if crate::rebac::is_restricted(&payload.metadata) {
+            report.skipped += 1;
+            report.details.push(format!(
+                "skip {id}: restricted row (visible_to ACL) is not auto-migrated"
             ));
             continue;
         }
@@ -4313,7 +4382,20 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             continue;
         }
 
-        let edge_deltas = legacy_edge_deltas(&payload, &canonical_id, &plan);
+        let mut edge_deltas = legacy_edge_deltas(&payload, &canonical_id, &plan);
+        if let Some(incoming) = incoming_edges.get(&id) {
+            let mut seen_edges: BTreeSet<(String, String, String)> = edge_deltas
+                .iter()
+                .map(|e| (e.source.clone(), e.relation.clone(), e.target.clone()))
+                .collect();
+            edge_deltas.extend(incoming_edge_deltas(
+                &id,
+                &canonical_id,
+                incoming,
+                &plan,
+                &mut seen_edges,
+            ));
+        }
 
         // Never create dual-active versions. If canonical already exists (active
         // or inactive), retire the legacy row pointing to it. Never overwrite an
@@ -4658,6 +4740,34 @@ mod tests {
             .expect("seed the raw taxonomy row (custom metadata)");
     }
 
+    /// Create one graph edge directly: the raw legacy spellings the migration
+    /// must repair only exist in databases written before the strict gate.
+    async fn seed_raw_edge(
+        store: &LadybugStore,
+        namespace: &str,
+        source: &str,
+        relation: &str,
+        target: &str,
+    ) {
+        let query = format!(
+            "MATCH (a:Memory {{id: '{}', namespace: '{}'}}), (b:Memory {{id: '{}', namespace: '{}'}}) CREATE (a)-[:{} {{source: '{}', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: '{}'}}]->(b)",
+            crate::store::ladybug::escape_ladybug_string(source),
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            crate::store::ladybug::escape_ladybug_string(target),
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            relation,
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            crate::store::ladybug::escape_ladybug_string(source),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the raw edge");
+    }
+
     fn concept_batch(_namespace: &str, id: &str, slug: &str) -> ActionWriteSet {
         let payload = MemoryPayload {
             content: format!("concept {slug}"),
@@ -4948,6 +5058,11 @@ mod tests {
         let (_, legacy) = store.get(ns, legacy_id).await.unwrap().unwrap();
         assert!(legacy.metadata.get("superseded_by").is_none());
         assert!(legacy.metadata.get("migrated_to_canonical_id").is_none());
+        assert!(
+            legacy.metadata.get("valid_to").is_none(),
+            "dry-run must never write: {:?}",
+            legacy.metadata
+        );
 
         let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
             .await
@@ -5275,6 +5390,128 @@ mod tests {
                 .any(|(_, _, to, _)| to.contains("example.invalid") || to == "src/rdf/taxonomy.rs"),
             "non-row refs must never become endpoints: {edges:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_rewrites_incoming_edges() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let source = concept_row_id(ns, "source-concept", 1);
+        seed_raw_taxonomy_row(&store, ns, &source, "concept", Some("source-concept")).await;
+        let legacy = "concept-team~2eproj--core-concept-v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "concept", Some("core-concept")).await;
+        seed_raw_edge(&store, ns, &source, "RELATES_TO", legacy).await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+
+        // The edge another row held into the legacy id follows it to the
+        // canonical spelling; nothing is left pointing at the retired row.
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        let edges = store.list_edges(ns).await.expect("edges");
+        assert!(
+            edges.iter().any(|(from, rel, to, _)| from == &source
+                && rel == "RELATES_TO"
+                && to == &canonical),
+            "missing rewritten incoming edge {source} -> {canonical}: {edges:?}"
+        );
+        assert!(
+            !edges.iter().any(|(_, _, to, _)| to == legacy),
+            "incoming link still pinned to retired id: {edges:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_skips_restricted_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy = "thesis-team~2eproj--v1";
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            legacy,
+            "thesis",
+            json!({
+                "thesis_version": 1,
+                "valid_from": 0,
+                "visible_to": ["bob"]
+            }),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 0, "{:?}", report.details);
+        assert_eq!(report.skipped, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+
+        // No canonical row was invented and the restricted row is untouched.
+        assert!(store
+            .get(ns, &thesis_row_id(ns, 1))
+            .await
+            .unwrap()
+            .is_none());
+        let (_, row) = store.get(ns, legacy).await.unwrap().unwrap();
+        assert!(row.metadata.get("superseded_by").is_none());
+        assert!(row.metadata.get("migrated_to_canonical_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_concurrent_runs_migrate_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(LadybugStore::new(&tmp.path().join("db"), 4).expect("store"));
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy = "concept-team~2eproj--core-concept-v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "concept", Some("core-concept")).await;
+
+        // Two operators racing on one legacy row: the CAS on the legacy
+        // fingerprint lets exactly one migration through; the loser either
+        // sees the retired row and skips, or conflicts.
+        let (a, b) = tokio::join!(
+            migrate_legacy_taxonomy_row_ids(&store, ns, false),
+            migrate_legacy_taxonomy_row_ids(&store, ns, false)
+        );
+        let a = a.expect("run a");
+        let b = b.expect("run b");
+        assert_eq!(
+            a.migrated + b.migrated,
+            1,
+            "a={:?} b={:?}",
+            a.details,
+            b.details
+        );
+        assert_eq!(
+            a.failed + b.failed,
+            0,
+            "a={:?} b={:?}",
+            a.details,
+            b.details
+        );
+        assert!(a.conflicts + b.conflicts <= 1);
+
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        let rows = store.list(ns, None, Some("concept")).await.expect("list");
+        assert_eq!(
+            rows.iter().filter(|row| row.id == canonical).count(),
+            1,
+            "{rows:?}"
+        );
+        let (_, old) = store.get(ns, legacy).await.unwrap().unwrap();
+        assert_eq!(old.metadata["superseded_by"], canonical);
     }
 
     #[tokio::test]
