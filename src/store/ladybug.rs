@@ -21281,7 +21281,11 @@ impl VectorStore for LadybugStore {
         // relinking (#587).
         let filtered_memories: Vec<&SearchResult> = memories
             .iter()
-            .filter(|m| row_source_key(&m.payload.metadata).map(|sk| sk == source_key).unwrap_or(false))
+            .filter(|m| {
+                row_source_key(&m.payload.metadata)
+                    .map(|sk| sk == source_key)
+                    .unwrap_or(false)
+            })
             .collect();
 
         // The published generation's logical paths. A stub materialised before
@@ -35253,7 +35257,8 @@ eurostrata\src\daemon.rs",
     /// (`probe::2::src/a.rs`) instead of stranding on the stale id (#556).
     #[tokio::test]
     async fn relink_remaps_a_superseded_scoped_declaration_onto_the_active_generation() {
-        let dir = std::env::temp_dir().join(format!("ns-relink-superseded-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("ns-relink-superseded-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
         store.test_cleanup_dir = Some(TestCleanupDir(dir));
@@ -35392,7 +35397,8 @@ eurostrata\src\daemon.rs",
     /// so an equal before/after count can still hide a mid-survey write.
     #[tokio::test]
     async fn row_identity_audit_reports_concurrent_writes_conservatively() {
-        let dir = std::env::temp_dir().join(format!("ns-audit-concurrent-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("ns-audit-concurrent-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
         store.test_cleanup_dir = Some(TestCleanupDir(dir));
@@ -35422,11 +35428,7 @@ eurostrata\src\daemon.rs",
                 "probe",
                 &sym_b,
                 vec![0.0; 4],
-                retired_test_payload(
-                    "symbol",
-                    "auto-ingestor",
-                    json!({ "source_key": "src-b" }),
-                ),
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-b" })),
             )
             .await
             .unwrap();
@@ -35443,11 +35445,7 @@ eurostrata\src\daemon.rs",
                 "probe",
                 &sym_a,
                 vec![0.0; 4],
-                retired_test_payload(
-                    "symbol",
-                    "auto-ingestor",
-                    json!({ "source_key": "src-a" }),
-                ),
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-a" })),
             )
             .await
             .unwrap();
@@ -63933,5 +63931,4 @@ mod store_identity {
         assert_eq!(marker.descriptor(), serving("BGESmallENV15"));
         assert_eq!(marker.adopted_from_model.as_deref(), Some("BGESmallENV15"));
     }
-
 }
