@@ -10184,17 +10184,21 @@ impl<'a> KnownIds<'a> {
         if let Some((namespace, rest)) =
             declared.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
         {
-            if let Some((scoped_ns, _, bare)) = crate::parser::ingest::split_scoped_id(&declared) {
-                if let Some(found) = self.by_ns_path.get(&(scoped_ns.as_str(), bare.as_str())) {
+            if !namespace.contains('/') {
+                if let Some((scoped_ns, _, bare)) =
+                    crate::parser::ingest::split_scoped_id(&declared)
+                {
+                    if let Some(found) = self.by_ns_path.get(&(scoped_ns.as_str(), bare.as_str())) {
+                        return found.map(str::to_string);
+                    }
+                } else if let Some(found) = self.by_ns_path.get(&(namespace, rest)) {
                     return found.map(str::to_string);
                 }
-            } else if let Some(found) = self.by_ns_path.get(&(namespace, rest)) {
-                return found.map(str::to_string);
+                // Ids became qualified in the same change that made them
+                // repository-relative, so a qualified declaration is never a
+                // legacy absolute path. A suffix of it names a different file.
+                return None;
             }
-            // Ids became qualified in the same change that made them
-            // repository-relative, so a qualified declaration is never a
-            // legacy absolute path. A suffix of it names a different file.
-            return None;
         }
 
         // The other direction: a declaration longer than the id it means, which
@@ -34595,9 +34599,14 @@ eurostrata\src\daemon.rs",
         assert_eq!(known.resolve("ns::missing/src/x.rs"), None);
         assert_eq!(known.resolve("ns::2::missing/src/x.rs"), None);
         assert_eq!(known.resolve("other::missing/src/x.rs"), None);
-        // A legacy absolute declaration still finds the file it meant.
+        // A legacy absolute declaration still finds the file it meant,
+        // even when a directory component contains `::`.
         assert_eq!(
             known.resolve("C:/proj/src/x.rs").as_deref(),
+            Some("ns::3::src/x.rs")
+        );
+        assert_eq!(
+            known.resolve("/work/dir::with::colons/src/x.rs").as_deref(),
             Some("ns::3::src/x.rs")
         );
     }

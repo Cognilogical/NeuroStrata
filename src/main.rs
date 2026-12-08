@@ -4001,6 +4001,16 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             }
             let exact_row = crate::store::ladybug::has_exact_edge_targets(&memory.payload.metadata);
             for edge in crate::store::ladybug::edge_specs(&memory.payload.metadata) {
+                if exact_row {
+                    if crate::parser::ingest::exact_target_match(ns, &edge.target_id, |candidate| {
+                        known.contains(candidate)
+                    })
+                    .is_none()
+                    {
+                        missing.push(edge.target_id.clone());
+                    }
+                    continue;
+                }
                 if known.contains(&edge.target_id) {
                     continue;
                 }

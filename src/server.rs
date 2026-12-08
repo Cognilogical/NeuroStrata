@@ -7318,11 +7318,32 @@ async fn get_snapshot_reading(
             {
                 unqualified_ingested += 1;
             }
+            let exact_row = crate::store::ladybug::has_exact_edge_targets(&m.payload.metadata);
             for edge in crate::store::ladybug::edge_specs(&m.payload.metadata) {
+                if exact_row {
+                    if crate::parser::ingest::exact_target_match(
+                        namespace,
+                        &edge.target_id,
+                        |candidate| known.contains(candidate),
+                    )
+                    .is_none()
+                    {
+                        missing += 1;
+                        missing_samples.push(edge.target_id.clone());
+                    }
+                    continue;
+                }
                 if known.contains(&edge.target_id) {
                     continue;
                 }
                 match known.resolve(&edge.target_id) {
+                    Some(ref resolved)
+                        if crate::parser::ingest::is_stored_plain_target(
+                            namespace,
+                            exact_row,
+                            &edge.target_id,
+                            resolved,
+                        ) => {}
                     Some(_) => resolvable += 1,
                     None => {
                         missing += 1;

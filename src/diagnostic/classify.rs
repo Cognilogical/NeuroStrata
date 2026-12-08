@@ -43,6 +43,27 @@ pub fn classify_namespace_targets(
     for m in memories {
         let exact_row = has_exact_edge_targets(&m.payload.metadata);
         for edge in edge_specs(&m.payload.metadata) {
+            if exact_row {
+                // An exact-target row binds only the literal id or its
+                // own-namespace-stripped alias (`exact_target_match`), never a
+                // generation node or suffix match, and post-ingest
+                // normalization skips exact-target rows. Any target not bound
+                // under exact-target semantics is orphaned (deferred until its
+                // exact peer is imported), not a fixable declared target.
+                if crate::parser::ingest::exact_target_match(
+                    namespace,
+                    &edge.target_id,
+                    |candidate| known.contains(candidate),
+                )
+                .is_some()
+                {
+                    summary.materialized += 1;
+                } else {
+                    summary.orphaned += 1;
+                    summary.orphaned_targets.push(edge.target_id);
+                }
+                continue;
+            }
             match classify_target(&known, &edge.target_id) {
                 TargetClass::Materialized => summary.materialized += 1,
                 // Post-ingest normalization stores own-namespace targets as
@@ -247,9 +268,11 @@ mod tests {
     }
 
     #[test]
-    fn classify_namespace_targets_counts_an_exact_rows_plain_target_as_declared() {
+    fn classify_namespace_targets_counts_an_exact_rows_plain_target_as_orphaned() {
         // An exact-target row binds only the literal id or its stripped
-        // alias, never the generation node, so the graph holds no link.
+        // alias, never the generation node, and normalization skips exact-target
+        // rows, so a target that only matches a generation node is orphaned
+        // rather than a fixable declared target that blocks AC4.
         let memories = [
             row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
             row(
@@ -263,7 +286,8 @@ mod tests {
         ];
         let s = classify_namespace_targets("ns", &memories);
         assert_eq!(s.materialized, 0);
-        assert_eq!(s.declared, 1);
+        assert_eq!(s.declared, 0);
+        assert_eq!(s.orphaned, 1);
     }
 
     #[test]
