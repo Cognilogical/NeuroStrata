@@ -633,7 +633,8 @@ async fn _with_watch(
                             "properties": {
                                 "id": { "type": "string", "description": "The task id to complete." },
                                 "namespace": { "type": "string", "description": "The exact project name." },
-                                "reason": { "type": "string", "description": "What closed it; recorded on the done transition." },
+                                "resolution": { "type": "string", "enum": ["done", "wont_do"], "description": "How the task closed: 'done' (default, requires an extracted memory via Lock 2) or 'wont_do' (requires a non-empty reason; transitions to done without requiring an extracted memory)." },
+                                "reason": { "type": "string", "description": "What closed it; recorded on the done transition (required when resolution is 'wont_do')." },
                                 "register_domain": { "type": "boolean", "description": "Set to true ONLY if memory.metadata.domain is genuinely new for this namespace; the registry rejects any other unregistered domain. It applies to memory.metadata.domain and is a no-op when the memory carries no domain." },
                                 "memory": {
                                     "type": "object",

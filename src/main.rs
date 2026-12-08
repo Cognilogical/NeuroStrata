@@ -302,6 +302,17 @@ enum Commands {
         namespace: Option<String>,
     },
 
+    /// Migrate legacy tilde-escaped taxonomy thesis/concept row IDs to DR-2-safe
+    /// canonical IDs (#468). Idempotent; retires legacy rows atomically.
+    MigrateTaxonomyIds {
+        /// Limit migration to one namespace (default: all namespaces)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Report what would change without writing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Run an external plugin or helper, explicitly
     ///
     /// This used to happen implicitly for any unrecognised subcommand, which
@@ -3837,6 +3848,65 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
             "candidate_dir": paths.candidate_dir(&version).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|e| format!("ERROR: {e}")),
         })
     );
+    Ok(())
+}
+
+async fn run_migrate_taxonomy_ids(
+    store: Arc<dyn crate::traits::VectorStore>,
+    scope: Option<&str>,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let ls = crate::traits::VectorStore::as_any(&*store)
+        .downcast_ref::<crate::store::ladybug::LadybugStore>()
+        .ok_or_else(|| {
+            anyhow::anyhow!("migrate-taxonomy-ids requires the local LadybugDB store")
+        })?;
+
+    let mut namespaces = ls.list_namespaces().await?;
+    namespaces.sort();
+    if let Some(want) = scope {
+        if !namespaces.iter().any(|n| n.eq_ignore_ascii_case(want)) {
+            anyhow::bail!(
+                "no namespace '{}' here; known: {:?}. Refusing unscoped migration.",
+                want,
+                namespaces
+            );
+        }
+        namespaces.retain(|n| n.eq_ignore_ascii_case(want));
+    }
+
+    let mut summary = crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary::default();
+    for ns in &namespaces {
+        let report = crate::rdf::taxonomy::migrate_legacy_taxonomy_row_ids(ls, ns, dry_run)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        summary.scanned += report.scanned;
+        summary.migrated += report.migrated;
+        summary.skipped += report.skipped;
+        summary.conflicts += report.conflicts;
+        summary.failed += report.failed;
+        println!(
+            "namespace={} scanned={} migrated={} skipped={} conflicts={} failed={}{}",
+            report.namespace,
+            report.scanned,
+            report.migrated,
+            report.skipped,
+            report.conflicts,
+            report.failed,
+            if dry_run { " (dry-run)" } else { "" }
+        );
+        for detail in &report.details {
+            println!("  - {detail}");
+        }
+        summary.namespaces.push(report);
+    }
+    println!(
+        "TOTAL scanned={} migrated={} skipped={} conflicts={} failed={}",
+        summary.scanned, summary.migrated, summary.skipped, summary.conflicts, summary.failed
+    );
+    if summary.conflicts > 0 || summary.failed > 0 {
+        anyhow::bail!("taxonomy id migration completed with conflicts/failures");
+    }
     Ok(())
 }
 
@@ -11338,6 +11408,10 @@ async fn run() -> anyhow::Result<()> {
                     }
                     Commands::Doctor { namespace } => {
                         run_doctor(&read, namespace.as_deref()).await?;
+                    }
+                    Commands::MigrateTaxonomyIds { namespace, dry_run } => {
+                        run_migrate_taxonomy_ids(vector_store.clone(), namespace.as_deref(), dry_run)
+                            .await?;
                     }
                     Commands::Laya { .. } => {
                         unreachable!("handled before store open")

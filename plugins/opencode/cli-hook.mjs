@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readFileSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import plugin, {
@@ -44,6 +45,111 @@ function eventName(event) {
 function noOpReply(name) {
   if (name === 'Stop' || name === 'SubagentStop') return { continue: true }
   return { hookSpecificOutput: { hookEventName: name } }
+}
+
+function asString(value) {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function workingSetScope(projectDir, event) {
+  const sessionId = asString(
+    event?.session_id ?? event?.sessionId ?? event?.sessionID
+  )
+  if (!sessionId) return null
+  try {
+    const real = realpathSync.native(projectDir).replace(/\\/g, '/')
+    const projectRoot = real.length > 1 ? real.replace(/\/+$/u, '') : real
+    return {
+      projectRoot,
+      projectId: createHash('sha256').update(projectRoot, 'utf8').digest('hex'),
+      namespace: mod.adapterStatus().namespace,
+      sessionId,
+      epoch: mod.currentSessionEpoch(sessionId)
+    }
+  } catch {
+    return null
+  }
+}
+
+function canonicalEventId(name, nativeId) {
+  const id = asString(nativeId)
+  return id ? `opencode:${name}:${id}` : undefined
+}
+
+function resultEventId(event) {
+  return canonicalEventId(
+    'PostToolUse',
+    event?.tool_use_id ??
+      event?.toolUseId ??
+      event?.tool_call_id ??
+      event?.toolCallId ??
+      event?.event_id ??
+      event?.eventId ??
+      event?.id
+  )
+}
+
+function textResult(value) {
+  if (typeof value === 'string') {
+    return { rawText: value, outputIsText: true }
+  }
+  if (
+    value &&
+    typeof value === 'object' &&
+    Array.isArray(value.content) &&
+    value.content.every(
+      (part) => part && part.type === 'text' && typeof part.text === 'string'
+    )
+  ) {
+    return {
+      rawText: value.content.map((part) => part.text).join('\n'),
+      outputIsText: true
+    }
+  }
+  return { rawText: null, outputIsText: false }
+}
+
+async function contextReply(scope, name, nativeId) {
+  const output = { hookSpecificOutput: { hookEventName: name } }
+  if (!scope) return output
+  const cycle = await mod.runWorkingSetContextCycle(
+    scope,
+    canonicalEventId(name, nativeId)
+  )
+  if (cycle.changed && cycle.frame) {
+    output.hookSpecificOutput.additionalContext = cycle.frame
+  }
+  return output
+}
+
+async function postToolUseReply(projectDir, event) {
+  const name = 'PostToolUse'
+  const output = { hookSpecificOutput: { hookEventName: name } }
+  const scope = workingSetScope(projectDir, event)
+  if (!scope) return output
+  const result = textResult(event.tool_response)
+  const cycle = await mod.runWorkingSetToolCycle({
+    scope,
+    turnId: asString(event.turn_id ?? event.turnId),
+    eventId: resultEventId(event),
+    toolName: asString(event.tool_name ?? event.toolName) ?? '',
+    toolInput: event.tool_input ?? event.toolInput ?? {},
+    rawText: result.rawText,
+    outputIsText: result.outputIsText,
+    isError:
+      event.is_error === true ||
+      event.isError === true ||
+      event.tool_response?.is_error === true ||
+      event.tool_response?.isError === true,
+    advanceTurn: false
+  })
+  if (cycle.replacementText !== null) {
+    output.hookSpecificOutput.updatedToolOutput = cycle.replacementText
+  }
+  if (cycle.changed && cycle.frame) {
+    output.hookSpecificOutput.additionalContext = cycle.frame
+  }
+  return output
 }
 
 async function main() {
@@ -131,7 +237,37 @@ async function main() {
     await writeStdout(JSON.stringify({ continue: true }))
     return
   }
-  await writeStdout(JSON.stringify(noOpReply(name)))
+  let out
+  if (name === 'SessionStart') {
+    out = await contextReply(
+      workingSetScope(projectDir, event),
+      name,
+      event.event_id ?? event.eventId ?? event.id
+    )
+  } else if (name === 'UserPromptSubmit') {
+    const scope = workingSetScope(projectDir, event)
+    const output = { hookSpecificOutput: { hookEventName: name } }
+    if (scope) {
+      const cycle = await mod.runWorkingSetPromptCycle({
+        scope,
+        promptText: asString(event.prompt) ?? '',
+        turnId: asString(event.turn_id ?? event.turnId),
+        eventId: canonicalEventId(
+          name,
+          event.event_id ?? event.eventId ?? event.id
+        )
+      })
+      if (cycle.changed && cycle.frame) {
+        output.hookSpecificOutput.additionalContext = cycle.frame
+      }
+    }
+    out = output
+  } else if (name === 'PostToolUse') {
+    out = await postToolUseReply(projectDir, event)
+  } else {
+    out = noOpReply(name)
+  }
+  await writeStdout(JSON.stringify(out))
 }
 main().catch(async (err) => {
   const reason = String(err)

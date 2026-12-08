@@ -15,6 +15,8 @@ import {
   markWorkingSetTouches,
   parseGuardValidate,
   prefetchMemoriesForFile,
+  confirmPrefetchDelivery,
+  restorePrefetchDelivery,
   resetState,
   resolveConfig,
   resolveHookProjectDir,
@@ -74,7 +76,73 @@ function createHermesShim() {
   let activeSessionId: string | null = null
   let activeTaskId: string | null = null
   let mutationsSinceNote = 0
+  const mutationsByScope: Map<string, number> = new Map()
   let executeRegistered = false
+
+  function mutationScopeKey(
+    sessionId?: string | null,
+    taskId?: string | null,
+    worktree?: string | null
+  ): string {
+    const wt =
+      (worktree ?? sessionProjectDir ?? process.cwd()).trim() || process.cwd()
+    return JSON.stringify([
+      (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+        '__default_session__',
+      (taskId ?? activeTaskId ?? '__default_task__').trim() ||
+        '__default_task__',
+      canonicalRoot(wt) ?? wt
+    ])
+  }
+
+  function getMutationsSinceNote(
+    sessionId?: string | null,
+    taskId?: string | null,
+    worktree?: string | null
+  ): number {
+    return (
+      mutationsByScope.get(mutationScopeKey(sessionId, taskId, worktree)) ?? 0
+    )
+  }
+
+  function bumpMutationsSinceNote(
+    sessionId?: string | null,
+    taskId?: string | null,
+    worktree?: string | null
+  ): number {
+    const key = mutationScopeKey(sessionId, taskId, worktree)
+    const next = (mutationsByScope.get(key) ?? 0) + 1
+    mutationsByScope.set(key, next)
+    mutationsSinceNote = next
+    return next
+  }
+
+  function resetMutationsSinceNote(
+    sessionId?: string | null,
+    taskId?: string | null,
+    worktree?: string | null
+  ): void {
+    const sid =
+      (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+      '__default_session__'
+    const tid =
+      (taskId ?? activeTaskId ?? '__default_task__').trim() ||
+      '__default_task__'
+    if (worktree && worktree.trim() !== '') {
+      mutationsByScope.set(mutationScopeKey(sid, tid, worktree), 0)
+    }
+    for (const existingKey of Array.from(mutationsByScope.keys())) {
+      try {
+        const [kSid, kTid] = JSON.parse(existingKey) as [string, string, string]
+        if (kSid === sid && kTid === tid) {
+          mutationsByScope.set(existingKey, 0)
+        }
+      } catch {
+        // ignore malformed key
+      }
+    }
+    mutationsSinceNote = 0
+  }
 
   const HERMES_FILE_TOOLS = [
     'read_file',
@@ -237,6 +305,7 @@ function createHermesShim() {
     activeSessionId = null
     activeTaskId = null
     mutationsSinceNote = 0
+    mutationsByScope.clear()
   }
 
   async function injectSubagent(input: any): Promise<void> {
@@ -327,14 +396,19 @@ function createHermesShim() {
     args: Record<string, unknown>
     session_id?: string
   }): Promise<HermesGuard> {
+    const { session_id, active_task_id, worktree } = callState(call)
+    const scopedMutations = getMutationsSinceNote(
+      session_id,
+      active_task_id,
+      worktree
+    )
     if (!config.strictMode) {
-      mutationsSinceNote++
+      bumpMutationsSinceNote(session_id, active_task_id, worktree)
       return { verdict: 'pass' }
     }
     const actionType = call.name
     const payload = JSON.stringify(call.args)
     const cwd = process.cwd()
-    const { session_id, active_task_id, worktree } = callState(call)
     try {
       if (!mcpClient) throw new Error('NeuroStrata MCP client not initialized')
       const text = await mcpClient.callTool('neurostrata_guard_validate', {
@@ -347,7 +421,7 @@ function createHermesShim() {
         cwd,
         is_mutating: true,
         use_sandbox: false,
-        mutations_since_note: mutationsSinceNote
+        mutations_since_note: scopedMutations
       })
       const result = parseGuardValidate(text)
       if (result.verdict === 'reject') {
@@ -382,7 +456,7 @@ function createHermesShim() {
       }
       return { verdict: 'unavailable', message }
     }
-    mutationsSinceNote++
+    bumpMutationsSinceNote(session_id, active_task_id, worktree)
     return { verdict: 'pass' }
   }
 
@@ -400,18 +474,25 @@ function createHermesShim() {
         asString(input?.filePath) ??
         asString(input?.path)
       if (filePath) {
+        const delivery: {
+          handle?: import('@neurostrata/plugin-core').PrefetchDeliveryHandle
+        } = {}
         try {
           const snippets = await prefetchMemoriesForFile(
             config.namespace,
             filePath,
-            { projectRoot: sessionProjectDir }
+            { projectRoot: sessionProjectDir, delivery }
           )
           if (snippets.length > 0) {
             console.info(
               `[NeuroStrata] File-touch recall for ${filePath}\n${snippets.join('\n')}`
             )
+            confirmPrefetchDelivery(config.namespace, filePath, delivery.handle)
+          } else {
+            restorePrefetchDelivery(config.namespace, filePath, delivery.handle)
           }
         } catch (error) {
+          restorePrefetchDelivery(config.namespace, filePath, delivery.handle)
           console.warn('[NeuroStrata] File-touch prefetch failed', {
             file: filePath,
             error: String(error)
@@ -439,7 +520,11 @@ function createHermesShim() {
         name === 'neurostrata_task_complete' ||
         args.note !== undefined
       ) {
-        mutationsSinceNote = 0
+        resetMutationsSinceNote(
+          hostSession ?? activeSessionId,
+          taskId ?? activeTaskId,
+          asString(args.worktree) ?? sessionProjectDir ?? process.cwd()
+        )
       }
       if (name === 'neurostrata_task_complete') activeTaskId = null
       else if (taskId) activeTaskId = taskId

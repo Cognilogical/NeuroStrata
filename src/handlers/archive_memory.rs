@@ -158,6 +158,23 @@ pub async fn archive_memory(
         ));
     }
 
+    // Issue #436: archiving an in-progress task hides it from recall while
+    // leaving its claim live in the push gate and session-start snapshot.
+    // Refuse and name both ways out so the caller never strands a claim.
+    if payload.memory_type == "task"
+        && payload
+            .metadata
+            .get("task")
+            .and_then(|t| t.get("status"))
+            .and_then(|s| s.as_str())
+            == Some("in_progress")
+    {
+        return ArchiveOutcome::Invalid(format!(
+            "ERROR: Task {} is in_progress and cannot be archived while claimed. Release it first via neurostrata_task_update (status: \"open\"), or drop it via neurostrata_task_complete (resolution: \"wont_do\", reason: \"...\").",
+            effective_id
+        ));
+    }
+
     let now_ts = chrono::Utc::now().timestamp();
     payload
         .metadata
