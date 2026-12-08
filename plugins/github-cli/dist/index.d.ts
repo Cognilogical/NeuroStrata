@@ -242,11 +242,58 @@ export declare function buildToolCallRequest(id: number, name: string, args: unk
 export declare function buildToolsListRequest(id: number): JsonRpcRequest;
 export declare function extractToolText(result: unknown): string;
 export declare function extractToolNames(result: unknown): string[];
+export type SessionEventKind = 'start' | 'end' | 'compact';
+/** One lifecycle report for the daemon's `POST /session/event`. */
+export interface SessionEventBody {
+    namespace: string;
+    session_id: string;
+    folder: string;
+    kind: SessionEventKind;
+    reason?: string;
+    replaces?: string;
+    replaced_ended?: boolean;
+    excerpt?: string;
+}
+/** A hook must finish within the harness budget even when the daemon hangs. */
+export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
+/** Reports kept for a retry, oldest dropped first. */
+export declare const SESSION_EVENT_PENDING_MAX = 10;
+/** A report older than this no longer describes the session; it is dropped. */
+export declare const SESSION_EVENT_PENDING_TTL_MS: number;
+/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
+export declare function sessionEventEndpoint(endpoint: string): string;
+/** A handoff note the daemon shows a starting session. */
+export interface SessionHandoff {
+    task_id?: string;
+    title?: string;
+    at?: string;
+    reason?: string;
+    note?: string;
+}
+export interface SessionEventResult {
+    ok: boolean;
+    status: number;
+    handoffs?: SessionHandoff[];
+}
+/**
+ * The handoffs a starting session should read first, one line each; empty
+ * when there are none.
+ */
+export declare function renderHandoffs(handoffs: SessionHandoff[] | undefined): string;
+/**
+ * Keeps a report for a retry in `active_session.json` (#467's lock). Its
+ * excerpt is not written: `transcriptPath` is, and the excerpt is read from
+ * it again when the report goes out.
+ */
+export declare function queuePendingSessionEvent(projectRoot: string, body: SessionEventBody, now?: number, transcriptPath?: string): boolean;
 export declare class NeuroStrataMCPClient {
     private readonly endpoint;
     private readonly token;
     private readonly timeoutMs;
     private requestId;
+    /** Project folder whose pending lifecycle reports go out before the next
+     *  call; set once a report could not be delivered. */
+    private pendingRoot;
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
      *  rather than an opaque throw. Cleared on every callTool. */
@@ -259,6 +306,30 @@ export declare class NeuroStrataMCPClient {
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
     callTool(name: string, args: unknown): Promise<string>;
+    /**
+     * POSTs one lifecycle report. Never throws: a daemon that is down or hung
+     * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
+     * older daemon without the route gives `{ok: false, status: 404}`.
+     */
+    postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
+    /**
+     * Sends a lifecycle report after any earlier ones still pending for
+     * `projectRoot`, keeping order. A report the daemon did not answer is
+     * kept for a retry before this session's next NeuroStrata call. When an
+     * earlier report finds the daemon still away, this one is queued without
+     * a second request, so a hook waits for one timeout at most.
+     */
+    sendSessionEvent(body: SessionEventBody, projectRoot: string, transcriptPath?: string): Promise<SessionEventResult>;
+    /**
+     * Sends the reports pending for `projectRoot`, oldest first, removing each
+     * from the file once the daemon answers it. Returns false when the daemon
+     * is away; that report and the later ones stay. Two runners may send the
+     * same report: the daemon applies a replay as a no-op (an end finds the
+     * claim already ended, a start finds it already moved).
+     */
+    flushSessionEvents(projectRoot: string): Promise<boolean>;
+    /** Bind the folder whose pending reports go out before the next call. */
+    watchPendingSessionEvents(projectRoot: string): void;
     listToolNames(timeoutMs?: number): Promise<string[]>;
     private post;
 }
@@ -885,6 +956,73 @@ export declare function fetchContextPlan(opts: {
     include_code_ast?: boolean;
     project_root?: string;
 }): Promise<string>;
+/** The handoff excerpt cap; the daemon caps too. */
+export declare const HANDOFF_EXCERPT_MAX = 600;
+/** How long after a Claude `/clear` end its start may claim the pairing. */
+export declare const ENDING_SESSION_MAX_AGE_MS = 30000;
+/**
+ * The last assistant message in a JSONL transcript (Claude Code's
+ * `{type: "assistant", message: {content}}` or Codex's
+ * `{payload: {role: "assistant", content}}`), whitespace folded and cut to
+ * `max` characters. Undefined when there is none or the file is unreadable.
+ */
+export declare function lastAssistantExcerpt(transcriptPath: string | undefined, max?: number): string | undefined;
+/**
+ * The session a starting one replaces, from harness facts only:
+ * - Claude Code: a `clear` start in the same Claude process (`CLAUDE_PID`)
+ *   and folder as a `clear` end recorded within ENDING_SESSION_MAX_AGE_MS
+ *   (Claude runs that end to completion before the start).
+ * - Codex: a `clear` start in the same Codex process
+ *   (`NEUROSTRATA_HARNESS_PID`, set by the runner) and folder as the last
+ *   start seen there; Codex ends the old session only later, so the daemon
+ *   is told it ended (`replacedEnded`).
+ * Any other start replaces nothing.
+ */
+export declare function findReplacedSession(event: Record<string, unknown>, env: Record<string, string | undefined>, state: Record<string, unknown> | null, folder: string, now?: number): {
+    sessionId: string;
+    replacedEnded: boolean;
+    key: string;
+    map: string;
+} | undefined;
+/**
+ * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
+ * handoff note on the session's tasks, and on `end` to end its claims. A
+ * Claude `/clear` end first records itself under its Claude process, so the
+ * start that follows can take its claims over. Never throws.
+ */
+export declare function writeSessionHandoff(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
+/**
+ * SessionStart: reports the start, naming the session it replaces when the
+ * harness facts show one (see findReplacedSession). Returns the daemon's
+ * reply, whose `handoffs` the start frame shows. Never throws.
+ */
+export declare function reportSessionStart(event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<SessionEventResult | undefined>;
+/**
+ * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
+ * or undefined. `session.created` in the folder reports a start that
+ * replaces nothing (`/new` opens a new session beside the old one); a
+ * subagent's child session (`parentID`) is not reported, its calls count as
+ * the parent's. `session.compaction.ended` reports `compact`;
+ * `session.deleted` reports `end`. Both count for any session but one seen
+ * starting in another folder or as a child (`notOurs`), or whose event
+ * names another folder: a session resumed after the plugin subscribed sends
+ * no `session.created`. Plain exit sends no event, so those claims age out.
+ */
+export declare function openCodeSessionReport(event: unknown, folder: string, notOurs: Set<string>): SessionEventBody | undefined;
+/**
+ * Reads OpenCode's event stream (`ctx.event.subscribe()` returns an async
+ * iterable) for the life of the plugin and reports each mapped event. A
+ * stream that ends or fails stops the reports, never the plugin.
+ */
+export declare function watchOpenCodeSessions(stream: unknown, folder: string): Promise<void>;
+/**
+ * A hook runner's lifecycle step, the same on every runner: SessionEnd and
+ * PreCompact report the handoff; SessionStart reports the start and returns
+ * the handoff text its frame shows. Event names match in any case (Copilot
+ * CLI spells them in camelCase). Never throws; '' when there is nothing to
+ * show.
+ */
+export declare function lifecycleHookStep(name: string, event: Record<string, unknown>, env?: Record<string, string | undefined>): Promise<string>;
 export declare function createHarnessPlugin(pluginId?: string, harnessName?: string): {
     id: string;
     name: string;
