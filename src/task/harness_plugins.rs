@@ -548,19 +548,24 @@ fn repair_installer_hook_command(
 const CLAUDE_FILE_TOOLS_MATCHER: &str = "Read|Write|Edit|MultiEdit|Bash|Task";
 
 /// The NeuroStrata MCP tools whose PreToolUse runs the runner so it can pass
-/// the session's project folder as `worktree` and record the harness's
-/// session id on a claim (task_claim, and a task_update that names a
-/// session). Claude Code and Codex both name an MCP tool
-/// `mcp__<server>__<tool>` in hook payloads and matchers (Codex 0.170:
-/// `McpHandler::hook_tool_name_for`, which also accepts an `updatedInput`
-/// rewrite of MCP arguments).
-const SESSION_SCOPE_MATCHER: &str = "mcp__.*__neurostrata_(task_claim|task_update|get_snapshot)";
-/// The session-scope matcher older installers wrote, before task_update was
-/// in it.
-const LEGACY_SESSION_SCOPE_MATCHER: &str = "mcp__.*__neurostrata_(task_claim|get_snapshot)";
+/// the session's project folder as `worktree` (task_claim, get_snapshot) and
+/// stamp the harness's session id: every tool in `SESSION_STAMPED_TOOLS` in
+/// plugins/core/index.ts, which a test keeps equal to this list. A tool the
+/// matcher leaves out never reaches the runner, so its call reaches the
+/// daemon without the caller's session. Claude Code and Codex both name an
+/// MCP tool `mcp__<server>__<tool>` in hook payloads and matchers (Codex
+/// 0.170: `McpHandler::hook_tool_name_for`, which also accepts an
+/// `updatedInput` rewrite of MCP arguments).
+const SESSION_SCOPE_MATCHER: &str = "mcp__.*__neurostrata_(task_claim|task_update|task_complete|get_snapshot|memories_for_file|related|search_memory|sparql_query|retrieve_context|get_memory|get_neighborhood)";
+/// The session-scope matchers older installers wrote: before task_update was
+/// in it, and before every stamped tool was.
+const LEGACY_SESSION_SCOPE_MATCHERS: [&str; 2] = [
+    "mcp__.*__neurostrata_(task_claim|get_snapshot)",
+    "mcp__.*__neurostrata_(task_claim|task_update|get_snapshot)",
+];
 
-/// Rewrite the installer's own PreToolUse entries that still carry
-/// [`LEGACY_SESSION_SCOPE_MATCHER`] to [`SESSION_SCOPE_MATCHER`], so an
+/// Rewrite the installer's own PreToolUse entries that still carry one of
+/// [`LEGACY_SESSION_SCOPE_MATCHERS`] to [`SESSION_SCOPE_MATCHER`], so an
 /// upgrade widens that entry instead of adding a second one that would run
 /// the runner twice. `owned` says whether a hook command runs the
 /// installer's runner; a user's own entry is left as it is.
@@ -572,7 +577,11 @@ fn widen_legacy_session_scope(
         return;
     };
     for entry in entries {
-        if entry.get("matcher").and_then(Value::as_str) != Some(LEGACY_SESSION_SCOPE_MATCHER) {
+        let older = entry
+            .get("matcher")
+            .and_then(Value::as_str)
+            .is_some_and(|m| LEGACY_SESSION_SCOPE_MATCHERS.contains(&m));
+        if !older {
             continue;
         }
         let hooks_arr = entry.get("hooks").and_then(Value::as_array);
@@ -6906,7 +6915,7 @@ export default {};
         ] {
             assert!(matcher.is_match(name), "{name}");
         }
-        assert!(!matcher.is_match("mcp__neurostrata__neurostrata_search_memory"));
+        assert!(!matcher.is_match("mcp__neurostrata__neurostrata_add_memory"));
         for user_matcher in ["apply_patch|Bash", "apply_patch|Bash|Read"] {
             let path = tmp.path().join(".codex/hooks.json");
             std::fs::write(
@@ -6933,12 +6942,18 @@ export default {};
         }
     }
 
-    /// An install made before task_update joined the session-scope matcher
-    /// is widened in place on the next run, for Claude and Codex: one entry,
-    /// never a second one running the runner again. A user's own entry with
-    /// the old matcher stays.
+    /// An install made with an older session-scope matcher (before
+    /// task_update, or before every stamped tool) is widened in place on the
+    /// next run, for Claude and Codex: one entry, never a second one running
+    /// the runner again. A user's own entry with the old matcher stays.
     #[test]
     fn an_older_session_scope_matcher_is_widened_in_place() {
+        for legacy in LEGACY_SESSION_SCOPE_MATCHERS {
+            older_session_scope_matcher_is_widened(legacy);
+        }
+    }
+
+    fn older_session_scope_matcher_is_widened(legacy: &str) {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
         for harness in ["claude", "codex"] {
@@ -6966,10 +6981,10 @@ export default {};
                 .clone();
             pre.retain(|e| e["matcher"] != json!(SESSION_SCOPE_MATCHER));
             let mut older = ours.clone();
-            older["matcher"] = json!(LEGACY_SESSION_SCOPE_MATCHER);
+            older["matcher"] = json!(legacy);
             pre.push(older);
             pre.push(json!({
-                "matcher": LEGACY_SESSION_SCOPE_MATCHER,
+                "matcher": legacy,
                 "hooks": [{ "type": "command", "command": "echo user-hook" }]
             }));
             std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
@@ -6991,7 +7006,7 @@ export default {};
                 .collect();
             assert_eq!(
                 matchers,
-                vec![SESSION_SCOPE_MATCHER, LEGACY_SESSION_SCOPE_MATCHER],
+                vec![SESSION_SCOPE_MATCHER, legacy],
                 "{harness}: {doc}"
             );
             let widened = doc["hooks"]["PreToolUse"]
@@ -7001,6 +7016,39 @@ export default {};
                 .find(|e| e["matcher"] == json!(SESSION_SCOPE_MATCHER))
                 .unwrap();
             assert_eq!(widened["hooks"], ours["hooks"], "{harness}: {doc}");
+        }
+    }
+
+    /// The runner rewrites exactly the calls the core plugin stamps with the
+    /// session id: the installed matcher names every tool in
+    /// `SESSION_STAMPED_TOOLS` (plugins/core/index.ts) and no other.
+    #[test]
+    fn the_session_scope_matcher_lists_every_stamped_tool() {
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/core/index.ts");
+        let src = std::fs::read_to_string(&core).expect("plugins/core/index.ts");
+        let decl = src
+            .find("const SESSION_STAMPED_TOOLS = [")
+            .expect("SESSION_STAMPED_TOOLS in plugins/core/index.ts");
+        let rest = &src[decl..];
+        let open = rest.find('[').expect("array start") + 1;
+        let close = open + rest[open..].find(']').expect("array end");
+        let stamped: Vec<&str> = rest[open..close]
+            .split(',')
+            .map(|item| item.trim().trim_matches(|c| c == '\'' || c == '"'))
+            .filter(|item| !item.is_empty())
+            .map(|item| item.strip_prefix("neurostrata_").expect(item))
+            .collect();
+        let listed: Vec<&str> = SESSION_SCOPE_MATCHER
+            .strip_prefix("mcp__.*__neurostrata_(")
+            .and_then(|s| s.strip_suffix(')'))
+            .expect("matcher shape")
+            .split('|')
+            .collect();
+        assert_eq!(listed, stamped);
+        let matcher = regex::Regex::new(SESSION_SCOPE_MATCHER).unwrap();
+        for other in ["add_memory", "task_list", "append_log"] {
+            let name = format!("mcp__neurostrata__neurostrata_{other}");
+            assert!(!matcher.is_match(&name), "{name}");
         }
     }
 
