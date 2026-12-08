@@ -27,12 +27,21 @@ for d in plugins/claude plugins/codex plugins/github-cli plugins/hermes plugins/
   fi
 done
 
-# Fail if tracked dist output drifted. Sourcemap `*.map` files are excluded:
-# their bytes embed platform-specific source paths, so a Windows rebuild
-# legitimately differs from a POSIX-built committed copy. The `.js` bundle and
-# `.d.ts` declarations are the deterministic artifacts the guard protects.
+# Fail if tracked dist output drifted. On POSIX (Ubuntu/macOS), all 28 tracked
+# artifacts — including sourcemaps (`*.map`), `.d.ts`, and adapter copies — are
+# checked byte-identically (#535). On Windows (`core.autocrlf=true`), the checkout
+# turns `index.ts` into CRLF so `sourcesContent` inside adapter `*.map` files
+# embeds `\r\n`; the Windows runner therefore checks `.js` and `.d.ts` only while
+# the Ubuntu leg guards the full 28-file set including `*.map`.
 status=0
-drift=$(git diff --name-only -- 'plugins/*/dist' 'plugins/*/dist/**' ':!plugins/*/dist/*.map' ':!plugins/*/dist/**/*.map' || true)
+map_exclude=()
+case "$(uname -s 2>/dev/null || echo unknown)" in
+  MINGW*|MSYS*|CYGWIN*|Windows_NT)
+    map_exclude=(':!plugins/*/dist/*.map' ':!plugins/*/dist/**/*.map')
+    ;;
+esac
+
+drift=$(git diff --name-only -- 'plugins/*/dist' 'plugins/*/dist/**' "${map_exclude[@]}" || true)
 if [ -n "$drift" ]; then
   echo "::error::Plugin dist drift detected. Rebuild plugins and commit the updated dist/ output." >&2
   printf '%s\n' "$drift"
@@ -40,7 +49,7 @@ if [ -n "$drift" ]; then
 fi
 
 # Also catch newly generated untracked files inside tracked dist dirs.
-untracked=$(git ls-files --others --exclude-standard -- 'plugins/*/dist' 'plugins/*/dist/**' ':!plugins/*/dist/*.map' ':!plugins/*/dist/**/*.map' || true)
+untracked=$(git ls-files --others --exclude-standard -- 'plugins/*/dist' 'plugins/*/dist/**' "${map_exclude[@]}" || true)
 if [ -n "$untracked" ]; then
   echo "::error::Untracked plugin dist files detected:" >&2
   printf '%s\n' "$untracked"

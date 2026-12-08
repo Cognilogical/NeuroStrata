@@ -1979,20 +1979,37 @@ describe('prefetch shared-ID ownership (#569)', () => {
   it('releases a shared id that was never actually delivered (deny original, confirm overlap)', async () => {
     const { server } = await fileRecallDaemon(xBody)
     try {
-      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts')
+      const boxA = {}
+      const boxB = {}
+      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
+        delivery: boxA
+      })
       assert.equal(a.length, 1)
       assert.ok(injectedMemoryIds.has('mem-x:'))
 
-      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts')
+      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
+        delivery: boxB
+      })
       assert.deepEqual(
         b,
         [],
         'overlapping prefetch does not re-send the shared snippet'
       )
+      assert.equal(
+        pendingIdOwners.get('mem-x:'),
+        2,
+        'overlapping prefetch must share ownership of the pending id'
+      )
 
-      restorePrefetchDelivery('shared-ns', 'src/a.ts') // original denied
-      confirmPrefetchDelivery('shared-ns', 'src/b.ts') // overlap confirmed (no snippet)
+      restorePrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle) // original denied
+      assert.ok(
+        injectedMemoryIds.has('mem-x:'),
+        'shared claim must keep the id alive while the overlap is still pending'
+      )
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
 
+      confirmPrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle) // overlap confirmed (no snippet)
+      assert.equal(pendingIdOwners.has('mem-x:'), false)
       assert.ok(
         !injectedMemoryIds.has('mem-x:'),
         'an id never delivered to any caller must be released from session dedup'
@@ -2006,11 +2023,24 @@ describe('prefetch shared-ID ownership (#569)', () => {
   it('keeps a shared id that the original actually delivered (confirm original, deny overlap)', async () => {
     const { server } = await fileRecallDaemon(xBody)
     try {
-      await prefetchMemoriesForFile('shared-ns', 'src/a.ts')
-      await prefetchMemoriesForFile('shared-ns', 'src/b.ts')
+      const boxA = {}
+      const boxB = {}
+      await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
+        delivery: boxA
+      })
+      await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
+        delivery: boxB
+      })
+      assert.equal(
+        pendingIdOwners.get('mem-x:'),
+        2,
+        'overlapping prefetch must share ownership of the pending id'
+      )
 
-      confirmPrefetchDelivery('shared-ns', 'src/a.ts') // original delivered X
-      restorePrefetchDelivery('shared-ns', 'src/b.ts') // overlap denied
+      confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle) // original delivered X
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
+      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle) // overlap denied
+      assert.equal(pendingIdOwners.has('mem-x:'), false)
 
       assert.ok(
         injectedMemoryIds.has('mem-x:'),

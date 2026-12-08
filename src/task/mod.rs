@@ -291,14 +291,17 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
         .and_then(|t| t.get("history"))
         .and_then(Value::as_array)
         .and_then(|history| {
-            history
-                .iter()
-                .rev()
-                .find_map(|entry| entry.get("note").and_then(Value::as_str))
+            // Trailing history entries with no `note` field or blank notes are
+            // skipped so an earlier non-empty note is still found.
+            history.iter().rev().find_map(|entry| {
+                entry
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|note| !note.is_empty())
+                    .map(str::to_string)
+            })
         })
-        .map(str::trim)
-        .filter(|note| !note.is_empty())
-        .map(str::to_string)
 }
 
 /// Pack Golden Rules into a byte budget: whole rules while they fit, then the
@@ -505,6 +508,60 @@ mod session_start_section_tests {
         let section = format_golden_rules_section(&rules);
         assert!(section.contains("`a`: "), "{section}");
         assert!(section.contains("more Golden Rules"), "{section}");
+    }
+
+    #[test]
+    fn latest_task_note_returns_the_latest_trimmed_note_and_skips_blanks() {
+        let task_with_history = |history: Value| MemoryPayload {
+            content: "task work".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "history": history
+                }
+            }),
+        };
+
+        // Reverse scan returns the latest note rather than the first, and trims
+        // surrounding whitespace.
+        let payload = task_with_history(json!([
+            { "status": "open", "note": "first note" },
+            { "status": "in_progress", "note": "  latest handoff note \n" }
+        ]));
+        assert_eq!(
+            latest_task_note(&payload).as_deref(),
+            Some("latest handoff note")
+        );
+
+        // Trailing history entries with no `note` field or a blank/whitespace
+        // `note` are skipped so an earlier non-empty note is still found.
+        let with_trailing_noteless = task_with_history(json!([
+            { "status": "open", "note": "earlier note" },
+            { "status": "in_progress", "note": "kept note" },
+            { "status": "in_progress" },
+            { "status": "in_progress", "note": null },
+            { "status": "in_progress", "note": "   \t\n  " }
+        ]));
+        assert_eq!(
+            latest_task_note(&with_trailing_noteless).as_deref(),
+            Some("kept note")
+        );
+
+        // When every note in history is empty or whitespace-only, None is returned.
+        let blank_latest = task_with_history(json!([
+            { "status": "open", "note": "" },
+            { "status": "in_progress", "note": "   \t\n  " }
+        ]));
+        assert_eq!(latest_task_note(&blank_latest), None);
+
+        // A task with no history array yields None.
+        let no_history = task_with_history(json!([]));
+        assert_eq!(latest_task_note(&no_history), None);
     }
 }
 
@@ -17322,6 +17379,78 @@ exit 0
             entry["task_ids"],
             json!(["MyProj-tnew", "MyProj-told"]),
             "the older claim is recorded without taking the primary slot"
+        );
+    }
+
+    #[test]
+    fn persist_session_file_removes_stale_handoff_note_when_active_task_has_none() {
+        let root = git_checkout();
+        let task_with_note = MemoryPayload {
+            content: "first task".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses_1",
+                    "updated_at": "2026-06-01T00:00:00Z",
+                    "history": [
+                        { "status": "in_progress", "note": "previous task handoff" }
+                    ]
+                }
+            }),
+        };
+        persist_session_file_dropping_stale(
+            root.path(),
+            "MyProj",
+            &[],
+            Some(("MyProj-t1", &task_with_note)),
+            &[],
+            None,
+            &session_home_dirs(),
+        );
+        let after_first = stored_session(root.path());
+        assert_eq!(
+            after_first.get("handoff_note"),
+            Some(&json!("previous task handoff")),
+            "the first active task's note is persisted to active_session.json"
+        );
+
+        let task_without_note = MemoryPayload {
+            content: "second task".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses_1",
+                    "updated_at": "2026-06-02T00:00:00Z",
+                    "history": [
+                        { "status": "in_progress" }
+                    ]
+                }
+            }),
+        };
+        persist_session_file_dropping_stale(
+            root.path(),
+            "MyProj",
+            &[],
+            Some(("MyProj-t2", &task_without_note)),
+            &[],
+            None,
+            &session_home_dirs(),
+        );
+        let after_second = stored_session(root.path());
+        assert_eq!(
+            after_second.get("handoff_note"),
+            None,
+            "a previous task's handoff_note must be removed when the new active task has no note"
         );
     }
 
