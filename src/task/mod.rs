@@ -24,7 +24,8 @@ pub mod tool_receipts;
 pub mod wiring;
 
 use crate::formal_kernel::{
-    evaluate_claim_decision, KernelClaimDecision, KernelClaimState, KernelHolderRelation,
+    evaluate_claim_decision, may_change_status, KernelClaimDecision, KernelClaimState,
+    KernelHolderRelation,
 };
 use crate::judgment::DeduplicationChecker;
 use crate::store::LadybugStore;
@@ -6095,6 +6096,52 @@ pub(crate) async fn claim_into(
     })
 }
 
+/// The holder check on a status change (`task_update`) and on `task_complete`:
+/// the refusal text when `caller_session` may not change `task`'s status,
+/// else `None`. The message names the holder, when it was last seen, and both
+/// ways forward. Only an in-progress task is held, as the claim view shows it.
+pub(crate) fn refuse_non_holder(
+    task: &Value,
+    caller_session: Option<&str>,
+    now: i64,
+) -> Option<String> {
+    let read = claim::read_claim(task);
+    let state = if task.get("status").and_then(Value::as_str) == Some("in_progress") {
+        claim::liveness(read.as_ref(), claim::updated_at_of(Some(task), now), now)
+    } else {
+        KernelClaimState::Stale
+    };
+    let allowed = may_change_status(
+        claim::is_session(caller_session),
+        read.as_ref().is_some_and(|c| !c.legacy),
+        claim::relation_of(read.as_ref(), caller_session),
+        state,
+    );
+    if allowed {
+        return None;
+    }
+    let c = read?;
+    let agent = c
+        .holder
+        .agent_id
+        .as_deref()
+        .map(|a| format!(", agent '{a}'"))
+        .unwrap_or_default();
+    let seen = c
+        .seen_at
+        .as_deref()
+        .and_then(|t| gate::age_of_timestamp(t, now))
+        .unwrap_or(0);
+    Some(format!(
+        "is held by {} (session '{}'{}), last seen {}s ago: only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true and a reason.",
+        claim::legacy_view(task).assignee.unwrap_or("unknown"),
+        c.holder.session_id,
+        agent,
+        seen,
+        gate::STALE_AFTER_SECS / 60
+    ))
+}
+
 /// The caller's scope, resolved and then judged like an explicit one.
 async fn judged_scope(
     args: &Value,
@@ -6754,6 +6801,18 @@ pub async fn handle_task_update(
         );
     }
     let from = task.status();
+    if target.is_some_and(|to| to != from) {
+        let now = chrono::Utc::now().timestamp();
+        let row = task
+            .payload
+            .metadata
+            .get("task")
+            .cloned()
+            .unwrap_or_default();
+        if let Some(why) = refuse_non_holder(&row, arg_str(&args, "session_id"), now) {
+            return format!("ERROR: task {} {}", id, why);
+        }
+    }
     let mut new_claim = false;
     let history_before = task
         .task_field("history")
@@ -7508,6 +7567,13 @@ pub async fn handle_task_complete(
             "ERROR: task {} is already done. Reopen it first (neurostrata_task_update with status 'open') if there is more work.",
             id
         ));
+    }
+    if let Some(why) = refuse_non_holder(
+        task.payload.metadata.get("task").unwrap_or(&Value::Null),
+        arg_str(&args, "session_id"),
+        now,
+    ) {
+        return Err(format!("ERROR: task {} {}", id, why));
     }
 
     let mut redactions = Vec::new();
@@ -17130,6 +17196,27 @@ exit 0
         handle_task_claim(args, store.clone()).await
     }
 
+    async fn update_with(store: &Arc<dyn VectorStore>, id: &str, extra: Value) -> String {
+        let mut args = json!({ "namespace": "MyProj", "id": id });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        handle_task_update(args, emb(), store.clone()).await
+    }
+
+    async fn complete_with(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        extra: Value,
+    ) -> Result<String, String> {
+        let mut args = json!({ "namespace": "MyProj", "id": id, "reason": "shipped",
+                               "memory": { "content": "the lesson of this work" } });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        handle_task_complete(args, emb(), store.clone(), None, quiet_bus()).await
+    }
+
     #[tokio::test]
     async fn a_subagent_of_the_holder_reclaims_idempotently() {
         let store = store_with_namespace("MyProj").await;
@@ -17245,6 +17332,185 @@ exit 0
         let task = stored_task(&store, &id).await;
         assert!(!task.to_string().contains(secret), "{task}");
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+    }
+
+    #[tokio::test]
+    async fn only_the_holder_changes_status() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        for status in ["open", "blocked"] {
+            let refused = update_with(
+                &store,
+                &id,
+                json!({ "session_id": "ses_b", "status": status, "note": "mine now" }),
+            )
+            .await;
+            assert!(refused.starts_with("ERROR"), "{status}: {refused}");
+            assert!(refused.contains("ses_a"), "names the holder: {refused}");
+            assert!(refused.contains("last seen"), "{refused}");
+            assert!(
+                refused.contains("stale") && refused.contains("takeover"),
+                "{refused}"
+            );
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["status"], "in_progress", "{task}");
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+        }
+        let blocked = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "status": "blocked", "note": "waits" }),
+        )
+        .await;
+        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+    }
+
+    #[tokio::test]
+    async fn anyone_may_add_a_note() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let before = stored_task(&store, &id).await;
+        let note = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "note": "seen it" }),
+        )
+        .await;
+        assert!(!note.starts_with("ERROR"), "{note}");
+        // A same-status update is a note, not a change of status.
+        let same = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "note": "still going" }),
+        )
+        .await;
+        assert!(!same.starts_with("ERROR"), "{same}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"], before["claim"]["holder"], "{task}");
+        assert_eq!(
+            task["claim"]["seen_at"], before["claim"]["seen_at"],
+            "{task}"
+        );
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["note"], "still going", "{task}");
+    }
+
+    #[tokio::test]
+    async fn only_the_holder_completes() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let refused = complete_with(&store, &id, json!({ "session_id": "ses_b" }))
+            .await
+            .expect_err("another session may not complete");
+        assert!(refused.contains("ses_a"), "{refused}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+
+        complete_with(&store, &id, json!({ "session_id": "ses_a" }))
+            .await
+            .expect("the holder completes");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "done", "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "completed", "{task}");
+    }
+
+    /// The shipped task agent works under its parent's session: it notes,
+    /// changes the status of and completes the tasks its parent claimed.
+    #[tokio::test]
+    async fn the_holders_subagent_completes() {
+        let store = store_with_namespace("MyProj").await;
+        let sub = |extra: Value| {
+            let mut args = json!({ "session_id": "ses_a", "agent_id": "agent_x" });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            args
+        };
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let note = update_with(&store, &id, sub(json!({ "note": "step 3 of 5" }))).await;
+        assert!(!note.starts_with("ERROR"), "{note}");
+        assert_eq!(
+            stored_task(&store, &id).await["claim"]["holder"],
+            json!({ "session_id": "ses_a" })
+        );
+        complete_with(&store, &id, sub(json!({})))
+            .await
+            .expect("the holder's subagent completes");
+        assert_eq!(stored_task(&store, &id).await["status"], "done");
+
+        let other = create_task(&store, "MyProj", "more work", 2).await;
+        claim_as(&store, &other, "ses_a").await;
+        let blocked = update_with(
+            &store,
+            &other,
+            sub(json!({ "status": "blocked", "note": "waits on CI" })),
+        )
+        .await;
+        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        assert_eq!(stored_task(&store, &other).await["status"], "blocked");
+    }
+
+    #[tokio::test]
+    async fn a_call_without_a_session_is_unchanged() {
+        let store = store_with_namespace("MyProj").await;
+        for session in [None, Some(""), Some("unknown")] {
+            let with_session = |mut args: Value| {
+                if let Some(s) = session {
+                    args["session_id"] = json!(s);
+                }
+                args
+            };
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            let blocked = update_with(
+                &store,
+                &id,
+                with_session(json!({ "status": "blocked", "note": "waits" })),
+            )
+            .await;
+            assert!(!blocked.starts_with("ERROR"), "{session:?}: {blocked}");
+            assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+
+            let id = create_task(&store, "MyProj", "other work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            complete_with(&store, &id, with_session(json!({})))
+                .await
+                .unwrap_or_else(|e| panic!("{session:?}: {e}"));
+            assert_eq!(stored_task(&store, &id).await["status"], "done");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_claim_is_not_holder_checked() {
+        let store = store_with_namespace("MyProj").await;
+        let legacy = |t: &mut Value| {
+            t["status"] = json!("in_progress");
+            t["assignee"] = json!("agent-a");
+            t["session_id"] = json!("ses_a");
+            t["updated_at"] = stamp_secs_ago(10);
+        };
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        edit_task(&store, &id, legacy).await;
+        let blocked = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "blocked", "note": "x" }),
+        )
+        .await;
+        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+
+        let id = create_task(&store, "MyProj", "other work", 2).await;
+        edit_task(&store, &id, legacy).await;
+        assert!(stored_task(&store, &id).await["claim"].is_null());
+        complete_with(&store, &id, json!({ "session_id": "ses_b" }))
+            .await
+            .expect("a legacy claim keeps main's behavior");
     }
 
     #[tokio::test]
@@ -26327,7 +26593,7 @@ exit 0
                 json!({
                     "id": id,
                     "namespace": "MyProj",
-                    "session_id": "sess-atomic-fault",
+                    "session_id": "ses_a",
                     "follow_up_tasks": [{"title": "should not exist"}],
                     "memory": { "content": "lesson" }
                 }),
@@ -26405,7 +26671,7 @@ exit 0
             json!({
                 "id": id,
                 "namespace": "MyProj",
-                "session_id": "sess-enrich",
+                "session_id": "ses_a",
                 "memory": {
                     "content": "govern the seeded file and a missing one",
                     "memory_type": "rule",
@@ -26487,12 +26753,12 @@ exit 0
         let id = create_task(&store, "MyProj", "done twice", 2).await;
         claim(&store, &id).await;
         handle_task_complete(
-            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson once"}}),
+            json!({"id": id, "namespace": "MyProj", "session_id":"ses_a", "memory":{"content":"lesson once"}}),
             Arc::new(StubEmbedder), store.clone(), None, Arc::new(crate::events::ThalamicBus::new(16)),
         ).await.unwrap();
         let before = store.list("MyProj", None, None).await.unwrap().len();
         let err = handle_task_complete(
-            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson twice"}, "follow_up_tasks":[{"title":"nope"}]}),
+            json!({"id": id, "namespace": "MyProj", "session_id":"ses_a", "memory":{"content":"lesson twice"}, "follow_up_tasks":[{"title":"nope"}]}),
             Arc::new(StubEmbedder), store.clone(), None, Arc::new(crate::events::ThalamicBus::new(16)),
         ).await.unwrap_err();
         assert!(err.contains("already done"), "{err}");
@@ -26509,7 +26775,7 @@ exit 0
 
         // Failed completion (pre-commit validation failure) leaves no writes.
         let err = handle_task_complete(
-            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":"not-an-object", "follow_up_tasks":[{"title":"old spec"}]}),
+            json!({"id": id, "namespace": "MyProj", "session_id":"ses_a", "memory":"not-an-object", "follow_up_tasks":[{"title":"old spec"}]}),
             Arc::new(StubEmbedder),
             inner.clone(),
             None,
@@ -26526,7 +26792,7 @@ exit 0
 
         // Retry with changed follow-up specs succeeds and creates exactly the new follow-ups.
         let reply = handle_task_complete(
-            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson"}, "follow_up_tasks":[{"title":"new spec A"},{"title":"new spec B"}]}),
+            json!({"id": id, "namespace": "MyProj", "session_id":"ses_a", "memory":{"content":"lesson"}, "follow_up_tasks":[{"title":"new spec A"},{"title":"new spec B"}]}),
             Arc::new(StubEmbedder),
             inner.clone(),
             None,
@@ -26578,7 +26844,7 @@ exit 0
         let (task, vec) = load_task(&store, "MyProj", &id).await.unwrap();
         // Complete legitimately first.
         handle_task_complete(
-            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson"}}),
+            json!({"id": id, "namespace": "MyProj", "session_id":"ses_a", "memory":{"content":"lesson"}}),
             Arc::new(StubEmbedder),
             store.clone(),
             None,
@@ -26679,7 +26945,7 @@ exit 0
             json!({
                 "id": id,
                 "namespace": "MyProj",
-                "session_id": "s1",
+                "session_id": "ses_a",
                 "resolution": "wont_do"
             }),
             Arc::new(StubEmbedder),
@@ -26697,7 +26963,7 @@ exit 0
             json!({
                 "id": id,
                 "namespace": "MyProj",
-                "session_id": "s1",
+                "session_id": "ses_a",
                 "resolution": "wont_do",
                 "reason": "duplicate of myproj-other"
             }),
