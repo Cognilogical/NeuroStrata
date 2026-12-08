@@ -1968,19 +1968,35 @@ export function addSessionWorktree(
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
  * completion attributes its receipt, and a lookup credits the caller's task.
- * Changes `args` in place; true when it did.
+ * A subagent's call also gets the harness's `agent_id` (the daemon's holder
+ * check counts it as its session's); without one the call is the session's
+ * own, so an agent_id the agent made up is dropped. Changes `args` in place;
+ * true when it did.
  */
 export function stampHarnessSessionId(
   toolName: string,
   args: Record<string, unknown>,
-  sessionId: string | undefined
+  sessionId: string | undefined,
+  agentId?: string
 ): boolean {
   if (!sessionId || args === null || typeof args !== 'object') return false
   const tool = canonicalToolName(toolName)
   if (!SESSION_STAMPED_TOOLS.includes(tool)) return false
-  if (args.session_id === sessionId) return false
-  args.session_id = sessionId
-  return true
+  let changed = false
+  if (args.session_id !== sessionId) {
+    args.session_id = sessionId
+    changed = true
+  }
+  if (agentId) {
+    if (args.agent_id !== agentId) {
+      args.agent_id = agentId
+      changed = true
+    }
+  } else if ('agent_id' in args) {
+    delete args.agent_id
+    changed = true
+  }
+  return changed
 }
 
 /**
@@ -9330,7 +9346,8 @@ export async function handleHookEvent(
     stampHarnessSessionId(
       toolNameRaw,
       toolInput,
-      asString(event.session_id) ?? asString(event.sessionID)
+      asString(event.session_id) ?? asString(event.sessionID),
+      asString(event.agent_id)
     )
     // Track native task mutation tools (claim/update/complete) for state bookkeeping.
     trackNativeTaskToolCall(
