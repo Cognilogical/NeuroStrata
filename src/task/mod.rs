@@ -24,8 +24,7 @@ pub mod tool_receipts;
 pub mod wiring;
 
 use crate::formal_kernel::{
-    evaluate_claim_decision, may_change_status, KernelClaimDecision, KernelClaimState,
-    KernelHolderRelation,
+    evaluate_claim_decision, KernelClaimDecision, KernelClaimState, KernelHolderRelation,
 };
 use crate::judgment::DeduplicationChecker;
 use crate::store::LadybugStore;
@@ -5864,12 +5863,12 @@ pub(crate) async fn claim_into(
     };
     // The session the owner declared gone must still be the holder: a late
     // or retried takeover must not evict a session that took the claim since.
-    let current_holder = current
-        .as_ref()
-        .map_or(row_holder.as_str(), |c| c.holder.session_id.as_str());
-    let names_holder = takeover
-        .and_then(|t| t.holder)
-        .is_some_and(|h| !h.trim().is_empty() && h.trim() == current_holder);
+    let current_holder = claim::claim_holder(current.as_ref(), &row_holder);
+    let names_holder = claim::names_holder(
+        current.as_ref(),
+        &row_holder,
+        takeover.and_then(|t| t.holder),
+    );
     let decision = evaluate_claim_decision(
         task.status().to_kernel(),
         relation,
@@ -6126,53 +6125,6 @@ pub(crate) async fn claim_into(
         scope_root,
         scope,
     })
-}
-
-/// The holder check on a status change (`task_update`) and on `task_complete`:
-/// the refusal text when `caller_session` may not change `task`'s status,
-/// else `None`. The message names the holder, when it was last seen, and both
-/// ways forward. Only an in-progress task is held, as the claim view shows it.
-pub(crate) fn refuse_non_holder(
-    task: &Value,
-    caller_session: Option<&str>,
-    now: i64,
-) -> Option<String> {
-    let read = claim::read_claim(task);
-    let state = if task.get("status").and_then(Value::as_str) == Some("in_progress") {
-        claim::liveness(read.as_ref(), claim::updated_at_of(Some(task), now), now)
-    } else {
-        KernelClaimState::Stale
-    };
-    let allowed = may_change_status(
-        claim::is_session(caller_session),
-        read.as_ref().is_some_and(|c| !c.legacy),
-        claim::relation_of(read.as_ref(), caller_session),
-        state,
-    );
-    if allowed {
-        return None;
-    }
-    let c = read?;
-    let agent = c
-        .holder
-        .agent_id
-        .as_deref()
-        .map(|a| format!(", agent '{a}'"))
-        .unwrap_or_default();
-    let seen = c
-        .seen_at
-        .as_deref()
-        .and_then(|t| gate::age_of_timestamp(t, now))
-        .unwrap_or(0);
-    Some(format!(
-        "is held by {} (session '{}'{}), last seen {}s ago: only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason and holder_session_id '{}'.",
-        claim::legacy_view(task).assignee.unwrap_or("unknown"),
-        c.holder.session_id,
-        agent,
-        seen,
-        gate::STALE_AFTER_SECS / 60,
-        c.holder.session_id
-    ))
 }
 
 /// The caller's scope, resolved and then judged like an explicit one.
@@ -6845,7 +6797,7 @@ pub async fn handle_task_update(
             .get("task")
             .cloned()
             .unwrap_or_default();
-        if let Some(why) = refuse_non_holder(&row, arg_str(&args, "session_id"), now) {
+        if let Some(why) = claim::refuse_non_holder(&row, arg_str(&args, "session_id"), now) {
             return format!("ERROR: task {} {}", id, why);
         }
     }
@@ -7604,7 +7556,7 @@ pub async fn handle_task_complete(
             id
         ));
     }
-    if let Some(why) = refuse_non_holder(
+    if let Some(why) = claim::refuse_non_holder(
         task.payload.metadata.get("task").unwrap_or(&Value::Null),
         arg_str(&args, "session_id"),
         now,
