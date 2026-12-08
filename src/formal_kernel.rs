@@ -1649,12 +1649,13 @@ pub enum KernelOwl2RlRuleId {
     RdfsContainer,
     ScmSpo,
     ScmEqp1,
+    ScmEqp2,
     ClsOo,
 }
 
 impl KernelOwl2RlRuleId {
     /// All rules, in canonical tag order. Tag index == position in this array.
-    pub const ALL: [KernelOwl2RlRuleId; 29] = [
+    pub const ALL: [KernelOwl2RlRuleId; 30] = [
         KernelOwl2RlRuleId::PrpDom,
         KernelOwl2RlRuleId::PrpRng,
         KernelOwl2RlRuleId::PrpTrp,
@@ -1683,6 +1684,7 @@ impl KernelOwl2RlRuleId {
         KernelOwl2RlRuleId::RdfsContainer,
         KernelOwl2RlRuleId::ScmSpo,
         KernelOwl2RlRuleId::ScmEqp1,
+        KernelOwl2RlRuleId::ScmEqp2,
         KernelOwl2RlRuleId::ClsOo,
     ];
 
@@ -1716,6 +1718,7 @@ impl KernelOwl2RlRuleId {
             KernelOwl2RlRuleId::RdfsContainer => "rdfs-container-membership",
             KernelOwl2RlRuleId::ScmSpo => "scm-spo",
             KernelOwl2RlRuleId::ScmEqp1 => "scm-eqp1",
+            KernelOwl2RlRuleId::ScmEqp2 => "scm-eqp2",
             KernelOwl2RlRuleId::ClsOo => "cls-oo",
         }
     }
@@ -1731,7 +1734,8 @@ impl KernelOwl2RlRuleId {
             KernelOwl2RlRuleId::OwlUniverse => 0,
             KernelOwl2RlRuleId::ScmEqc
             | KernelOwl2RlRuleId::EqSym
-            | KernelOwl2RlRuleId::ScmEqp1 => 1,
+            | KernelOwl2RlRuleId::ScmEqp1
+            | KernelOwl2RlRuleId::ScmEqp2 => 1,
             KernelOwl2RlRuleId::RdfsContainer => 1,
             KernelOwl2RlRuleId::PrpTrp
             | KernelOwl2RlRuleId::PrpSpo2
