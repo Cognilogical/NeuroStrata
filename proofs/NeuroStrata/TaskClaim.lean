@@ -85,12 +85,40 @@ theorem stale_holder_recoverable :
   intro relation h
   cases relation <;> simp_all
 
-/-- A claim with no usable timestamp counts as stale, so it is recoverable too. -/
+/-- A claim with no usable timestamp counts as stale, so it is recoverable too.
+Now an alias of `stale_holder_recoverable`: the state input folds a missing or
+unreadable stamp into `stale`, so there is no separate missing-stamp state. -/
 theorem missing_timestamp_recoverable :
     ∀ (relation : HolderRelation),
       relation ≠ .caller →
       evaluateClaim .inProgress relation .stale = .takeoverStaleHolder :=
   stale_holder_recoverable
+
+/-- An ended claim is not live, so it is recoverable at once: another session
+(or an unheld row) takes over either ended state, and the caller takes over its
+own claim when something other than its own session ended it. -/
+theorem ended_claim_recoverable :
+    ∀ (relation : HolderRelation) (state : ClaimState),
+      (state = .endedByHolderSession ∨ state = .endedOther) →
+      (relation = .caller → state = .endedOther) →
+      evaluateClaim .inProgress relation state = .takeoverStaleHolder := by
+  intro relation state h hc
+  cases relation <;> cases state <;> simp_all
+
+/-- From open, any caller claims; the machine moves the task. -/
+theorem open_claims :
+    ∀ (relation : HolderRelation) (state : ClaimState),
+      evaluateClaim .openState relation state = .claimFromOpen := by
+  intro relation state
+  cases relation <;> cases state <;> rfl
+
+/-- From blocked or done, the claim is left to the task machine. -/
+theorem blocked_done_delegate :
+    ∀ (status : Status) (relation : HolderRelation) (state : ClaimState),
+      (status = .blocked ∨ status = .done) →
+      evaluateClaim status relation state = .delegateToFsm := by
+  intro status relation state h
+  rcases h with h | h <;> subst h <;> cases relation <;> cases state <;> rfl
 
 /-- Another session's live claim never yields a claim for the caller. -/
 theorem other_live_never_claims :
