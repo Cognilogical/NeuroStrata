@@ -6476,18 +6476,17 @@ pub async fn handle_task_update(
                 // claim while it moves.
                 else if from == Status::Open && to == Status::InProgress {
                     let mut moved = moved;
-                    let caller_session = match arg_str(&args, "session_id")
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        // A caller-supplied session id is honored for a claim
-                        // only when it matches the server's host session: a
-                        // foreign id must not stamp another session's claim.
-                        Some(_) => match verified_caller_session_id(&args) {
-                            Ok(session) => Some(session),
-                            Err(e) => return e,
-                        },
-                        None => None,
-                    };
+                    let caller_session =
+                        match arg_str(&args, "session_id").filter(|s| !s.trim().is_empty()) {
+                            // A caller-supplied session id is honored for a claim
+                            // only when it matches the server's host session: a
+                            // foreign id must not stamp another session's claim.
+                            Some(_) => match verified_caller_session_id(&args) {
+                                Ok(session) => Some(session),
+                                Err(e) => return e,
+                            },
+                            None => None,
+                        };
                     let obj = task_obj_mut(&mut moved.payload);
                     let unclaimed = obj
                         .get("session_id")
