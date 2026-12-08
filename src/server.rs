@@ -14429,8 +14429,8 @@ async fn handle_guard_validate(
             let now = chrono::Utc::now().timestamp();
             let active_task_row: Option<&SearchResult> = match caller_session {
                 // A call that names its session asks the one resolver. A named
-                // task counts when the caller holds it or may see it as the
-                // folder's fallback; else the resolver answers.
+                // task counts only when the resolver would give the caller that
+                // task; else the resolver answers.
                 Some(session_id) => {
                     let caller = crate::task::resolve::Caller {
                         session_id,
@@ -14438,8 +14438,13 @@ async fn handle_guard_validate(
                     };
                     named_row
                         .filter(|m| {
-                            crate::task::resolve::held_by(m, &caller)
-                                || crate::task::resolve::fallback_allowed(m, &caller, now)
+                            crate::task::resolve::accepts_named(
+                                &memories,
+                                &caller,
+                                now,
+                                in_progress,
+                                &m.id,
+                            )
                         })
                         .or_else(|| {
                             crate::task::resolve::active_task_for(

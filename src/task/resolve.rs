@@ -119,6 +119,27 @@ pub fn active_task_for<'a>(
     })
 }
 
+/// Whether a call that names `named_id` as its task may work on it: only
+/// when the resolver would give the caller that task. That is a task the
+/// caller holds, or, when the caller holds none, the folder's fallback pick
+/// from [`active_task_for`]. Any other named task, such as one another
+/// session holds in another folder, is refused, so the caller gets the
+/// resolver's own answer instead.
+pub fn accepts_named(
+    rows: &[SearchResult],
+    caller: &Caller<'_>,
+    now: i64,
+    is_active: impl Fn(&SearchResult) -> bool,
+    named_id: &str,
+) -> bool {
+    let Some(named) = rows.iter().find(|r| r.id == named_id && is_active(r)) else {
+        return false;
+    };
+    held_by(named, caller)
+        || active_task_for(rows, caller, now, &is_active)
+            .is_some_and(|resolved| resolved.row.id == named_id)
+}
+
 /// #598's last tier for lookup credit and receipts, after [`active_task_for`]
 /// found nothing: the namespace's lowest-id in-progress task that
 /// [`fallback_allowed`] lets the caller see. It keeps a namespace whose tasks
@@ -236,6 +257,65 @@ mod tests {
             folder: Some(FOLDER),
         };
         assert!(active_task_for(&rows, &caller, now.timestamp(), in_progress).is_none());
+    }
+
+    fn accepts(rows: &[SearchResult], session: &str, named: &str) -> bool {
+        let caller = Caller {
+            session_id: session,
+            folder: Some(FOLDER),
+        };
+        accepts_named(rows, &caller, 0, in_progress, named)
+    }
+
+    #[test]
+    fn a_named_task_another_session_holds_is_refused_when_the_caller_holds_its_own() {
+        let rows = vec![
+            task("task-a", Some("ses-a"), FOLDER, "2026-01-01T00:00:00Z"),
+            task("task-b", Some("ses-b"), FOLDER, "2026-01-02T00:00:00Z"),
+        ];
+        assert!(!accepts(&rows, "ses-a", "task-b"));
+    }
+
+    #[test]
+    fn a_named_task_that_is_the_fallback_pick_is_accepted_when_the_caller_holds_none() {
+        let rows = vec![
+            task("task-a", Some("ses-a"), FOLDER, "2026-01-01T00:00:00Z"),
+            task("task-b", Some("ses-b"), FOLDER, "2026-01-02T00:00:00Z"),
+        ];
+        assert!(accepts(&rows, "ses-new", "task-b"));
+        // Not the latest in the folder, so not the fallback pick.
+        assert!(!accepts(&rows, "ses-new", "task-a"));
+    }
+
+    #[test]
+    fn a_named_task_in_another_folder_held_by_another_session_is_refused() {
+        let rows = vec![
+            task("task-a", Some("ses-a"), FOLDER, "2026-01-01T00:00:00Z"),
+            task("task-c", Some("ses-c"), "/repo/two", "2026-01-03T00:00:00Z"),
+        ];
+        assert!(!accepts(&rows, "ses-new", "task-c"));
+    }
+
+    #[test]
+    fn a_named_task_the_caller_holds_is_accepted() {
+        let rows = vec![
+            task("task-a", Some("ses-a"), FOLDER, "2026-01-02T00:00:00Z"),
+            task("task-b", Some("ses-a"), "/repo/two", "2026-01-01T00:00:00Z"),
+        ];
+        assert!(accepts(&rows, "ses-a", "task-a"));
+        // Held by the caller in another folder, though the resolver picks task-a.
+        assert!(accepts(&rows, "ses-a", "task-b"));
+    }
+
+    #[test]
+    fn a_named_task_that_is_not_active_is_refused() {
+        let rows = vec![task(
+            "task-a",
+            Some("ses-a"),
+            FOLDER,
+            "2026-01-01T00:00:00Z",
+        )];
+        assert!(!accepts(&rows, "ses-a", "task-missing"));
     }
 
     #[test]
