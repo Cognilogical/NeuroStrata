@@ -481,8 +481,14 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
     if let Err(error) = std::thread::Builder::new().spawn(move || {
         let mut chunk = [0u8; 16 * 1024];
         let end = loop {
-            if stdout_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break StreamEnd::Cancelled;
+            if stdout_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                // Final probe: tells an idle pipe (nothing unread: complete)
+                // apart from one that still buffered bytes (fail closed).
+                break probe_on_cancel(
+                    |buf| read_pipe_chunk(&mut child_stdout, buf),
+                    &mut chunk,
+                    &stdout_sink,
+                );
             }
             match read_pipe_chunk(&mut child_stdout, &mut chunk) {
                 Ok(0) => break StreamEnd::Eof,
@@ -513,8 +519,14 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
     if let Err(error) = std::thread::Builder::new().spawn(move || {
         let mut chunk = [0u8; 16 * 1024];
         let end = loop {
-            if stderr_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break StreamEnd::Cancelled;
+            if stderr_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                // Final probe: tells an idle pipe (nothing unread: complete)
+                // apart from one that still buffered bytes (fail closed).
+                break probe_on_cancel(
+                    |buf| read_pipe_chunk(&mut child_stderr, buf),
+                    &mut chunk,
+                    &stderr_sink,
+                );
             }
             match read_pipe_chunk(&mut child_stderr, &mut chunk) {
                 Ok(0) => break StreamEnd::Eof,
@@ -535,7 +547,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
         };
         let _ = stderr_tx.send(end);
     }) {
-        reader_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader_cancel.store(true, std::sync::atomic::Ordering::Release);
         kill_child(&mut child);
         reap_within(child, GIT_DRAIN_GRACE);
         return Err(error)
@@ -567,7 +579,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
                     &reader_cancel,
                 );
                 bail!(
-                    "git {display} timed out after {}s: process killed (mesh git timeout; override with NEUROSTRATA_GIT_TIMEOUT_SECS)",
+                    "git {display} timed out after {}s: process killed (mesh git timeout; override with NEUROSTRATA_GIT_TIMEOUT_SECS before launching the daemon/process)",
                     timeout.as_secs()
                 );
             }
@@ -682,6 +694,36 @@ extern "system" {
         total_bytes_avail: *mut u32,
         bytes_left_this_message: *mut u32,
     ) -> i32;
+}
+
+/// One final nonblocking probe when a reader observes cancellation, so the
+/// stream end says whether anything was still unread: an empty pipe reports
+/// `WouldBlock` and loses nothing ([`StreamEnd::CancelledIdle`]), buffered
+/// bytes are appended to `sink` and reported as [`StreamEnd::CancelledLagging`]
+/// (the caller fails closed rather than return a possibly truncated capture),
+/// and a closed pipe is simply [`StreamEnd::Eof`]. A real read error stays
+/// [`StreamEnd::Error`]; an interrupted probe is retried.
+fn probe_on_cancel(
+    mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+    chunk: &mut [u8],
+    sink: &std::sync::Mutex<Vec<u8>>,
+) -> StreamEnd {
+    loop {
+        match read(chunk) {
+            Ok(0) => return StreamEnd::Eof,
+            Ok(got) => {
+                sink.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(&chunk[..got]);
+                return StreamEnd::CancelledLagging;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return StreamEnd::CancelledIdle
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return StreamEnd::Error,
+        }
+    }
 }
 
 /// Politely terminate the child (and its process group on unix) so git can
@@ -820,15 +862,17 @@ fn reap_within(mut child: std::process::Child, bound: Duration) -> bool {
 }
 
 /// Why a reader thread stopped: only `Eof` proves the stream was fully read.
-/// `Cancelled` means the bounded-drain budget fired and the reader stopped
-/// cleanly after appending every byte already read — nothing was lost, only the
-/// trailing EOF a grandchild refuses to close is missing, so the capture is
-/// still complete. Only `Error` (or the reader never reporting) means bytes may
-/// actually be missing.
+/// A cancellation is classified by one final nonblocking probe: `CancelledIdle`
+/// means the pipe held no unread bytes at cancellation (nothing was lost, only
+/// the trailing EOF a grandchild refuses to close is missing, so the capture is
+/// complete), while `CancelledLagging` means bytes were still buffered (the
+/// capture may be truncated and the caller must fail closed). `Error` (or the
+/// reader never reporting) likewise means bytes may actually be missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamEnd {
     Eof,
-    Cancelled,
+    CancelledIdle,
+    CancelledLagging,
     Error,
 }
 
@@ -837,9 +881,10 @@ enum StreamEnd {
 /// plus an explicit completeness signal per stream (#481). A per-stream budget
 /// keeps a grandchild holding stdout from starving the stderr capture, and
 /// vice versa. A stream is complete when its reader reached [`StreamEnd::Eof`]
-/// or was cancelled by the bounded-drain budget ([`StreamEnd::Cancelled`]);
-/// only a reader-reported read error ([`StreamEnd::Error`]) or the reader never
-/// reporting in time is treated as truncated.
+/// or was cancelled while its pipe was idle ([`StreamEnd::CancelledIdle`]);
+/// a reader that was cancelled with bytes still buffered
+/// ([`StreamEnd::CancelledLagging`]), reported a read error
+/// ([`StreamEnd::Error`]), or never reported in time is treated as truncated.
 fn drain_within(
     stdout_rx: &std::sync::mpsc::Receiver<StreamEnd>,
     stderr_rx: &std::sync::mpsc::Receiver<StreamEnd>,
@@ -852,16 +897,16 @@ fn drain_within(
     // written the output we need.
     let mut stdout_complete = matches!(
         stdout_rx.recv_timeout(GIT_DRAIN_GRACE),
-        Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+        Ok(StreamEnd::Eof) | Ok(StreamEnd::CancelledIdle)
     );
     let mut stderr_complete = matches!(
         stderr_rx.recv_timeout(GIT_DRAIN_GRACE),
-        Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+        Ok(StreamEnd::Eof) | Ok(StreamEnd::CancelledIdle)
     );
     // The drain budget is spent: cancel any reader still blocked on a pipe a
     // descendant holds open, so the threads exit and release their
     // descriptors instead of accumulating across mesh attempts.
-    reader_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    reader_cancel.store(true, std::sync::atomic::Ordering::Release);
     // #481: close the append race — wait briefly for cancelled readers to
     // actually finish before taking buffers, so a consumed-but-unappended
     // chunk cannot be missing from the returned snapshot. Nonblocking readers
@@ -869,13 +914,13 @@ fn drain_within(
     if !stdout_complete {
         stdout_complete = matches!(
             stdout_rx.recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4)),
-            Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+            Ok(StreamEnd::Eof) | Ok(StreamEnd::CancelledIdle)
         );
     }
     if !stderr_complete {
         stderr_complete = matches!(
             stderr_rx.recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4)),
-            Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+            Ok(StreamEnd::Eof) | Ok(StreamEnd::CancelledIdle)
         );
     }
     // Take the captured bytes out of the shared buffers instead of cloning
@@ -1771,6 +1816,103 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// #481: a cancelled reader must report whether its pipe was idle (no
+    /// unread bytes: the capture is complete) or lagging (bytes still
+    /// buffered: `drain_within` marks it incomplete so the caller fails
+    /// closed instead of returning truncated output).
+    #[test]
+    fn stream_end_distinguishes_idle_from_lagging_cancel() {
+        use std::io;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::sync::Mutex;
+
+        fn scripted(
+            outcomes: Vec<io::Result<usize>>,
+        ) -> impl FnMut(&mut [u8]) -> io::Result<usize> {
+            let mut outcomes = outcomes.into_iter();
+            move |buf| {
+                let next = outcomes.next().expect("probe read past the script");
+                if let Ok(got) = next {
+                    for slot in buf.iter_mut().take(got) {
+                        *slot = b'x';
+                    }
+                }
+                next
+            }
+        }
+
+        let sink = Mutex::new(Vec::new());
+        let mut chunk = [0u8; 8];
+
+        assert_eq!(
+            probe_on_cancel(
+                scripted(vec![Err(io::Error::from(io::ErrorKind::WouldBlock))]),
+                &mut chunk,
+                &sink,
+            ),
+            StreamEnd::CancelledIdle,
+            "an empty pipe at cancellation loses nothing"
+        );
+        assert!(sink.lock().unwrap().is_empty());
+
+        assert_eq!(
+            probe_on_cancel(scripted(vec![Ok(5)]), &mut chunk, &sink),
+            StreamEnd::CancelledLagging,
+            "bytes still buffered at cancellation may mean a truncated capture"
+        );
+        assert_eq!(
+            sink.lock().unwrap().as_slice(),
+            b"xxxxx".as_slice(),
+            "the final probe must append the bytes it read before reporting"
+        );
+
+        assert_eq!(
+            probe_on_cancel(scripted(vec![Ok(0)]), &mut chunk, &sink),
+            StreamEnd::Eof,
+            "a closed pipe at cancellation is a clean EOF"
+        );
+        assert_eq!(
+            probe_on_cancel(
+                scripted(vec![
+                    Err(io::Error::from(io::ErrorKind::Interrupted)),
+                    Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                ]),
+                &mut chunk,
+                &sink,
+            ),
+            StreamEnd::CancelledIdle,
+            "an interrupted probe is retried, not mistaken for data"
+        );
+        assert_eq!(
+            probe_on_cancel(
+                scripted(vec![Err(io::Error::from(io::ErrorKind::BrokenPipe))]),
+                &mut chunk,
+                &sink,
+            ),
+            StreamEnd::Error,
+            "a real read error stays incomplete"
+        );
+
+        // drain_within maps the classification onto the completeness signal.
+        let buf = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let cancel = AtomicBool::new(false);
+        let (idle_tx, idle_rx) = mpsc::channel();
+        idle_tx.send(StreamEnd::CancelledIdle).unwrap();
+        let (lagging_tx, lagging_rx) = mpsc::channel();
+        lagging_tx.send(StreamEnd::CancelledLagging).unwrap();
+        let (_, _, stdout_complete, stderr_complete) =
+            drain_within(&idle_rx, &lagging_rx, &buf, &buf, &cancel);
+        assert!(
+            stdout_complete,
+            "an idle cancellation is a complete capture"
+        );
+        assert!(
+            !stderr_complete,
+            "a lagging cancellation must fail closed as incomplete"
+        );
     }
 
     #[test]
