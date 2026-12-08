@@ -19185,13 +19185,37 @@ impl VectorStore for LadybugStore {
         // store is open). Checked before any engine write, so a refused
         // upsert lands nothing.
         self.guard_first_write()?;
+        let raw_id = id.to_string();
+        let id_was_canonicalized = raw_id != canonical_id;
+        // `#408`: a qualified id from a re-ingest must land on the row an older
+        // binary wrote as a bare id, not create a second row. Resolved before
+        // the lexical doc, mentions, edges and the report so the whole write
+        // path sees the legacy row's stored identity; the write turn re-resolves
+        // because a publication can repoint the alias after this read.
+        //
+        // Resolved before the `preserves_real_vector` probe below: that probe
+        // reads through `get_row`, which swallows a failed alias load as a read
+        // miss, so a transient alias-load failure must fail closed here first
+        // instead of being consumed by the probe.
+        let requested_id = canonical_id.clone();
+        let id = match self.resolve_legacy_alias(&namespace, &requested_id).await? {
+            Some(stored_id) if stored_id != requested_id => {
+                tracing::debug!(
+                    "store-open migration resolved memory id '{}' to legacy row '{}'",
+                    requested_id,
+                    stored_id
+                );
+                stored_id
+            }
+            _ => requested_id.clone(),
+        };
         // A metadata-only upsert preserves whatever embedding the target row
         // already holds, so when that row is vector-bearing this write still
         // touches an embedding space: the identity gates must run for it. A
         // pointer onto a row with no real vector keeps bypassing them, and
         // must not fail for an unresolvable model (#457 re-review, #523).
         let preserves_real_vector = if skip_identity {
-            match self.get(&namespace, &canonical_id).await? {
+            match self.get(&namespace, &id).await? {
                 Some((existing, _)) => existing.iter().any(|component| *component != 0.0),
                 None => false,
             }
@@ -19226,25 +19250,6 @@ impl VectorStore for LadybugStore {
         // the namespace; anomalies surface through the rolling detector. The
         // sample is taken only after the write lands, so a refused legacy
         // address is never counted as data.
-        let raw_id = id.to_string();
-        let id_was_canonicalized = raw_id != canonical_id;
-        // `#408`: a qualified id from a re-ingest must land on the row an older
-        // binary wrote as a bare id, not create a second row. Resolved before
-        // the lexical doc, mentions, edges and the report so the whole write
-        // path sees the legacy row's stored identity; the write turn re-resolves
-        // because a publication can repoint the alias after this read.
-        let requested_id = canonical_id.clone();
-        let id = match self.resolve_legacy_alias(&namespace, &requested_id).await? {
-            Some(stored_id) if stored_id != requested_id => {
-                tracing::debug!(
-                    "store-open migration resolved memory id '{}' to legacy row '{}'",
-                    requested_id,
-                    stored_id
-                );
-                stored_id
-            }
-            _ => requested_id.clone(),
-        };
         // Deterministic race window (`#6`): a `begin_generation` that lands
         // after the alias lookup above but before the write turn is what the
         // `requested_id` reset inside the turn exists to survive. Tests arm
