@@ -1590,6 +1590,12 @@ pub struct LadybugStore {
     /// transactions to drain, so holding writers out for its duration would
     /// recreate the stall it was moved out of the request path to avoid.
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Monotonic count of writes dispatched on this database, shared by every
+    /// handle opened on the same file (it lives beside `write_lock`). The
+    /// row-identity audit samples it around its keyset walk: a balanced
+    /// insert+delete leaves COUNT(*) unchanged, but it cannot hide a moved
+    /// write generation (#579).
+    write_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Set once the tables exist. init() is called on the way into add, move
     /// and -- because it is cheap to write and expensive to mean -- every
     /// search, and each call issued CREATE NODE TABLE only to be told it
@@ -1903,6 +1909,10 @@ fn read_store_state_for_path(path: &std::path::Path) -> crate::model_choice::Sto
 /// stale classification survive a changed embedder configuration.
 struct DbAliasState {
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Bumped by every write turn on this database, so an observer (the
+    /// row-identity audit) can witness writes that leave row counts
+    /// unchanged. Shared across handles exactly like `write_lock` (#579).
+    write_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
@@ -1917,6 +1927,7 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
         .or_insert_with(|| {
             Arc::new(DbAliasState {
                 write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
         })
         .clone()
@@ -6638,6 +6649,7 @@ impl LadybugStore {
             dirty: Arc::new(Dirty::default()),
             checkpoints,
             write_lock: Arc::clone(&alias_state.write_lock),
+            write_generation: Arc::clone(&alias_state.write_generation),
             schema_ready: std::sync::atomic::AtomicBool::new(false),
             ontology: Arc::new(arc_swap::ArcSwap::from_pointee(
                 std::collections::BTreeMap::new(),
@@ -7206,6 +7218,12 @@ impl LadybugStore {
         // Keyset pagination has no snapshot. A row count before and after the
         // walk is a cheap witness: if it changed, an insert or delete landed
         // mid-survey and the result cannot be an all-clear (#457 re-review).
+        // A balanced insert+delete cancels the count delta, so the write
+        // generation is sampled too: it moves on every write turn (even one
+        // that leaves COUNT(*) equal) and cannot be fooled that way (#579).
+        let start_write_gen = self
+            .write_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         let start_remaining = ROW_IDENTITY_AUDIT_BUDGET.saturating_sub(started.elapsed());
         let start_count = if start_remaining.is_zero() {
             None
@@ -7301,8 +7319,15 @@ impl LadybugStore {
             .ok()
             .flatten()
         };
+        let end_write_gen = self
+            .write_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         audit.concurrent_writes = match (start_count, end_count) {
-            (Some(before), Some(after)) => true,
+            // The count witness catches unbalanced writes; the generation
+            // witness catches balanced ones (a replacement or delete+insert
+            // that leaves COUNT(*) equal) and any write that started after
+            // the start count but committed before the end count.
+            (Some(before), Some(after)) => before != after || start_write_gen != end_write_gen,
             // Without a witness, conservatively report the walk as
             // potentially incomplete rather than claim an all-clear.
             _ => true,
@@ -8001,6 +8026,7 @@ impl LadybugStore {
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
         let write_lock = Arc::clone(&self.write_lock);
+        let write_generation = Arc::clone(&self.write_generation);
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
         let local_path = self.local_path.clone();
@@ -8030,7 +8056,14 @@ impl LadybugStore {
             // busy instead of waiting indefinitely for its turn. Giving up
             // while merely waiting for the turn leaks nothing -- no statement
             // has been started yet.
+            // Two bumps bracket the wait: one when the write is submitted and
+            // one when it owns the turn. A writer queued before a sample but
+            // committing after it therefore still moves the generation, so a
+            // balanced write cannot pass for an all-clear (#579). Reads take
+            // this same turn but never reach this path.
+            write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut turn = write_lock.lock_owned().await;
+            write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
             // Serialize the measurement against every handle and process that
             // honours this cap. The in-process turn alone cannot order a second
@@ -21332,6 +21365,14 @@ impl VectorStore for LadybugStore {
         // map once; every `detect_mentions` call thereafter reads the
         // memoized map instead of rebuilding it per memory.
         let _ = mention_known.mention_candidates();
+        // Mention ownership (#587): rows explicitly stamped with another
+        // source's key are never rewritten or cleaned by this source's mention
+        // pass. Unscoped normative rows stay in scope, as they always were.
+        let mention_scope_ids: std::collections::HashSet<String> = memories
+            .iter()
+            .filter(|m| row_source_key(&m.payload.metadata).map_or(true, |sk| sk == source_key))
+            .map(|m| m.id.clone())
+            .collect();
 
         let namespace_ids: std::collections::HashSet<&str> =
             memories.iter().map(|m| m.id.as_str()).collect();
@@ -21471,7 +21512,10 @@ impl VectorStore for LadybugStore {
             }
 
             // Mention linking (OxiRS §1.8): rediscover mentions against new index.
-            if mention_relink_enabled && memory.payload.user_id != "auto-ingestor" {
+            if mention_relink_enabled
+                && memory.payload.user_id != "auto-ingestor"
+                && row_source_key(&memory.payload.metadata).map_or(true, |sk| sk == source_key)
+            {
                 let mut mentions = crate::mention::detect_mentions(
                     &memory.payload.content,
                     &memory.payload.location,
@@ -21681,18 +21725,34 @@ impl VectorStore for LadybugStore {
                     "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) WHERE a.namespace = '{}' AND r.extractor = 'mention-detector' RETURN a.id, b.id",
                     escape_ladybug_string(&namespace_owned)
                 );
-                let mut has_stale_mention_edges = false;
+                // Only edges owned by this source's rows (or unscoped rows)
+                // are candidates: another source's mention edges belong to
+                // its own relink (#587).
+                let mut stale_mention_pairs: Vec<(String, String)> = Vec::new();
                 for row in conn.query(&existing_mention_q)? {
                     let row = row.row_result()?;
                     let pair = (format!("{}", row[0]), format!("{}", row[1]));
-                    if !wanted_mention_set.contains(&pair) {
-                        has_stale_mention_edges = true;
-                        break;
+                    if mention_scope_ids.contains(&pair.0) && !wanted_mention_set.contains(&pair) {
+                        stale_mention_pairs.push(pair);
                     }
                 }
-                if has_stale_mention_edges {
+                // Delete only the stale pairs, batched: a namespace-wide wipe
+                // would also strip another source's mention edges (#587).
+                for chunk in stale_mention_pairs.chunks(100) {
+                    let list = chunk
+                        .iter()
+                        .map(|(a, b)| {
+                            format!(
+                                "{{a: '{}', b: '{}'}}",
+                                escape_ladybug_string(a),
+                                escape_ladybug_string(b)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let del_q = format!(
-                        "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) WHERE a.namespace = '{}' AND r.extractor = 'mention-detector' AND {} DELETE r",
+                        "UNWIND [{}] AS u MATCH (a:Memory {{id: u.a}})-[r:RELATES_TO]->(b:Memory {{id: u.b}}) WHERE a.namespace = '{}' AND r.extractor = 'mention-detector' AND {} DELETE r",
+                        list,
                         escape_ladybug_string(&namespace_owned),
                         non_quarantine_predicate("b")
                     );
@@ -35398,30 +35458,64 @@ eurostrata\src\daemon.rs",
         let (_, fetched) = store.get("probe", "mem-1").await.unwrap().unwrap();
         assert_eq!(fetched.content, "a fact row");
         // An all-zero vector must not flip the sidecar to data-bearing.
-        assert!(
-            !matches!(
-                store.cached_store_state(),
-                CachedStoreState::Recorded(ref r) if r.has_data
+        match store.cached_store_state() {
+            CachedStoreState::Recorded(recorded) => assert!(
+                !recorded.has_data,
+                "an all-zero vector must leave the sidecar metadata-only"
             ),
-            "an all-zero vector must leave the store metadata-only"
-        );
+            // A fresh test store has no sidecar yet: nothing has recorded data.
+            CachedStoreState::FreshUnrecorded => {}
+            _ => panic!("unexpected store state after a metadata-only write"),
+        }
     }
 
-    /// #579: the row-identity audit reports `concurrent_writes` conservatively —
-    /// a balanced insert+delete during the keyset walk cancels the count delta,
-    /// so an equal before/after count can still hide a mid-survey write.
+    /// #579: `concurrent_writes` is a witness, not a constant. A quiet walk
+    /// reports an all-clear; a balanced write (a replacement that leaves
+    /// COUNT(*) unchanged) is still flagged because the store's write
+    /// generation moved between the audit's samples.
     #[tokio::test]
-    async fn row_identity_audit_reports_concurrent_writes_conservatively() {
-        let dir =
-            std::env::temp_dir().join(format!("ns-audit-concurrent-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("create temp test dir");
-        let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
-        store.test_cleanup_dir = Some(TestCleanupDir(dir));
-        store.init("probe").await.expect("init runs the audit");
-        let audit = store.last_row_identity_audit().expect("audit recorded");
+    async fn row_identity_audit_flags_balanced_writes_and_clears_when_quiet() {
+        let quiet = retired_test_store().await;
+        let audit = quiet.last_row_identity_audit().expect("audit recorded");
+        assert!(
+            !audit.concurrent_writes,
+            "no write during the walk must report an all-clear"
+        );
+
+        let store = retired_test_store().await;
+        store
+            .append_record(
+                "probe",
+                "audit-row",
+                vec![1.0, 0.0, 0.0, 0.0],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .expect("seed a row to replace");
+        // A completed audit is permanent; clear it so a second walk runs.
+        *store.last_row_identity_audit.lock().unwrap() = None;
+
+        // Hold the writer turn so the audit is mid-walk when the replacement
+        // is submitted, then release it. The replacement keeps COUNT(*)
+        // equal, so only the write generation can witness it.
+        let held = Arc::clone(&store.write_lock).lock_owned().await;
+        let audit_fut = store.audit_row_identity_at_init();
+        let write_fut = store.put_record(
+            "probe",
+            "audit-row",
+            vec![0.0, 1.0, 0.0, 0.0],
+            retired_test_payload("fact", "agent", json!({ "replaced": true })),
+        );
+        drop(held);
+        let ((), write_result) = tokio::join!(audit_fut, write_fut);
+        write_result.expect("the balanced replacement lands");
+
+        let audit = store
+            .last_row_identity_audit()
+            .expect("second audit recorded");
         assert!(
             audit.concurrent_writes,
-            "concurrent_writes must be conservatively true"
+            "a balanced write during the walk must be flagged, not reported as an all-clear"
         );
     }
 
@@ -35492,6 +35586,87 @@ eurostrata\src\daemon.rs",
                 .await
                 .unwrap(),
             "the out-of-scope src-b symbol must not resolve"
+        );
+    }
+
+    /// #587: the mention pass of `relink_edges` is scoped to the requested
+    /// source. A row explicitly owned by another source keeps its
+    /// mention-detector edge and its `metadata.mentions` even while `src-a`
+    /// relinks against its own active symbol index.
+    #[tokio::test]
+    async fn relink_edges_preserves_another_sources_mention_edges_and_metadata() {
+        let store = retired_test_store().await;
+
+        // src-a publishes an active-generation symbol, so mention relinking
+        // is enabled for src-a.
+        let sym_a = crate::parser::ingest::generation_scoped_id(
+            "probe",
+            1,
+            "src/a.rs#functions:src_a_symbol",
+        );
+        store
+            .upsert(
+                "probe",
+                &sym_a,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-a", 1).await.unwrap();
+
+        // src-b owns a symbol and a document that already mentions it.
+        let sym_b = crate::parser::ingest::generation_scoped_id(
+            "probe",
+            1,
+            "src/b.rs#functions:src_b_symbol",
+        );
+        store
+            .upsert(
+                "probe",
+                &sym_b,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-b" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-b", 1).await.unwrap();
+        let mut doc_b = retired_test_payload(
+            "doc_section",
+            "agent",
+            json!({ "source_key": "src-b", "mentions": ["src_b_symbol"] }),
+        );
+        doc_b.content = "see src_b_symbol".into();
+        store
+            .upsert("probe", "doc-b", vec![0.0; 4], doc_b)
+            .await
+            .unwrap();
+        // upsert itself materializes the mention edge and metadata; snapshot
+        // them so relink can be checked for leaving them untouched.
+        let (_, before) = store.get("probe", "doc-b").await.unwrap().unwrap();
+        let mentions_before = before.metadata.get("mentions").cloned();
+        assert!(
+            mentions_before.is_some(),
+            "upsert records the src-b mention before relink"
+        );
+
+        store
+            .relink_edges("probe", "src-a")
+            .await
+            .expect("relink on src-a");
+
+        assert!(
+            store
+                .has_edge("probe", "doc-b", "RELATES_TO", &sym_b)
+                .await
+                .unwrap(),
+            "another source's mention edge must survive src-a's relink"
+        );
+        let (_, doc) = store.get("probe", "doc-b").await.unwrap().unwrap();
+        assert_eq!(
+            doc.metadata.get("mentions").cloned(),
+            mentions_before,
+            "another source's mentions metadata must survive src-a's relink"
         );
     }
 
