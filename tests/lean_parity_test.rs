@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 3,969-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 3,993-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -33,9 +33,10 @@ use formal_kernel::{
     resolve_cross_file_call, resolve_scenario_row, retention_verdict_tag, seq_decision_tag,
     sovereignty_decision_tag, task_step_tag, verify_derivation_certificate, ActionMemoryKind,
     ActionReceiptState, ActionTaskTargetStatus, EpistemicStatus, KernelActionReceiptState,
-    KernelCertificateStep, KernelCertificateVerdict, KernelConnectorOp,
+    KernelCertificateStep, KernelCertificateVerdict, KernelClaimState, KernelConnectorOp,
     KernelConnectorPostGateInput, KernelConnectorPostVerdict, KernelConnectorPreGateInput,
-    KernelConnectorPreVerdict, KernelProcedureTrust, ReducerOpKind, TwinBoundError,
+    KernelConnectorPreVerdict, KernelHolderRelation, KernelProcedureTrust, ReducerOpKind,
+    TwinBoundError,
 };
 
 /// Compact witness tuple for the short CERT_CHAIN fail-closed cases.
@@ -153,10 +154,10 @@ fn repo_root() -> PathBuf {
 }
 
 /// Generates the canonical truth table in `proofs/Main.lean` order:
-/// 1,273 existing rows followed by 2,560 working-set GC rows, 8 cache-tier
+/// 1,297 existing rows followed by 2,560 working-set GC rows, 8 cache-tier
 /// rows, and 128 quantized stride-fold rows.
 fn generate_rust_truth_table() -> Vec<String> {
-    let mut lines: Vec<String> = Vec::with_capacity(3969);
+    let mut lines: Vec<String> = Vec::with_capacity(3993);
 
     for &from in TASK_STATUSES.iter() {
         for &to in TASK_STATUSES.iter() {
@@ -224,23 +225,30 @@ fn generate_rust_truth_table() -> Vec<String> {
         ));
     }
 
-    // TASK_CLAIM: 24 rows (4 statuses × 2 same_session × 3 age cases)
-    let age_cases: [(&str, Option<i64>); 3] =
-        [("none", None), ("live", Some(1800)), ("stale", Some(3601))];
+    // TASK_CLAIM: 48 rows (4 statuses × 3 holder relations × 4 claim states)
+    let relations: [(&str, KernelHolderRelation); 3] = [
+        ("unheld", KernelHolderRelation::Unheld),
+        ("caller", KernelHolderRelation::Caller),
+        ("other", KernelHolderRelation::Other),
+    ];
+    let claim_states: [(&str, KernelClaimState); 4] = [
+        ("live", KernelClaimState::Live),
+        (
+            "ended_by_holder_session",
+            KernelClaimState::EndedByHolderSession,
+        ),
+        ("ended_other", KernelClaimState::EndedOther),
+        ("stale", KernelClaimState::Stale),
+    ];
     for &status in TASK_STATUSES.iter() {
-        for &same_session in [false, true].iter() {
-            for &(age_label, age_secs) in age_cases.iter() {
-                let tag = claim_decision_tag(evaluate_claim_decision(
-                    status,
-                    same_session,
-                    age_secs,
-                    3600,
-                ));
+        for &(relation_label, relation) in relations.iter() {
+            for &(state_label, state) in claim_states.iter() {
+                let tag = claim_decision_tag(evaluate_claim_decision(status, relation, state));
                 lines.push(format!(
                     "TASK_CLAIM|{}|{}|{}|{}",
                     status.as_str(),
-                    bool_str(same_session),
-                    age_label,
+                    relation_label,
+                    state_label,
                     tag
                 ));
             }
@@ -1532,12 +1540,12 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     let rust_lines = generate_rust_truth_table();
     assert_eq!(
         rust_lines.len(),
-        3977,
-        "expected 3977 canonical lines (1273 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 8 new OWL-RL rules)"
+        4001,
+        "expected 4001 canonical lines (1297 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 8 new OWL-RL rules)"
     );
 
     // Section-count verification: 64 TASK_FSM + 16 LIFECYCLE + 128 MESH_MERGE
-    // + 3 EPOCH_GATE + 24 TASK_CLAIM + 32 SOVEREIGNTY_GATE + 8 IMPORT_PRECHECK
+    // + 3 EPOCH_GATE + 48 TASK_CLAIM + 32 SOVEREIGNTY_GATE + 8 IMPORT_PRECHECK
     // + 60 PROCEDURE_FIRE + 16 TWIN_CRDT_STATUS + 6 TWIN_CRDT_SEQ + 32 RETENTION_GATE
     // + 32 CLAIM_SCOPE_GATE + 32 ACTION_GATE + 32 ACTION_REVERT + 16 ACTION_TASK_EFFECT
     // + 4 ACTION_SHAREABLE + 72 HYBRID_SLOTS + ...,
@@ -1568,8 +1576,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("TASK_CLAIM").unwrap_or(&0),
-        24,
-        "expected 24 TASK_CLAIM rows"
+        48,
+        "expected 48 TASK_CLAIM rows"
     );
     assert_eq!(
         *section_counts.get("SOVEREIGNTY_GATE").unwrap_or(&0),
@@ -1775,9 +1783,14 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "MESH_MERGE|archived|superseded|false|false|true|apply",
         "TASK_FSM|open|done|true|false|err_extraction_required",
         "TASK_FSM|in_progress|done|true|false|err_extraction_required",
-        "TASK_CLAIM|in_progress|true|live|idempotent_same_session",
-        "TASK_CLAIM|in_progress|false|live|refuse_live_holder",
-        "TASK_CLAIM|in_progress|false|stale|takeover_stale_holder",
+        "TASK_CLAIM|in_progress|caller|live|idempotent_same_session",
+        "TASK_CLAIM|in_progress|caller|stale|idempotent_same_session",
+        "TASK_CLAIM|in_progress|caller|ended_by_holder_session|revive_own_ended",
+        "TASK_CLAIM|in_progress|caller|ended_other|takeover_stale_holder",
+        "TASK_CLAIM|in_progress|other|live|refuse_live_holder",
+        "TASK_CLAIM|in_progress|unheld|live|refuse_live_holder",
+        "TASK_CLAIM|in_progress|other|stale|takeover_stale_holder",
+        "TASK_CLAIM|in_progress|other|ended_by_holder_session|takeover_stale_holder",
         "SOVEREIGNTY_GATE|true|false|false|true|true|not_shareable",
         "SOVEREIGNTY_GATE|true|true|true|true|true|forbidden_runtime_counter",
         "IMPORT_PRECHECK|true|false|false|refuse_private_sovereign",

@@ -21,7 +21,9 @@ pub mod snapshot_readiness;
 pub mod tool_receipts;
 pub mod wiring;
 
-use crate::formal_kernel::{evaluate_claim_decision, KernelClaimDecision};
+use crate::formal_kernel::{
+    evaluate_claim_decision, KernelClaimDecision, KernelClaimState, KernelHolderRelation,
+};
 use crate::judgment::DeduplicationChecker;
 use crate::store::LadybugStore;
 use crate::traits::{Embedder, GraphRead, MemoryPayload, SearchResult, VectorStore};
@@ -5980,8 +5982,23 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     // The worktree a stale holder claimed in; its session file still names
     // the task under the old session until it is cleared after this claim.
     let mut taken_over_worktree: Option<std::path::PathBuf> = None;
-    match evaluate_claim_decision(k_status, same_session, age, gate::STALE_AFTER_SECS) {
-        KernelClaimDecision::IdempotentSameSession => {
+    let relation = if same_session {
+        KernelHolderRelation::Caller
+    } else if holder.is_empty() {
+        KernelHolderRelation::Unheld
+    } else {
+        KernelHolderRelation::Other
+    };
+    // A missing timestamp counts as stale. Same-session rows are
+    // idempotent whatever their state, so their unread age does not matter.
+    let claim_state = match age {
+        Some(a) if a <= gate::STALE_AFTER_SECS => KernelClaimState::Live,
+        _ => KernelClaimState::Stale,
+    };
+    match evaluate_claim_decision(k_status, relation, claim_state) {
+        // No row records a session end yet, so a revival cannot arise here;
+        // until one can, it behaves as the idempotent reclaim it resembles.
+        KernelClaimDecision::IdempotentSameSession | KernelClaimDecision::ReviveOwnEnded => {
             // Legacy rows written before attribution existed keep the holder
             // but not the branch/worktree: backfill what is missing so the
             // strict gate can judge them, persist it, and leave already

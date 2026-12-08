@@ -341,7 +341,8 @@ pub const fn classify_merge_decision_tag(d: KernelMergeDecision) -> &'static str
     }
 }
 
-/// Task claim decision: idempotency, live-holder refusal, stale takeover, or FSM delegation.
+/// Task claim decision: idempotency, live-holder refusal, stale takeover, revival of the
+/// caller's own ended claim, or FSM delegation.
 #[cfg_attr(kani, derive(kani::Arbitrary))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelClaimDecision {
@@ -350,20 +351,46 @@ pub enum KernelClaimDecision {
     TakeoverStaleHolder,
     ClaimFromOpen,
     DelegateToFsm,
+    ReviveOwnEnded,
 }
 
-/// Classifies a task-claim attempt into the five kernel branches.
+/// How the caller relates to the task's current holder. `Caller` means the same
+/// session id, whatever the agent id.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelHolderRelation {
+    Unheld,
+    Caller,
+    Other,
+}
+
+/// State of the holder's claim: live, ended by the holder's own session, ended
+/// some other way, or stale past the staleness window.
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelClaimState {
+    Live,
+    EndedByHolderSession,
+    EndedOther,
+    Stale,
+}
+
+/// Classifies a task-claim attempt into the six kernel branches.
 pub const fn evaluate_claim_decision(
     status: KernelTaskStatus,
-    same_session: bool,
-    age_secs: Option<i64>,
-    stale_after_secs: i64,
+    relation: KernelHolderRelation,
+    state: KernelClaimState,
 ) -> KernelClaimDecision {
+    use KernelClaimState as S;
+    use KernelHolderRelation as R;
     match status {
-        KernelTaskStatus::InProgress if same_session => KernelClaimDecision::IdempotentSameSession,
-        KernelTaskStatus::InProgress => match age_secs {
-            Some(age) if age <= stale_after_secs => KernelClaimDecision::RefuseLiveHolder,
-            _ => KernelClaimDecision::TakeoverStaleHolder,
+        KernelTaskStatus::InProgress => match (relation, state) {
+            // A same-session reclaim stays idempotent whatever its age.
+            (R::Caller, S::Live | S::Stale) => KernelClaimDecision::IdempotentSameSession,
+            (R::Caller, S::EndedByHolderSession) => KernelClaimDecision::ReviveOwnEnded,
+            (R::Caller, S::EndedOther) => KernelClaimDecision::TakeoverStaleHolder,
+            (R::Other | R::Unheld, S::Live) => KernelClaimDecision::RefuseLiveHolder,
+            (R::Other | R::Unheld, _) => KernelClaimDecision::TakeoverStaleHolder,
         },
         KernelTaskStatus::Open => KernelClaimDecision::ClaimFromOpen,
         KernelTaskStatus::Blocked | KernelTaskStatus::Done => KernelClaimDecision::DelegateToFsm,
@@ -371,7 +398,7 @@ pub const fn evaluate_claim_decision(
 }
 
 /// Tag string for a task-claim decision: "idempotent_same_session", "refuse_live_holder",
-/// "takeover_stale_holder", "claim_from_open", "delegate_to_fsm".
+/// "takeover_stale_holder", "claim_from_open", "delegate_to_fsm", "revive_own_ended".
 pub const fn claim_decision_tag(d: KernelClaimDecision) -> &'static str {
     match d {
         KernelClaimDecision::IdempotentSameSession => "idempotent_same_session",
@@ -379,6 +406,7 @@ pub const fn claim_decision_tag(d: KernelClaimDecision) -> &'static str {
         KernelClaimDecision::TakeoverStaleHolder => "takeover_stale_holder",
         KernelClaimDecision::ClaimFromOpen => "claim_from_open",
         KernelClaimDecision::DelegateToFsm => "delegate_to_fsm",
+        KernelClaimDecision::ReviveOwnEnded => "revive_own_ended",
     }
 }
 
@@ -3977,6 +4005,112 @@ mod tests {
             LAST
         );
     }
+
+    #[test]
+    fn main_decisions_are_unchanged() {
+        use KernelTaskStatus::*;
+        // Main's 24 TASK_CLAIM rows: (status, same_session, age case, main's tag).
+        // Age cases: "none" (missing timestamp), "live" (1800s), "stale" (3601s).
+        let main_rows: [(KernelTaskStatus, bool, &str, &str); 24] = [
+            (Open, false, "none", "claim_from_open"),
+            (Open, false, "live", "claim_from_open"),
+            (Open, false, "stale", "claim_from_open"),
+            (Open, true, "none", "claim_from_open"),
+            (Open, true, "live", "claim_from_open"),
+            (Open, true, "stale", "claim_from_open"),
+            (InProgress, false, "none", "takeover_stale_holder"),
+            (InProgress, false, "live", "refuse_live_holder"),
+            (InProgress, false, "stale", "takeover_stale_holder"),
+            (InProgress, true, "none", "idempotent_same_session"),
+            (InProgress, true, "live", "idempotent_same_session"),
+            (InProgress, true, "stale", "idempotent_same_session"),
+            (Blocked, false, "none", "delegate_to_fsm"),
+            (Blocked, false, "live", "delegate_to_fsm"),
+            (Blocked, false, "stale", "delegate_to_fsm"),
+            (Blocked, true, "none", "delegate_to_fsm"),
+            (Blocked, true, "live", "delegate_to_fsm"),
+            (Blocked, true, "stale", "delegate_to_fsm"),
+            (Done, false, "none", "delegate_to_fsm"),
+            (Done, false, "live", "delegate_to_fsm"),
+            (Done, false, "stale", "delegate_to_fsm"),
+            (Done, true, "none", "delegate_to_fsm"),
+            (Done, true, "live", "delegate_to_fsm"),
+            (Done, true, "stale", "delegate_to_fsm"),
+        ];
+        for (status, same_session, age, expected) in main_rows {
+            let relation = if same_session {
+                KernelHolderRelation::Caller
+            } else {
+                KernelHolderRelation::Other
+            };
+            let state = if age == "live" {
+                KernelClaimState::Live
+            } else {
+                KernelClaimState::Stale
+            };
+            assert_eq!(
+                claim_decision_tag(evaluate_claim_decision(status, relation, state)),
+                expected,
+                "{status:?} same_session={same_session} age={age}"
+            );
+        }
+        // Main refuses a live claim whose holder recorded no session.
+        assert_eq!(
+            evaluate_claim_decision(
+                InProgress,
+                KernelHolderRelation::Unheld,
+                KernelClaimState::Live
+            ),
+            KernelClaimDecision::RefuseLiveHolder
+        );
+    }
+
+    #[test]
+    fn the_holders_session_revives_its_ended_claim() {
+        assert_eq!(
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                KernelHolderRelation::Caller,
+                KernelClaimState::EndedByHolderSession
+            ),
+            KernelClaimDecision::ReviveOwnEnded
+        );
+        for relation in [KernelHolderRelation::Unheld, KernelHolderRelation::Other] {
+            assert_ne!(
+                evaluate_claim_decision(
+                    KernelTaskStatus::InProgress,
+                    relation,
+                    KernelClaimState::EndedByHolderSession
+                ),
+                KernelClaimDecision::ReviveOwnEnded
+            );
+        }
+    }
+
+    #[test]
+    fn an_ended_claim_of_another_session_is_free() {
+        for state in [
+            KernelClaimState::EndedByHolderSession,
+            KernelClaimState::EndedOther,
+            KernelClaimState::Stale,
+        ] {
+            for relation in [KernelHolderRelation::Unheld, KernelHolderRelation::Other] {
+                assert_eq!(
+                    evaluate_claim_decision(KernelTaskStatus::InProgress, relation, state),
+                    KernelClaimDecision::TakeoverStaleHolder,
+                    "{relation:?} {state:?}"
+                );
+            }
+        }
+        assert_eq!(
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                KernelHolderRelation::Caller,
+                KernelClaimState::EndedOther
+            ),
+            KernelClaimDecision::TakeoverStaleHolder
+        );
+    }
 }
 
 /// Kani proof harnesses for the formal kernel decision functions.
@@ -4179,10 +4313,9 @@ mod kani_proofs {
     #[kani::proof]
     fn proof_evaluate_claim_decision_total() {
         let status = kani::any::<KernelTaskStatus>();
-        let same_session = kani::any::<bool>();
-        let age = kani::any::<Option<i64>>();
-        let stale_after = kani::any::<i64>();
-        let _ = evaluate_claim_decision(status, same_session, age, stale_after);
+        let relation = kani::any::<KernelHolderRelation>();
+        let state = kani::any::<KernelClaimState>();
+        let _ = evaluate_claim_decision(status, relation, state);
     }
 
     #[kani::proof]
