@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lbug::{Connection, Database, SystemConfig};
 
-use crate::parser::ingest::split_scoped_id;
+use crate::parser::ingest::{is_unpinned_own_target, split_scoped_id};
 use crate::traits::{
     DomainMatchMode, DomainSearchOutcome, GraphMatchKind, GraphRead, MemoryHit, MemoryPayload,
     OntologyStore, RelocateOutcome, SearchResult, TaskStore, TaskSummaryRow, VectorStore,
@@ -9226,13 +9226,6 @@ fn exact_target_exists(conn: &Connection, id: &str) -> Result<bool> {
     );
     let mut rows = conn.query(&query)?;
     Ok(rows.next().map(|r| r.row_result()).transpose()?.is_some())
-}
-
-/// Whether a declared target is this namespace's `ns::path` spelling: own
-/// namespace, no generation segment.
-fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
-    crate::parser::ingest::split_scoped_id(declared).is_none()
-        && crate::parser::ingest::own_namespace_path(namespace, declared).is_some()
 }
 
 /// The node an own-namespace `ns::path` target (never a pinned `ns::G::path`)

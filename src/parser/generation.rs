@@ -148,6 +148,14 @@ pub fn own_namespace_path<'a>(namespace: &str, declared: &'a str) -> Option<&'a 
     (!path.is_empty()).then_some(path)
 }
 
+/// Whether a declared target is this namespace's `ns::path` spelling: own
+/// namespace, no generation segment. This is the form post-ingest
+/// normalization stores, so checks that look for targets still needing
+/// resolution must not count it.
+pub fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
+    split_scoped_id(declared).is_none() && own_namespace_path(namespace, declared).is_some()
+}
+
 /// Spellings an exact-mode target may bind, in order: the declared id first,
 /// then its own-namespace-stripped alias. Verbatim must win because an exported
 /// note's own id can itself begin with the namespace (`ns::7::path`); stripping
@@ -320,6 +328,14 @@ mod tests {
     fn a_bare_path_is_returned_unchanged() {
         assert_eq!(split_scoped_id("src/lib.rs"), None);
         assert_eq!(logical_path_of("src/lib.rs"), "src/lib.rs");
+    }
+
+    #[test]
+    fn only_an_own_namespace_target_without_a_generation_is_unpinned() {
+        assert!(is_unpinned_own_target("ns", "ns::src/lib.rs"));
+        assert!(!is_unpinned_own_target("ns", "ns::3::src/lib.rs"));
+        assert!(!is_unpinned_own_target("ns", "other::src/lib.rs"));
+        assert!(!is_unpinned_own_target("ns", "src/lib.rs"));
     }
 
     #[test]

@@ -4007,9 +4007,7 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
                     // A plain `ns::path` target is the stored form, not a
                     // declaration that still needs resolving.
                     Some(_)
-                        if crate::parser::ingest::split_scoped_id(&edge.target_id).is_none()
-                            && crate::parser::ingest::own_namespace_path(ns, &edge.target_id)
-                                .is_some() => {}
+                        if crate::parser::ingest::is_unpinned_own_target(ns, &edge.target_id) => {}
                     Some(_) => resolvable.push(edge.target_id.clone()),
                     None => missing.push(edge.target_id.clone()),
                 }

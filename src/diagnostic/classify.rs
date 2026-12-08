@@ -34,6 +34,7 @@ pub struct TargetClassificationSummary {
 }
 
 pub fn classify_namespace_targets(
+    namespace: &str,
     memories: &[crate::traits::SearchResult],
 ) -> TargetClassificationSummary {
     let known = KnownIds::new(memories.iter().map(|m| m.id.as_str()));
@@ -43,6 +44,17 @@ pub fn classify_namespace_targets(
         for edge in edge_specs(&m.payload.metadata) {
             match classify_target(&known, &edge.target_id) {
                 TargetClass::Materialized => summary.materialized += 1,
+                // Post-ingest normalization stores own-namespace targets in
+                // this plain form on purpose; it resolves to the active
+                // generation's node and has nothing left to normalize.
+                TargetClass::Declared(_)
+                    if crate::parser::ingest::is_unpinned_own_target(
+                        namespace,
+                        &edge.target_id,
+                    ) =>
+                {
+                    summary.materialized += 1
+                }
                 TargetClass::Declared(resolved_id) => {
                     summary.declared += 1;
                     if !resolved_id.is_empty() && resolved_id != edge.target_id {
@@ -186,7 +198,7 @@ mod tests {
                 evidence: None,
             },
         ];
-        let s = classify_namespace_targets(&memories);
+        let s = classify_namespace_targets("NeuroStrata", &memories);
         assert_eq!(s.materialized, 1);
         assert_eq!(s.declared, 1);
         assert_eq!(
@@ -195,5 +207,66 @@ mod tests {
         );
         assert_eq!(s.orphaned, 1);
         assert_eq!(s.orphaned_targets, vec!["docs/absent.md".to_string()]);
+    }
+
+    fn row(id: &str, user_id: &str, metadata: serde_json::Value) -> crate::traits::SearchResult {
+        crate::traits::SearchResult {
+            id: id.to_string(),
+            score: 0.0,
+            payload: crate::traits::MemoryPayload {
+                content: String::new(),
+                user_id: user_id.to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            },
+            evidence: None,
+        }
+    }
+
+    #[test]
+    fn classify_namespace_targets_accepts_a_plain_own_namespace_target() {
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories);
+        assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
+        assert_eq!(s.materialized, 1);
+    }
+
+    #[test]
+    fn classify_namespace_targets_still_counts_a_bare_path_as_declared() {
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories);
+        assert_eq!(s.declared, 1);
+        assert_eq!(s.declared_targets, vec!["ns::3::src/x.rs".to_string()]);
+    }
+
+    #[test]
+    fn classify_namespace_targets_still_counts_another_namespaces_plain_target() {
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("other", &memories);
+        assert_eq!(s.declared, 1);
     }
 }
