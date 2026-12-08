@@ -4,7 +4,7 @@
 //! only as compatibility copies for the push gate and older readers. This
 //! module is the single reader and writer of them.
 
-use super::gate::STALE_AFTER_SECS;
+use super::gate::{age_of_timestamp, STALE_AFTER_SECS};
 use crate::formal_kernel::{KernelClaimState, KernelHolderRelation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -68,10 +68,13 @@ pub struct Claim {
 }
 
 /// Reads the claim object, else a legacy row with a non-empty `session_id`.
+/// A `claim` object that does not deserialize is logged and then treated as
+/// absent, so a corrupt row keeps main's behavior through the old fields.
 pub fn read_claim(task: &Value) -> Option<Claim> {
     if let Some(c) = task.get("claim").filter(|c| !c.is_null()) {
-        if let Ok(claim) = serde_json::from_value::<Claim>(c.clone()) {
-            return Some(claim);
+        match serde_json::from_value::<Claim>(c.clone()) {
+            Ok(claim) => return Some(claim),
+            Err(e) => tracing::warn!("task claim object is unreadable, using legacy fields: {e}"),
         }
     }
     let view = legacy_view(task);
@@ -111,11 +114,13 @@ pub fn legacy_view(task: &Value) -> LegacyView<'_> {
 
 /// The only writer: stores `claim` and keeps the four old fields (compatibility
 /// copies of `claim`) in step. An ended claim removes `session_id`, `branch`
-/// and `worktree`.
+/// and `worktree`. `assignee: None` leaves any existing assignee untouched.
 pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Option<&str>) {
+    // Plain structs of strings and enums: serialization cannot fail, and a
+    // silent Null would desync `claim` from the compatibility fields.
     task.insert(
         "claim".into(),
-        serde_json::to_value(claim).unwrap_or(Value::Null),
+        serde_json::to_value(claim).expect("claim serializes"),
     );
     if let Some(a) = assignee {
         task.insert("assignee".into(), json!(a));
@@ -135,18 +140,12 @@ pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Optio
     }
 }
 
-fn age_secs(ts: &str, now: i64) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(ts)
-        .ok()
-        .map(|t| now - t.timestamp())
-}
-
 /// Liveness of the claim. A legacy claim follows the task `updated_at` rule;
 /// any other claim follows its own `seen_at`.
 pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     if claim.legacy {
         return match task_updated_at {
-            Some(u) if now - u <= STALE_AFTER_SECS => KernelClaimState::Live,
+            Some(u) if now.saturating_sub(u) <= STALE_AFTER_SECS => KernelClaimState::Live,
             _ => KernelClaimState::Stale,
         };
     }
@@ -161,7 +160,7 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
             KernelClaimState::EndedOther
         };
     }
-    match claim.seen_at.as_deref().and_then(|t| age_secs(t, now)) {
+    match claim.seen_at.as_deref().and_then(|t| age_of_timestamp(t, now)) {
         Some(a) if a <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
@@ -217,8 +216,8 @@ pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
     install(claim, to, at);
 }
 
-/// Archives the current holder (as already ended, else with `reason`) and
-/// installs `new` as the live holder.
+/// Archives the current holder and installs `new` as the live holder. An
+/// existing `ended` is kept as the archived reason (`reason` is then ignored).
 pub fn replace_holder(claim: &mut Claim, new: Holder, at: &str, reason: EndReason) {
     let ended = claim.ended.take().unwrap_or(Ended {
         reason,
@@ -379,6 +378,57 @@ mod tests {
         assert!(task.get("worktree").is_none());
         assert_eq!(task["assignee"], "me");
         assert!(task["claim"]["ended"].is_object());
+    }
+
+    #[test]
+    fn an_end_by_the_holders_own_session_is_ended_by_holder_session() {
+        let mut c = claim(10);
+        end_claim(&mut c, EndReason::SessionEnded, &ts(5), Some(holder("A")), None);
+        assert_eq!(state(&c, None, NOW), KernelClaimState::EndedByHolderSession);
+    }
+
+    #[test]
+    fn replace_holder_archives_and_installs() {
+        let mut c = claim(100);
+        replace_holder(&mut c, holder("B"), &ts(0), EndReason::Stale);
+        assert_eq!(c.holder.session_id, "B");
+        assert_eq!(c.history[0].ended.reason, EndReason::Stale);
+        assert!(c.ended.is_none());
+        assert_eq!(c.seen_at, Some(ts(0)));
+        end_claim(&mut c, EndReason::Released, &ts(0), None, None);
+        replace_holder(&mut c, holder("C"), &ts(0), EndReason::TakenOver);
+        assert_eq!(c.history[1].holder.session_id, "B");
+        assert_eq!(c.history[1].ended.reason, EndReason::Released);
+        assert_eq!(c.holder.session_id, "C");
+    }
+
+    #[test]
+    fn revive_clears_ended_and_keeps_claimed_at() {
+        let mut c = claim(100);
+        let claimed = c.claimed_at.clone();
+        end_claim(&mut c, EndReason::Released, &ts(50), None, None);
+        revive(&mut c, &ts(0));
+        assert!(c.ended.is_none());
+        assert_eq!(c.seen_at, Some(ts(0)));
+        assert_eq!(c.claimed_at, claimed);
+    }
+
+    #[test]
+    fn a_malformed_or_absent_seen_at_is_stale() {
+        let mut c = claim(10);
+        c.seen_at = Some("not a time".into());
+        assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
+        c.seen_at = None;
+        assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
+    }
+
+    #[test]
+    fn legacy_view_ignores_non_string_fields() {
+        let row = json!({"session_id": 5, "branch": null, "assignee": "me"});
+        let v = legacy_view(&row);
+        assert_eq!(v.session_id, None);
+        assert_eq!(v.branch, None);
+        assert_eq!(v.assignee, Some("me"));
     }
 
     #[test]

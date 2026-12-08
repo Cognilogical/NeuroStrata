@@ -416,19 +416,26 @@ pub(crate) fn age_secs(meta: Option<&Value>, keys: &[&str], now: i64) -> Option<
         if s.is_empty() {
             continue;
         }
-        match chrono::DateTime::parse_from_rfc3339(s) {
-            // Corrupt clocks can be arbitrarily far from `now`; saturate
-            // instead of overflowing the i64 age on a debug build.
-            Ok(stamp) => return Some(now.saturating_sub(stamp.timestamp())),
-            // Silence is how a corrupt timestamp hides forever: a stamped
-            // clock that cannot be parsed is logged, then the next key is
-            // tried (a task with one bad and one good stamp still ages).
-            Err(_) => {
-                tracing::warn!("malformed RFC3339 timestamp '{}' in key '{}'", s, key);
-            }
+        // A stamp that cannot be parsed is logged by the helper, then the next
+        // key is tried (a task with one bad and one good stamp still ages).
+        if let Some(age) = age_of_timestamp(s, now) {
+            return Some(age);
         }
     }
     None
+}
+
+/// Seconds since the RFC 3339 stamp `ts`; `None` (logged) when it is malformed.
+/// Corrupt clocks can be arbitrarily far from `now`, so the age saturates
+/// instead of overflowing the i64 on a debug build.
+pub(crate) fn age_of_timestamp(ts: &str, now: i64) -> Option<i64> {
+    match chrono::DateTime::parse_from_rfc3339(ts) {
+        Ok(stamp) => Some(now.saturating_sub(stamp.timestamp())),
+        Err(_) => {
+            tracing::warn!("malformed RFC3339 timestamp '{}'", ts);
+            None
+        }
+    }
 }
 
 fn non_empty<'a>(value: Option<&'a Value>) -> Option<&'a str> {
