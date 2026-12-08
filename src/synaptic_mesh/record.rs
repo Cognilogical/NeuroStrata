@@ -65,6 +65,13 @@ pub struct MeshRecord {
     /// of by `update_id`. Legacy/local records leave this `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bus_seq: Option<u64>,
+    /// The outbox generation that produced `bus_seq`. A sequence is only
+    /// comparable with another sequence from the same generation: a recreated
+    /// outbox restarts at 1, and two nodes' outboxes are independent counters.
+    /// `None` for records written before this field existed; those fall back to
+    /// the previous global-sequence comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus_generation: Option<u64>,
     /// The mesh epoch when this record was first published. Two gates compare
     /// it against the mesh manifest's current epoch: `import::epoch_gate`
     /// refuses to *replay* a record born in an older epoch, and the
@@ -207,6 +214,7 @@ mod tests {
             relationships: vec![],
             update_id: Uuid::nil(),
             bus_seq: None,
+            bus_generation: None,
             origin_mesh_epoch: 1,
             trust: super::super::manifest::Trust::Trusted,
             signature: None,
