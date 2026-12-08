@@ -6348,7 +6348,7 @@ const pendingPrefetchDeliveries = new Map<
 // another file's already-delivered recall. pendingIdOwners counts pending
 // prefetches that claimed an id; confirmedInjectedIds pins ids that were
 // handed to a caller at least once.
-const pendingIdOwners = new Map<string, number>()
+export const pendingIdOwners = new Map<string, number>()
 const confirmedInjectedIds = new Set<string>()
 
 function recordPrefetchedPath(key: string): void {
@@ -8155,10 +8155,12 @@ const executeAfterHandler = async (
       const seen = sessionSeenFiles(sessionId)
       if (!seen.has(dedupKey)) {
         let snippets: string[] = []
+        const delivery: { handle?: PrefetchDeliveryHandle } = {}
         try {
           snippets = await prefetchMemoriesForFile(config.namespace, fp, {
             recordLedgerDir: config.projectRoot,
-            resolved
+            resolved,
+            delivery
           })
           // Only mark the path as seen once the prefetch has actually run;
           // a failed/empty prefetch leaves the path unmarked so a retry
@@ -8167,8 +8169,12 @@ const executeAfterHandler = async (
         } catch {
           snippets = []
         }
+        // Settle unconditionally, as the other handler sites do: an
+        // all-shared-claims prefetch returns no snippets, but its claims
+        // still have to be released or their owner counts leak (F5).
+        if (delivery.handle)
+          confirmPrefetchDelivery(config.namespace, fp, delivery.handle)
         if (snippets.length > 0) {
-          confirmPrefetchDelivery(config.namespace, fp)
           let block = `[NeuroStrata File Context — ${resolved.path ?? fp}]\n${snippets.join('\n')}`
           if (scope) block = await dehydrateWorkingSetRecall(scope, block)
           suffixParts.push(block)
@@ -8308,10 +8314,18 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     }
     for (const fp of inspection.queriedFiles) {
       try {
+        const delivery: { handle?: PrefetchDeliveryHandle } = {}
         await prefetchMemoriesForFile(config.namespace, fp, {
           recordLedgerDir: config.projectRoot,
-          projectRoot: config.projectRoot
+          projectRoot: config.projectRoot,
+          delivery
         })
+        // Cache warming delivers to nobody: its point is the subagent
+        // recall cache the prefetch fills. Settle the claim immediately
+        // (confirm-on-warm) so warmed ids do not sit in the session dedup
+        // under owner counts no later settle can ever decrement (W3).
+        if (delivery.handle)
+          confirmPrefetchDelivery(config.namespace, fp, delivery.handle)
       } catch {
         // prefetch never blocks execution
       }
@@ -8384,6 +8398,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   let filePath: string | undefined
   let recallPath: string | undefined
   const resolved: { path?: string } = {}
+  const delivery: { handle?: PrefetchDeliveryHandle } = {}
   if (isFileTouchTool(toolName)) {
     filePath = extractFilePath(args, altArgs, input?.input)
     if (filePath) {
@@ -8392,7 +8407,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         snippets = await prefetchMemoriesForFile(config.namespace, recallPath, {
           recordLedgerDir: config.projectRoot,
           projectRoot: config.projectRoot,
-          resolved
+          resolved,
+          delivery
         })
       } catch {
         snippets = []
@@ -8409,7 +8425,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Non-mutating file-touch with recalled snippets -> return the recall block.
   if (snippets.length > 0 && !isMutatingTool(toolName)) {
     if (block) enqueuePendingRecall(block, asRecord(input), args)
-    if (recallPath) confirmPrefetchDelivery(config.namespace, recallPath)
+    if (recallPath)
+      confirmPrefetchDelivery(config.namespace, recallPath, delivery.handle)
     return { additionalContext: block, neurostrataContext: block, snippets }
   }
 
@@ -8473,7 +8490,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         // The recall block never reaches the caller on a rejection, so the
         // prefetch dedup state is rolled back: an allowed retry must still
         // see the governing rules.
-        if (recallPath) restorePrefetchDelivery(config.namespace, recallPath)
+        if (recallPath)
+          restorePrefetchDelivery(config.namespace, recallPath, delivery.handle)
         if (
           message.includes('Zero-Action Start violation:') ||
           message.includes('Guard rejected')
@@ -8487,7 +8505,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     if (!shellExempt) mutationsSinceNote++
   }
 
-  if (recallPath) confirmPrefetchDelivery(config.namespace, recallPath)
+  if (recallPath)
+    confirmPrefetchDelivery(config.namespace, recallPath, delivery.handle)
   if (block) {
     enqueuePendingRecall(block, asRecord(input), args)
     return { additionalContext: block, neurostrataContext: block, snippets }
@@ -8703,7 +8722,13 @@ export async function handleHookEvent(
       }
       for (const fp of inspection.queriedFiles) {
         try {
-          await prefetchMemoriesForFile(config.namespace, fp)
+          const delivery: { handle?: PrefetchDeliveryHandle } = {}
+          await prefetchMemoriesForFile(config.namespace, fp, { delivery })
+          // Confirm-on-warm, as at the post-tool warming site: warming
+          // delivers to nobody, so its claims are settled immediately
+          // instead of leaking owner counts (W3).
+          if (delivery.handle)
+            confirmPrefetchDelivery(config.namespace, fp, delivery.handle)
         } catch {
           // prefetch never blocks execution
         }
@@ -8731,6 +8756,7 @@ export async function handleHookEvent(
     // File-touch tools: prefetch governing memories, build recall block.
     let recallBlock: string | undefined
     let recalledFilePath: string | undefined
+    const delivery: { handle?: PrefetchDeliveryHandle } = {}
     if (isFileTouchTool(toolNameRaw)) {
       const filePath = extractFilePath(toolInput, undefined, toolInputRaw)
       if (filePath) {
@@ -8743,7 +8769,7 @@ export async function handleHookEvent(
           const snippets = await prefetchMemoriesForFile(
             config.namespace,
             recalledFilePath,
-            { resolved }
+            { resolved, delivery }
           )
           if (snippets.length > 0)
             recallBlock = formatFileTouchRecallBlock(
@@ -8762,7 +8788,11 @@ export async function handleHookEvent(
     // the rules that blocked it.
     const denyWithRecall = (reason: string) => {
       if (recalledFilePath)
-        restorePrefetchDelivery(config.namespace, recalledFilePath)
+        restorePrefetchDelivery(
+          config.namespace,
+          recalledFilePath,
+          delivery.handle
+        )
       return {
         ...(recallBlock ? { systemMessage: recallBlock } : {}),
         hookSpecificOutput: {
@@ -8841,7 +8871,11 @@ export async function handleHookEvent(
       if (!shellExempt) mutationsSinceNote++
     }
     if (recalledFilePath)
-      confirmPrefetchDelivery(config.namespace, recalledFilePath)
+      confirmPrefetchDelivery(
+        config.namespace,
+        recalledFilePath,
+        delivery.handle
+      )
     return {
       ...(recallBlock ? { systemMessage: recallBlock } : {}),
       hookSpecificOutput: {

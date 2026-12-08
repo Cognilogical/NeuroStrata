@@ -700,6 +700,7 @@ export interface PrefetchDeliveryHandle {
     claimed: string[];
     delivered: string[];
 }
+export declare const pendingIdOwners: Map<string, number>;
 export interface FileMemoryHit {
     id: string;
     valid_from: string;

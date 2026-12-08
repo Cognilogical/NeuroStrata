@@ -165,6 +165,7 @@ import {
   pendingRecallBlocks,
   pendingRecallByCall,
   injectedMemoryIds,
+  pendingIdOwners,
   prefetchedPaths,
   cachedTaskInjection,
   cachedSubagentPromptByTask,
@@ -2151,6 +2152,166 @@ describe('prefetch same-path overlap (#534 race 2)', () => {
         retry.length,
         1,
         'the allowed retry must receive the governing rule'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+})
+
+describe('prefetch settle discipline at handler sites (F5/W3)', () => {
+  async function settleDaemon(bodies) {
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => {
+        raw += c
+      })
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const params = payload.params ?? {}
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        if (params.name === 'neurostrata_memories_for_file') {
+          const sent = String(params.arguments.path).replace(/\\/g, '/')
+          const key =
+            sent in bodies
+              ? sent
+              : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
+          const body = key
+            ? { resolved_path: key, ...bodies[key] }
+            : { memories: [] }
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(body) }]
+              }
+            })
+          )
+          return
+        }
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            error: { code: -32601, message: 'Unknown tool' }
+          })
+        )
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${server.address().port}/mcp`
+    return { server, url }
+  }
+
+  const xBody = {
+    'src/a.ts': {
+      memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
+    },
+    'src/b.ts': {
+      memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
+    }
+  }
+
+  it('F5: JIT execute-after settles an all-shared-claims prefetch (no snippets)', async () => {
+    const { server, url } = await settleDaemon(xBody)
+    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-f5-'))
+    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
+    try {
+      // One initialize for both the API prefetch and the execute.after
+      // handler (a second initialize would reset the prefetch state).
+      let afterHandler = null
+      resetClientForTesting()
+      await initialize({
+        location: {
+          directory: tmpDir,
+          project: { root: tmpDir, canonical: tmpDir }
+        },
+        session: { hook: () => {} },
+        tool: {
+          hook: (name, cb) => {
+            if (name === 'execute.after') afterHandler = cb
+          }
+        },
+        hooks: {},
+        config: {
+          namespace: 'settle-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000,
+          intentDetection: { enabled: false, injectReminder: false }
+        }
+      })
+      // An earlier prefetch for src/a.ts delivered mem-x and is still
+      // pending (its own settle has not happened yet).
+      const boxA = {}
+      const a = await prefetchMemoriesForFile('settle-ns', 'src/a.ts', {
+        delivery: boxA
+      })
+      assert.equal(a.length, 1)
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
+
+      // The JIT execute-after handler touches src/b.ts: its prefetch shares
+      // the claim on mem-x and returns no snippets.
+      const evt = {
+        name: 'read',
+        callID: 'call-f5',
+        sessionID: 'ses-f5',
+        args: { path: 'src/b.ts' },
+        status: 'completed',
+        result: { content: 'file text', output: 'file text' }
+      }
+      await afterHandler(evt)
+      assert.equal(
+        pendingIdOwners.get('mem-x:'),
+        1,
+        'the JIT touch must settle its shared claim even when it returns no snippets'
+      )
+      // The original prefetch can still roll its delivery back.
+      restorePrefetchDelivery('settle-ns', 'src/a.ts', boxA.handle)
+      assert.ok(!injectedMemoryIds.has('mem-x:'))
+    } finally {
+      server.close()
+      rmSync(tmpDir, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('W3: cache warming settles the claims it creates', async () => {
+    const { server, url } = await settleDaemon(xBody)
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'settle-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      // A PreToolUse code-mode execution whose code queried src/a.ts: the
+      // handler warms the recall cache for that file. Warming delivers to
+      // nobody, so its claim must be settled, not leaked.
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'execute',
+        tool_input: {
+          code: 'const r = await neurostrata_memories_for_file({ path: "src/a.ts" })'
+        }
+      })
+      assert.ok(
+        injectedMemoryIds.has('mem-x:'),
+        'warming still populates the session dedup'
+      )
+      assert.equal(
+        pendingIdOwners.get('mem-x:') ?? 0,
+        0,
+        'warming must not leave an owner count that can never be decremented'
       )
     } finally {
       server.close()
