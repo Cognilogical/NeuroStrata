@@ -173,8 +173,9 @@ async fn handle_task_setup(args: Value, emb: Arc<dyn Embedder>, store: Arc<dyn V
 ```
 
 **neurostrata_task_claim** — `{id, namespace, assignee, session_id, agent_id?,
-takeover?, reason?}` → transition open→in_progress. Error if claimed by another
-live session, unless `takeover: true` with a `reason` (§5.3.1). A successful
+takeover?, reason?, holder_session_id?}` → transition open→in_progress. Error if
+claimed by another live session, unless `takeover: true` with a `reason` and the
+holder's `holder_session_id` (§5.3.1). A successful
 claim records the caller's current Git branch and canonical worktree path for
 strict-gate scoping (§5.3).
 
@@ -484,10 +485,13 @@ session end closed (`ReviveOwnEnded`), unless another session has claimed the
 task since; any call it makes that the daemon credits to the task revives it
 too. Another session's live claim is refused until it goes stale or the
 holder releases it, unless the caller asks for an explicit takeover
-(`takeover: true`) and gives a `reason`; a takeover without a reason is
-refused (`ExplicitTakeover`, `RefuseTakeoverWithoutReason`). Agents take over
-only on the owner's word: the takeover is for a holder that vanished without
-an end signal, not for hurrying a busy one.
+(`takeover: true`), gives a `reason` and names the session it replaces
+(`holder_session_id`); a takeover without a reason is refused, and so is one
+naming a session that no longer holds the claim, so a late or retried takeover
+never evicts the session that took it since (`ExplicitTakeover`,
+`RefuseTakeoverWithoutReason`, `RefuseTakeoverHolderChanged`). Agents take
+over only on the owner's word: the takeover is for a holder that vanished
+without an end signal, not for hurrying a busy one.
 
 **Holder checks.** While the task is in progress and its claim object is live,
 only the holder's session (any agent id) may change the task's status through

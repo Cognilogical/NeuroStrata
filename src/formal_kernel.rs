@@ -354,6 +354,7 @@ pub enum KernelClaimDecision {
     ReviveOwnEnded,
     ExplicitTakeover,
     RefuseTakeoverWithoutReason,
+    RefuseTakeoverHolderChanged,
 }
 
 /// How the caller relates to the task's current holder. `Caller` means the same
@@ -377,15 +378,18 @@ pub enum KernelClaimState {
     Stale,
 }
 
-/// Classifies a task-claim attempt into the eight kernel branches. `takeover`
+/// Classifies a task-claim attempt into the nine kernel branches. `takeover`
 /// asks for another session's live claim; it is honored only with a reason,
-/// so the claim history always records who took it and why.
+/// so the claim history always records who took it and why, and only when it
+/// names the session holding the claim now (`names_holder`): a late or
+/// retried takeover must not evict a session that took the claim since.
 pub const fn evaluate_claim_decision(
     status: KernelTaskStatus,
     relation: KernelHolderRelation,
     state: KernelClaimState,
     takeover: bool,
     has_reason: bool,
+    names_holder: bool,
 ) -> KernelClaimDecision {
     use KernelClaimState as S;
     use KernelHolderRelation as R;
@@ -395,10 +399,11 @@ pub const fn evaluate_claim_decision(
             (R::Caller, S::Live | S::Stale) => KernelClaimDecision::IdempotentSameSession,
             (R::Caller, S::EndedByHolderSession) => KernelClaimDecision::ReviveOwnEnded,
             (R::Caller, S::EndedOther) => KernelClaimDecision::TakeoverStaleHolder,
-            (R::Other, S::Live) => match (takeover, has_reason) {
-                (true, true) => KernelClaimDecision::ExplicitTakeover,
-                (true, false) => KernelClaimDecision::RefuseTakeoverWithoutReason,
-                (false, _) => KernelClaimDecision::RefuseLiveHolder,
+            (R::Other, S::Live) => match (takeover, has_reason, names_holder) {
+                (true, true, true) => KernelClaimDecision::ExplicitTakeover,
+                (true, true, false) => KernelClaimDecision::RefuseTakeoverHolderChanged,
+                (true, false, _) => KernelClaimDecision::RefuseTakeoverWithoutReason,
+                (false, _, _) => KernelClaimDecision::RefuseLiveHolder,
             },
             // No holder to take over from: main's refusal, takeover or not.
             (R::Unheld, S::Live) => KernelClaimDecision::RefuseLiveHolder,
@@ -445,7 +450,7 @@ pub const fn may_change_status(
 
 /// Tag string for a task-claim decision: "idempotent_same_session", "refuse_live_holder",
 /// "takeover_stale_holder", "claim_from_open", "delegate_to_fsm", "revive_own_ended",
-/// "explicit_takeover", "refuse_takeover_without_reason".
+/// "explicit_takeover", "refuse_takeover_without_reason", "refuse_takeover_holder_changed".
 pub const fn claim_decision_tag(d: KernelClaimDecision) -> &'static str {
     match d {
         KernelClaimDecision::IdempotentSameSession => "idempotent_same_session",
@@ -456,6 +461,7 @@ pub const fn claim_decision_tag(d: KernelClaimDecision) -> &'static str {
         KernelClaimDecision::ReviveOwnEnded => "revive_own_ended",
         KernelClaimDecision::ExplicitTakeover => "explicit_takeover",
         KernelClaimDecision::RefuseTakeoverWithoutReason => "refuse_takeover_without_reason",
+        KernelClaimDecision::RefuseTakeoverHolderChanged => "refuse_takeover_holder_changed",
     }
 }
 
@@ -4108,7 +4114,7 @@ mod tests {
             };
             assert_eq!(
                 claim_decision_tag(evaluate_claim_decision(
-                    status, relation, state, false, false
+                    status, relation, state, false, false, false
                 )),
                 expected,
                 "{status:?} same_session={same_session} age={age}"
@@ -4120,6 +4126,7 @@ mod tests {
                 InProgress,
                 KernelHolderRelation::Unheld,
                 KernelClaimState::Live,
+                false,
                 false,
                 false
             ),
@@ -4135,6 +4142,7 @@ mod tests {
                 KernelHolderRelation::Caller,
                 KernelClaimState::EndedByHolderSession,
                 false,
+                false,
                 false
             ),
             KernelClaimDecision::ReviveOwnEnded
@@ -4145,6 +4153,7 @@ mod tests {
                     KernelTaskStatus::InProgress,
                     relation,
                     KernelClaimState::EndedByHolderSession,
+                    false,
                     false,
                     false
                 ),
@@ -4184,6 +4193,7 @@ mod tests {
                         relation,
                         state,
                         false,
+                        false,
                         false
                     ),
                     KernelClaimDecision::TakeoverStaleHolder,
@@ -4196,6 +4206,7 @@ mod tests {
                 KernelTaskStatus::InProgress,
                 KernelHolderRelation::Caller,
                 KernelClaimState::EndedOther,
+                false,
                 false,
                 false
             ),
@@ -4213,6 +4224,7 @@ mod tests {
                 KernelClaimState::Live,
                 takeover,
                 has_reason,
+                true,
             )
         };
         assert_eq!(
@@ -4223,7 +4235,8 @@ mod tests {
             other_live(true, false),
             KernelClaimDecision::RefuseTakeoverWithoutReason
         );
-        // A takeover is never granted without a reason, whatever the inputs.
+        // A takeover is never granted without a reason or without naming the
+        // session that holds the claim now, whatever the inputs.
         for status in [
             KernelTaskStatus::Open,
             InProgress,
@@ -4242,11 +4255,22 @@ mod tests {
                     KernelClaimState::Stale,
                 ] {
                     for takeover in [false, true] {
-                        assert_ne!(
-                            evaluate_claim_decision(status, relation, state, takeover, false),
-                            KernelClaimDecision::ExplicitTakeover,
-                            "{status:?} {relation:?} {state:?} {takeover}"
-                        );
+                        for (has_reason, names_holder) in
+                            [(false, false), (false, true), (true, false)]
+                        {
+                            assert_ne!(
+                                evaluate_claim_decision(
+                                    status,
+                                    relation,
+                                    state,
+                                    takeover,
+                                    has_reason,
+                                    names_holder
+                                ),
+                                KernelClaimDecision::ExplicitTakeover,
+                                "{status:?} {relation:?} {state:?} {takeover} {has_reason} {names_holder}"
+                            );
+                        }
                     }
                     // Only another session's live claim is taken explicitly;
                     // every other row decides as without a takeover.
@@ -4254,15 +4278,59 @@ mod tests {
                         && relation == KernelHolderRelation::Other
                         && state == KernelClaimState::Live)
                     {
-                        assert_eq!(
-                            evaluate_claim_decision(status, relation, state, true, true),
-                            evaluate_claim_decision(status, relation, state, false, false),
-                            "{status:?} {relation:?} {state:?}"
-                        );
+                        for (has_reason, names_holder) in
+                            [(false, false), (false, true), (true, false), (true, true)]
+                        {
+                            assert_eq!(
+                                evaluate_claim_decision(
+                                    status,
+                                    relation,
+                                    state,
+                                    true,
+                                    has_reason,
+                                    names_holder
+                                ),
+                                evaluate_claim_decision(
+                                    status, relation, state, false, false, false
+                                ),
+                                "{status:?} {relation:?} {state:?}"
+                            );
+                        }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_takeover_must_name_the_current_holder() {
+        let other_live = |has_reason, names_holder| {
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                KernelHolderRelation::Other,
+                KernelClaimState::Live,
+                true,
+                has_reason,
+                names_holder,
+            )
+        };
+        assert_eq!(
+            other_live(true, false),
+            KernelClaimDecision::RefuseTakeoverHolderChanged
+        );
+        assert_eq!(
+            other_live(true, true),
+            KernelClaimDecision::ExplicitTakeover
+        );
+        // The missing reason is reported first, whichever session is named.
+        assert_eq!(
+            other_live(false, false),
+            KernelClaimDecision::RefuseTakeoverWithoutReason
+        );
+        assert_eq!(
+            claim_decision_tag(other_live(true, false)),
+            "refuse_takeover_holder_changed"
+        );
     }
 
     #[test]
@@ -4274,7 +4342,8 @@ mod tests {
                     KernelHolderRelation::Other,
                     KernelClaimState::Live,
                     false,
-                    has_reason
+                    has_reason,
+                    false
                 ),
                 KernelClaimDecision::RefuseLiveHolder
             );
@@ -4539,7 +4608,9 @@ mod kani_proofs {
         let state = kani::any::<KernelClaimState>();
         let takeover = kani::any::<bool>();
         let has_reason = kani::any::<bool>();
-        let _ = evaluate_claim_decision(status, relation, state, takeover, has_reason);
+        let names_holder = kani::any::<bool>();
+        let _ =
+            evaluate_claim_decision(status, relation, state, takeover, has_reason, names_holder);
     }
 
     #[kani::proof]

@@ -109,8 +109,9 @@ def main : IO Unit := do
       for cs in claimStates do
         for takeover in [false, true] do
           for hasReason in [false, true] do
-            let tag := evaluateClaim s r cs takeover hasReason |>.asTag
-            IO.println s!"TASK_CLAIM|{s.asStr}|{r.asStr}|{cs.asStr}|{boolToStr takeover}|{boolToStr hasReason}|{tag}"
+            for namesHolder in [false, true] do
+              let tag := evaluateClaim s r cs takeover hasReason namesHolder |>.asTag
+              IO.println s!"TASK_CLAIM|{s.asStr}|{r.asStr}|{cs.asStr}|{boolToStr takeover}|{boolToStr hasReason}|{boolToStr namesHolder}|{tag}"
   for hasSession in [false, true] do
     for hasObject in [false, true] do
       for r in relations do
