@@ -798,6 +798,19 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(Vec::new())
     }
 
+    /// Atomically commit a staged kinetic action batch (rows + edge deltas +
+    /// expected-head CAS) in one write turn. Default refuses so unsupported
+    /// stores fail closed.
+    async fn commit_action_batch(
+        &self,
+        _namespace: &str,
+        _batch: crate::rdf::action::ActionWriteSet,
+    ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+        Err(crate::rdf::action::ActionError::Storage(
+            "action batch commit not supported by this store".to_string(),
+        ))
+    }
+
     /// List all memories, optionally filtered by user_id and/or memory_type.
     /// Pushing filters into the query (rather than filtering in Rust) avoids
     /// deserialising every row in large namespaces (R15).
