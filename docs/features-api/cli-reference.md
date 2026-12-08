@@ -413,6 +413,16 @@ neurostrata-mcp taxonomy advise [--top-k 5]
 neurostrata-mcp taxonomy validate-dag
 ```
 
+### `migrate-taxonomy-ids`
+
+Offline, idempotent migration for legacy tilde-escaped taxonomy thesis/concept row IDs (#468).
+
+```bash
+neurostrata-mcp migrate-taxonomy-ids [--namespace <ns>] [--dry-run]
+```
+
+Inventories active thesis/concept rows by namespace, maps legacy tilde IDs to canonical DR-2-safe IDs (`thesis_row_id`/`concept_row_id`), and atomically retires legacy rows with a CAS swap (canonical copy + legacy `superseded_by`/`migrated_to_canonical_id`). Inactive/migrated legacy rows are left readable and skipped. Reports scanned/migrated/skipped/conflicted/failed; exits nonzero on conflicts/failures. Safe to re-run; `--dry-run` reports without writing.
+
 ### `scenario`, `object-view`, `diff-tour` & `insights`
 
 Creates and evaluates counterfactual ontology scenarios (`create`, `stage-memory`, `stage-twin`, `apply-action`, `eval`, `diff`, `plan-ontology-diff`, `commit`), polymorphic object views (`object-view`), structural diff tours (`diff-tour`), and repository architectural insights (`insights`). Additional administration commands include `set-metadata`, `normalize-metadata`, `storage`, `chat`, `metrics`, `graphql`, and `kge`.

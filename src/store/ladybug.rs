@@ -6493,6 +6493,11 @@ impl LockedUnknownMigration {
 }
 
 impl LadybugStore {
+    /// The configured embedding dimension for this store.
+    pub fn configured_dimensions(&self) -> usize {
+        self.dimensions
+    }
+
     /// Construct a `LadybugStore` for tests with a small system footprint so
     /// `cargo test` (parallel by default) does not mmap-reserve 8 TiB per
     /// open. The defaults are 512 MiB max database size + 64 MiB buffer
