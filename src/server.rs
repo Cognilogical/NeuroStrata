@@ -2711,7 +2711,16 @@ async fn handle_context_plan(
 
     // Cross-scope authorization before any backend call: a caller may not even
     // probe another namespace's memories through the plan unless authorized.
-    let target_ns = arguments.get("target_namespace").and_then(|v| v.as_str());
+    // Issue #514: resolve case-variant namespaces before authorization and file
+    // governance lookups so lookup_marker, cached_project_root, memories_for_forms,
+    // and AST neighborhood all read the canonical namespace spelling.
+    let namespace = resolve_namespace(&store, namespace).await;
+    let namespace = namespace.as_str();
+    let resolved_target_ns = match arguments.get("target_namespace").and_then(|v| v.as_str()) {
+        Some(raw) => Some(resolve_namespace(&store, raw).await),
+        None => None,
+    };
+    let target_ns = resolved_target_ns.as_deref();
     if let Some(target_ns) = target_ns {
         if !crate::context::source::cross_scope_authorized(namespace, target_ns, &[]) {
             return serde_json::json!({
@@ -4280,6 +4289,9 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
     if let Err(e) = check_namespace_arg(namespace) {
         return e;
     }
+    // Issue #514: resolve case-variant namespaces before lookup_marker,
+    // lookup_path_for, memories_for_forms, and ast_neighborhood_for_forms.
+    let namespace = resolve_namespace(&store, namespace).await;
 
     // Spec §6 R6.2: no pre-dispatch ledger write here. Receipts for this tool
     // are written post-dispatch at the MCP tools/call boundary with the REAL
@@ -21322,6 +21334,79 @@ mod tests {
         assert_eq!(
             rel_v["ast_summary"]["symbols"], abs_v["ast_summary"]["symbols"],
             "full symbol arrays must match across spellings"
+        );
+    }
+
+    /// #514: removing namespace resolution before either file-governance
+    /// handler makes a case-variant caller miss the canonical namespace's
+    /// registered root, governing rules, and AST neighborhood.
+    #[tokio::test]
+    async fn file_governance_handlers_resolve_case_variant_namespaces() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(tmp.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("CanonicalNs").await.expect("init namespace");
+
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).expect("repo .git");
+        std::fs::create_dir_all(root.join("src")).expect("repo src");
+        let file = root.join("src").join("lib.rs");
+        std::fs::write(&file, "// lib").expect("write file");
+
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+        crate::registry::cache_project_root(
+            &store,
+            Some(&emb),
+            "CanonicalNs",
+            &root.to_string_lossy(),
+        )
+        .await;
+        let mut rule = payload("canonical file rule");
+        rule.metadata = serde_json::json!({"governs": ["src/lib.rs"]});
+        store
+            .upsert("CanonicalNs", "rule-canonical", vec![0.0; 4], rule)
+            .await
+            .expect("seed canonical governing rule");
+
+        let mff_text = handle_memories_for_file(
+            serde_json::json!({
+                "namespace": "canonicalns",
+                "path": file.to_string_lossy(),
+                "project_root": root.to_string_lossy(),
+            }),
+            store.clone(),
+        )
+        .await;
+        let mff: Value = serde_json::from_str(&mff_text).expect("memories_for_file JSON");
+        assert!(
+            mff["memories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row["id"] == "rule-canonical"),
+            "case-variant memories_for_file missed the canonical rule: {mff_text}"
+        );
+
+        let plan_text = handle_context_plan(
+            &serde_json::json!({
+                "namespace": "canonicalns",
+                "files": [file.to_string_lossy()],
+                "max_items": 20,
+            }),
+            emb,
+            store,
+        )
+        .await;
+        let plan: Value = serde_json::from_str(&plan_text).expect("context_plan JSON");
+        assert!(
+            plan["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|row| row["id"] == "rule-canonical"),
+            "case-variant context_plan missed the canonical rule: {plan_text}"
         );
     }
 

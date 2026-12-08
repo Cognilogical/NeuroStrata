@@ -2068,7 +2068,11 @@ fn persist_session_file_dropping_stale(
             .and_then(|v| v.as_i64())
             .or_else(|| {
                 let sid = active.get("session_id")?.as_str()?;
-                active.get("sessions")?.get(sid)?.get("task_updated_at")?.as_i64()
+                active
+                    .get("sessions")?
+                    .get(sid)?
+                    .get("task_updated_at")?
+                    .as_i64()
             });
         let demotes_newer = matches!(
             (incoming_ts, existing_ts),
@@ -3759,7 +3763,11 @@ fn session_updated_at(value: Option<&Value>) -> Option<i64> {
         // Past 2001-09-09 the value can only be milliseconds: a seconds
         // reading that large is year 33658. Anything smaller is legacy
         // epoch seconds.
-        return Some(if ts > 1_000_000_000_000 { ts } else { ts * 1_000 });
+        return Some(if ts > 1_000_000_000_000 {
+            ts
+        } else {
+            ts * 1_000
+        });
     }
     let s = value.as_str()?;
     chrono::DateTime::parse_from_rfc3339(s)
@@ -7246,7 +7254,10 @@ pub async fn handle_task_complete(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(supplied) => Some(verify_session_id_match(supplied, host_session_id().as_deref())?),
+        Some(supplied) => Some(verify_session_id_match(
+            supplied,
+            host_session_id().as_deref(),
+        )?),
         None => None,
     };
 
@@ -16703,8 +16714,8 @@ exit 0
         let seen = lock_free.clone();
         let this_test = std::thread::current().id();
         let _clear = ClearHook;
-        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(
-            move |site: &'static str| {
+        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |site: &'static str| {
                 if std::thread::current().id() != this_test {
                     return;
                 }
@@ -16715,8 +16726,7 @@ exit 0
                     }
                 });
                 seen.lock().unwrap().push((site, free));
-            },
-        ));
+            }));
         refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
         drop(_clear);
 
@@ -17004,8 +17014,8 @@ exit 0
             }
         }
         let _clear = ScanHook;
-        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(
-            move |site: &'static str| {
+        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |site: &'static str| {
                 if site != "scan" || std::thread::current().id() != this_test {
                     return;
                 }
@@ -17040,8 +17050,7 @@ exit 0
                     None,
                     &session_home_dirs(),
                 );
-            },
-        ));
+            }));
         refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
 
         let file = stored_session(root.path());
@@ -17094,8 +17103,8 @@ exit 0
         let seen = lock_free.clone();
         let this_test = std::thread::current().id();
         let _clear = ClearHook;
-        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(
-            move |site: &'static str| {
+        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |site: &'static str| {
                 if std::thread::current().id() != this_test {
                     return;
                 }
@@ -17106,8 +17115,7 @@ exit 0
                     }
                 });
                 seen.lock().unwrap().push((site, free));
-            },
-        ));
+            }));
 
         clear_finished_task_from_session_file(&store, "MyProj", &id, &[root.path().to_path_buf()])
             .await;
