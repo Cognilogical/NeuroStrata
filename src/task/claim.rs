@@ -349,6 +349,15 @@ pub fn liveness(claim: Option<&Claim>, task_updated_at: Option<i64>, now: i64) -
     }
 }
 
+/// The clock [`liveness`] reads, named for messages: a reply that said "no
+/// update" would send a caller waiting on the wrong one.
+pub fn clock_name(claim: Option<&Claim>) -> &'static str {
+    match claim {
+        Some(c) if !c.legacy => "the holder's last call",
+        _ => "the task's last update",
+    }
+}
+
 fn by_task_update(task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     match task_updated_at {
         Some(u) if now.saturating_sub(u) <= STALE_AFTER_SECS => KernelClaimState::Live,

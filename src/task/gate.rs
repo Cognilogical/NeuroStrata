@@ -565,8 +565,9 @@ pub fn evaluate_scoped(
                         id: row.id.clone(),
                         kind: "stale_in_progress",
                         detail: format!(
-                            "task '{}' has had no update for over 60 minutes; the claim may be dead -- take it over or release it.",
-                            content
+                            "task '{}': {} was over 60 minutes ago; the claim may be dead -- take it over or release it.",
+                            content,
+                            super::claim::clock_name(claim.as_ref())
                         ),
                     });
                 }
@@ -2082,6 +2083,35 @@ mod tests {
         let report = evaluate(&[renewed, expired], NOW);
         let stale: Vec<_> = report.stale.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(stale, ["ns-dead"], "{:?}", report.stale);
+    }
+
+    /// The advisory names the clock it judged: the holder's last call for a
+    /// claim object, the task's last update for a row without one.
+    #[test]
+    fn the_stale_advisory_names_its_clock() {
+        let lease = json!({ "status": "in_progress", "session_id": "S", "updated_at": iso(60),
+                            "claim": { "holder": { "session_id": "S" },
+                                       "claimed_at": iso(DAY), "seen_at": iso(DAY) } });
+        let legacy = json!({ "status": "in_progress", "session_id": "S", "updated_at": iso(DAY) });
+        let report = evaluate(&[task("ns-lease", lease), task("ns-legacy", legacy)], NOW);
+        let detail = |id: &str| {
+            report
+                .stale
+                .iter()
+                .find(|v| v.id == id)
+                .map(|v| v.detail.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            detail("ns-lease").contains("the holder's last call"),
+            "{:?}",
+            report.stale
+        );
+        assert!(
+            detail("ns-legacy").contains("the task's last update"),
+            "{:?}",
+            report.stale
+        );
     }
 
     // --- self-test (Q4.3 of docs/design-wiring-panel.md) -----------------

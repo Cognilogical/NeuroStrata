@@ -556,7 +556,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no update for 60 minutes) is released and taken over. The reply lists the memories tied to the task in task_decisions, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. The reply lists the memories tied to the task in task_decisions, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

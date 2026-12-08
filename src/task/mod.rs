@@ -5866,12 +5866,15 @@ pub(crate) async fn claim_into(
                     .and_then(|t| gate::age_of_timestamp(t, now)),
                 _ => updated.map(|u| now.saturating_sub(u)),
             };
+            let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by {} (session '{}') and that claim is live (last update {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself after {} minutes without an update.",
+                "ERROR: task {} is claimed by {} (session '{}') and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old.",
                 task.id,
                 holder_assignee,
                 row_holder,
+                clock,
                 age.unwrap_or(0),
+                clock,
                 gate::STALE_AFTER_SECS / 60
             )));
         }
@@ -17010,6 +17013,26 @@ exit 0
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{takeover}");
         assert_eq!(task["claim"]["history"][0]["holder"]["session_id"], "ses_a");
         assert_eq!(task["claim"]["history"][0]["ended"]["reason"], "stale");
+    }
+
+    /// A refusal measures the claim by the clock that keeps it live: the
+    /// holder's last call, not the task's last update.
+    #[tokio::test]
+    async fn a_refusal_names_the_holders_last_call() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = stamp_secs_ago(1200);
+        })
+        .await;
+        let refused = claim_as(&store, &id, "ses_b").await;
+        assert!(refused.starts_with("ERROR"), "{refused}");
+        assert!(
+            refused.contains("the holder's last call was 1200s ago"),
+            "{refused}"
+        );
+        assert!(!refused.contains("without an update"), "{refused}");
     }
 
     #[tokio::test]
