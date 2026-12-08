@@ -4099,22 +4099,14 @@ async fn ast_neighborhood_for_forms(
     merge_ast_neighborhood_results(results)
 }
 
-/// Session attributed to a dispatch receipt: the caller's verified id when it
-/// supplied one, else the host session (or the process-local fallback). A
-/// mismatched id never wins: the receipt names the host session instead.
+/// Session attributed to a dispatch receipt: the caller's id when it supplied
+/// one, else the process-local fallback.
 fn receipt_session(args: Option<&Value>) -> String {
-    let supplied = args
-        .and_then(|a| a.get("session_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    match crate::task::resolve_verified_session_id(
-        supplied,
-        crate::task::host_session_id().as_deref(),
-    ) {
-        Ok(Some(session)) => session,
-        _ => crate::task::current_session_id(),
-    }
+    crate::task::caller_session_id(
+        args.and_then(|a| a.get("session_id"))
+            .and_then(Value::as_str),
+    )
+    .unwrap_or_else(crate::task::current_session_id)
 }
 
 /// Stamp one graph-first lookup on the caller's own in-progress task.
@@ -4162,20 +4154,9 @@ async fn record_graph_query_for_caller_root(
             .and_then(|v| v.as_str())
     }
     let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
-    // The caller's own id, verified against the host session when one is
-    // exposed: a lookup is credited to the session that made it, never to
-    // another session's task. A mismatched id falls back to the host session;
-    // with no host session the supplied id is self-attested (standalone daemon).
-    let session = match crate::task::resolve_verified_session_id(
-        caller_session,
-        crate::task::host_session_id().as_deref(),
-    ) {
-        Ok(resolved) => resolved,
-        Err(reason) => {
-            tracing::warn!(operation = "record_graph_query", "{reason}");
-            crate::task::host_session_id()
-        }
-    };
+    // The caller's own id: a lookup is credited to the session that made it,
+    // never to another session's task.
+    let session = crate::task::caller_session_id(caller_session);
 
     // Specificity: root+session > root > session > lowest-id fallback. The last
     // tier keeps the one-task (no worktree stamped) case working.
@@ -6900,25 +6881,8 @@ async fn get_snapshot_reading(
     }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
-    let supplied_session = arguments
-        .get("session_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    // A supplied id must match the host session exactly like a claim's
-    // (#517): a snapshot naming another session must not read its task or
-    // rewrite the session file as that session. On mismatch the host
-    // session is the only identity left standing.
-    let session_id = match crate::task::resolve_verified_session_id(
-        supplied_session,
-        crate::task::host_session_id().as_deref(),
-    ) {
-        Ok(resolved) => resolved,
-        Err(reason) => {
-            tracing::warn!(operation = "get_snapshot", "{reason}");
-            crate::task::host_session_id()
-        }
-    };
+    let session_id =
+        crate::task::caller_session_id(arguments.get("session_id").and_then(|v| v.as_str()));
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments

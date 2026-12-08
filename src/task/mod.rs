@@ -5265,16 +5265,13 @@ async fn record_graph_query_inner(
     }
 }
 
-/// Session identifier stamped onto receipts. Prefer the harness-provided id;
-/// fall back to a process-local id so local runs still attribute an event.
+/// Session identifier stamped onto a receipt whose call carried no session:
+/// a process-local id, so local runs still attribute an event. The daemon's
+/// environment is not read, because one daemon serves every session.
 pub(crate) fn current_session_id() -> String {
     static SESSION_ID: OnceLock<String> = OnceLock::new();
     SESSION_ID
-        .get_or_init(|| {
-            // Same filter a claim verifies against: a blank or `unknown`
-            // harness stamp names nobody (#517).
-            host_session_id().unwrap_or_else(|| format!("local-{}", uuid::Uuid::new_v4()))
-        })
+        .get_or_init(|| format!("local-{}", uuid::Uuid::new_v4()))
         .clone()
 }
 
@@ -5946,76 +5943,14 @@ pub(crate) fn strip_host_session_env(cmd: &mut std::process::Command) {
     }
 }
 
-/// The server's own session identity from the host harness environment. Each
-/// candidate is filtered before the next is considered, so a blank or
-/// `unknown` `OPENCODE_SESSION_ID` does not mask a valid
-/// `NEUROSTRATA_SESSION_ID`.
-pub(crate) fn host_session_id() -> Option<String> {
-    #[cfg(test)]
-    {
-        // The test binary inherits the harness's own session env. Tests
-        // simulate many sessions in one process, so the host session must not
-        // constrain which ids they use: clear it once so the claim/update and
-        // snapshot paths behave as a standalone daemon (self-attested caller
-        // ids accepted) and the multi-session fixtures keep working.
-        static CLEARED: std::sync::Once = std::sync::Once::new();
-        CLEARED.call_once(|| {
-            let _ = std::env::remove_var("OPENCODE_SESSION_ID");
-            let _ = std::env::remove_var("NEUROSTRATA_SESSION_ID");
-        });
-    }
-    ["OPENCODE_SESSION_ID", "NEUROSTRATA_SESSION_ID"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .map(|s| s.trim().to_string())
-        .find(|s| !s.is_empty() && s != "unknown")
-}
-
-/// The server's own session identity, when the host harness exposes it.
-/// A caller-supplied session id must match this value so one session cannot
-/// spoof another session's claim by naming its id. When no host session is
-/// exposed (the daemon runs as a standalone service with no harness env), the
-/// supplied id is the caller's self-attested identity and is accepted.
-fn verified_caller_session_id(args: &Value) -> Result<String, String> {
-    let supplied = required_str(args, "session_id")?.trim().to_string();
-    let trusted = host_session_id();
-    verify_session_id_match(&supplied, trusted.as_deref())
-}
-
-fn verify_session_id_match(supplied: &str, trusted: Option<&str>) -> Result<String, String> {
-    match trusted {
-        Some(real) if real != supplied => Err(format!(
-            "ERROR: session_id '{}' does not match this server session '{}'; claims must use the verified caller session.",
-            supplied, real
-        )),
-        Some(real) => Ok(real.to_string()),
-        // No host session exposed (daemon standalone or harness env cleared):
-        // the caller's id is self-attested identity and is accepted. Empty ids
-        // are already refused by `required_str` before this is reached.
-        None => Ok(supplied.to_string()),
-    }
-}
-
-/// The snapshot's session identity. A supplied id must match the trusted
-/// host session exactly like a claim's; with no host session exposed the
-/// supplied id is the caller's self-attested identity, and with no supplied
-/// id the host session stands in.
-pub(crate) fn resolve_verified_session_id(
-    supplied: Option<&str>,
-    trusted: Option<&str>,
-) -> Result<Option<String>, String> {
-    let supplied = supplied.map(str::trim).filter(|s| !s.is_empty());
-    let trusted = trusted.map(str::trim).filter(|s| !s.is_empty());
-    match (supplied, trusted) {
-        // No supplied id: the host session stands in.
-        (None, trusted) => Ok(trusted.map(str::to_string)),
-        // No host session exposed (standalone daemon): the supplied id is
-        // the caller's self-attested identity.
-        (Some(supplied), None) => Ok(Some(supplied.to_string())),
-        (Some(supplied), Some(trusted)) => {
-            verify_session_id_match(supplied, Some(trusted)).map(Some)
-        }
-    }
+/// The session a call names: its own `session_id`, trimmed, or none. The
+/// daemon's environment is never consulted: one daemon serves every session,
+/// and the harness plugin stamps the caller's real id on the call.
+pub(crate) fn caller_session_id(supplied: Option<&str>) -> Option<String> {
+    supplied
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> String {
@@ -6037,10 +5972,11 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     }
     // A claim without a session has no holder identity to exclude others
     // with: refuse before any state is read or written, and never persist
-    // an empty session_id. When the server knows its own session (host env),
-    // the caller-supplied id must match it so one session cannot spoof another.
-    let session = match verified_caller_session_id(&args) {
-        Ok(v) => v,
+    // an empty session_id. The id is the caller's own: one daemon serves every
+    // session, so its environment cannot name the caller, and the harness
+    // plugin stamps the real id between the agent and the daemon.
+    let session = match required_str(&args, "session_id") {
+        Ok(v) => v.trim().to_string(),
         Err(e) => return e,
     };
     // Judge the raw namespace (and the whole claim payload) before resolution:
@@ -6668,17 +6604,7 @@ pub async fn handle_task_update(
                 // claim while it moves.
                 else if from == Status::Open && to == Status::InProgress {
                     let mut moved = moved;
-                    let caller_session =
-                        match arg_str(&args, "session_id").filter(|s| !s.trim().is_empty()) {
-                            // A caller-supplied session id is honored for a claim
-                            // only when it matches the server's host session: a
-                            // foreign id must not stamp another session's claim.
-                            Some(_) => match verified_caller_session_id(&args) {
-                                Ok(session) => Some(session),
-                                Err(e) => return e,
-                            },
-                            None => None,
-                        };
+                    let caller_session = caller_session_id(arg_str(&args, "session_id"));
                     let obj = task_obj_mut(&mut moved.payload);
                     let unclaimed = obj
                         .get("session_id")
@@ -7247,19 +7173,9 @@ pub async fn handle_task_complete(
         return Err(rejection.to_string());
     }
 
-    // A supplied session id is the caller's identity claim: verify it against
-    // the host session exactly as claim and update do, so a completion cannot
-    // attribute its history entry or receipt to another session (#517).
-    let caller_session = match arg_str(&args, "session_id")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(supplied) => Some(verify_session_id_match(
-            supplied,
-            host_session_id().as_deref(),
-        )?),
-        None => None,
-    };
+    // The caller's own session id, as claim and update take it: it names the
+    // session in the completion's history entry and receipt.
+    let caller_session = caller_session_id(arg_str(&args, "session_id"));
 
     // Resolve the effective row id before taking the claim lock, exactly
     // as claim and update do: two spellings of one task must contend on the
@@ -10761,26 +10677,6 @@ mod tests {
     use super::*;
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::store::LadybugStore;
-
-    #[test]
-    fn verify_session_id_match_rejects_spoof_when_server_session_known() {
-        let err = verify_session_id_match("ses_attacker", Some("ses_real")).unwrap_err();
-        assert!(err.contains("does not match this server session"));
-        assert!(err.contains("ses_real"));
-        assert!(err.contains("ses_attacker"));
-    }
-
-    #[test]
-    fn verify_session_id_match_accepts_matching_or_unverified() {
-        assert_eq!(
-            verify_session_id_match("ses_real", Some("ses_real")).unwrap(),
-            "ses_real"
-        );
-        assert_eq!(
-            verify_session_id_match("ses_legacy", None).unwrap(),
-            "ses_legacy"
-        );
-    }
 
     /// The shared daemon is spawned detached by a session: every harness
     /// session variable is stripped from the child command so it cannot
@@ -15698,6 +15594,50 @@ exit 0
         );
     }
 
+    /// One daemon serves every session, so its own environment names at most
+    /// the session that started it. A claim from any other session must still
+    /// succeed and record that session as the holder.
+    #[tokio::test]
+    async fn a_shared_daemon_accepts_every_sessions_claim() {
+        struct RestoreEnv(Option<String>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("NEUROSTRATA_SESSION_ID", v),
+                    None => std::env::remove_var("NEUROSTRATA_SESSION_ID"),
+                }
+            }
+        }
+        let store = store_with_namespace("MyProj").await;
+        // A first claim runs any one-time process setup before the variable
+        // below is set, so the second claim sees it.
+        let warm = create_task(&store, "MyProj", "warm-up", 2).await;
+        let _ = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": warm, "assignee": "agent-w", "session_id": "ses_w" }),
+            store.clone(),
+        )
+        .await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let _restore = RestoreEnv(std::env::var("NEUROSTRATA_SESSION_ID").ok());
+        std::env::set_var("NEUROSTRATA_SESSION_ID", "ses_a");
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
+            store.clone(),
+        )
+        .await;
+        drop(_restore);
+
+        assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(
+            payload.metadata["task"]["session_id"].as_str(),
+            Some("ses_b"),
+            "the caller's session holds the claim: {:?}",
+            payload.metadata["task"]
+        );
+    }
+
     #[tokio::test]
     async fn same_session_reclaim_is_idempotent() {
         let store = store_with_namespace("MyProj").await;
@@ -16791,33 +16731,16 @@ exit 0
         assert_eq!(session_updated_at(None), None);
     }
 
-    /// The snapshot's session identity verifies a supplied id against the
-    /// host session exactly like a claim does (#517).
+    /// A call's session is the id it supplied; a blank or absent id names
+    /// no session.
     #[test]
-    fn snapshot_session_ids_verify_against_the_host_session() {
-        assert!(
-            resolve_verified_session_id(Some("ses-other"), Some("ses-host")).is_err(),
-            "a supplied id that names another session must be rejected"
-        );
+    fn a_calls_session_is_the_id_it_supplied() {
         assert_eq!(
-            resolve_verified_session_id(Some("ses-host"), Some("ses-host")),
-            Ok(Some("ses-host".to_string()))
+            caller_session_id(Some(" ses-b ")),
+            Some("ses-b".to_string())
         );
-        assert_eq!(
-            resolve_verified_session_id(Some("ses-self"), None),
-            Ok(Some("ses-self".to_string())),
-            "with no host session the supplied id is self-attested identity"
-        );
-        assert_eq!(
-            resolve_verified_session_id(None, Some("ses-host")),
-            Ok(Some("ses-host".to_string()))
-        );
-        assert_eq!(resolve_verified_session_id(None, None), Ok(None));
-        assert_eq!(
-            resolve_verified_session_id(Some("   "), Some("ses-host")),
-            Ok(Some("ses-host".to_string())),
-            "a blank supplied id falls back to the host session"
-        );
+        assert_eq!(caller_session_id(Some("   ")), None);
+        assert_eq!(caller_session_id(None), None);
     }
 
     /// An earlier claim's delayed refresh must not replace the session's
