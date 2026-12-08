@@ -7022,9 +7022,14 @@ pub async fn handle_task_complete(
             }
             // Reject linking foreign-provenance rows (mesh origin = foreign/mesh-import).
             let metadata = payload.metadata.as_object();
-            if let Some(mesh) = metadata.and_then(|m| m.get("mesh")).and_then(|m| m.as_object()) {
+            if let Some(mesh) = metadata
+                .and_then(|m| m.get("mesh"))
+                .and_then(|m| m.as_object())
+            {
                 if let Some(origin) = mesh.get("origin").and_then(|o| o.as_str()) {
-                    if origin.eq_ignore_ascii_case("foreign") || origin.eq_ignore_ascii_case("mesh-import") {
+                    if origin.eq_ignore_ascii_case("foreign")
+                        || origin.eq_ignore_ascii_case("mesh-import")
+                    {
                         return Err(format!(
                             "ERROR: cannot link memory '{}' with foreign mesh provenance.",
                             effective_link_id
