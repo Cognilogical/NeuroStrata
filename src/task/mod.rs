@@ -8450,17 +8450,15 @@ fn hook_marker_sha(content: &str) -> Option<String> {
     })
 }
 
-/// Whether `content` carries a NeuroStrata marker whose sha differs from the
-/// current scaffold — i.e. a hook from a newer/different binary version that
-/// must not be downgraded (MEDIUM 4822961583). A placeholder marker (all-zero,
-/// wrong length, or malformed — a real scaffold hash is always 64 hex chars)
-/// denotes a stale hook to rewrite, never a newer version to preserve.
+/// Whether `content` carries a NeuroStrata marker from a strictly newer
+/// binary version that must not be downgraded (MEDIUM 4822961583). A
+/// placeholder marker (all-zero, wrong length, or malformed) denotes a stale
+/// hook to rewrite, never a newer version to preserve.
 ///
-/// When the hook header carries an explicit `(vX.Y.Z)` version tag, version
-/// ordering decides: older than the running binary => stale (upgrade), newer =>
-/// preserve. Same version (or no version tag) with a real differing 64-hex sha
-/// keeps the existing "preserve" behavior so synthetic/current-version markers
-/// are not downgraded.
+/// Only an explicit `(vX.Y.Z)` version tag strictly greater than the running
+/// binary proves "newer". Pre-versioned scaffolds stamped a real 64-hex sha
+/// with no version tag at all, so an unversioned differing hash is an older
+/// hook that must be refreshed (#439); a same-version marker is refreshed too.
 pub(crate) fn hook_is_newer_version(content: &str) -> bool {
     let Some(sha) = hook_marker_sha(content) else {
         return false;
@@ -8468,16 +8466,8 @@ pub(crate) fn hook_is_newer_version(content: &str) -> bool {
     if is_placeholder_sha(&sha) || sha == hook_sha256() || sha == pre_commit_hook_sha256() {
         return false;
     }
-    if let Some(hook_ver) = hook_version_tuple(content) {
-        let current = current_pkg_version_tuple();
-        if hook_ver < current {
-            return false;
-        }
-        // hook_ver > current OR hook_ver == current: preserve.
-        return true;
-    }
-    // No version tag: keep existing behavior (real differing sha => preserve).
-    true
+    // No version tag (or one not newer than this binary) is stale: refresh it.
+    hook_version_tuple(content).is_some_and(|hook_ver| hook_ver > current_pkg_version_tuple())
 }
 
 /// Parse an explicit `(vX.Y.Z)` version tag from the hook header.
@@ -9040,28 +9030,52 @@ fn hook_hygiene_reading_env(
     }
 }
 
+/// Pick a backup path that never overwrites an earlier backup: `<hook>.bak`
+/// when free, otherwise the lowest unused `<hook>.bak.N` for N >= 1 (#439).
+fn next_hook_backup_path(hook: &std::path::Path) -> std::path::PathBuf {
+    let base = {
+        let mut name = hook.as_os_str().to_owned();
+        name.push(".bak");
+        std::path::PathBuf::from(name)
+    };
+    if !base.exists() {
+        return base;
+    }
+    let mut n = 1u32;
+    loop {
+        let mut name = hook.as_os_str().to_owned();
+        name.push(format!(".bak.{n}"));
+        let candidate = std::path::PathBuf::from(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
 /// Replaces a stale NeuroStrata hook at `target` with `scaffold` content,
 /// after re-reading the target to catch concurrent updates (MEDIUM 4822961536).
 /// If the file changed between the initial detection and this point, the newer
 /// content is preserved and the scaffold is NOT written. Also skips the rewrite
-/// if the hook carries a marker from a newer/different binary version
-/// (MEDIUM 4822961583).
+/// if the hook carries a marker from a newer binary version (MEDIUM 4822961583).
+///
+/// On success returns the backup path actually written. Backups never
+/// overwrite an earlier one: the first is `<hook>.bak`, then `<hook>.bak.N`.
 fn replace_stale_hook(
     target: &std::path::Path,
-    backup_path: &std::path::Path,
     expected_stale: &str,
     scaffold: &str,
-) -> bool {
+) -> Option<std::path::PathBuf> {
     // Step 1: re-read the target to catch concurrent updates before touching backup.
     let current = match std::fs::read_to_string(target) {
         Ok(c) => c,
         Err(_) => {
             // target may have been removed between detection and read
-            return false;
+            return None;
         }
     };
     // Step 2: if the file changed, is already current, or is a newer-version hook,
-    // preserve it and do NOT overwrite target or clobber backup_path.
+    // preserve it and do NOT overwrite target or clobber a backup.
     if current != expected_stale || is_current_hook(&current) || hook_is_newer_version(&current) {
         if hook_is_newer_version(&current) {
             tracing::warn!(
@@ -9069,20 +9083,21 @@ fn replace_stale_hook(
                 target.display()
             );
         }
-        return false;
+        return None;
     }
-    // Step 3: backup the current (known-stale) content.
-    if std::fs::copy(target, backup_path).is_err() {
+    // Step 3: backup the current (known-stale) content under a fresh name.
+    let backup_path = next_hook_backup_path(target);
+    if std::fs::copy(target, &backup_path).is_err() {
         tracing::warn!("failed to back up stale hook at {}", target.display());
-        return false;
+        return None;
     }
     // Step 4: write the scaffold.
     if std::fs::write(target, scaffold).is_ok() {
         set_executable(target);
-        true
+        Some(backup_path)
     } else {
         tracing::warn!("failed to write scaffold to {}", target.display());
-        false
+        None
     }
 }
 
@@ -9115,14 +9130,18 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
                     ));
                 } else {
                     // stale but from our own version: backup + recheck + replace.
-                    let bak = hooks_dir.join("pre-commit.bak");
-                    if replace_stale_hook(
+                    if let Some(bak) = replace_stale_hook(
                         &pre_commit_target,
-                        &bak,
                         &pc_content,
                         &SCAFFOLDED_PRE_COMMIT_HOOK,
                     ) {
-                        statuses.push(format!("HOOKS: updated pre-commit (stale -> v{})", version));
+                        statuses.push(format!(
+                            "HOOKS: updated pre-commit (stale -> v{}); previous hook saved as {}",
+                            version,
+                            bak.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("pre-commit.bak")
+                        ));
                     } else {
                         statuses.push(format!(
                             "HOOKS: skipped pre-commit rewrite (concurrent update or newer version)",
@@ -9177,10 +9196,15 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
             return statuses.join("\n");
         }
         // stale: backup + recheck + rewrite. A failed backup must not destroy
-        // the hook content -- rewriting without the .bak loses the only copy.
-        let bak = hooks_dir.join("pre-push.bak");
-        if replace_stale_hook(&target, &bak, &content, &SCAFFOLDED_PRE_PUSH_HOOK) {
-            statuses.push(format!("HOOKS: updated pre-push (stale -> v{})", version));
+        // the hook content -- rewriting without a backup loses the only copy.
+        if let Some(bak) = replace_stale_hook(&target, &content, &SCAFFOLDED_PRE_PUSH_HOOK) {
+            statuses.push(format!(
+                "HOOKS: updated pre-push (stale -> v{}); previous hook saved as {}",
+                version,
+                bak.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("pre-push.bak")
+            ));
         } else {
             statuses.push(format!(
                 "HOOKS: skipped pre-push rewrite (concurrent update or newer version)",
@@ -10751,8 +10775,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// #439: a second stale-hook replacement must never overwrite the first
+    /// backup. It picks the lowest unused `<hook>.bak.N` and reports it.
+    #[cfg(unix)]
+    #[test]
+    fn hook_hygiene_keeps_previous_pre_commit_backups() {
+        let root =
+            std::env::temp_dir().join(format!("ns-hook-precommit-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+
+        let target = root.join(".git/hooks/pre-commit");
+        let first = "#!/bin/bash\n# NeuroStrata pre-commit hook\n# old version one\necho one\n# neurostrata-hook-sha256: 00000000000000000000000000000000\nexit 0\n";
+        std::fs::write(&target, first).unwrap();
+        let status = hook_hygiene(&root);
+        assert!(
+            status.contains("HOOKS: updated pre-commit (stale -> v"),
+            "first stale rewrite must be reported: {status}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/hooks/pre-commit.bak")).unwrap(),
+            first,
+            "first backup is the plain .bak"
+        );
+        assert!(
+            !root.join(".git/hooks/pre-commit.bak.1").exists(),
+            "no indexed backup before a second replacement"
+        );
+
+        let second = format!(
+            "#!/bin/bash\n# NeuroStrata pre-commit hook\n# old version two\necho two\n# neurostrata-hook-sha256: {}\nexit 0\n",
+            "1".repeat(64)
+        );
+        std::fs::write(&target, &second).unwrap();
+        let status = hook_hygiene(&root);
+        assert!(
+            status.contains("pre-commit.bak.1"),
+            "the action message must name the actual backup file: {status}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/hooks/pre-commit.bak")).unwrap(),
+            first,
+            "the first backup must not be overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/hooks/pre-commit.bak.1")).unwrap(),
+            second,
+            "the second backup lands in the next unused index"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// 4822961583: an older-version hook with a real 64-hex sha must be treated
-    /// as stale (upgradable), while a newer-version hook is preserved.
+    /// as stale (upgradable), while a newer-version hook is preserved. A hook
+    /// with no version tag at all is a pre-versioned scaffold and is stale too:
+    /// only a strictly newer explicit version proves "do not downgrade" (#439).
     #[test]
     fn hook_is_newer_version_respects_semver_order() {
         let real_sha = "a".repeat(64);
@@ -10777,16 +10855,16 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         );
         assert!(
-            hook_is_newer_version(&current),
-            "same-version hook with differing real sha keeps existing preserve behavior"
+            !hook_is_newer_version(&current),
+            "same-version hook is not newer: it must be refreshed, not preserved"
         );
 
         let no_version = format!(
             "#!/bin/bash\n# NeuroStrata task gate\n# neurostrata-hook-sha256: {real_sha}\nexit 0\n"
         );
         assert!(
-            hook_is_newer_version(&no_version),
-            "no-version hook with differing real sha keeps existing preserve behavior"
+            !hook_is_newer_version(&no_version),
+            "unversioned hook is a pre-versioned scaffold: stale, never newer"
         );
     }
 
