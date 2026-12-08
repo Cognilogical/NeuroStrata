@@ -209,6 +209,17 @@ pub fn write_legacy_holder(
     task.insert("worktree".into(), json!(worktree));
 }
 
+/// Whether the row has no holder to keep: no holder session in the old
+/// fields, or only the copy a done row keeps of its ended claim (who
+/// finished it). Reopening and resuming such a row is a new claim.
+pub fn is_unheld(task: Option<&Value>) -> bool {
+    let Some(t) = task else {
+        return true;
+    };
+    is_blank(legacy_view(t).session_id)
+        || read_claim(t).is_some_and(|c| !c.legacy && c.ended.is_some())
+}
+
 /// Sets `assignee` alone: an assignment that does not change who holds the
 /// claim (a compatibility copy, not part of `claim`).
 pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {

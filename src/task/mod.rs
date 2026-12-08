@@ -6654,7 +6654,7 @@ pub async fn handle_task_update(
         Some(to) if to != from => {
             let caller_session = caller_session_id(arg_str(&args, "session_id"));
             let claiming = from == Status::Open && to == Status::InProgress;
-            let unclaimed = claim::is_blank(task.claim_fields().session_id);
+            let unclaimed = claim::is_unheld(task.payload.metadata.get("task"));
             let unassigned = claim::is_blank(task.claim_fields().assignee);
             let new_assignee = if claiming && unclaimed && unassigned {
                 assignee.clone().or_else(|| caller_session.clone())
@@ -17077,6 +17077,61 @@ exit 0
         assert_eq!(task["claim"]["history"].as_array().unwrap().len(), 1);
         assert_eq!(task["session_id"], "ses_b", "{task}");
         assert_eq!(task["assignee"], "agent-ses_b", "{task}");
+    }
+
+    /// Reopening a done task and moving it back to in progress gives the
+    /// session a live lease again; the completed claim goes to history
+    /// instead of leaving the row on the task-update clock.
+    #[tokio::test]
+    async fn resuming_a_reopened_task_renews_the_lease() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        complete_with_lesson(&store, &id).await;
+        for (status, note) in [
+            ("open", "reopened: one more fix"),
+            ("in_progress", "resuming"),
+        ] {
+            let reply = handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "status": status,
+                        "note": note, "session_id": "ses_a" }),
+                emb(),
+                store.clone(),
+            )
+            .await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+        }
+        let task = stored_task(&store, &id).await;
+        let lease = &task["claim"];
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(lease["holder"]["session_id"], "ses_a", "{task}");
+        assert!(lease["ended"].is_null(), "{task}");
+        assert!(secs_ago(&lease["seen_at"]) < 60, "{task}");
+        assert_eq!(
+            lease["history"][0]["ended"]["reason"], "completed",
+            "{task}"
+        );
+        assert_eq!(read_task(&store, &id).await["claim"]["live"], true);
+
+        // Its liveness is the holder's lease again: another session's note
+        // does not keep an expired one alive.
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = stamp_secs_ago(2 * 3600);
+        })
+        .await;
+        handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "looked at it",
+                    "session_id": "ses_c" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let takeover = claim_as(&store, &id, "ses_b").await;
+        assert!(!takeover.starts_with("ERROR"), "{takeover}");
+        assert_eq!(
+            stored_task(&store, &id).await["claim"]["holder"]["session_id"],
+            "ses_b"
+        );
     }
 
     #[tokio::test]
