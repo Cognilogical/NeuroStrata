@@ -3947,7 +3947,7 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         .map_err(|e| format!("list rows failed: {e}"))?;
 
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    for row in rows {
+    for row in &rows {
         if row.payload.memory_type != "thesis" && row.payload.memory_type != "concept" {
             continue;
         }
@@ -4032,8 +4032,10 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             continue;
         }
 
-        // Never create dual-active versions. If canonical is already active,
-        // retire only the legacy row (CAS) so it points at the canonical head.
+        // Never create dual-active versions. If canonical already exists (active
+        // or inactive), retire the legacy row pointing to it. Never overwrite an
+        // existing canonical row's history: doing so would clobber a canonical
+        // version a sibling migration or live writer already established.
         if let Some((_, existing_payload)) = store
             .get(namespace, &canonical_id)
             .await
@@ -4102,6 +4104,69 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                     }
                 }
                 continue;
+            } else {
+                // Canonical exists but is inactive — do NOT overwrite it.
+                // Retire the legacy row pointing at the canonical head instead.
+                let legacy_fp = fingerprint_live_row(Some(&payload), now_ts);
+                let mut retired = payload.clone();
+                if !retired.metadata.is_object() {
+                    retired.metadata = json!({});
+                }
+                if let Some(meta) = retired.metadata.as_object_mut() {
+                    meta.insert("superseded_by".to_string(), json!(canonical_id.clone()));
+                    meta.insert("valid_to".to_string(), json!(now_ts));
+                    meta.insert(
+                        "migrated_to_canonical_id".to_string(),
+                        json!(canonical_id.clone()),
+                    );
+                }
+                let mut vector = store
+                    .get(namespace, &id)
+                    .await
+                    .map_err(|e| format!("get legacy {id} for vector failed: {e}"))?
+                    .map(|(v, _)| v)
+                    .unwrap_or_default();
+                if vector.is_empty() {
+                    vector = vec![0.0_f32; store.configured_dimensions()];
+                }
+                let batch = ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: id.clone(),
+                        expected_fingerprint: legacy_fp,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: id.clone(),
+                        vector,
+                        payload: retired,
+                    }],
+                    edge_deltas: Vec::new(),
+                };
+                if dry_run {
+                    report.migrated += 1;
+                    report.details.push(format!(
+                        "dry-run {id} -> {canonical_id} (canonical already retired; legacy retired to it)"
+                    ));
+                } else {
+                    match store.commit_action_batch(namespace, batch).await {
+                        Ok(()) => {
+                            report.migrated += 1;
+                            report.details.push(format!(
+                                "migrated {id} -> {canonical_id} (canonical already retired; legacy retired to it)"
+                            ));
+                        }
+                        Err(ActionError::ConflictWithNewerVersion { .. }) => {
+                            report.conflicts += 1;
+                            report.details.push(format!(
+                                "conflict {id}: CAS/conflict while retiring legacy to retired canonical"
+                            ));
+                        }
+                        Err(e) => {
+                            report.failed += 1;
+                            report.details.push(format!("fail {id}: {e}"));
+                        }
+                    }
+                }
+                continue;
             }
         }
 
@@ -4140,8 +4205,11 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         }
 
         // Best-effort graph edge reconstruction from metadata so the canonical
-        // row preserves the legacy row's outgoing semantic links.
+        // row preserves the legacy row's outgoing semantic links, including SKOS
+        // `broader`/`related` taxonomy links that the migration previously dropped
+        // (they stayed pinned to the retired tilde ID).
         let mut edge_deltas: Vec<EdgeDelta> = Vec::new();
+        let known_row_ids: BTreeSet<String> = rows.iter().map(|r| r.id.clone()).collect();
         if payload.memory_type == "concept" {
             for (key, rel) in [
                 ("governs", "GOVERNS"),
@@ -4164,21 +4232,45 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                     }
                 }
             }
-            if let Some(arr) = payload
-                .metadata
-                .get("concept")
-                .and_then(|c| c.get("evidence_refs"))
-                .and_then(|v| v.as_array())
-            {
-                for target in arr {
-                    if let Some(target) = target.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        edge_deltas.push(EdgeDelta {
-                            source: canonical_id.clone(),
-                            relation: "RELATES_TO".to_string(),
-                            target: target.to_string(),
-                            existed_before: false,
-                            op: EdgeMutationOp::EnsurePresent,
-                        });
+            // Broader / related-concept links live under the nested `concept` key.
+            if let Some(concept_meta) = payload.metadata.get("concept") {
+                for (key, rel) in [
+                    ("broader", "BROADER"),
+                    ("related_concepts", "RELATES_TO"),
+                    ("related", "RELATES_TO"),
+                ] {
+                    if let Some(arr) = concept_meta.get(key).and_then(|v| v.as_array()) {
+                        for target in arr {
+                            if let Some(target) =
+                                target.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                edge_deltas.push(EdgeDelta {
+                                    source: canonical_id.clone(),
+                                    relation: rel.to_string(),
+                                    target: target.to_string(),
+                                    existed_before: false,
+                                    op: EdgeMutationOp::EnsurePresent,
+                                });
+                            }
+                        }
+                    }
+                }
+                // Evidence refs only become edge targets when they actually name an
+                // existing row; a URL or free-text ref would otherwise abort the whole
+                // batch because `commit_action_batch` rejects invalid endpoints.
+                if let Some(concept_refs) = concept_meta.get("evidence_refs").and_then(|v| v.as_array()) {
+                    for target in concept_refs {
+                        if let Some(target) = target.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if known_row_ids.contains(target) {
+                                edge_deltas.push(EdgeDelta {
+                                    source: canonical_id.clone(),
+                                    relation: "RELATES_TO".to_string(),
+                                    target: target.to_string(),
+                                    existed_before: false,
+                                    op: EdgeMutationOp::EnsurePresent,
+                                });
+                            }
+                        }
                     }
                 }
             }
