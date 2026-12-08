@@ -291,20 +291,17 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
         .and_then(|t| t.get("history"))
         .and_then(Value::as_array)
         .and_then(|history| {
-          // Trailing history entries with no `note` field or blank notes are
-          // skipped so an earlier non-empty note is still found.
-          history
-              .iter()
-              .rev()
-              .find_map(|entry| {
-                  entry
-                      .get("note")
-                      .and_then(Value::as_str)
-                      .map(str::trim)
-                      .filter(|note| !note.is_empty())
-                      .map(str::to_string)
-              })
-      })
+            // Trailing history entries with no `note` field or blank notes are
+            // skipped so an earlier non-empty note is still found.
+            history.iter().rev().find_map(|entry| {
+                entry
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|note| !note.is_empty())
+                    .map(str::to_string)
+            })
+        })
 }
 
 /// Pack Golden Rules into a byte budget: whole rules while they fit, then the
