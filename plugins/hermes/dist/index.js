@@ -6005,7 +6005,7 @@ const MEMORY_MUTATION_TOOLS = new Set([
     'neurostrata_supersede_memory',
     'neurostrata_update_memory'
 ]);
-function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
+function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint) {
     if (!TASK_MUTATION_TOOLS.has(toolName) &&
         !MEMORY_MUTATION_TOOLS.has(toolName))
         return;
@@ -6015,10 +6015,16 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
     if (sessionId)
         activeSessionId = sessionId;
     const taskId = asString(payloadArgs.id);
+    const resetSessionId = sessionId ?? activeSessionId;
+    const resetTaskId = taskId ?? activeTaskId;
+    const resetWorktree = asString(payloadArgs.worktree) ??
+        asString(outerInput?.worktree) ??
+        asString(outerInput?.cwd) ??
+        worktreeHint;
     if (toolName === 'neurostrata_task_claim' ||
         toolName === 'neurostrata_task_complete' ||
         payloadArgs.note !== undefined) {
-        mutationsSinceNote = 0;
+        resetMutationsSinceNote(resetSessionId, resetTaskId, resetWorktree);
     }
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
@@ -6046,10 +6052,63 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
 export let activeSessionId = null;
 export let activeTaskId = null;
 export let mutationsSinceNote = 0;
+/**
+ * Per-(session, task, worktree) Breath mutation counters (#572) so mutations
+ * in distinct worktrees or by distinct subagents do not share a scalar counter.
+ */
+export const mutationsByScope = new Map();
+function mutationWorktreeRoot(worktreeOrFile, fallbackWorktree) {
+    const candidate = (worktreeOrFile ?? fallbackWorktree ?? '').trim();
+    if (!candidate)
+        return effectiveProjectRoot(config);
+    const top = checkoutTop(candidate);
+    if (top)
+        return canonicalPath(top) ?? top;
+    return canonicalPath(candidate) ?? candidate;
+}
+function mutationScopeKey(sessionId, taskId, worktree) {
+    return JSON.stringify([
+        (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+            '__default_session__',
+        (taskId ?? activeTaskId ?? '__default_task__').trim() || '__default_task__',
+        mutationWorktreeRoot(worktree)
+    ]);
+}
+export function getMutationsSinceNote(sessionId, taskId, worktree) {
+    return (mutationsByScope.get(mutationScopeKey(sessionId, taskId, worktree)) ?? 0);
+}
+function bumpMutationsSinceNote(sessionId, taskId, worktree) {
+    const key = mutationScopeKey(sessionId, taskId, worktree);
+    const next = (mutationsByScope.get(key) ?? 0) + 1;
+    mutationsByScope.set(key, next);
+    mutationsSinceNote = next;
+    return next;
+}
+function resetMutationsSinceNote(sessionId, taskId, worktree) {
+    const sid = (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+        '__default_session__';
+    const tid = (taskId ?? activeTaskId ?? '__default_task__').trim() || '__default_task__';
+    if (worktree && worktree.trim() !== '') {
+        mutationsByScope.set(mutationScopeKey(sid, tid, worktree), 0);
+    }
+    for (const existingKey of Array.from(mutationsByScope.keys())) {
+        try {
+            const [kSid, kTid] = JSON.parse(existingKey);
+            if (kSid === sid && kTid === tid) {
+                mutationsByScope.set(existingKey, 0);
+            }
+        }
+        catch {
+            // ignore malformed key
+        }
+    }
+    mutationsSinceNote = 0;
+}
 export function resetState() {
     activeSessionId = null;
     activeTaskId = null;
     mutationsSinceNote = 0;
+    mutationsByScope.clear();
     cachedTaskInjection.clear();
     subagentFileRecallCache.clear();
     pendingPrefetchDeliveries.clear();
@@ -6061,8 +6120,14 @@ export function resetClientForTesting() {
     mcpClient = undefined;
     resetState();
 }
-export function getTrackingState() {
-    return { activeTaskId, activeSessionId, mutationsSinceNote };
+export function getTrackingState(worktree) {
+    return {
+        activeTaskId,
+        activeSessionId,
+        mutationsSinceNote: worktree === undefined
+            ? mutationsSinceNote
+            : getMutationsSinceNote(activeSessionId, activeTaskId, worktree)
+    };
 }
 // ──────────────────────────────────────────────────────────────────────
 // Daemon memory advisory (#140)
@@ -6809,7 +6874,12 @@ const executeBeforeHandler = async (input) => {
         if (inspection.taskClaimed ||
             inspection.taskCompleted ||
             inspection.note !== undefined) {
-            mutationsSinceNote = 0;
+            resetMutationsSinceNote(inspection.sessionId ?? activeSessionId, inspection.id ?? activeTaskId, asString(input?.args?.worktree) ??
+                asString(input?.args?.cwd) ??
+                asString(input?.args?.workdir) ??
+                asString(input?.worktree) ??
+                asString(input?.cwd) ??
+                effectiveProjectRoot(config));
         }
         if (inspection.taskCompleted) {
             if (activeTaskId)
@@ -6952,7 +7022,7 @@ const executeBeforeHandler = async (input) => {
                     cwd,
                     is_mutating: !shellExempt,
                     use_sandbox: false,
-                    mutations_since_note: mutationsSinceNote
+                    mutations_since_note: getMutationsSinceNote(session_id ?? activeSessionId, active_task_id ?? activeTaskId, worktree)
                 });
                 const result = parseGuardValidate(text);
                 if (result.verdict === 'reject') {
@@ -6975,8 +7045,11 @@ const executeBeforeHandler = async (input) => {
                 throw new Error(`Guard validation unavailable (NeuroStrata core degraded): ${message}`);
             }
         }
-        if (!shellExempt)
-            mutationsSinceNote++;
+        if (!shellExempt) {
+            const _projectRoot = effectiveProjectRoot(config);
+            const _cwd = asString(args.cwd) ?? asString(args.workdir) ?? _projectRoot;
+            bumpMutationsSinceNote(asString(input?.session_id) ?? asString(input?.sessionID) ?? activeSessionId, asString(args.active_task_id) ?? activeTaskId, asString(args.worktree) ?? _cwd);
+        }
     }
     if (recallPath)
         confirmPrefetchDelivery(config.namespace, recallPath);
@@ -7128,7 +7201,13 @@ export async function handleHookEvent(event) {
             if (inspection.taskClaimed ||
                 inspection.taskCompleted ||
                 inspection.note !== undefined) {
-                mutationsSinceNote = 0;
+                resetMutationsSinceNote(inspection.sessionId ??
+                    asString(event?.session_id) ??
+                    asString(event?.sessionID) ??
+                    activeSessionId, inspection.id ?? activeTaskId, asString(toolInput.worktree) ??
+                    asString(toolInput.cwd) ??
+                    asString(toolInput.workdir) ??
+                    effectiveProjectRoot(config));
             }
             if (inspection.taskCompleted) {
                 if (activeTaskId)
@@ -7240,7 +7319,7 @@ export async function handleHookEvent(event) {
                         cwd,
                         is_mutating: !shellExempt,
                         use_sandbox: false,
-                        mutations_since_note: mutationsSinceNote
+                        mutations_since_note: getMutationsSinceNote(session_id ?? activeSessionId, active_task_id ?? activeTaskId, worktree)
                     });
                     const result = parseGuardValidate(text);
                     if (result.verdict === 'reject') {
@@ -7259,8 +7338,13 @@ export async function handleHookEvent(event) {
                     return denyWithRecall(`Guard unavailable: ${message}`);
                 }
             }
-            if (!shellExempt)
-                mutationsSinceNote++;
+            if (!shellExempt) {
+                const _projectRoot = effectiveProjectRoot(config);
+                const _cwd = asString(callArgs.cwd) ?? asString(callArgs.workdir) ?? _projectRoot;
+                bumpMutationsSinceNote(asString(callArgs.session_id) ??
+                    asString(event?.session_id) ??
+                    activeSessionId, asString(callArgs.active_task_id) ?? activeTaskId, asString(callArgs.worktree) ?? _cwd);
+            }
         }
         if (recalledFilePath)
             confirmPrefetchDelivery(config.namespace, recalledFilePath);

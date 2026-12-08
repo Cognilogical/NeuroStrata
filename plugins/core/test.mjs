@@ -3751,6 +3751,88 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
     }
   })
 
+  it('tracks mutations_since_note per (session_id, task_id, worktree) scope without cross-worktree bleed (#572)', async () => {
+    const {
+      server,
+      url: endpoint,
+      counters
+    } = await createMockDaemonServer()
+    try {
+      resetClientForTesting()
+      let beforeHook = null
+      await initialize({
+        config: {
+          namespace: 'scoped-mutations-ns',
+          endpoint,
+          bearerToken: 'tok',
+          strictMode: true,
+          requestTimeoutMs: 1000
+        },
+        tool: {
+          hook: async (name, fn) => {
+            if (name === 'execute.before') beforeHook = fn
+          }
+        }
+      })
+
+      await beforeHook({
+        tool: 'neurostrata_task_claim',
+        args: { id: 'task-alpha', session_id: 'ses-1', worktree: '/wt/one' }
+      })
+
+      await beforeHook({
+        tool: 'edit',
+        args: { path: 'src/a.rs', worktree: '/wt/one' },
+        session_id: 'ses-1'
+      })
+      await beforeHook({
+        tool: 'edit',
+        args: { path: 'src/b.rs', worktree: '/wt/one' },
+        session_id: 'ses-1'
+      })
+      // Second worktree under same session/task starts at 0, not 2
+      await beforeHook({
+        tool: 'edit',
+        args: { path: 'src/c.rs', worktree: '/wt/two' },
+        session_id: 'ses-1'
+      })
+
+      const guards = counters.guardArgs
+      assert.equal(guards.length, 3)
+      assert.equal(guards[0].mutations_since_note, 0)
+      assert.equal(guards[0].worktree, '/wt/one')
+      assert.equal(guards[1].mutations_since_note, 1)
+      assert.equal(guards[1].worktree, '/wt/one')
+      assert.equal(
+        guards[2].mutations_since_note,
+        0,
+        'distinct worktree starts its own Breath mutation counter at 0'
+      )
+      assert.equal(guards[2].worktree, '/wt/two')
+
+      // task_update(note) resets the session+task counters across both worktrees
+      await beforeHook({
+        tool: 'neurostrata_task_update',
+        args: { id: 'task-alpha', note: 'Breath across worktrees' },
+        session_id: 'ses-1'
+      })
+      await beforeHook({
+        tool: 'edit',
+        args: { path: 'src/d.rs', worktree: '/wt/one' },
+        session_id: 'ses-1'
+      })
+      assert.equal(counters.guardArgs.length, 4)
+      assert.equal(
+        counters.guardArgs[3].mutations_since_note,
+        0,
+        'task_update(note) resets the scoped counter back to 0'
+      )
+    } finally {
+      server.close()
+      resetClientForTesting()
+    }
+  })
+
   it('initialize registers beforeToolExec, beforeToolCall, beforeCommand, and onTurnEnd on ctx.hooks', async () => {
     const { SUBAGENT_CONTEXT_MARKER } = await import('./dist/index.js')
     let beforeToolExecFn = null
