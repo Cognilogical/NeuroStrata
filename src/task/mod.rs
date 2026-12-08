@@ -16979,9 +16979,11 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
+        let aged = stamp_secs_ago(2 * 3600);
         edit_task(&store, &id, |t| {
-            t["claim"]["seen_at"] = stamp_secs_ago(2 * 3600);
-            t["claim"]["claimed_at"] = stamp_secs_ago(2 * 3600);
+            t["claim"]["seen_at"] = aged.clone();
+            t["claim"]["claimed_at"] = aged.clone();
+            t["updated_at"] = aged.clone();
         })
         .await;
         let note = handle_task_update(
@@ -16991,9 +16993,14 @@ exit 0
             store.clone(),
         )
         .await;
+        assert!(!note.starts_with("ERROR"), "{note}");
         let task = stored_task(&store, &id).await;
+        // The note was saved: it is on the record and moved the task's clock...
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["note"], "looked at it", "{note} {task}");
         assert!(secs_ago(&task["updated_at"]) < 60, "{note} {task}");
-        assert!(secs_ago(&task["claim"]["seen_at"]) > 3600, "{task}");
+        // ...and left the holder's lease where it was.
+        assert_eq!(task["claim"]["seen_at"], aged, "{task}");
 
         let takeover = claim_as(&store, &id, "ses_b").await;
         let task = stored_task(&store, &id).await;
