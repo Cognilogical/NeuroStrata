@@ -442,15 +442,15 @@ A claim is one structured object at `metadata.task.claim`, written by
 `task_claim` and kept by `task_update` and `task_complete`
 (`src/task/claim.rs`). Its fields:
 
-| Field        | Meaning                                                                                                                                                              |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `holder`     | `session_id`, plus `agent_id` when a subagent holds it                                                                                                               |
-| `worktree`   | worktree the claim was taken in                                                                                                                                      |
-| `branch`     | branch the claim was taken on                                                                                                                                        |
-| `claimed_at` | when this holder took the task                                                                                                                                       |
-| `seen_at`    | the holder's own last call                                                                                                                                           |
-| `ended`      | absent while held; else `reason` (`released`, `completed`, `handed_over`, `session_ended`, `stale`, `taken_over`), `at`, and `by`/`note` for a takeover or hand-over |
-| `history`    | earlier holders, oldest first, each with `holder`, `claimed_at` and how it `ended`                                                                                   |
+| Field        | Meaning                                                                                                                                                                                              |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `holder`     | `session_id`, plus `agent_id` when a subagent holds it                                                                                                                                               |
+| `worktree`   | worktree the claim was taken in                                                                                                                                                                      |
+| `branch`     | branch the claim was taken on                                                                                                                                                                        |
+| `claimed_at` | when this holder took the task                                                                                                                                                                       |
+| `seen_at`    | the holder's own last call                                                                                                                                                                           |
+| `ended`      | absent while held; else `reason` (`released`, `completed`, `stale`, `taken_over`; `handed_over` and `session_ended` are reserved and not yet written by this change), `at`, and `by`/`note` when set |
+| `history`    | earlier holders, oldest first, each with `holder`, `claimed_at` and how it `ended`                                                                                                                   |
 
 **Liveness.** A claim is live when its holder's own `seen_at` is younger than
 `gate::STALE_AFTER_SECS` (3600 s). The holder's own `task_claim`,
@@ -458,14 +458,15 @@ A claim is one structured object at `metadata.task.claim`, written by
 (`SEEN_AT_REFRESH_SECS`). A note from another session never renews it.
 
 **Legacy rows.** A row with only the old fields reads as a claim with unknown
-`claimed_at` and `seen_at`. Its liveness keeps the earlier rule, the task's
-`updated_at`, and holder checks do not apply to it until it is claimed again.
+`claimed_at` and `seen_at`. It is judged by the task's `updated_at` and the
+holder's calls do not renew it. Holder checks do not apply to it until it is
+claimed again.
 
 **Callers with no session id** (absent, empty or `"unknown"`) keep the earlier
 code path for that call and write no claim object.
 
 **Decisions.** Whether a claim call takes, renews, revives, hands over or
-refuses, and whether a caller may change the status, is one pure function of
+refuses is one pure function of
 the caller's relation to the holder (holder, other, none; a caller is the
 holder when the session ids match, whatever the agent id) and the claim's
 state (live, stale, ended). It lives in `src/formal_kernel.rs`
@@ -473,8 +474,8 @@ state (live, stale, ended). It lives in `src/formal_kernel.rs`
 `proofs/NeuroStrata/TaskClaim.lean` and one parity row per branch in
 `tests/lean_parity_test.rs`. The holder's own session revives a claim its own
 `end` closed (`ReviveOwnEnded`), unless another session has claimed the task
-since. Another session's live claim is taken over at once only with
-`takeover: true` and a `reason`, which the history records.
+since. Another session's live claim is refused until it goes stale or the
+holder releases it. An explicit takeover is not part of this change.
 
 **How a claim ends.** Release ends it `released`. Completion ends it
 `completed`; a done row keeps the old fields as before. A takeover of a stale
