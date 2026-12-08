@@ -204,6 +204,13 @@ impl crate::traits::AsAny for StoreNotAttached {
 struct QueuedPulse {
     event: ThalamicPulse,
     delivery: Option<DurableDelivery>,
+    /// Optional caller-facing delivery confirmation for `emit_confirmed`:
+    /// resolves `true` when every relevant subscriber finishes with `Ok` (or
+    /// when a standalone bus with no relevant subscribers dispatches the
+    /// pulse), and `false` (or dropped) when a subscriber fails, the pulse is
+    /// evicted/dropped at queue admission, or dispatch skips it on a poisoned
+    /// registry.
+    confirm_tx: Option<oneshot::Sender<bool>>,
 }
 
 /// The bounded pulse queue.
@@ -250,11 +257,14 @@ impl Queue {
     /// the bound can shed several at once. The caller counts every eviction as
     /// a drop. A poisoned queue reports one drop -- the incoming pulse -- and
     /// leaves the deque untouched.
-    fn push(&self, pulse: QueuedPulse, capacity: usize) -> usize {
+    fn push(&self, mut pulse: QueuedPulse, capacity: usize) -> usize {
         let mut items = match lock_or_err(&self.items) {
             Ok(items) => items,
             Err(error) => {
                 self.note_poison("events::bus::Queue::push: dropping pulse", error);
+                if let Some(tx) = pulse.confirm_tx.take() {
+                    let _ = tx.send(false);
+                }
                 return 1;
             }
         };
@@ -269,7 +279,11 @@ impl Queue {
             let Some(pos) = items.iter().position(|queued| queued.delivery.is_none()) else {
                 break;
             };
-            items.remove(pos);
+            if let Some(mut dropped) = items.remove(pos) {
+                if let Some(tx) = dropped.confirm_tx.take() {
+                    let _ = tx.send(false);
+                }
+            }
             evicted += 1;
             lossy -= 1;
         }
@@ -490,6 +504,7 @@ impl ThalamicBus {
                             generation: replay_generation,
                             capture,
                         }),
+                        confirm_tx: None,
                     },
                     capacity,
                 );
@@ -716,7 +731,7 @@ impl ThalamicBus {
             }
         };
         self.preload_older_durable(delivery.as_ref());
-        self.enqueue(event, delivery);
+        self.enqueue(event, delivery, None);
     }
 
     /// Publish one pulse whose durability the caller must know about -- the
@@ -769,7 +784,7 @@ impl ThalamicBus {
                 None
             };
             self.preload_older_durable(delivery.as_ref());
-            self.enqueue(event, delivery);
+            self.enqueue(event, delivery, None);
             let _ = required;
             ack
         };
@@ -786,6 +801,48 @@ impl ThalamicBus {
             }
         } else {
             Ok(())
+        }
+    }
+
+    /// Publish one pulse and await confirmation that the dispatcher delivered
+    /// it across all relevant subscribers without eviction, recursion refusal,
+    /// or durable append failure. Used by the completion event outbox (#532)
+    /// so its durable `event_outbox` row is cleared only after the pulse is
+    /// actually dispatched and acknowledged.
+    pub async fn emit_confirmed(
+        &self,
+        event: ThalamicPulse,
+        token: &RecursionToken,
+    ) -> Result<(), EventOutboxError> {
+        if !token.allows_emit() {
+            self.refuse_recursion();
+            return Err(EventOutboxError::RecursionRefused);
+        }
+        let rx = {
+            let _publish = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let delivery = self.append_qualified(&event)?;
+            let (tx, rx) = oneshot::channel();
+            if let Some(ref d) = delivery {
+                self.checked_acks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((d.generation, d.seq), tx);
+                self.preload_older_durable(delivery.as_ref());
+                self.enqueue(event, delivery, None);
+            } else {
+                self.preload_older_durable(None);
+                self.enqueue(event, None, Some(tx));
+            }
+            rx
+        };
+        match tokio::time::timeout(CHECKED_DELIVERY_TIMEOUT, rx).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(EventOutboxError::DeliveryFailed),
+            Ok(Err(_closed)) => Err(EventOutboxError::DeliveryTimeout),
+            Err(_elapsed) => Err(EventOutboxError::DeliveryTimeout),
         }
     }
 
@@ -854,7 +911,12 @@ impl ThalamicBus {
             .insert((live.generation, live.seq));
     }
 
-    fn enqueue(&self, event: ThalamicPulse, delivery: Option<DurableDelivery>) {
+    fn enqueue(
+        &self,
+        event: ThalamicPulse,
+        delivery: Option<DurableDelivery>,
+        confirm_tx: Option<oneshot::Sender<bool>>,
+    ) {
         self.metrics.events_emitted.fetch_add(1, Ordering::Relaxed);
         if let Some(ref d) = delivery {
             if self.queue.durable_len() >= MAX_DURABLE_QUEUED {
@@ -874,9 +936,14 @@ impl ThalamicBus {
                 return;
             }
         }
-        let evicted = self
-            .queue
-            .push(QueuedPulse { event, delivery }, self.capacity);
+        let evicted = self.queue.push(
+            QueuedPulse {
+                event,
+                delivery,
+                confirm_tx,
+            },
+            self.capacity,
+        );
         for _ in 0..evicted {
             self.note_drop();
         }
@@ -1102,6 +1169,7 @@ fn top_up_durable_locked(
                         generation: replay_generation,
                         capture,
                     }),
+                    confirm_tx: None,
                 },
                 capacity,
             );
@@ -1116,6 +1184,7 @@ fn top_up_durable_locked(
 struct DeliveryCompletion {
     remaining: usize,
     all_ok: bool,
+    confirm_tx: Option<oneshot::Sender<bool>>,
 }
 
 /// Shared handles `note_delivery` needs to finalise a durable delivery. Cloned
@@ -1142,18 +1211,23 @@ fn note_delivery(
     if !relevant {
         return;
     }
-    let (done, all_ok) = {
+    let (done, all_ok, confirm_tx) = {
         let mut state = completion.lock().unwrap_or_else(|e| e.into_inner());
         state.remaining = state.remaining.saturating_sub(1);
         state.all_ok &= ok;
-        (state.remaining == 0, state.all_ok)
+        let done = state.remaining == 0;
+        let tx = if done { state.confirm_tx.take() } else { None };
+        (done, state.all_ok, tx)
     };
-    let Some(identity) = identity else { return };
     if !done {
         // Keep the slot reserved while a detached retry is still running, so a
         // top-up cannot re-enqueue the same sequence concurrently.
         return;
     }
+    if let Some(tx) = confirm_tx {
+        let _ = tx.send(all_ok);
+    }
+    let Some(identity) = identity else { return };
     let key = (identity.generation, identity.seq);
     deps.inflight
         .lock()
@@ -1240,7 +1314,11 @@ async fn dispatch(
                 continue;
             }
         };
-        let QueuedPulse { event, delivery } = queued;
+        let QueuedPulse {
+            event,
+            delivery,
+            mut confirm_tx,
+        } = queued;
 
         // A durable entry is delivered only when its class's subscriber is
         // registered. Construction enqueues replay before the daemon has had a
@@ -1261,6 +1339,7 @@ async fn dispatch(
                 queue.hold_for_missing_class(QueuedPulse {
                     event,
                     delivery: Some(identity),
+                    confirm_tx,
                 });
                 // Park until a registration (or a bounded backstop) rather
                 // than polling: a class that is never wired costs one wakeup
@@ -1288,6 +1367,9 @@ async fn dispatch(
                 tracing::error!(
                     "events::bus::dispatch: subscriber registry is poisoned; skipping pulse: {error}"
                 );
+                if let Some(tx) = confirm_tx.take() {
+                    let _ = tx.send(false);
+                }
                 // One pulse skipped, not the dispatcher: keep the loop alive
                 // and keep the handled accounting invariant intact.
                 metrics.dispatcher_handled.fetch_add(1, Ordering::Relaxed);
@@ -1305,10 +1387,19 @@ async fn dispatch(
             }
         };
         let ack_total = registered.iter().filter(|sub| relevant(sub)).count();
+        let immediate_confirm = if ack_total == 0 {
+            confirm_tx.take()
+        } else {
+            None
+        };
         let completion = Arc::new(Mutex::new(DeliveryCompletion {
             remaining: ack_total,
             all_ok: true,
+            confirm_tx,
         }));
+        if let Some(tx) = immediate_confirm {
+            let _ = tx.send(true);
+        }
         let mut main_failed = false;
         for sub in registered.iter() {
             let counts = relevant(sub);
@@ -3044,11 +3135,12 @@ mod tests {
                 QueuedPulse {
                     event: created_pulse(&format!("primed-{n}")),
                     delivery: None,
+                    confirm_tx: None,
                 },
                 10,
             );
         }
-        bus.enqueue(created_pulse("incoming"), None);
+        bus.enqueue(created_pulse("incoming"), None, None);
         let metrics = bus.metrics();
         assert_eq!(
             metrics.drops_oldest, 4,
@@ -3277,6 +3369,7 @@ mod tests {
                         namespace: "n".into(),
                     },
                     delivery: None,
+                    confirm_tx: None,
                 },
                 16
             ),
@@ -3301,6 +3394,7 @@ mod tests {
                 QueuedPulse {
                     event: pulse,
                     delivery: None,
+                    confirm_tx: None,
                 },
                 16
             ),

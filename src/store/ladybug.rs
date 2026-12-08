@@ -19126,6 +19126,14 @@ impl VectorStore for LadybugStore {
         Some(self)
     }
 
+    async fn commit_action_batch(
+        &self,
+        namespace: &str,
+        batch: crate::rdf::action::ActionWriteSet,
+    ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+        LadybugStore::commit_action_batch(self, namespace, batch).await
+    }
+
     fn opened_via_recovery(&self) -> bool {
         self.opened_via_recovery()
     }
@@ -53478,6 +53486,305 @@ impl LadybugStore {
         None
     }
 
+    /// Minimal pre-write enrichment for batch-staged memory rows (concept_iri/facets).
+    /// Used by task completion atomic path so completion-written memories carry the
+    /// same metadata enrichment as normal upsert.
+    pub async fn enrich_payload_for_batch(
+        &self,
+        namespace: &str,
+        _id: &str,
+        payload: &mut MemoryPayload,
+    ) {
+        if payload.metadata.is_object() {
+            let now_ts = chrono::Utc::now().timestamp();
+            crate::domain::materialize_facets_bitemporal(
+                &payload.memory_type,
+                &mut payload.metadata,
+                now_ts,
+            );
+        }
+        if payload.metadata.get("concept_iri").is_none() {
+            if let Some(domain_val) = payload.metadata.get("domain").cloned() {
+                let domains: Vec<String> = match &domain_val {
+                    serde_json::Value::String(s) => vec![s.clone()],
+                    serde_json::Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect(),
+                    _ => vec![],
+                };
+                let mut slugs: Vec<String> = domains
+                    .iter()
+                    .filter_map(|d| crate::domain::normalize_domain_slug(d))
+                    .collect();
+                slugs.sort();
+                slugs.dedup();
+                if !slugs.is_empty() {
+                    let rid = crate::registry::registry_row_id(namespace);
+                    let reg_payload_opt = match self.get(namespace, &rid).await {
+                        Ok(p) => p,
+                        Err(_) => None,
+                    };
+                    let mut iris: Vec<String> = Vec::new();
+                    if let Some((_, reg_payload)) = &reg_payload_opt {
+                        let entries =
+                            crate::registry::registry_domain_entries(&reg_payload.metadata);
+                        for slug in &slugs {
+                            for e in &entries {
+                                if e.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str()) {
+                                    if let Some(iri) = e.get("concept_iri").and_then(|v| v.as_str())
+                                    {
+                                        if !iri.trim().is_empty()
+                                            && !iris.contains(&iri.to_string())
+                                        {
+                                            iris.push(iri.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if iris.is_empty() {
+                        let reg_meta = reg_payload_opt
+                            .as_ref()
+                            .map(|(_, p)| p.metadata.clone())
+                            .unwrap_or(serde_json::Value::Null);
+                        if let Some(cfg) = crate::ontology_grounding::resolve_config(&reg_meta) {
+                            if let Ok(vocab) = crate::ontology_grounding::load_vocabulary(&cfg.path)
+                            {
+                                iris = crate::ontology_grounding::concept_iris_from_vocabulary(
+                                    &vocab, &slugs,
+                                );
+                            }
+                        }
+                    }
+                    if !iris.is_empty() {
+                        let val = if iris.len() == 1 {
+                            serde_json::json!(iris[0])
+                        } else {
+                            let mut s = iris.clone();
+                            s.sort();
+                            s.dedup();
+                            serde_json::json!(s)
+                        };
+                        if let Some(obj) = payload.metadata.as_object_mut() {
+                            obj.insert("concept_iri".to_string(), val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compute mention RELATES_TO edge deltas for a batch-staged memory row.
+    /// Also stamps `metadata.mentions` to match upsert behavior.
+    pub async fn mention_edge_deltas_for_batch(
+        &self,
+        namespace: &str,
+        id: &str,
+        payload: &mut MemoryPayload,
+    ) -> Result<Vec<crate::rdf::action::EdgeDelta>, String> {
+        if payload.user_id == "auto-ingestor" {
+            return Ok(Vec::new());
+        }
+        let ids = self
+            .mention_symbol_ids(namespace)
+            .await
+            .map_err(|e| e.to_string())?;
+        let known = crate::store::ladybug::KnownIds::new(ids.iter().map(|s| s.as_str()));
+        let mut mentions =
+            crate::mention::detect_mentions(&payload.content, &payload.location, &known);
+        mentions.retain(|m| m != id);
+        if let Some(arr) = payload
+            .metadata
+            .get("related_to")
+            .and_then(|v| v.as_array())
+        {
+            let declared: std::collections::HashSet<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+            mentions.retain(|m| !declared.contains(m));
+        }
+        if let Some(obj) = payload.metadata.as_object_mut() {
+            if mentions.is_empty() {
+                obj.remove("mentions");
+            } else {
+                obj.insert("mentions".to_string(), serde_json::json!(mentions.clone()));
+            }
+        }
+        let mut out = Vec::new();
+        for m in mentions {
+            out.push(crate::rdf::action::EdgeDelta {
+                source: id.to_string(),
+                relation: "RELATES_TO".to_string(),
+                target: m,
+                existed_before: false,
+                op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Upsert-parity edge-target enrichment for a batch-staged memory row
+    /// (issue #532): rewrite unqualified targets in `payload.metadata` to
+    /// their resolved, unpinned spelling when unambiguous, and stage the stub
+    /// file or directory node a rule's unqualified `governs` target names
+    /// when it resolves to nothing yet, together with the `GOVERNS` edge
+    /// delta that anchors it. `exact_edge_targets` opts out exactly as it
+    /// does for an upsert.
+    pub async fn rewrite_targets_and_stub_nodes_for_batch(
+        &self,
+        namespace: &str,
+        id: &str,
+        payload: &mut MemoryPayload,
+    ) -> Result<
+        (
+            Vec<crate::rdf::action::StagedMemoryWrite>,
+            Vec<crate::rdf::action::EdgeDelta>,
+        ),
+        String,
+    > {
+        use crate::rdf::action::{EdgeDelta, EdgeMutationOp, StagedMemoryWrite};
+        const EDGE_KEYS: [&str; 5] = [
+            "related_to",
+            "contained_by",
+            "governs",
+            "extracted_from",
+            "depends_on",
+        ];
+        if payload
+            .metadata
+            .get("exact_edge_targets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let has_unqualified = EDGE_KEYS.iter().any(|key| {
+            payload
+                .metadata
+                .get(*key)
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|item| {
+                        item.as_str().is_some_and(|s| {
+                            !s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+                        })
+                    })
+                })
+        });
+        if !has_unqualified {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // Fresh symbol list, not `mention_symbol_ids`: that cache is keyed to
+        // the active generations and assumes symbol rows only ever appear
+        // through ingest (which bumps a generation). A completion can name a
+        // file row written since the cache was seeded — a direct API upsert,
+        // or a stub materialised by an earlier upsert — so the one-shot batch
+        // path pays for a fresh read instead of trusting a stale entry.
+        let ids = self
+            .symbol_ids(namespace)
+            .await
+            .map_err(|e| e.to_string())?;
+        let known = KnownIds::new(ids.iter().map(|s| s.as_str()));
+        let mut stub_writes: Vec<StagedMemoryWrite> = Vec::new();
+        let mut stub_edges: Vec<EdgeDelta> = Vec::new();
+        for key in EDGE_KEYS {
+            let Some(arr) = payload
+                .metadata
+                .get(key)
+                .and_then(|v| v.as_array())
+                .cloned()
+            else {
+                continue;
+            };
+            let mut new_arr = Vec::with_capacity(arr.len());
+            let mut changed = false;
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    new_arr.push(item);
+                    continue;
+                };
+                if s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
+                    new_arr.push(Value::String(s.to_string()));
+                    continue;
+                }
+                if let Some(resolved) = known.resolve(s) {
+                    // Never pin a rule to one ingest generation: the stored
+                    // spelling is the unpinned `ns::path` form, as in upsert.
+                    let stored = match crate::parser::ingest::unpinned_target(&resolved) {
+                        Some(stored) => stored,
+                        None => resolved,
+                    };
+                    new_arr.push(Value::String(stored));
+                    changed = true;
+                    continue;
+                }
+                // Unqualified and unresolvable: a rule's governs target
+                // stages the same stub file node an upsert would
+                // materialise (spec §3.2), so the declaration still anchors
+                // instead of deferring forever.
+                if key == "governs" && payload.memory_type == "rule" {
+                    let node_path = crate::parser::ingest::normalize_node_path(s);
+                    if node_path.is_empty() {
+                        new_arr.push(Value::String(s.to_string()));
+                        continue;
+                    }
+                    let stub_id = crate::parser::ingest::qualified_id(namespace, &node_path);
+                    let already_staged = stub_writes.iter().any(|w| w.id == stub_id);
+                    let exists = if already_staged {
+                        true
+                    } else {
+                        self.get(namespace, &stub_id)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .is_some()
+                    };
+                    if !exists {
+                        stub_writes.push(StagedMemoryWrite {
+                            id: stub_id.clone(),
+                            // The same zero vector an upsert's stub carries
+                            // (R16): zeros of the store's width, not embedder
+                            // output, so no producer identity is recorded.
+                            vector: vec![0.0f32; self.dimensions],
+                            payload: MemoryPayload {
+                                content: String::new(),
+                                user_id: "auto-ingestor".to_string(),
+                                memory_type: if s.ends_with('/') {
+                                    "directory".to_string()
+                                } else {
+                                    "file".to_string()
+                                },
+                                agent_name: Some("neurostrata-stub".to_string()),
+                                location: node_path.clone(),
+                                location_lines: String::new(),
+                                metadata: serde_json::json!({
+                                    "stub": true,
+                                    "absolute_path": node_path,
+                                }),
+                            },
+                        });
+                    }
+                    stub_edges.push(EdgeDelta {
+                        source: id.to_string(),
+                        relation: "GOVERNS".to_string(),
+                        target: stub_id,
+                        existed_before: false,
+                        op: EdgeMutationOp::EnsurePresent,
+                    });
+                }
+                new_arr.push(Value::String(s.to_string()));
+            }
+            if changed {
+                if let Some(obj) = payload.metadata.as_object_mut() {
+                    obj.insert(key.to_string(), Value::Array(new_arr));
+                }
+            }
+        }
+        Ok((stub_writes, stub_edges))
+    }
+
     /// Atomically commit a staged kinetic `ActionWriteSet` inside a single LadybugDB write turn
     /// (`BEGIN TRANSACTION` -> ExpectedHead CAS -> row writes + edge mutations -> `COMMIT`,
     /// with `ROLLBACK` on any failure). Derived FTS and ontology indexes are refreshed only after
@@ -54147,6 +54454,13 @@ impl LadybugStore {
                     // 3. Apply staged memory writes inside the transaction.
                     let mut writes_done = 0usize;
                     let mut touches_taxonomy = false;
+                    // `Some(0)` is the pre-commit fault: fail before the first
+                    // row is written so the transaction aborts with zero rows.
+                    if fail_after == Some(0) {
+                        return Err(ActionError::Storage(
+                            "injected action batch fault after 0 writes".to_string(),
+                        ));
+                    }
                     // #409: record the store's embedding identity inside this
                     // writer's turn, before the first vector lands. A marker
                     // failure aborts the transaction with zero rows written,
