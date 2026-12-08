@@ -35,7 +35,8 @@ pub enum EndReason {
     TakenOver,
 }
 
-/// How a claim ended; `by` and `note` are set for `TakenOver` and `HandedOver`.
+/// How a claim ended. `by` names who ended it: set for `TakenOver`, `HandedOver`
+/// and a `Stale` takeover; `note` only for `HandedOver`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ended {
     pub reason: EndReason,
@@ -94,9 +95,21 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                     }
                     return Some(claim);
                 }
-                Some(s) if s == claim.holder.session_id => return Some(claim),
-                // Another session claimed through the fields: it holds the
-                // task by main's rules, and the object's record is kept.
+                // The same session, unless the object ended while the task is
+                // still in progress: this daemon never writes that, so an
+                // older daemon re-claimed through the fields (a done row keeps
+                // its ended `completed` object beside the fields).
+                Some(s)
+                    if s == claim.holder.session_id
+                        && (claim.ended.is_none()
+                            || task.get("status").and_then(Value::as_str)
+                                != Some("in_progress")) =>
+                {
+                    return Some(claim)
+                }
+                // Another session (or the same one, as above) claimed through
+                // the fields: it holds the task by main's rules, and the
+                // object's record is kept.
                 Some(_) => {
                     if let Some(ended) = claim.ended.take() {
                         archive(&mut claim, ended);
@@ -392,7 +405,7 @@ pub fn view_of(task: Option<&Value>, now: i64) -> Value {
     } else {
         KernelClaimState::Stale
     };
-    claim_view(Some(&c), st)
+    claim_view(&c, st)
 }
 
 /// The holder's own call keeps its lease: renews `seen_at` when `session`
@@ -414,18 +427,15 @@ pub fn touch(task: &mut Map<String, Value>, session: &str, now: i64, at: &str) -
 }
 
 /// `{holder, live, claimed_at, seen_at, ended, history}` for `task_get`.
-pub fn claim_view(claim: Option<&Claim>, state: KernelClaimState) -> Value {
-    match claim {
-        None => json!({"holder": null, "live": false, "history": []}),
-        Some(c) => json!({
-            "holder": c.holder,
-            "live": state == KernelClaimState::Live,
-            "claimed_at": c.claimed_at,
-            "seen_at": c.seen_at,
-            "ended": c.ended,
-            "history": c.history,
-        }),
-    }
+pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
+    json!({
+        "holder": c.holder,
+        "live": state == KernelClaimState::Live,
+        "claimed_at": c.claimed_at,
+        "seen_at": c.seen_at,
+        "ended": c.ended,
+        "history": c.history,
+    })
 }
 
 #[cfg(test)]
@@ -653,6 +663,70 @@ mod tests {
         live.remove("session_id");
         let read = read_claim(&Value::Object(live)).unwrap();
         assert_eq!(read.ended.unwrap().reason, EndReason::Released);
+    }
+
+    #[test]
+    fn an_older_daemons_reclaim_by_the_same_session_is_not_taken_over() {
+        use crate::formal_kernel::{
+            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+        };
+        // A released on this daemon; an older daemon then claimed for A again
+        // through the fields only, so the object is ended but the task is held.
+        let mut task = Map::new();
+        let mut c = claim(4000);
+        end_claim(&mut c, EndReason::Released, &ts(3900), None, None);
+        write_claim(&mut task, &c, Some("me"));
+        task.insert("status".into(), json!("in_progress"));
+        task.insert("session_id".into(), json!("A"));
+        let row = Value::Object(task.clone());
+        let read = read_claim(&row).unwrap();
+        assert!(read.legacy, "the fields' claim is read by main's rule");
+        assert_eq!(read.holder.session_id, "A");
+        assert!(read.ended.is_none());
+        assert_eq!(read.history.len(), 1);
+        assert_eq!(read.history[0].ended.reason, EndReason::Released);
+        // Live by main's rule (task updated a minute ago): B is refused.
+        let st = state(&read, Some(NOW - 60), NOW);
+        assert_eq!(st, KernelClaimState::Live);
+        let rel = relation_of(Some(&read), Some("B"));
+        assert_eq!(
+            evaluate_claim_decision(KernelTaskStatus::InProgress, rel, st),
+            KernelClaimDecision::RefuseLiveHolder
+        );
+
+        // A done row keeps its ended `completed` object beside the kept fields.
+        let mut done = Map::new();
+        let mut c = claim(10);
+        write_claim(&mut done, &c, Some("me"));
+        end_claim(&mut c, EndReason::Completed, &ts(5), None, None);
+        done.insert("claim".into(), serde_json::to_value(&c).unwrap());
+        done.insert("status".into(), json!("done"));
+        let read = read_claim(&Value::Object(done)).unwrap();
+        assert!(!read.legacy);
+        assert_eq!(read.ended.unwrap().reason, EndReason::Completed);
+    }
+
+    #[test]
+    fn a_malformed_seen_at_lets_another_session_take_over() {
+        use crate::formal_kernel::{
+            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+        };
+        let mut task = Map::new();
+        let mut c = claim(10);
+        c.seen_at = Some("not a time".into());
+        write_claim(&mut task, &c, None);
+        let read = read_claim(&Value::Object(task)).unwrap();
+        // The task's own update time does not keep a claim object live.
+        let st = state(&read, Some(NOW), NOW);
+        assert_eq!(st, KernelClaimState::Stale);
+        assert_eq!(
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                relation_of(Some(&read), Some("B")),
+                st
+            ),
+            KernelClaimDecision::TakeoverStaleHolder
+        );
     }
 
     #[test]
@@ -1027,12 +1101,10 @@ mod tests {
     fn claim_view_shows_holder_liveness_and_history() {
         let mut c = claim(10);
         hand_over(&mut c, holder("B"), &ts(0), "n".into());
-        let v = claim_view(Some(&c), KernelClaimState::Live);
+        let v = claim_view(&c, KernelClaimState::Live);
         assert_eq!(v["holder"]["session_id"], "B");
         assert_eq!(v["live"], true);
         assert_eq!(v["history"].as_array().unwrap().len(), 1);
         assert!(v["ended"].is_null());
-        let n = claim_view(None, KernelClaimState::Stale);
-        assert_eq!(n["live"], false);
     }
 }

@@ -5851,6 +5851,8 @@ pub(crate) async fn claim_into(
                     scope,
                 });
             }
+            // A legacy row records no claim time, so `claimed_at` becomes the
+            // time the claim object first saw this holder, not the original claim.
             if held.legacy {
                 held.claimed_at = Some(at.clone());
                 held.legacy = false;
@@ -5884,8 +5886,16 @@ pub(crate) async fn claim_into(
                 (Some(c), true) => c.holder.session_id.clone(),
                 (None, true) => String::new(),
             };
+            // An ended claim did not go stale; the caller's own claim can be
+            // one, ended by something other than its session (mixed daemons).
+            let ended = matches!(
+                claim_state,
+                KernelClaimState::EndedOther | KernelClaimState::EndedByHolderSession
+            );
             let release_reason = if stale.is_empty() {
                 "release: the holder never recorded a session".to_string()
+            } else if ended {
+                format!("release: the claim by session '{}' had ended", stale)
             } else {
                 format!(
                     "release: session '{}' went stale after {} minutes",
