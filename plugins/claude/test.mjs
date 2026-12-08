@@ -1324,3 +1324,71 @@ test('the working-set session start frame lists them too', async () => {
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test("a pending report goes out before the agent's own prefixed MCP call", async () => {
+  const seen = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      seen.push(req.url === '/session/event' ? JSON.parse(body) : req.url)
+      if (req.url === '/session/event') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+        return
+      }
+      res.writeHead(503)
+      res.end()
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+  const { base, repo } = lifecycleRepo(endpoint)
+  try {
+    const now = Date.now()
+    writeFileSync(
+      join(repo, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({
+        pending_events: [
+          {
+            id: 'pending-1',
+            at: now - 1000,
+            body: {
+              namespace: 'LifecycleNs',
+              session_id: 'ses-a',
+              folder: repo,
+              kind: 'end',
+              reason: 'clear'
+            }
+          }
+        ]
+      })
+    )
+    const run = await runHookAsync(
+      {
+        hook_event_name: 'PreToolUse',
+        session_id: 'ses-b',
+        cwd: repo,
+        tool_name: 'mcp__neurostrata__neurostrata_task_claim',
+        tool_input: { id: 't-1', namespace: 'LifecycleNs' }
+      },
+      repo,
+      runnerEnv({ CLAUDE_PROJECT_DIR: repo })
+    )
+    assert.equal(run.status, 0, run.stderr)
+    const reports = seen.filter((s) => typeof s === 'object')
+    assert.deepEqual(
+      reports.map((r) => [r.kind, r.session_id]),
+      [['end', 'ses-a']],
+      `seen: ${JSON.stringify(seen)}`
+    )
+    const file = JSON.parse(
+      readFileSync(join(repo, '.NeuroStrata', 'active_session.json'), 'utf8')
+    )
+    assert.deepEqual(file.pending_events ?? [], [])
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})
