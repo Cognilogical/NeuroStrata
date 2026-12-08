@@ -3999,17 +3999,22 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             {
                 never_read += 1;
             }
+            let exact_row = crate::store::ladybug::has_exact_edge_targets(&memory.payload.metadata);
             for edge in crate::store::ladybug::edge_specs(&memory.payload.metadata) {
                 if known.contains(&edge.target_id) {
                     continue;
                 }
                 match known.resolve(&edge.target_id) {
-                    // A plain `ns::path` target is the stored form, not a
-                    // declaration that still needs resolving.
-                    Some(_)
-                        if crate::parser::ingest::split_scoped_id(&edge.target_id).is_none()
-                            && crate::parser::ingest::own_namespace_path(ns, &edge.target_id)
-                                .is_some() => {}
+                    // A plain `ns::path` target that resolves to that same
+                    // path is the stored form, not a declaration that still
+                    // needs resolving -- unless the row is exact-target.
+                    Some(ref resolved)
+                        if crate::parser::ingest::is_stored_plain_target(
+                            ns,
+                            exact_row,
+                            &edge.target_id,
+                            resolved,
+                        ) => {}
                     Some(_) => resolvable.push(edge.target_id.clone()),
                     None => missing.push(edge.target_id.clone()),
                 }

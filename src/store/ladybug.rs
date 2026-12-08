@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use lbug::{Connection, Database, SystemConfig};
 
-use crate::parser::ingest::split_scoped_id;
+use crate::parser::ingest::{is_unpinned_own_target, split_scoped_id};
 use crate::traits::{
     DomainMatchMode, DomainSearchOutcome, GraphMatchKind, GraphRead, MemoryHit, MemoryPayload,
     OntologyStore, RelocateOutcome, SearchResult, TaskStore, TaskSummaryRow, VectorStore,
@@ -9265,13 +9265,6 @@ fn exact_target_exists(conn: &Connection, id: &str) -> Result<bool> {
     Ok(rows.next().map(|r| r.row_result()).transpose()?.is_some())
 }
 
-/// Whether a declared target is this namespace's `ns::path` spelling: own
-/// namespace, no generation segment.
-fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
-    crate::parser::ingest::split_scoped_id(declared).is_none()
-        && crate::parser::ingest::own_namespace_path(namespace, declared).is_some()
-}
-
 /// The node an own-namespace `ns::path` target (never a pinned `ns::G::path`)
 /// binds on write: the node the write-time rewrite resolved it to, else the
 /// active generation's node for that path. Only a generation node of that same
@@ -10198,6 +10191,10 @@ impl<'a> KnownIds<'a> {
             } else if let Some(found) = self.by_ns_path.get(&(namespace, rest)) {
                 return found.map(str::to_string);
             }
+            // Ids became qualified in the same change that made them
+            // repository-relative, so a qualified declaration is never a
+            // legacy absolute path. A suffix of it names a different file.
+            return None;
         }
 
         // The other direction: a declaration longer than the id it means, which
@@ -10260,6 +10257,16 @@ pub fn edge_specs(metadata: &serde_json::Value) -> Vec<EdgeSpec> {
         metadata: metadata.clone(),
     };
     parse_edge_specs(&payload).0
+}
+
+/// Whether a row's edges bind only literal ids (`exact_edge_targets`, set on
+/// vault notes): the declared id, then its own-namespace-stripped alias, never
+/// a node that generation resolution would pick.
+pub fn has_exact_edge_targets(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("exact_edge_targets")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Source coordinates shared by every declaration on one row.
@@ -19363,11 +19370,7 @@ impl VectorStore for LadybugStore {
         // name other notes by id, not by a path that might resolve to a symbol
         // from a different source). Path rewriting in that case would silently
         // relink the declaration to a different node (PR #363).
-        let exact_edge_targets = payload
-            .metadata
-            .get("exact_edge_targets")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let exact_edge_targets = has_exact_edge_targets(&payload.metadata);
         // Which node each stored `ns::path` target resolved to in this write.
         // Materialisation binds that node: the stored spelling alone would
         // reach a pre-generation row with the same id first, and only the
@@ -21515,12 +21518,7 @@ impl VectorStore for LadybugStore {
             // A vault declaration names an exact id. Replay binds it verbatim
             // in this namespace, and a target not written yet stays deferred:
             // path or symbol inference would relink a colliding ingested node.
-            let exact_edge_targets = memory
-                .payload
-                .metadata
-                .get("exact_edge_targets")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let exact_edge_targets = has_exact_edge_targets(&memory.payload.metadata);
             let specs = edge_specs(&memory.payload.metadata);
             // Built once per flagged declarer: the evidence id hashes the
             // content, and every declaration on the row shares the same
@@ -23781,10 +23779,7 @@ fn read_metadata_fallback_rows(
         // another worktree's. An exact-target row names other rows by id, so
         // its `governs` entries are never read as file paths, bare or
         // `ns::path`.
-        let exact = metadata
-            .get("exact_edge_targets")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let exact = has_exact_edge_targets(&metadata);
         let pinned_to_live = |declared: &str| {
             crate::parser::ingest::split_scoped_id(declared).is_some_and(|(_, generation, _)| {
                 !active_gens.contains(&generation)
@@ -34589,6 +34584,22 @@ eurostrata\src\daemon.rs",
         assert_eq!(two_ns.resolve("b::x.rs").as_deref(), Some("b::1::x.rs"));
         let two_gens = KnownIds::new(["a::1::x.rs", "a::2::x.rs", "b::1::x.rs"]);
         assert_eq!(two_gens.resolve("a::x.rs"), None);
+    }
+
+    /// A qualified declaration names one path in one namespace. When that
+    /// file was moved or deleted, a different file whose path ends the same
+    /// way is not what the rule meant, so the declaration stays unresolved.
+    #[test]
+    fn known_ids_never_resolve_a_qualified_declaration_by_suffix() {
+        let known = KnownIds::new(["ns::3::src/x.rs"]);
+        assert_eq!(known.resolve("ns::missing/src/x.rs"), None);
+        assert_eq!(known.resolve("ns::2::missing/src/x.rs"), None);
+        assert_eq!(known.resolve("other::missing/src/x.rs"), None);
+        // A legacy absolute declaration still finds the file it meant.
+        assert_eq!(
+            known.resolve("C:/proj/src/x.rs").as_deref(),
+            Some("ns::3::src/x.rs")
+        );
     }
 
     /// The fallback's counts are the oracle's counts.

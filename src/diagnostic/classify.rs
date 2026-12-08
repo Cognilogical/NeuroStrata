@@ -5,7 +5,7 @@
 //!   declared target is *fixable* and therefore blocking for AC4.
 //! - Orphaned: resolvable by nothing — warning only, non-blocking.
 
-use crate::store::ladybug::{edge_specs, KnownIds};
+use crate::store::ladybug::{edge_specs, has_exact_edge_targets, KnownIds};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetClass {
@@ -34,15 +34,32 @@ pub struct TargetClassificationSummary {
 }
 
 pub fn classify_namespace_targets(
+    namespace: &str,
     memories: &[crate::traits::SearchResult],
 ) -> TargetClassificationSummary {
     let known = KnownIds::new(memories.iter().map(|m| m.id.as_str()));
     let mut summary = TargetClassificationSummary::default();
 
     for m in memories {
+        let exact_row = has_exact_edge_targets(&m.payload.metadata);
         for edge in edge_specs(&m.payload.metadata) {
             match classify_target(&known, &edge.target_id) {
                 TargetClass::Materialized => summary.materialized += 1,
+                // Post-ingest normalization stores own-namespace targets as
+                // plain `ns::path`. Such a target counts as stored only when
+                // it resolves to a node of that same path (generation aside)
+                // and the row is not exact-target; one reached through a
+                // different path still needs fixing.
+                TargetClass::Declared(ref resolved)
+                    if crate::parser::ingest::is_stored_plain_target(
+                        namespace,
+                        exact_row,
+                        &edge.target_id,
+                        resolved,
+                    ) =>
+                {
+                    summary.materialized += 1
+                }
                 TargetClass::Declared(resolved_id) => {
                     summary.declared += 1;
                     if !resolved_id.is_empty() && resolved_id != edge.target_id {
@@ -186,7 +203,7 @@ mod tests {
                 evidence: None,
             },
         ];
-        let s = classify_namespace_targets(&memories);
+        let s = classify_namespace_targets("NeuroStrata", &memories);
         assert_eq!(s.materialized, 1);
         assert_eq!(s.declared, 1);
         assert_eq!(
@@ -195,5 +212,104 @@ mod tests {
         );
         assert_eq!(s.orphaned, 1);
         assert_eq!(s.orphaned_targets, vec!["docs/absent.md".to_string()]);
+    }
+
+    fn row(id: &str, user_id: &str, metadata: serde_json::Value) -> crate::traits::SearchResult {
+        crate::traits::SearchResult {
+            id: id.to_string(),
+            score: 0.0,
+            payload: crate::traits::MemoryPayload {
+                content: String::new(),
+                user_id: user_id.to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            },
+            evidence: None,
+        }
+    }
+
+    #[test]
+    fn classify_namespace_targets_accepts_a_plain_own_namespace_target() {
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories);
+        assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
+        assert_eq!(s.materialized, 1);
+    }
+
+    #[test]
+    fn classify_namespace_targets_counts_an_exact_rows_plain_target_as_declared() {
+        // An exact-target row binds only the literal id or its stripped
+        // alias, never the generation node, so the graph holds no link.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "note-1",
+                "agent",
+                serde_json::json!({
+                    "governs": ["ns::src/x.rs"],
+                    "exact_edge_targets": true,
+                }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories);
+        assert_eq!(s.materialized, 0);
+        assert_eq!(s.declared, 1);
+    }
+
+    #[test]
+    fn classify_namespace_targets_still_counts_a_bare_path_as_declared() {
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories);
+        assert_eq!(s.declared, 1);
+        assert_eq!(s.declared_targets, vec!["ns::3::src/x.rs".to_string()]);
+    }
+
+    #[test]
+    fn classify_namespace_targets_still_counts_another_namespaces_plain_target() {
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("other", &memories);
+        assert_eq!(s.declared, 1);
+    }
+
+    #[test]
+    fn classify_namespace_targets_counts_a_plain_target_to_a_missing_path_as_orphaned() {
+        // `src/x.rs` ends the declared path, but no node is stored as
+        // `ns::missing/src/x.rs`: the target is gone, not fixable.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::missing/src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories);
+        assert_eq!(s.materialized, 0);
+        assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
+        assert_eq!(s.orphaned_targets, vec!["ns::missing/src/x.rs".to_string()]);
     }
 }

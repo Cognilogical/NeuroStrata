@@ -148,6 +148,33 @@ pub fn own_namespace_path<'a>(namespace: &str, declared: &'a str) -> Option<&'a 
     (!path.is_empty()).then_some(path)
 }
 
+/// Whether a declared target is this namespace's `ns::path` spelling: own
+/// namespace, no generation segment. This is the form post-ingest
+/// normalization stores, so checks that look for targets still needing
+/// resolution must not count it.
+pub fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
+    split_scoped_id(declared).is_none() && own_namespace_path(namespace, declared).is_some()
+}
+
+/// Whether `declared` is already the stored form of the node it `resolved`
+/// to: a plain own-namespace target whose resolution, with its generation
+/// segment removed, gives back `declared` itself. This is exactly when
+/// post-ingest normalization leaves the target unchanged. A plain target that
+/// resolves to a node of a different path is not stored.
+/// A row with exact edge targets never binds the resolved generation node, so
+/// its plain target is never stored in this sense.
+pub fn is_stored_plain_target(
+    namespace: &str,
+    exact_row: bool,
+    declared: &str,
+    resolved: &str,
+) -> bool {
+    if exact_row || resolved.is_empty() || !is_unpinned_own_target(namespace, declared) {
+        return false;
+    }
+    unpinned_target(resolved).as_deref().unwrap_or(resolved) == declared
+}
+
 /// Spellings an exact-mode target may bind, in order: the declared id first,
 /// then its own-namespace-stripped alias. Verbatim must win because an exported
 /// note's own id can itself begin with the namespace (`ns::7::path`); stripping
@@ -320,6 +347,43 @@ mod tests {
     fn a_bare_path_is_returned_unchanged() {
         assert_eq!(split_scoped_id("src/lib.rs"), None);
         assert_eq!(logical_path_of("src/lib.rs"), "src/lib.rs");
+    }
+
+    #[test]
+    fn only_an_own_namespace_target_without_a_generation_is_unpinned() {
+        assert!(is_unpinned_own_target("ns", "ns::src/lib.rs"));
+        assert!(!is_unpinned_own_target("ns", "ns::3::src/lib.rs"));
+        assert!(!is_unpinned_own_target("ns", "other::src/lib.rs"));
+        assert!(!is_unpinned_own_target("ns", "src/lib.rs"));
+    }
+
+    #[test]
+    fn a_plain_target_is_stored_only_when_it_resolves_to_its_own_path() {
+        assert!(is_stored_plain_target(
+            "ns",
+            false,
+            "ns::src/x.rs",
+            "ns::3::src/x.rs"
+        ));
+        assert!(!is_stored_plain_target(
+            "ns",
+            false,
+            "ns::missing/src/x.rs",
+            "ns::3::src/x.rs"
+        ));
+        assert!(!is_stored_plain_target("ns", false, "ns::src/x.rs", ""));
+        assert!(!is_stored_plain_target(
+            "ns",
+            false,
+            "ns::3::src/x.rs",
+            "ns::3::src/x.rs"
+        ));
+        assert!(!is_stored_plain_target(
+            "ns",
+            true,
+            "ns::src/x.rs",
+            "ns::3::src/x.rs"
+        ));
     }
 
     #[test]
