@@ -40,14 +40,7 @@ import {
 } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import {
-  basename,
-  dirname,
-  join,
-  relative,
-  resolve,
-  sep
-} from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 
 // ──────────────────────────────────────────────────────────────────────
 // Configuration
@@ -2240,9 +2233,9 @@ export class NeuroStrataMCPClient {
     return text
   }
 
-  async listToolNames(): Promise<string[]> {
+  async listToolNames(timeoutMs?: number): Promise<string[]> {
     const id = ++this.requestId
-    const response = await this.post(buildToolsListRequest(id))
+    const response = await this.post(buildToolsListRequest(id), timeoutMs)
     if (response.error)
       throw new Error(
         `[${response.error.code ?? '?'}] ${response.error.message ?? 'tools/list failed'}`
@@ -2250,9 +2243,12 @@ export class NeuroStrataMCPClient {
     return extractToolNames(response.result)
   }
 
-  private async post(body: JsonRpcRequest): Promise<JsonRpcResponse> {
+  private async post(
+    body: JsonRpcRequest,
+    timeoutMs = this.timeoutMs
+  ): Promise<JsonRpcResponse> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await fetch(this.endpoint, {
         method: 'POST',
@@ -2265,7 +2261,7 @@ export class NeuroStrataMCPClient {
       return (await response.json()) as JsonRpcResponse
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError')
-        throw new Error(`request timed out after ${this.timeoutMs}ms`)
+        throw new Error(`request timed out after ${timeoutMs}ms`)
       throw err
     } finally {
       clearTimeout(timer)
@@ -2673,6 +2669,9 @@ export function persistConceptualBridges(
 // ──────────────────────────────────────────────────────────────────────
 
 export const WORKING_SET_MAX_FRAME_BYTES = 4096
+/** Startup capability negotiation is a probe, not a request: session start
+ *  must not wait out the full daemon request timeout on a cold daemon. */
+export const STARTUP_CAPABILITY_TIMEOUT_MS = 750
 export const WORKING_SET_MAX_IDLE_TURNS = 3
 export const WORKING_SET_STUB_MAX_BYTES = 192
 export const WORKING_SET_MAX_ROOTS = 32
@@ -2828,6 +2827,9 @@ export interface WorkingSetState {
   session_id: string
   epoch: number
   turn_seq: number
+  /** Rotation cursor for the deferred Golden Rule window. It is separate from
+   *  the turn clock so tool calls rotate rules without aging the working set. */
+  rule_window_seq: number
   active_turn_id: string | null
   recent_event_ids: string[]
   max_frame_bytes: 4096
@@ -2895,6 +2897,7 @@ const STATE_KEYS = [
   'session_id',
   'epoch',
   'turn_seq',
+  'rule_window_seq',
   'active_turn_id',
   'recent_event_ids',
   'max_frame_bytes',
@@ -3096,6 +3099,7 @@ function wsBlankState(scope: WorkingSetScope): WorkingSetState {
     session_id: scope.sessionId,
     epoch: scope.epoch,
     turn_seq: 0,
+    rule_window_seq: 0,
     active_turn_id: null,
     recent_event_ids: [],
     max_frame_bytes: WORKING_SET_MAX_FRAME_BYTES,
@@ -3410,8 +3414,10 @@ function wsValidateState(
     !rec ||
     !wsExactKeys(
       rec,
-      STATE_KEYS.filter((key) => key !== 'edges'),
-      ['edges']
+      STATE_KEYS.filter(
+        (key) => key !== 'edges' && key !== 'rule_window_seq'
+      ),
+      ['edges', 'rule_window_seq']
     )
   )
     return null
@@ -3425,6 +3431,7 @@ function wsValidateState(
     return null
   if (
     !wsU32(rec.turn_seq) ||
+    (Object.hasOwn(rec, 'rule_window_seq') && !wsU32(rec.rule_window_seq)) ||
     !wsU32(rec.used_frame_bytes) ||
     rec.used_frame_bytes > WORKING_SET_MAX_FRAME_BYTES
   )
@@ -3563,6 +3570,8 @@ function wsValidateState(
     session_id: scope.sessionId,
     epoch: scope.epoch,
     turn_seq: rec.turn_seq,
+    // Additive rotation cursor: absent in caches written before it existed.
+    rule_window_seq: (rec.rule_window_seq as number | undefined) ?? 0,
     active_turn_id: rec.active_turn_id,
     recent_event_ids: [...rec.recent_event_ids],
     max_frame_bytes: WORKING_SET_MAX_FRAME_BYTES,
@@ -4724,6 +4733,13 @@ function wsGoldenProjection(node: WorkingSetNode, summary: string): string {
   return `  - ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(summary)}\n`
 }
 
+/** The handoff note the session file carries, as the first context line. */
+function wsHandoffLine(activeSession: Record<string, unknown>): string {
+  const note = wsNormalizedText(asString(activeSession.handoff_note) ?? '').trim()
+  if (note === '') return ''
+  return `[NeuroStrata Handoff] ${wsTruncateUtf8(note, WORKING_SET_SUMMARY_MAX_BYTES)}\n`
+}
+
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(
   state: WorkingSetState,
@@ -4731,6 +4747,7 @@ export function renderWorkingSetFrame(
 ): { text: string; usedBytes: number; fingerprint: string } {
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
+  const handoff = wsHandoffLine(activeSession)
   const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
   const workingHeading = '[NeuroStrata Working Set]\n'
   const roots = [...state.roots].sort((a, b) =>
@@ -4769,7 +4786,7 @@ export function renderWorkingSetFrame(
       .map((node) => ({ node, line: wsRenderNodeLine(node, 'roots') }))
   ]
   const baseBytes = Buffer.byteLength(
-    header + goldenHeading + workingHeading + close
+    header + handoff + goldenHeading + workingHeading + close
   )
   const goldenLines: string[] = []
   const workingLines: string[] = []
@@ -4892,20 +4909,41 @@ export function renderWorkingSetFrame(
           .sort()
           .join('\n')
       )
-      goldenLines.push(
-        `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
-      )
+      const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
+      goldenLines.push(manifest)
+      // Rules the frame could not hold still arrive: each call renders the
+      // window after the last one. The rotation cursor advances on every tool
+      // cycle (turn_seq alone stalls when tool cycles are not turns), so later
+      // tool calls show the rules this one left out.
+      const availableBytes =
+        WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest)
+      const start =
+        golden.length > 0
+          ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
+          : 0
+      const rotated = [...golden.slice(start), ...golden.slice(0, start)]
+      let deferredUsed = 0
+      for (const node of rotated) {
+        const line = wsGoldenProjection(
+          node,
+          wsTruncateUtf8(node.summary, WORKING_SET_SUMMARY_MAX_BYTES)
+        )
+        if (deferredUsed + Buffer.byteLength(line) > availableBytes) break
+        goldenLines.push(line)
+        deferredUsed += Buffer.byteLength(line)
+      }
     }
   }
   let text =
     header +
+    handoff +
     goldenHeading +
     goldenLines.join('') +
     workingHeading +
     workingLines.join('') +
     close
   if (Buffer.byteLength(text) > WORKING_SET_MAX_FRAME_BYTES) {
-    text = `${WORKING_SET_FRAME_OPEN}\n${goldenHeading}${workingHeading}${close}`
+    text = `${WORKING_SET_FRAME_OPEN}\n${handoff}${goldenHeading}${workingHeading}${close}`
   }
   return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
 }
@@ -4937,13 +4975,14 @@ export function renderWorkingSetTier0Prefix(
   const open = `${WORKING_SET_TIER0_OPEN}\n`
   const close = `${WORKING_SET_TIER0_CLOSE}\n`
   const rules = wsGoldenRules(state, parent)
+  const handoff = wsHandoffLine(parent)
   const projections = rules.map((rule) =>
     wsGoldenProjection(
       { id: rule.id } as WorkingSetNode,
       wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)
     )
   )
-  let body = projections.join('')
+  let body = handoff + projections.join('')
   if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
     const idsHash = wsSha(
       rules
@@ -4951,7 +4990,7 @@ export function renderWorkingSetTier0Prefix(
         .sort()
         .join('\n')
     )
-    body = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
+    body = `${handoff}[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
     while (
       Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES &&
       body.length > 0
@@ -5902,6 +5941,11 @@ export async function runWorkingSetToolCycle(input: {
   }
   const state = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
+  // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
+  // the deferred-rule window still advances on every call.
+  if (!input.advanceTurn)
+    state.rule_window_seq =
+      state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1
   const final = wsFinalize(state, scope, parent)
   const changed =
     final.fingerprint !== beforeFingerprint &&
@@ -6325,12 +6369,42 @@ export const prefetchedPaths = new Map<string, number>()
 export const injectedMemoryIds = new Set<string>()
 
 /**
+ * One prefetch invocation's delivery bookkeeping: the ids it claimed
+ * ownership of and the subset whose snippet it actually returned. The
+ * record object itself is the invocation's handle -- callers pass it back
+ * to confirmPrefetchDelivery / restorePrefetchDelivery so a settle always
+ * settles the record its own prefetch created.
+ */
+export interface PrefetchDeliveryHandle {
+  readonly claimed: readonly string[]
+  readonly delivered: readonly string[]
+}
+
+interface PrefetchDeliveryRecord {
+  claimed: string[]
+  delivered: string[]
+  populatedPathCache: boolean
+  handle: PrefetchDeliveryHandle
+}
+
+/**
  * Memory ids injected by a prefetch that has not been delivered yet. A denied
  * edit never delivers its recall block, so the ids it consumed have to be
  * given back -- otherwise the allowed retry finds the path and the memories
  * already marked as delivered and returns no snippets at all.
+ *
+ * Records are queued per path (#534 race 2): overlapping prefetches for the
+ * same path each register their own record instead of overwriting the
+ * previous one, so one call's confirm/restore can no longer consume another
+ * call's record.
  */
-const pendingPrefetchDeliveries = new Map<string, string[]>()
+const pendingPrefetchDeliveries = new Map<string, PrefetchDeliveryRecord[]>()
+// #534: shared ownership so a denied overlapping prefetch does not strip
+// another file's already-delivered recall. pendingIdOwners counts pending
+// prefetches that claimed an id; confirmedInjectedIds pins ids that were
+// handed to a caller at least once.
+export const pendingIdOwners = new Map<string, number>()
+const confirmedInjectedIds = new Set<string>()
 
 function recordPrefetchedPath(key: string): void {
   prefetchedPaths.set(key, Date.now())
@@ -6402,7 +6476,9 @@ function formatFileMemorySnippet(hit: FileMemoryHit): string {
  * The pointers the daemon sends for memories it left out to stay within
  * max_chars. A pointer carries no text of the memory.
  */
-function parseNotShownEntries(body: Record<string, unknown>): RawFileRecallEntry[] {
+function parseNotShownEntries(
+  body: Record<string, unknown>
+): RawFileRecallEntry[] {
   if (!Array.isArray(body.not_shown)) return []
   const out: RawFileRecallEntry[] = []
   for (const item of body.not_shown) {
@@ -6604,16 +6680,48 @@ export async function prefetchMemoriesForFile(
     recordLedgerDir?: string
     projectRoot?: string
     resolved?: { path?: string }
+    delivery?: { handle?: PrefetchDeliveryHandle }
   }
 ): Promise<string[]> {
   const normalized = filePath.trim()
   if (normalized === '') return []
   const key = `${namespace}:${normalized}`
+  // #534 race 2: register a pending record for THIS invocation on every
+  // path that returns snippets-or-nothing, including the dedup early return
+  // (which claims nothing but is still settled by its caller's confirm).
+  const claimed: string[] = []
+  const delivered: string[] = []
+  let populatedPathCache = false
+  const registerDelivery = (): void => {
+    // Do not enqueue no-op records: cache hits / empty results with no
+    // ownership claim and no path-cache population have nothing to settle.
+    if (claimed.length === 0 && delivered.length === 0 && !populatedPathCache) {
+      return
+    }
+    const handle: PrefetchDeliveryHandle = Object.freeze({
+      claimed: Object.freeze([...claimed]),
+      delivered: Object.freeze([...delivered])
+    })
+    const rec: PrefetchDeliveryRecord = {
+      claimed: [...claimed],
+      delivered: [...delivered],
+      populatedPathCache,
+      handle
+    }
+    const queue = pendingPrefetchDeliveries.get(key)
+    if (queue) queue.push(rec)
+    else pendingPrefetchDeliveries.set(key, [rec])
+    if (opts?.delivery) opts.delivery.handle = handle
+  }
   if (prefetchedPaths.has(key)) {
     touchPrefetchedPath(key)
+    // Cache hit: no new IDs claimed/delivered and this call did not populate
+    // the path cache, so there is no delivery record to settle.
     return []
   }
-  if (!mcpClient) return []
+  if (!mcpClient) {
+    return []
+  }
   try {
     const text = await mcpClient.callTool('neurostrata_memories_for_file', {
       namespace,
@@ -6622,6 +6730,7 @@ export async function prefetchMemoriesForFile(
       max_chars: PREFETCH_MAX_CHARS
     })
     recordPrefetchedPath(key)
+    populatedPathCache = true
     if (opts?.resolved) {
       try {
         const resolved = JSON.parse(text).resolved_path
@@ -6673,23 +6782,67 @@ export async function prefetchMemoriesForFile(
     const entries = parseRawFileRecallEntries(text, normalized)
     cacheSubagentFileRecall(key, entries)
     const out: string[] = []
-    const added: string[] = []
+    // `claimed` are ids this prefetch took ownership of (decremented on
+    // confirm/restore). `delivered` are the subset of claimed ids whose
+    // snippet actually reached `out` -- only those may be pinned as delivered.
     for (const entry of entries) {
       if (entry.dedupKey) {
-        if (injectedMemoryIds.has(entry.dedupKey)) continue
+        if (injectedMemoryIds.has(entry.dedupKey)) {
+          // #534: already injected this session. Share ownership only while
+          // another prefetch still holds a pending (unconfirmed) claim, so a
+          // denial of that prefetch cannot strip this file's recall. The id is
+          // claimed for ownership bookkeeping but its snippet is NOT re-sent,
+          // so it must not be pinned as delivered on confirm (#569).
+          const owners = pendingIdOwners.get(entry.dedupKey) ?? 0
+          if (owners > 0 && !entry.pointer) {
+            pendingIdOwners.set(entry.dedupKey, owners + 1)
+            claimed.push(entry.dedupKey)
+          }
+          continue
+        }
         // A pointer is not the memory: a later touch may still send it whole.
         if (!entry.pointer) {
           injectedMemoryIds.add(entry.dedupKey)
-          added.push(entry.dedupKey)
+          pendingIdOwners.set(
+            entry.dedupKey,
+            (pendingIdOwners.get(entry.dedupKey) ?? 0) + 1
+          )
+          claimed.push(entry.dedupKey)
+          delivered.push(entry.dedupKey)
         }
       }
       out.push(entry.snippet)
     }
-    pendingPrefetchDeliveries.set(key, added)
+    registerDelivery()
     return out
   } catch {
+    registerDelivery()
     return []
   }
+}
+
+/**
+ * Take one pending record out of a path's queue. With a handle, the record
+ * is the one that invocation registered -- a handle that is no longer queued
+ * (already settled, or cleared by a session reset) settles nothing, so one
+ * call can never consume another call's record (#534 race 2). Without a
+ * handle, the oldest outstanding record is taken (the pre-handle call
+ * shape, unambiguous when only one prefetch is outstanding for the path).
+ */
+function takePendingDelivery(
+  key: string,
+  handle?: PrefetchDeliveryHandle
+): PrefetchDeliveryRecord | undefined {
+  const queue = pendingPrefetchDeliveries.get(key)
+  if (!queue || queue.length === 0) return undefined
+  let idx = 0
+  if (handle !== undefined) {
+    idx = queue.findIndex((r) => r.handle === handle)
+    if (idx < 0) return undefined
+  }
+  const [rec] = queue.splice(idx, 1)
+  if (queue.length === 0) pendingPrefetchDeliveries.delete(key)
+  return rec
 }
 
 /**
@@ -6699,11 +6852,41 @@ export async function prefetchMemoriesForFile(
  */
 export function confirmPrefetchDelivery(
   namespace: string,
-  filePath: string
+  filePath: string,
+  handle?: PrefetchDeliveryHandle
 ): void {
   const normalized = filePath.trim()
   if (!normalized) return
-  pendingPrefetchDeliveries.delete(`${namespace}:${normalized}`)
+  const key = `${namespace}:${normalized}`
+  const rec = takePendingDelivery(key, handle)
+  if (rec !== undefined) {
+    for (const id of rec.claimed) {
+      const n = (pendingIdOwners.get(id) ?? 1) - 1
+      if (n <= 0) pendingIdOwners.delete(id)
+      else pendingIdOwners.set(id, n)
+    }
+    // Pin only ids whose snippet this prefetch actually returned (#569).
+    for (const id of rec.delivered) {
+      confirmedInjectedIds.add(id)
+    }
+    // A claimed-but-not-delivered id whose last owner just finished and was
+    // never delivered must not stay pinned in the session dedup, nor leave its
+    // path cache entry masking the retry.
+    let unconfirmedClaimCleared = false
+    const deliveredSet = new Set(rec.delivered)
+    for (const id of rec.claimed) {
+      if (deliveredSet.has(id)) continue
+      if (!pendingIdOwners.has(id) && !confirmedInjectedIds.has(id)) {
+        injectedMemoryIds.delete(id)
+        unconfirmedClaimCleared = true
+      }
+    }
+    const remaining = pendingPrefetchDeliveries.get(key)
+    const hasRemainingOwner = !!remaining && remaining.length > 0
+    if (unconfirmedClaimCleared && !hasRemainingOwner) {
+      prefetchedPaths.delete(key)
+    }
+  }
 }
 
 /**
@@ -6714,18 +6897,61 @@ export function confirmPrefetchDelivery(
  */
 export function restorePrefetchDelivery(
   namespace: string,
-  filePath: string
+  filePath: string,
+  handle?: PrefetchDeliveryHandle
 ): void {
   const normalized = filePath.trim()
   if (!normalized) return
   const key = `${namespace}:${normalized}`
-  const added = pendingPrefetchDeliveries.get(key)
+  const rec = takePendingDelivery(key, handle)
   // Only a prefetch that is still pending was consumed but not delivered.
   // A path whose recall was already delivered keeps its dedup state.
-  if (added === undefined) return
-  for (const id of added) injectedMemoryIds.delete(id)
-  pendingPrefetchDeliveries.delete(key)
-  prefetchedPaths.delete(key)
+  if (rec === undefined) return
+  for (const id of rec.claimed) {
+    const n = (pendingIdOwners.get(id) ?? 1) - 1
+    if (n <= 0) {
+      pendingIdOwners.delete(id)
+      // #534: only strip the session dedup when no other prefetch still owns
+      // the id and no prefetch has already delivered it to a caller.
+      if (!confirmedInjectedIds.has(id)) injectedMemoryIds.delete(id)
+    } else {
+      pendingIdOwners.set(id, n)
+    }
+  }
+  // Only evict the path cache when this invocation populated it. A cache-hit
+  // denial must not evict a path entry populated by another call.
+  const remaining = pendingPrefetchDeliveries.get(key)
+  const hasRemainingOwner = !!remaining && remaining.length > 0
+  if (rec.populatedPathCache && !hasRemainingOwner) {
+    prefetchedPaths.delete(key)
+  }
+}
+
+/**
+ * Release a warm prefetch claim without pinning delivered ids as
+ * caller-confirmed. Keeps the path cache so subagent prompt warming can still
+ * reuse it, but frees owner counts so future real deliveries are not blocked.
+ */
+export function releasePrefetchDelivery(
+  namespace: string,
+  filePath: string,
+  handle?: PrefetchDeliveryHandle
+): void {
+  const normalized = filePath.trim()
+  if (!normalized) return
+  const key = `${namespace}:${normalized}`
+  const rec = takePendingDelivery(key, handle)
+  if (rec === undefined) return
+  for (const id of rec.claimed) {
+    const n = (pendingIdOwners.get(id) ?? 1) - 1
+    if (n <= 0) {
+      pendingIdOwners.delete(id)
+      if (!confirmedInjectedIds.has(id)) injectedMemoryIds.delete(id)
+    } else {
+      pendingIdOwners.set(id, n)
+    }
+  }
+  // Intentionally do NOT pin rec.delivered and do NOT delete prefetchedPaths.
 }
 
 async function recallMemoriesForSubagentFile(
@@ -7213,7 +7439,8 @@ const MEMORY_MUTATION_TOOLS = new Set([
 function trackNativeTaskToolCall(
   toolName: string,
   payloadArgs: Record<string, unknown>,
-  outerInput?: Record<string, unknown>
+  outerInput?: Record<string, unknown>,
+  worktreeHint?: string | null
 ): void {
   if (
     !TASK_MUTATION_TOOLS.has(toolName) &&
@@ -7226,17 +7453,27 @@ function trackNativeTaskToolCall(
     asString(outerInput?.sessionID)
   if (sessionId) activeSessionId = sessionId
   const taskId = asString(payloadArgs.id)
+  const resetSessionId = sessionId ?? activeSessionId
+  const resetTaskId = taskId ?? activeTaskId
+  const resetWorktree =
+    asString(payloadArgs.worktree) ??
+    asString(outerInput?.worktree) ??
+    asString(outerInput?.cwd) ??
+    worktreeHint
   if (
     toolName === 'neurostrata_task_claim' ||
     toolName === 'neurostrata_task_complete' ||
     payloadArgs.note !== undefined
   ) {
-    mutationsSinceNote = 0
+    resetMutationsSinceNote(resetSessionId, resetTaskId, resetWorktree)
   }
   if (MEMORY_MUTATION_TOOLS.has(toolName)) {
     cachedTaskInjection.clear()
     prefetchedPaths.clear()
     injectedMemoryIds.clear()
+    pendingPrefetchDeliveries.clear()
+    pendingIdOwners.clear()
+    confirmedInjectedIds.clear()
     subagentFileRecallCache.clear()
     return
   }
@@ -7260,15 +7497,97 @@ export let activeSessionId: string | null = null
 export let activeTaskId: string | null = null
 export let mutationsSinceNote = 0
 
+/**
+ * Per-(session, task, worktree) Breath mutation counters (#572) so mutations
+ * in distinct worktrees or by distinct subagents do not share a scalar counter.
+ */
+export const mutationsByScope: Map<string, number> = new Map()
+
+function mutationWorktreeRoot(
+  worktreeOrFile?: string | null,
+  fallbackWorktree?: string | null
+): string {
+  const candidate = (worktreeOrFile ?? fallbackWorktree ?? '').trim()
+  if (!candidate) return effectiveProjectRoot(config)
+  const top = checkoutTop(candidate)
+  if (top) return canonicalPath(top) ?? top
+  return canonicalPath(candidate) ?? candidate
+}
+
+function mutationScopeKey(
+  sessionId?: string | null,
+  taskId?: string | null,
+  worktree?: string | null
+): string {
+  return JSON.stringify([
+    (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+      '__default_session__',
+    (taskId ?? activeTaskId ?? '__default_task__').trim() || '__default_task__',
+    mutationWorktreeRoot(worktree)
+  ])
+}
+
+export function getMutationsSinceNote(
+  sessionId?: string | null,
+  taskId?: string | null,
+  worktree?: string | null
+): number {
+  return (
+    mutationsByScope.get(mutationScopeKey(sessionId, taskId, worktree)) ?? 0
+  )
+}
+
+function bumpMutationsSinceNote(
+  sessionId?: string | null,
+  taskId?: string | null,
+  worktree?: string | null
+): number {
+  const key = mutationScopeKey(sessionId, taskId, worktree)
+  const next = (mutationsByScope.get(key) ?? 0) + 1
+  mutationsByScope.set(key, next)
+  mutationsSinceNote = next
+  return next
+}
+
+function resetMutationsSinceNote(
+  sessionId?: string | null,
+  taskId?: string | null,
+  worktree?: string | null
+): void {
+  const sid =
+    (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+    '__default_session__'
+  const tid =
+    (taskId ?? activeTaskId ?? '__default_task__').trim() || '__default_task__'
+  if (worktree && worktree.trim() !== '') {
+    mutationsByScope.set(mutationScopeKey(sid, tid, worktree), 0)
+  }
+  for (const existingKey of Array.from(mutationsByScope.keys())) {
+    try {
+      const [kSid, kTid] = JSON.parse(existingKey) as [string, string, string]
+      if (kSid === sid && kTid === tid) {
+        mutationsByScope.set(existingKey, 0)
+      }
+    } catch {
+      // ignore malformed key
+    }
+  }
+  mutationsSinceNote = 0
+}
+
 export function resetState(): void {
   activeSessionId = null
   activeTaskId = null
   mutationsSinceNote = 0
+  mutationsByScope.clear()
   cachedTaskInjection.clear()
   subagentFileRecallCache.clear()
   pendingPrefetchDeliveries.clear()
   prefetchedPaths.clear()
   injectedMemoryIds.clear()
+  pendingPrefetchDeliveries.clear()
+  pendingIdOwners.clear()
+  confirmedInjectedIds.clear()
   resetAllSessionEpochs()
 }
 
@@ -7277,8 +7596,12 @@ export function resetClientForTesting(): void {
   resetState()
 }
 
-export function getTrackingState() {
-  return { activeTaskId, activeSessionId, mutationsSinceNote }
+export function getTrackingState(worktree?: string | null) {
+  const count =
+    worktree && worktree.trim() !== ''
+      ? getMutationsSinceNote(activeSessionId, activeTaskId, worktree)
+      : mutationsSinceNote
+  return { activeTaskId, activeSessionId, mutationsSinceNote: count }
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -8035,10 +8358,12 @@ const executeAfterHandler = async (
       const seen = sessionSeenFiles(sessionId)
       if (!seen.has(dedupKey)) {
         let snippets: string[] = []
+        const delivery: { handle?: PrefetchDeliveryHandle } = {}
         try {
           snippets = await prefetchMemoriesForFile(config.namespace, fp, {
             recordLedgerDir: config.projectRoot,
-            resolved
+            resolved,
+            delivery
           })
           // Only mark the path as seen once the prefetch has actually run;
           // a failed/empty prefetch leaves the path unmarked so a retry
@@ -8047,8 +8372,12 @@ const executeAfterHandler = async (
         } catch {
           snippets = []
         }
+        // Settle unconditionally, as the other handler sites do: an
+        // all-shared-claims prefetch returns no snippets, but its claims
+        // still have to be released or their owner counts leak (F5).
+        if (delivery.handle)
+          confirmPrefetchDelivery(config.namespace, fp, delivery.handle)
         if (snippets.length > 0) {
-          confirmPrefetchDelivery(config.namespace, fp)
           let block = `[NeuroStrata File Context — ${resolved.path ?? fp}]\n${snippets.join('\n')}`
           if (scope) block = await dehydrateWorkingSetRecall(scope, block)
           suffixParts.push(block)
@@ -8171,7 +8500,14 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       inspection.taskCompleted ||
       inspection.note !== undefined
     ) {
-      mutationsSinceNote = 0
+      resetMutationsSinceNote(
+        inspection.sessionId ?? hostSessionId ?? activeSessionId,
+        inspection.id ?? activeTaskId,
+        asString(args.worktree) ??
+          asString(args.cwd) ??
+          asString(args.workdir) ??
+          effectiveProjectRoot(config)
+      )
     }
     if (inspection.taskCompleted) {
       if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
@@ -8181,14 +8517,26 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       cachedTaskInjection.clear()
       prefetchedPaths.clear()
       injectedMemoryIds.clear()
+      pendingPrefetchDeliveries.clear()
+      pendingIdOwners.clear()
+      confirmedInjectedIds.clear()
       subagentFileRecallCache.clear()
     }
     for (const fp of inspection.queriedFiles) {
       try {
+        const delivery: { handle?: PrefetchDeliveryHandle } = {}
         await prefetchMemoriesForFile(config.namespace, fp, {
           recordLedgerDir: config.projectRoot,
-          projectRoot: config.projectRoot
+          projectRoot: config.projectRoot,
+          delivery
         })
+        // Cache warming delivers to nobody: its point is the subagent
+        // recall cache the prefetch fills. Settle the claim immediately so
+        // warmed ids do not sit in the session dedup under owner counts no
+        // later settle can ever decrement (W3), but do not pin delivered ids
+        // as caller-confirmed before any caller consumes the snippet.
+        if (delivery.handle)
+          releasePrefetchDelivery(config.namespace, fp, delivery.handle)
       } catch {
         // prefetch never blocks execution
       }
@@ -8196,13 +8544,21 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   }
 
   // Track native task mutation tools (claim/update/complete) and memory mutations.
-  trackNativeTaskToolCall(toolName, firstRecord(args, altArgs), asRecord(input))
+  trackNativeTaskToolCall(
+    toolName,
+    firstRecord(args, altArgs),
+    asRecord(input),
+    effectiveProjectRoot(config)
+  )
 
   // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
   if (MEMORY_MUTATION_TOOLS.has(toolName)) {
     cachedTaskInjection.clear()
     prefetchedPaths.clear()
     injectedMemoryIds.clear()
+    pendingPrefetchDeliveries.clear()
+    pendingIdOwners.clear()
+    confirmedInjectedIds.clear()
     subagentFileRecallCache.clear()
   }
 
@@ -8258,6 +8614,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   let filePath: string | undefined
   let recallPath: string | undefined
   const resolved: { path?: string } = {}
+  const delivery: { handle?: PrefetchDeliveryHandle } = {}
   if (isFileTouchTool(toolName)) {
     filePath = extractFilePath(args, altArgs, input?.input)
     if (filePath) {
@@ -8266,7 +8623,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         snippets = await prefetchMemoriesForFile(config.namespace, recallPath, {
           recordLedgerDir: config.projectRoot,
           projectRoot: config.projectRoot,
-          resolved
+          resolved,
+          delivery
         })
       } catch {
         snippets = []
@@ -8283,7 +8641,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Non-mutating file-touch with recalled snippets -> return the recall block.
   if (snippets.length > 0 && !isMutatingTool(toolName)) {
     if (block) enqueuePendingRecall(block, asRecord(input), args)
-    if (recallPath) confirmPrefetchDelivery(config.namespace, recallPath)
+    if (recallPath)
+      confirmPrefetchDelivery(config.namespace, recallPath, delivery.handle)
     return { additionalContext: block, neurostrataContext: block, snippets }
   }
 
@@ -8301,21 +8660,29 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         : null
     const guardPayload = rawStringInput ?? payload
     const shellExempt = isZeroActionExemptShellPayload(toolName, payload)
+    const projectRoot = effectiveProjectRoot(config)
+    const cwd = asString(args.cwd) ?? asString(args.workdir) ?? projectRoot
+    const session_id =
+      asString(input?.session_id) ??
+      asString(input?.sessionID) ??
+      activeSessionId ??
+      undefined
+    const active_task_id = asString(args.active_task_id) ?? activeTaskId
+    const targetFilePath =
+      filePath ?? extractFilePath(args, altArgs, input?.input)
+    const resolvedTargetPath = targetFilePath
+      ? absoluteToolPath(targetFilePath, cwd)
+      : undefined
+    const worktree = mutationWorktreeRoot(
+      asString(args.worktree) ?? resolvedTargetPath,
+      cwd
+    )
+    const scopedMutations = getMutationsSinceNote(
+      session_id,
+      active_task_id,
+      worktree
+    )
     if (config.strictMode) {
-      const call: any = {
-        name: toolName,
-        args,
-        session_id:
-          asString(input?.session_id) ??
-          asString(input?.sessionID) ??
-          activeSessionId ??
-          undefined
-      }
-      const projectRoot = effectiveProjectRoot(config)
-      const cwd = asString(args.cwd) ?? asString(args.workdir) ?? projectRoot
-      const session_id = call.session_id
-      const active_task_id = asString(args.active_task_id) ?? activeTaskId
-      const worktree = asString(args.worktree) ?? cwd
       if (!mcpClient) {
         throw new Error(
           `Guard validation unavailable (NeuroStrata core degraded): no MCP client`
@@ -8332,7 +8699,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
           cwd,
           is_mutating: !shellExempt,
           use_sandbox: false,
-          mutations_since_note: mutationsSinceNote
+          mutations_since_note: scopedMutations
         })
         const result = parseGuardValidate(text)
         if (result.verdict === 'reject') {
@@ -8347,7 +8714,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         // The recall block never reaches the caller on a rejection, so the
         // prefetch dedup state is rolled back: an allowed retry must still
         // see the governing rules.
-        if (recallPath) restorePrefetchDelivery(config.namespace, recallPath)
+        if (recallPath)
+          restorePrefetchDelivery(config.namespace, recallPath, delivery.handle)
         if (
           message.includes('Zero-Action Start violation:') ||
           message.includes('Guard rejected')
@@ -8358,10 +8726,12 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         )
       }
     }
-    if (!shellExempt) mutationsSinceNote++
+    if (!shellExempt)
+      bumpMutationsSinceNote(session_id, active_task_id, worktree)
   }
 
-  if (recallPath) confirmPrefetchDelivery(config.namespace, recallPath)
+  if (recallPath)
+    confirmPrefetchDelivery(config.namespace, recallPath, delivery.handle)
   if (block) {
     enqueuePendingRecall(block, asRecord(input), args)
     return { additionalContext: block, neurostrataContext: block, snippets }
@@ -8476,7 +8846,9 @@ export async function initialize(ctx: any): Promise<void> {
 async function negotiateCapabilities(): Promise<void> {
   if (!mcpClient) return
   try {
-    const available = new Set(await mcpClient.listToolNames())
+    const available = new Set(
+      await mcpClient.listToolNames(STARTUP_CAPABILITY_TIMEOUT_MS)
+    )
     const missing = REQUIRED_TOOLS.filter((t) => !available.has(t))
     setStatus({
       state: missing.length > 0 ? 'degraded' : 'ready',
@@ -8537,7 +8909,8 @@ export async function handleHookEvent(
     trackNativeTaskToolCall(
       toolNameRaw,
       firstRecord(toolInput),
-      asRecord(event)
+      asRecord(event),
+      asString(event.cwd) ?? effectiveProjectRoot(config)
     )
 
     // Code execution: inspect OpenCode V2 Code Mode to update task/session state.
@@ -8560,7 +8933,17 @@ export async function handleHookEvent(
         inspection.taskCompleted ||
         inspection.note !== undefined
       ) {
-        mutationsSinceNote = 0
+        resetMutationsSinceNote(
+          inspection.sessionId ??
+            asString(event.session_id) ??
+            asString(event.sessionID) ??
+            activeSessionId,
+          inspection.id ?? activeTaskId,
+          asString(toolInput.worktree) ??
+            asString(toolInput.cwd) ??
+            asString(event.cwd) ??
+            effectiveProjectRoot(config)
+        )
       }
       if (inspection.taskCompleted) {
         if (activeTaskId) cachedTaskInjection.delete(activeTaskId)
@@ -8570,11 +8953,20 @@ export async function handleHookEvent(
         cachedTaskInjection.clear()
         prefetchedPaths.clear()
         injectedMemoryIds.clear()
+        pendingPrefetchDeliveries.clear()
+        pendingIdOwners.clear()
+        confirmedInjectedIds.clear()
         subagentFileRecallCache.clear()
       }
       for (const fp of inspection.queriedFiles) {
         try {
-          await prefetchMemoriesForFile(config.namespace, fp)
+          const delivery: { handle?: PrefetchDeliveryHandle } = {}
+          await prefetchMemoriesForFile(config.namespace, fp, { delivery })
+          // Warming delivers to nobody, so settle the claim immediately
+          // instead of leaking owner counts (W3), but do not pin delivered ids
+          // as caller-confirmed before any caller consumes the snippet.
+          if (delivery.handle)
+            releasePrefetchDelivery(config.namespace, fp, delivery.handle)
         } catch {
           // prefetch never blocks execution
         }
@@ -8602,6 +8994,7 @@ export async function handleHookEvent(
     // File-touch tools: prefetch governing memories, build recall block.
     let recallBlock: string | undefined
     let recalledFilePath: string | undefined
+    const delivery: { handle?: PrefetchDeliveryHandle } = {}
     if (isFileTouchTool(toolNameRaw)) {
       const filePath = extractFilePath(toolInput, undefined, toolInputRaw)
       if (filePath) {
@@ -8614,7 +9007,7 @@ export async function handleHookEvent(
           const snippets = await prefetchMemoriesForFile(
             config.namespace,
             recalledFilePath,
-            { resolved }
+            { resolved, delivery }
           )
           if (snippets.length > 0)
             recallBlock = formatFileTouchRecallBlock(
@@ -8633,7 +9026,11 @@ export async function handleHookEvent(
     // the rules that blocked it.
     const denyWithRecall = (reason: string) => {
       if (recalledFilePath)
-        restorePrefetchDelivery(config.namespace, recalledFilePath)
+        restorePrefetchDelivery(
+          config.namespace,
+          recalledFilePath,
+          delivery.handle
+        )
       return {
         ...(recallBlock ? { systemMessage: recallBlock } : {}),
         hookSpecificOutput: {
@@ -8665,17 +9062,32 @@ export async function handleHookEvent(
           ? toolInputRaw
           : payload
       const shellExempt = isZeroActionExemptShellPayload(toolNameRaw, payload)
+      const projectRoot = effectiveProjectRoot(config)
+      const cwd =
+        asString(callArgs.cwd) ??
+        asString(callArgs.workdir) ??
+        asString(event.cwd) ??
+        projectRoot
+      const session_id =
+        asString(callArgs.session_id) ??
+        asString(event.session_id) ??
+        activeSessionId ??
+        undefined
+      const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId
+      const targetFilePath = extractFilePath(toolInput, undefined, toolInputRaw)
+      const resolvedTargetPath =
+        recalledFilePath ??
+        (targetFilePath ? absoluteToolPath(targetFilePath, cwd) : undefined)
+      const worktree = mutationWorktreeRoot(
+        asString(callArgs.worktree) ?? resolvedTargetPath,
+        cwd
+      )
+      const scopedMutations = getMutationsSinceNote(
+        session_id,
+        active_task_id,
+        worktree
+      )
       if (config.strictMode) {
-        const projectRoot = effectiveProjectRoot(config)
-        const cwd =
-          asString(callArgs.cwd) ?? asString(callArgs.workdir) ?? projectRoot
-        const session_id =
-          asString(callArgs.session_id) ??
-          asString(event.session_id) ??
-          activeSessionId ??
-          undefined
-        const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId
-        const worktree = asString(callArgs.worktree) ?? cwd
         try {
           if (!mcpClient) throw new Error('no MCP client')
           const text = await mcpClient.callTool('neurostrata_guard_validate', {
@@ -8688,7 +9100,7 @@ export async function handleHookEvent(
             cwd,
             is_mutating: !shellExempt,
             use_sandbox: false,
-            mutations_since_note: mutationsSinceNote
+            mutations_since_note: scopedMutations
           })
           const result = parseGuardValidate(text)
           if (result.verdict === 'reject') {
@@ -8709,10 +9121,15 @@ export async function handleHookEvent(
           return denyWithRecall(`Guard unavailable: ${message}`)
         }
       }
-      if (!shellExempt) mutationsSinceNote++
+      if (!shellExempt)
+        bumpMutationsSinceNote(session_id, active_task_id, worktree)
     }
     if (recalledFilePath)
-      confirmPrefetchDelivery(config.namespace, recalledFilePath)
+      confirmPrefetchDelivery(
+        config.namespace,
+        recalledFilePath,
+        delivery.handle
+      )
     return {
       ...(recallBlock ? { systemMessage: recallBlock } : {}),
       hookSpecificOutput: {

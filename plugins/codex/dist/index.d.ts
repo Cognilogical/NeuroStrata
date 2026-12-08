@@ -261,7 +261,7 @@ export declare class NeuroStrataMCPClient {
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
     callTool(name: string, args: unknown): Promise<string>;
-    listToolNames(): Promise<string[]>;
+    listToolNames(timeoutMs?: number): Promise<string[]>;
     private post;
 }
 export interface GuardValidateResult {
@@ -357,6 +357,9 @@ export declare function extractConceptualBridges(hits: unknown[]): ConceptualBri
  */
 export declare function persistConceptualBridges(projectRoot: string, bridges: ConceptualBridge[], home?: string): void;
 export declare const WORKING_SET_MAX_FRAME_BYTES = 4096;
+/** Startup capability negotiation is a probe, not a request: session start
+ *  must not wait out the full daemon request timeout on a cold daemon. */
+export declare const STARTUP_CAPABILITY_TIMEOUT_MS = 750;
 export declare const WORKING_SET_MAX_IDLE_TURNS = 3;
 export declare const WORKING_SET_STUB_MAX_BYTES = 192;
 export declare const WORKING_SET_MAX_ROOTS = 32;
@@ -475,6 +478,9 @@ export interface WorkingSetState {
     session_id: string;
     epoch: number;
     turn_seq: number;
+    /** Rotation cursor for the deferred Golden Rule window. It is separate from
+     *  the turn clock so tool calls rotate rules without aging the working set. */
+    rule_window_seq: number;
     active_turn_id: string | null;
     recent_event_ids: string[];
     max_frame_bytes: 4096;
@@ -689,6 +695,18 @@ export declare const PREFETCH_LRU_CAP = 128;
 export declare const PREFETCH_MAX_CHARS = 6500;
 export declare const prefetchedPaths: Map<string, number>;
 export declare const injectedMemoryIds: Set<string>;
+/**
+ * One prefetch invocation's delivery bookkeeping: the ids it claimed
+ * ownership of and the subset whose snippet it actually returned. The
+ * record object itself is the invocation's handle -- callers pass it back
+ * to confirmPrefetchDelivery / restorePrefetchDelivery so a settle always
+ * settles the record its own prefetch created.
+ */
+export interface PrefetchDeliveryHandle {
+    readonly claimed: readonly string[];
+    readonly delivered: readonly string[];
+}
+export declare const pendingIdOwners: Map<string, number>;
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
@@ -707,20 +725,29 @@ export declare function prefetchMemoriesForFile(namespace: string, filePath: str
     resolved?: {
         path?: string;
     };
+    delivery?: {
+        handle?: PrefetchDeliveryHandle;
+    };
 }): Promise<string[]>;
 /**
  * Mark a prefetch as delivered: its memories were handed to the caller, so the
  * dedup state stays and a later touch of the same file does not re-inject
  * them.
  */
-export declare function confirmPrefetchDelivery(namespace: string, filePath: string): void;
+export declare function confirmPrefetchDelivery(namespace: string, filePath: string, handle?: PrefetchDeliveryHandle): void;
 /**
  * Roll back the dedup state of a prefetch whose recall was never delivered
  * (the guard denied the edit). The path is un-marked and the memory ids the
  * prefetch consumed are returned, so the allowed retry still sees the
  * governing rules.
  */
-export declare function restorePrefetchDelivery(namespace: string, filePath: string): void;
+export declare function restorePrefetchDelivery(namespace: string, filePath: string, handle?: PrefetchDeliveryHandle): void;
+/**
+ * Release a warm prefetch claim without pinning delivered ids as
+ * caller-confirmed. Keeps the path cache so subagent prompt warming can still
+ * reuse it, but frees owner counts so future real deliveries are not blocked.
+ */
+export declare function releasePrefetchDelivery(namespace: string, filePath: string, handle?: PrefetchDeliveryHandle): void;
 export declare function formatFileTouchRecallBlock(filePath: string, snippets: string[]): string;
 export declare const SUBAGENT_CONTEXT_MARKER = "### NeuroStrata Task & Graph Context";
 export declare function isReadOnlySubagentAgent(agentId?: string | null): boolean;
@@ -768,9 +795,15 @@ export declare function enrichAndInjectSubagentPrompt(target: Record<string, unk
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;
+/**
+ * Per-(session, task, worktree) Breath mutation counters (#572) so mutations
+ * in distinct worktrees or by distinct subagents do not share a scalar counter.
+ */
+export declare const mutationsByScope: Map<string, number>;
+export declare function getMutationsSinceNote(sessionId?: string | null, taskId?: string | null, worktree?: string | null): number;
 export declare function resetState(): void;
 export declare function resetClientForTesting(): void;
-export declare function getTrackingState(): {
+export declare function getTrackingState(worktree?: string | null): {
     activeTaskId: string | null;
     activeSessionId: string | null;
     mutationsSinceNote: number;

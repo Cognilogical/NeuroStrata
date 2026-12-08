@@ -256,6 +256,257 @@ fn first_sentence(content: &str) -> String {
     }
 }
 
+/// Byte budget for the session-start memory sections: the handoff note and
+/// the Golden Rules block. Whole rules are kept while they fit; the rest fall
+/// back to their first sentence, so the block never ends mid-sentence.
+pub const SESSION_START_SECTION_MAX_BYTES: usize = 4096;
+
+/// The handoff note is the context an agent needs first, but it shares the
+/// section budget with the rules: a quarter of it is plenty for a note.
+pub const SESSION_START_HANDOFF_MAX_BYTES: usize = SESSION_START_SECTION_MAX_BYTES / 4;
+
+/// Cut `text` to at most `max_bytes`, on a character boundary ("..." marks a
+/// cut). The budget is bytes because the frame it feeds is measured in bytes,
+/// but a cut that split a multi-byte character would corrupt the frame.
+fn truncate_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= 3 {
+        return String::new();
+    }
+    let mut end = max_bytes - 3;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+/// The latest note on a task's history: where a Breath or handoff note lands.
+pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
+    payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get("history"))
+        .and_then(Value::as_array)
+        .and_then(|history| {
+            history
+                .iter()
+                .rev()
+                .find_map(|entry| entry.get("note").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+        .map(str::to_string)
+}
+
+/// Pack Golden Rules into a byte budget: whole rules while they fit, then the
+/// rest by first sentence. `render` shapes one line for the caller's surface
+/// (snapshot text, session file) and its bytes are what the budget charges.
+/// Returns the lines that fit and how many rules did not.
+pub fn pack_golden_rules(
+    golden_rules: &[SearchResult],
+    max_bytes: usize,
+    render: impl Fn(&SearchResult, &str) -> String,
+) -> (Vec<String>, usize) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut dropped = 0usize;
+    for rule in golden_rules {
+        let content = rule.payload.content.replace('\n', " ");
+        let room = max_bytes.saturating_sub(used);
+        // Charge the joining newline up front: every consumer renders one
+        // line per entry, so a line that exactly fills the raw room would
+        // still overrun the budget by its separator.
+        let fits = |line: &str| line.len() + 1 <= room;
+        let whole = render(rule, &content);
+        let line = if fits(&whole) {
+            Some(whole)
+        } else {
+            let shortened = render(rule, &first_sentence(&content));
+            fits(&shortened).then_some(shortened)
+        };
+        match line {
+            Some(line) => {
+                used += line.len() + 1; // the newline joining it to the block
+                lines.push(line);
+            }
+            None => dropped += 1,
+        }
+    }
+    (lines, dropped)
+}
+
+/// The named session-start sections within one byte budget: `handoff_note`
+/// first, then `golden_rules` (whole rules while they fit, the rest by first
+/// sentence). This is the `active_session.json` pair a plugin injects.
+pub fn session_start_sections(
+    handoff_note: Option<&str>,
+    golden_rules: &[SearchResult],
+) -> (Option<String>, Vec<String>) {
+    let handoff = handoff_note
+        .map(|note| note.replace('\n', " "))
+        .map(|note| truncate_bytes(&note, SESSION_START_HANDOFF_MAX_BYTES))
+        .filter(|note| !note.is_empty());
+    let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
+    let (mut golden, mut dropped) = pack_golden_rules(
+        golden_rules,
+        SESSION_START_SECTION_MAX_BYTES.saturating_sub(used),
+        |r, snippet| format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet),
+    );
+    if dropped > 0 {
+        // The notice is part of the same budget: make room by shedding the
+        // last packed lines, counting them as dropped rather than pretending
+        // they were delivered.
+        let mut used = used + golden.iter().map(|line| line.len() + 1).sum::<usize>();
+        loop {
+            let notice = format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)");
+            if used + notice.len() + 1 <= SESSION_START_SECTION_MAX_BYTES {
+                golden.push(notice);
+                break;
+            }
+            match golden.pop() {
+                Some(line) => {
+                    used -= line.len() + 1;
+                    dropped += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    (handoff, golden)
+}
+
+#[cfg(test)]
+mod session_start_section_tests {
+    use super::*;
+
+    fn rule(id: &str, content: &str) -> SearchResult {
+        SearchResult {
+            id: id.to_string(),
+            score: 1.0,
+            payload: MemoryPayload {
+                content: content.to_string(),
+                user_id: "owner".to_string(),
+                memory_type: "rule".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({}),
+            },
+            evidence: None,
+        }
+    }
+
+    #[test]
+    fn truncate_bytes_stays_on_a_char_boundary() {
+        // "é" is two bytes: a 5-byte budget keeps one whole char plus the
+        // ellipsis; a 4-byte budget cannot keep one, so it keeps none.
+        assert_eq!(truncate_bytes("ééé", 5), "é...");
+        assert_eq!(truncate_bytes("ééé", 4), "...");
+        assert_eq!(truncate_bytes("short", 100), "short");
+        assert_eq!(truncate_bytes("anything", 3), "");
+    }
+
+    #[test]
+    fn pack_keeps_whole_rules_while_they_fit() {
+        let rules = [rule("a", "first rule"), rule("b", "second rule")];
+        let (lines, dropped) =
+            pack_golden_rules(&rules, 4096, |r, snippet| format!("{}: {}", r.id, snippet));
+        assert_eq!(dropped, 0);
+        assert_eq!(lines, vec!["a: first rule", "b: second rule"]);
+    }
+
+    #[test]
+    fn pack_falls_back_to_the_first_sentence_not_a_mid_sentence_cut() {
+        let long_tail = "Second sentence that would be sliced in the middle. ".repeat(20);
+        let rules = [rule("a", &format!("First sentence. {long_tail}"))];
+        // Room for the first sentence only, plus the newline that joins it.
+        let budget = "a: First sentence.".len() + 1;
+        let (lines, dropped) = pack_golden_rules(&rules, budget, |r, snippet| {
+            format!("{}: {}", r.id, snippet)
+        });
+        assert_eq!(dropped, 0);
+        assert_eq!(lines, vec!["a: First sentence.".to_string()]);
+    }
+
+    #[test]
+    fn pack_never_exceeds_the_budget_on_an_exact_fill_boundary() {
+        let rules = [rule("a", "first rule"), rule("b", "second rule")];
+        let first = "a: first rule";
+        let second = "b: second rule";
+        // The second line exactly fills the remaining raw room, but the
+        // newline joining it to the block does not fit: it must be dropped
+        // rather than charged after it was already accepted.
+        let budget = first.len() + 1 + second.len();
+        let (lines, dropped) = pack_golden_rules(&rules, budget, |r, snippet| {
+            format!("{}: {}", r.id, snippet)
+        });
+        assert_eq!(lines, vec![first.to_string()]);
+        assert_eq!(dropped, 1);
+        let packed: usize = lines.iter().map(|line| line.len() + 1).sum();
+        assert!(packed <= budget, "packed {packed} exceeds budget {budget}");
+
+        // One byte more and the same line fits exactly, with no overrun.
+        let (lines, dropped) = pack_golden_rules(&rules, budget + 1, |r, snippet| {
+            format!("{}: {}", r.id, snippet)
+        });
+        assert_eq!(lines.len(), 2);
+        assert_eq!(dropped, 0);
+        let packed: usize = lines.iter().map(|line| line.len() + 1).sum();
+        assert_eq!(packed, budget + 1);
+    }
+
+    #[test]
+    fn pack_counts_rules_the_budget_left_out() {
+        let rules = [rule("a", &"x".repeat(4000)), rule("b", "never fits")];
+        // The first whole rule fills the budget; the second has no room.
+        let (lines, dropped) =
+            pack_golden_rules(&rules, 4010, |r, snippet| format!("{}: {}", r.id, snippet));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(dropped, 1);
+    }
+
+    #[test]
+    fn session_start_sections_names_the_handoff_note_first() {
+        let note = "handoff: finish the packer";
+        let rules = [rule("a", "a rule")];
+        let (handoff, golden) = session_start_sections(Some(note), &rules);
+        assert_eq!(handoff.as_deref(), Some(note));
+        assert_eq!(golden, vec!["[rule] a: a rule"]);
+    }
+
+    #[test]
+    fn session_start_sections_shares_one_byte_budget() {
+        let note = "n".repeat(SESSION_START_HANDOFF_MAX_BYTES * 2);
+        let rules: Vec<SearchResult> = (0..40)
+            .map(|i| rule(&format!("r{i}"), &"word ".repeat(200)))
+            .collect();
+        let (handoff, golden) = session_start_sections(Some(&note), &rules);
+        let handoff = handoff.expect("handoff note");
+        assert!(handoff.len() <= SESSION_START_HANDOFF_MAX_BYTES);
+        let used: usize = handoff.len() + 1 + golden.iter().map(|g| g.len() + 1).sum::<usize>();
+        assert!(
+            used <= SESSION_START_SECTION_MAX_BYTES,
+            "sections within one budget: {used}"
+        );
+        assert!(
+            golden
+                .last()
+                .is_some_and(|last| last.contains("more Golden Rules")),
+            "dropped rules are named, not silently lost: {golden:?}"
+        );
+    }
+
+    #[test]
+    fn format_golden_rules_section_reports_rules_left_out() {
+        let rules = [rule("a", &"x".repeat(4050)), rule("b", &"y".repeat(300))];
+        let section = format_golden_rules_section(&rules);
+        assert!(section.contains("`a`: "), "{section}");
+        assert!(section.contains("more Golden Rules"), "{section}");
+    }
+}
+
 const BASE36: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 /// How many fresh suffixes to try before declaring a collision problem.
 const ID_ATTEMPTS: usize = 64;
@@ -987,19 +1238,33 @@ pub async fn collect_golden_rules(
     out
 }
 
-/// Render the Golden Rules block for `neurostrata_get_snapshot`.
+/// Render the Golden Rules block for `neurostrata_get_snapshot`. Whole rules
+/// fit first; the rest are named by their first sentence, and the count of
+/// rules the budget left out is never silently lost.
 pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     if golden_rules.is_empty() {
         return String::new();
     }
     let mut out = String::from("### Golden Rules (Global & Pinned — ALWAYS ENFORCED):");
-    for r in golden_rules {
-        let snippet: String = r.payload.content.chars().take(280).collect();
+    let (lines, dropped) = pack_golden_rules(
+        golden_rules,
+        SESSION_START_SECTION_MAX_BYTES,
+        |r, snippet| {
+            format!(
+                "  - [{}] `{}`: {}",
+                r.payload.memory_type,
+                r.id,
+                snippet.replace('\n', " ")
+            )
+        },
+    );
+    for line in lines {
+        out.push('\n');
+        out.push_str(&line);
+    }
+    if dropped > 0 {
         out.push_str(&format!(
-            "\n  - [{}] `{}`: {}",
-            r.payload.memory_type,
-            r.id,
-            snippet.replace('\n', " ")
+            "\n  - (+{dropped} more Golden Rules: call neurostrata_get_snapshot)"
         ));
     }
     out
@@ -1401,18 +1666,18 @@ fn persist_session_file_dropping_stale(
     let mut active: Map<String, Value> = read_session_object(&session_path).unwrap_or_default();
 
     active.insert("namespace".to_string(), json!(namespace));
-    let golden_strings: Vec<String> = golden_rules
-        .iter()
-        .map(|r| {
-            let snippet: String = r.payload.content.chars().take(280).collect();
-            format!(
-                "[{}] {}: {}",
-                r.payload.memory_type,
-                r.id,
-                snippet.replace('\n', " ")
-            )
-        })
-        .collect();
+    // Named sections within one byte budget: the handoff note first, then the
+    // Golden Rules, whole rules while they fit and the rest by first sentence.
+    let handoff = active_task.and_then(|(_, payload)| latest_task_note(payload));
+    let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), golden_rules);
+    match handoff_note {
+        Some(note) => {
+            active.insert("handoff_note".to_string(), json!(note));
+        }
+        None => {
+            active.remove("handoff_note");
+        }
+    }
     active.insert("golden_rules".to_string(), json!(golden_strings));
 
     let mut claims = take_session_claims(&mut active);
