@@ -6757,6 +6757,11 @@ pub async fn handle_task_complete(
                     )
                 }
             };
+            if gate::is_retired(&meta, chrono::Utc::now().timestamp()) {
+                return Err(format!(
+                    "BLOCKED (Lock 2): inline memory for task '{id}' is already retired or expired and cannot satisfy Lock 2 extraction."
+                ));
+            }
             if !meta
                 .get("extracted_from")
                 .and_then(|v| v.as_array())
