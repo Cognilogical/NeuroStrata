@@ -19300,11 +19300,7 @@ impl VectorStore for LadybugStore {
         // name other notes by id, not by a path that might resolve to a symbol
         // from a different source). Path rewriting in that case would silently
         // relink the declaration to a different node (PR #363).
-        let exact_edge_targets = payload
-            .metadata
-            .get("exact_edge_targets")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let exact_edge_targets = has_exact_edge_targets(&payload.metadata);
         // Which node each stored `ns::path` target resolved to in this write.
         // Materialisation binds that node: the stored spelling alone would
         // reach a pre-generation row with the same id first, and only the
@@ -21403,12 +21399,7 @@ impl VectorStore for LadybugStore {
             // A vault declaration names an exact id. Replay binds it verbatim
             // in this namespace, and a target not written yet stays deferred:
             // path or symbol inference would relink a colliding ingested node.
-            let exact_edge_targets = memory
-                .payload
-                .metadata
-                .get("exact_edge_targets")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let exact_edge_targets = has_exact_edge_targets(&memory.payload.metadata);
             let specs = edge_specs(&memory.payload.metadata);
             // Built once per flagged declarer: the evidence id hashes the
             // content, and every declaration on the row shares the same
@@ -23646,10 +23637,7 @@ fn read_metadata_fallback_rows(
         // another worktree's. An exact-target row names other rows by id, so
         // its `governs` entries are never read as file paths, bare or
         // `ns::path`.
-        let exact = metadata
-            .get("exact_edge_targets")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let exact = has_exact_edge_targets(&metadata);
         let pinned_to_live = |declared: &str| {
             crate::parser::ingest::split_scoped_id(declared).is_some_and(|(_, generation, _)| {
                 !active_gens.contains(&generation)

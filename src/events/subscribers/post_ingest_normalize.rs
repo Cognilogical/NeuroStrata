@@ -66,11 +66,7 @@ pub(crate) fn normalize_payload_metadata(
     }
     // Exact-target rows name other rows by id on purpose; rewriting any of
     // their targets could relink a declaration to a different node.
-    if metadata
-        .get("exact_edge_targets")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if crate::store::ladybug::has_exact_edge_targets(metadata) {
         return false;
     }
     // A row imported from another instance through the mesh is sovereign.

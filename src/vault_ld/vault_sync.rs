@@ -928,10 +928,7 @@ fn vault_declared_targets(prior: &crate::traits::MemoryPayload) -> Option<Vec<St
         .get("vault_source")
         .and_then(Value::as_bool)
         .unwrap_or(false)
-        || metadata
-            .get("exact_edge_targets")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        || crate::store::ladybug::has_exact_edge_targets(metadata);
     if !vault_owned {
         return None;
     }
