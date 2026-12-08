@@ -504,7 +504,9 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// The caller mints a fresh id, and the metadata declares no edges,
     /// topology or domain. Such a row has nothing for `upsert`'s pre-write
     /// reads to resolve, so a store may write it in one statement, without
-    /// mention detection on its text. The default is a plain `upsert`.
+    /// mention detection on its text. An existing id is refused, never
+    /// overwritten: a replayed delivery under a fixed id must find the
+    /// committed row as it was. The default checks with `get`, then `upsert`s.
     async fn append_record(
         &self,
         namespace: &str,
@@ -512,6 +514,9 @@ pub trait VectorStore: Send + Sync + AsAny {
         vector: Vec<f32>,
         payload: MemoryPayload,
     ) -> Result<()> {
+        if self.get(namespace, id).await?.is_some() {
+            anyhow::bail!("append_record: a row with id {id} already exists");
+        }
         self.upsert(namespace, id, vector, payload)
             .await
             .map(|_| ())

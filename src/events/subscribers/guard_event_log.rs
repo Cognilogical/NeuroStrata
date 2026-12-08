@@ -594,7 +594,7 @@ mod tests {
     /// One durable audit delivery, run the way the dispatcher runs it: with
     /// the outbox identity in scope, against the real store.
     async fn deliver(
-        store: &LadybugStore,
+        store: &dyn VectorStore,
         namespace: &str,
         delivery: DurableDelivery,
         pulse: &ThalamicPulse,
@@ -649,6 +649,37 @@ mod tests {
             rows[0].metadata, first[0].metadata,
             "the replay leaves the committed row as it was"
         );
+    }
+
+    /// A store without its own `append_record` gets the trait's default. A
+    /// replay there must find the committed row as it was: the default may
+    /// not overwrite it with the retry's later stamp.
+    #[tokio::test]
+    async fn a_replay_on_a_default_store_keeps_the_committed_row() {
+        let store = crate::guard::testkit::MockStore::new();
+        let pulse = guarded("defaulted", "guard-validate-9-9");
+        let delivery = audit_delivery(77, 15);
+
+        let first_ts = chrono::Utc::now().timestamp();
+        deliver(&store, "defaulted", delivery, &pulse, first_ts)
+            .await
+            .expect("the first delivery writes the row");
+        deliver(&store, "defaulted", delivery, &pulse, first_ts + 60)
+            .await
+            .expect("a replay of a committed delivery is acked, not retried");
+
+        let id = audit_id("defaulted", Some(delivery));
+        let (_, row) = store
+            .get("defaulted", &id)
+            .await
+            .expect("the read succeeds")
+            .expect("the committed row is there");
+        assert_eq!(
+            row.metadata["ts"],
+            serde_json::json!(first_ts),
+            "the replay leaves the committed row as it was"
+        );
+        assert_eq!(store.upsert_calls(), 1, "only the first delivery writes");
     }
 
     /// The ack above rests on "same id, same event". A row under the id that
