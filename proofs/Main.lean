@@ -325,7 +325,7 @@ def main : IO Unit := do
           let tag := evaluateWalVerdict e proved ckpt applied |>.asTag
           IO.println s!"WAL_VERDICT|{e.asTag}|{boolToStr proved}|{boolToStr ckpt}|{boolToStr applied}|{tag}"
   -- OWL 2 RL derivation certificate verification (Capability A, neurostrata-s0l0)
-  for rule in [.prpDom, .prpRng, .prpTrp, .prpSymp, .prpInv, .prpSpo1, .prpSpo2, .prpEqp, .caxSco, .caxEqc, .clsHv, .clsSvf, .clsAvf, .caxDwViolation, .owlUniverse, .scmEqc, .rdfsScoTrans, .eqSym, .eqTrans, .eqRepS, .eqRepP, .eqRepO, .clsInt1, .clsInt2, .clsUni, .rdfsContainer, .scmSpo, .scmEqp1, .clsOo] do
+  for rule in [.prpDom, .prpRng, .prpTrp, .prpSymp, .prpInv, .prpSpo1, .prpSpo2, .prpEqp, .caxSco, .caxEqc, .clsHv, .clsSvf, .clsAvf, .caxDwViolation, .owlUniverse, .scmEqc, .rdfsScoTrans, .eqSym, .eqTrans, .eqRepS, .eqRepP, .eqRepO, .clsInt1, .clsInt2, .clsUni, .rdfsContainer, .scmSpo, .scmEqp1, .scmEqp2, .clsOo] do
     let pcOk := minPremiseCount rule
     let pcBad := pcOk - 1
     let vOk := verifyDerivationStepStructure rule pcOk |>.asStr
