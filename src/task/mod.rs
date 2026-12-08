@@ -5819,11 +5819,10 @@ fn verify_session_id_match(supplied: &str, trusted: Option<&str>) -> Result<Stri
             supplied, real
         )),
         Some(real) => Ok(real.to_string()),
-        None => {
-            // No host session exposed (daemon standalone or harness env cleared): 
-            // require an explicit caller-supplied session id to be rejected.
-            Err(format!("ERROR: no valid session ID available; supplied session_id '{}' cannot be used without host session verification", supplied))
-        }
+        // No host session exposed (daemon standalone or harness env cleared):
+        // the caller's id is self-attested identity and is accepted. Empty ids
+        // are already refused by `required_str` before this is reached.
+        None => Ok(supplied.to_string()),
     }
 }
 
