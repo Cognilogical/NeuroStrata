@@ -319,6 +319,8 @@ neurostrata-mcp restore <backup_dir> --into <new_db_path>
 
 `restore` likewise **takes the target's store lock before it re-checks the destination and holds it until the database, every companion (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`, `.store-state.json`), the post-install verification open, and the namespace listing have all completed**. A concurrent daemon or CLI command therefore cannot observe a half-restored store; the lock is released only after the restored set is complete or the failed copy has been rolled back.
 
+Each member is staged at `<target>.restore-tmp-<pid>` and **created exclusively with no symlink followed** (`#212a`): a symlink planted at a stage path is refused instead of written through, because `fs::copy` semantics would deliver the snapshot's bytes to wherever that link pointed. A leftover *regular* stage file from a crashed restore is cleared before staging, so one interrupted run cannot wedge every later restore; the staged copies are still re-hashed against `checksums.json` before anything is renamed into place.
+
 ### `semantic-eval`
 
 Offline v1.19.0 release gate: runs versioned SPARQL competency contracts and a 60-query four-arm retrieval ablation against real temporary LadybugDB stores, then writes one strict JSON receipt.
