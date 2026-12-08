@@ -577,6 +577,7 @@ mod tests {
             update_id: Uuid::new_v4(),
             bus_seq: None,
             bus_generation: None,
+            applied_origins: Default::default(),
             origin_mesh_epoch: 2,
             trust: Trust::Trusted,
             signature: None,

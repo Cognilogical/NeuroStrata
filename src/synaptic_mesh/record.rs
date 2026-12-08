@@ -10,6 +10,8 @@
 //! transitions (`tests::transitions_match_spec_table` enforces the table from
 //! §"Lifecycle state machine" and §"Concurrent merge policy").
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -28,6 +30,21 @@ pub struct RdfBlock {
     pub format: String,
     pub canonical_hash: String,
     pub quads: String,
+}
+
+/// What one outbox generation has already delivered to a record.
+///
+/// Outbox sequences are per-origin counters: a recreated outbox restarts at 1
+/// and two nodes' outboxes are independent. A replay is therefore only
+/// recognisable against the history of what each origin already delivered, not
+/// against the single sequence of the record's latest revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedOrigin {
+    /// Highest sequence from this generation that a record has accepted.
+    pub seq: u64,
+    /// Newest event time (unix seconds) accepted from this generation. Event
+    /// time is the only ordering available ACROSS origins.
+    pub at: i64,
 }
 
 /// A single mesh record (memory or procedure).
@@ -72,6 +89,14 @@ pub struct MeshRecord {
     /// the previous global-sequence comparison.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bus_generation: Option<u64>,
+    /// Per-origin applied watermarks, keyed by `bus_generation`: what each
+    /// outbox generation has already delivered to this record. Preserved
+    /// across origin changes so an intervened replay (an older pending event
+    /// retried after a newer event from another generation landed) is
+    /// recognised instead of overwriting the newer state. Ordering metadata
+    /// like `bus_generation`, so it is excluded from the v1 signature payload.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub applied_origins: BTreeMap<u64, AppliedOrigin>,
     /// The mesh epoch when this record was first published. Two gates compare
     /// it against the mesh manifest's current epoch: `import::epoch_gate`
     /// refuses to *replay* a record born in an older epoch, and the
@@ -215,6 +240,7 @@ mod tests {
             update_id: Uuid::nil(),
             bus_seq: None,
             bus_generation: None,
+            applied_origins: BTreeMap::new(),
             origin_mesh_epoch: 1,
             trust: super::super::manifest::Trust::Trusted,
             signature: None,

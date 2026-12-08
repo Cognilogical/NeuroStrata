@@ -716,6 +716,7 @@ mod tests {
             update_id: Uuid::parse_str(update_id_val).unwrap(),
             bus_seq: None,
             bus_generation: None,
+            applied_origins: Default::default(),
             origin_mesh_epoch: 3,
             trust: crate::synaptic_mesh::manifest::Trust::Trusted,
             signer_did: None,
