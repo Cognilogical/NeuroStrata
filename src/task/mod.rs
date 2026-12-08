@@ -7020,6 +7020,18 @@ pub async fn handle_task_complete(
                     id
                 ));
             }
+            // Reject linking foreign-provenance rows (mesh origin = foreign/mesh-import).
+            let metadata = payload.metadata.as_object();
+            if let Some(mesh) = metadata.and_then(|m| m.get("mesh")).and_then(|m| m.as_object()) {
+                if let Some(origin) = mesh.get("origin").and_then(|o| o.as_str()) {
+                    if origin.eq_ignore_ascii_case("foreign") || origin.eq_ignore_ascii_case("mesh-import") {
+                        return Err(format!(
+                            "ERROR: cannot link memory '{}' with foreign mesh provenance.",
+                            effective_link_id
+                        ));
+                    }
+                }
+            }
             if !payload.metadata.is_object() {
                 return Err(format!(
                     "ERROR: memory '{}' has legacy-shaped metadata (not a JSON object) and cannot be linked. Re-add it with object metadata first.",
@@ -7046,14 +7058,24 @@ pub async fn handle_task_complete(
                 .expect("object checked above")
                 .insert("extracted_from".to_string(), Value::Array(arr));
             // The store CAS compares against `metadata.task.updated_at`; a
-            // linked non-task row has no such field, so using the root-level
-            // `updated_at`/`created_at` here would set a timestamp the store
-            // cannot match and fail the commit. Read the field the CAS checks.
+            // linked non-task row has no such field, so fall back to root-level
+            // `updated_at`. That root value is stored as an RFC3339 string, so
+            // parse it to epoch seconds rather than dropping it to None (which
+            // would silently disable the concurrency check). A malformed stamp
+            // stays None, not garbage.
             let expected_updated = payload
                 .metadata
                 .get("task")
                 .and_then(|t| t.get("updated_at"))
-                .and_then(Value::as_i64);
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    payload
+                        .metadata
+                        .get("updated_at")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|d| d.timestamp())
+                });
             expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
                 row_id: effective_link_id.clone(),
                 twin_id: None,
@@ -7278,14 +7300,23 @@ pub async fn handle_task_complete(
                     }
                 }
                 // The store CAS compares against `metadata.task.updated_at`,
-                // which a non-task memory row does not carry; read the field
-                // the CAS actually checks so the link commits (no spurious
-                // timestamp conflict).
+                // which a non-task memory row does not carry; fall back to the
+                // root-level RFC3339 `updated_at` so the concurrency check is
+                // still armed, parsing it to epoch seconds. A malformed stamp
+                // stays None rather than forging a check on garbage.
                 let expected_updated = existing_payload
                     .metadata
                     .get("task")
                     .and_then(|t| t.get("updated_at"))
-                    .and_then(Value::as_i64);
+                    .and_then(Value::as_i64)
+                    .or_else(|| {
+                        existing_payload
+                            .metadata
+                            .get("updated_at")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|d| d.timestamp())
+                    });
                 expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
                     row_id: existing_id.clone(),
                     twin_id: None,
@@ -7433,6 +7464,11 @@ pub async fn handle_task_complete(
             .await
             .map_err(|_| "Failed to generate embedding.".to_string())?;
         follow_up_created_ids.push(new_id.clone());
+        // CAS: the new follow-up id must not already exist (prevents duplicate
+        // follow-up creation under concurrent completion retries).
+        expected_heads.push(crate::rdf::action::ExpectedHead::AbsentOrInactive {
+            row_id: new_id.clone(),
+        });
         batch_writes.push(crate::rdf::action::StagedMemoryWrite {
             id: new_id.clone(),
             vector: new_vector,
