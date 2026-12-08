@@ -5526,15 +5526,19 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
         for (const entry of entries) {
             if (entry.dedupKey) {
                 if (injectedMemoryIds.has(entry.dedupKey)) {
-                    // #534: already injected this session. Share ownership only while
-                    // another prefetch still holds a pending (unconfirmed) claim, so a
-                    // denial of that prefetch cannot strip this file's recall.
                     const owners = pendingIdOwners.get(entry.dedupKey) ?? 0;
-                    if (owners > 0 && !entry.pointer) {
-                        pendingIdOwners.set(entry.dedupKey, owners + 1);
+                    if (owners > 0 && entry.pointer) {
+                        // Shared claim with full delivery available: keep the snippet.
+                        pendingIdOwners.set(entry.dedupKey, owners);
                         added.push(entry.dedupKey);
+                        // Fall through to out.push — snippet IS delivered.
                     }
-                    continue;
+                    else {
+                        // Shared claim without snippet yet: share ownership, defer snippet.
+                        pendingIdOwners.set(entry.dedupKey, owners + 1);
+                        // Do NOT add to added; do NOT push snippet.
+                        continue;
+                    }
                 }
                 // A pointer is not the memory: a later touch may still send it whole.
                 if (!entry.pointer) {
