@@ -789,9 +789,15 @@ export declare function enrichAndInjectSubagentPrompt(target: Record<string, unk
 export declare let activeSessionId: string | null;
 export declare let activeTaskId: string | null;
 export declare let mutationsSinceNote: number;
+/**
+ * Per-(session, task, worktree) Breath mutation counters (#572) so mutations
+ * in distinct worktrees or by distinct subagents do not share a scalar counter.
+ */
+export declare const mutationsByScope: Map<string, number>;
+export declare function getMutationsSinceNote(sessionId?: string | null, taskId?: string | null, worktree?: string | null): number;
 export declare function resetState(): void;
 export declare function resetClientForTesting(): void;
-export declare function getTrackingState(): {
+export declare function getTrackingState(worktree?: string | null): {
     activeTaskId: string | null;
     activeSessionId: string | null;
     mutationsSinceNote: number;

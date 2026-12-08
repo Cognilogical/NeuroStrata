@@ -409,4 +409,16 @@ EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
   || fail "R4: second consecutive run to the same path failed"
 rm -rf "$r4_dir"
 
+# R5: a tracked file that carries the schema marker and all receipt fields is
+# STILL rejected before any post-lock deletion, so a rerun can never delete a
+# tracked file or dirty the worktree.
+printf '{"run_id":"r5-tracked","suite":"x","verdict":"PASS","commit":"abc","expected":[],"passed":1,"failed":0,"ignored":0,"thresholds":{},"schema":"remediation-eval-receipt"}\n' > "$f2_repo/tracked-receipt.json"
+git -C "$f2_repo" add tracked-receipt.json
+git -C "$f2_repo" -c user.name=t -c user.email=t@t commit -q -m "add tracked receipt"
+r5_status=0
+(cd "$f2_repo" && EVAL_REGISTRY="$tmp/f2-registry.json" \
+  bash "$root/scripts/remediation-eval.sh" clean-pass --json "$f2_repo/tracked-receipt.json" >/dev/null 2>&1) || r5_status=$?
+[ "$r5_status" -eq 2 ] || fail "R5: tracked receipt file was not refused (exit $r5_status)"
+[ -f "$f2_repo/tracked-receipt.json" ] || fail "R5: tracked receipt file was deleted"
+
 echo "remediation-eval self-test: PASS"

@@ -5644,14 +5644,22 @@ export function confirmPrefetchDelivery(namespace, filePath, handle) {
             confirmedInjectedIds.add(id);
         }
         // A claimed-but-not-delivered id whose last owner just finished and was
-        // never delivered must not stay pinned in the session dedup.
+        // never delivered must not stay pinned in the session dedup, nor leave its
+        // path cache entry masking the retry.
+        let unconfirmedClaimCleared = false;
         const deliveredSet = new Set(rec.delivered);
         for (const id of rec.claimed) {
             if (deliveredSet.has(id))
                 continue;
             if (!pendingIdOwners.has(id) && !confirmedInjectedIds.has(id)) {
                 injectedMemoryIds.delete(id);
+                unconfirmedClaimCleared = true;
             }
+        }
+        const remaining = pendingPrefetchDeliveries.get(key);
+        const hasRemainingOwner = !!remaining && remaining.length > 0;
+        if (unconfirmedClaimCleared && !hasRemainingOwner) {
+            prefetchedPaths.delete(key);
         }
     }
 }
@@ -6124,7 +6132,7 @@ const MEMORY_MUTATION_TOOLS = new Set([
     'neurostrata_supersede_memory',
     'neurostrata_update_memory'
 ]);
-function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
+function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint) {
     if (!TASK_MUTATION_TOOLS.has(toolName) &&
         !MEMORY_MUTATION_TOOLS.has(toolName))
         return;
@@ -6134,10 +6142,16 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
     if (sessionId)
         activeSessionId = sessionId;
     const taskId = asString(payloadArgs.id);
+    const resetSessionId = sessionId ?? activeSessionId;
+    const resetTaskId = taskId ?? activeTaskId;
+    const resetWorktree = asString(payloadArgs.worktree) ??
+        asString(outerInput?.worktree) ??
+        asString(outerInput?.cwd) ??
+        worktreeHint;
     if (toolName === 'neurostrata_task_claim' ||
         toolName === 'neurostrata_task_complete' ||
         payloadArgs.note !== undefined) {
-        mutationsSinceNote = 0;
+        resetMutationsSinceNote(resetSessionId, resetTaskId, resetWorktree);
     }
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
@@ -6168,10 +6182,63 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
 export let activeSessionId = null;
 export let activeTaskId = null;
 export let mutationsSinceNote = 0;
+/**
+ * Per-(session, task, worktree) Breath mutation counters (#572) so mutations
+ * in distinct worktrees or by distinct subagents do not share a scalar counter.
+ */
+export const mutationsByScope = new Map();
+function mutationWorktreeRoot(worktreeOrFile, fallbackWorktree) {
+    const candidate = (worktreeOrFile ?? fallbackWorktree ?? '').trim();
+    if (!candidate)
+        return effectiveProjectRoot(config);
+    const top = checkoutTop(candidate);
+    if (top)
+        return canonicalPath(top) ?? top;
+    return canonicalPath(candidate) ?? candidate;
+}
+function mutationScopeKey(sessionId, taskId, worktree) {
+    return JSON.stringify([
+        (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+            '__default_session__',
+        (taskId ?? activeTaskId ?? '__default_task__').trim() || '__default_task__',
+        mutationWorktreeRoot(worktree)
+    ]);
+}
+export function getMutationsSinceNote(sessionId, taskId, worktree) {
+    return (mutationsByScope.get(mutationScopeKey(sessionId, taskId, worktree)) ?? 0);
+}
+function bumpMutationsSinceNote(sessionId, taskId, worktree) {
+    const key = mutationScopeKey(sessionId, taskId, worktree);
+    const next = (mutationsByScope.get(key) ?? 0) + 1;
+    mutationsByScope.set(key, next);
+    mutationsSinceNote = next;
+    return next;
+}
+function resetMutationsSinceNote(sessionId, taskId, worktree) {
+    const sid = (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+        '__default_session__';
+    const tid = (taskId ?? activeTaskId ?? '__default_task__').trim() || '__default_task__';
+    if (worktree && worktree.trim() !== '') {
+        mutationsByScope.set(mutationScopeKey(sid, tid, worktree), 0);
+    }
+    for (const existingKey of Array.from(mutationsByScope.keys())) {
+        try {
+            const [kSid, kTid] = JSON.parse(existingKey);
+            if (kSid === sid && kTid === tid) {
+                mutationsByScope.set(existingKey, 0);
+            }
+        }
+        catch {
+            // ignore malformed key
+        }
+    }
+    mutationsSinceNote = 0;
+}
 export function resetState() {
     activeSessionId = null;
     activeTaskId = null;
     mutationsSinceNote = 0;
+    mutationsByScope.clear();
     cachedTaskInjection.clear();
     subagentFileRecallCache.clear();
     pendingPrefetchDeliveries.clear();
@@ -6186,8 +6253,11 @@ export function resetClientForTesting() {
     mcpClient = undefined;
     resetState();
 }
-export function getTrackingState() {
-    return { activeTaskId, activeSessionId, mutationsSinceNote };
+export function getTrackingState(worktree) {
+    const count = worktree && worktree.trim() !== ''
+        ? getMutationsSinceNote(activeSessionId, activeTaskId, worktree)
+        : mutationsSinceNote;
+    return { activeTaskId, activeSessionId, mutationsSinceNote: count };
 }
 // ──────────────────────────────────────────────────────────────────────
 // Daemon memory advisory (#140)
@@ -6944,7 +7014,10 @@ const executeBeforeHandler = async (input) => {
         if (inspection.taskClaimed ||
             inspection.taskCompleted ||
             inspection.note !== undefined) {
-            mutationsSinceNote = 0;
+            resetMutationsSinceNote(inspection.sessionId ?? hostSessionId ?? activeSessionId, inspection.id ?? activeTaskId, asString(args.worktree) ??
+                asString(args.cwd) ??
+                asString(args.workdir) ??
+                effectiveProjectRoot(config));
         }
         if (inspection.taskCompleted) {
             if (activeTaskId)
@@ -6982,7 +7055,7 @@ const executeBeforeHandler = async (input) => {
         }
     }
     // Track native task mutation tools (claim/update/complete) and memory mutations.
-    trackNativeTaskToolCall(toolName, firstRecord(args, altArgs), asRecord(input));
+    trackNativeTaskToolCall(toolName, firstRecord(args, altArgs), asRecord(input), effectiveProjectRoot(config));
     // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
@@ -7076,20 +7149,20 @@ const executeBeforeHandler = async (input) => {
             : null;
         const guardPayload = rawStringInput ?? payload;
         const shellExempt = isZeroActionExemptShellPayload(toolName, payload);
+        const projectRoot = effectiveProjectRoot(config);
+        const cwd = asString(args.cwd) ?? asString(args.workdir) ?? projectRoot;
+        const session_id = asString(input?.session_id) ??
+            asString(input?.sessionID) ??
+            activeSessionId ??
+            undefined;
+        const active_task_id = asString(args.active_task_id) ?? activeTaskId;
+        const targetFilePath = filePath ?? extractFilePath(args, altArgs, input?.input);
+        const resolvedTargetPath = targetFilePath
+            ? absoluteToolPath(targetFilePath, cwd)
+            : undefined;
+        const worktree = mutationWorktreeRoot(asString(args.worktree) ?? resolvedTargetPath, cwd);
+        const scopedMutations = getMutationsSinceNote(session_id, active_task_id, worktree);
         if (config.strictMode) {
-            const call = {
-                name: toolName,
-                args,
-                session_id: asString(input?.session_id) ??
-                    asString(input?.sessionID) ??
-                    activeSessionId ??
-                    undefined
-            };
-            const projectRoot = effectiveProjectRoot(config);
-            const cwd = asString(args.cwd) ?? asString(args.workdir) ?? projectRoot;
-            const session_id = call.session_id;
-            const active_task_id = asString(args.active_task_id) ?? activeTaskId;
-            const worktree = asString(args.worktree) ?? cwd;
             if (!mcpClient) {
                 throw new Error(`Guard validation unavailable (NeuroStrata core degraded): no MCP client`);
             }
@@ -7104,7 +7177,7 @@ const executeBeforeHandler = async (input) => {
                     cwd,
                     is_mutating: !shellExempt,
                     use_sandbox: false,
-                    mutations_since_note: mutationsSinceNote
+                    mutations_since_note: scopedMutations
                 });
                 const result = parseGuardValidate(text);
                 if (result.verdict === 'reject') {
@@ -7128,7 +7201,7 @@ const executeBeforeHandler = async (input) => {
             }
         }
         if (!shellExempt)
-            mutationsSinceNote++;
+            bumpMutationsSinceNote(session_id, active_task_id, worktree);
     }
     if (recallPath)
         confirmPrefetchDelivery(config.namespace, recallPath, delivery.handle);
@@ -7262,7 +7335,7 @@ export async function handleHookEvent(event) {
         addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config));
         stampHarnessSessionId(toolNameRaw, toolInput, asString(event.session_id) ?? asString(event.sessionID));
         // Track native task mutation tools (claim/update/complete) for state bookkeeping.
-        trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event));
+        trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event), asString(event.cwd) ?? effectiveProjectRoot(config));
         // Code execution: inspect OpenCode V2 Code Mode to update task/session state.
         if (isCodeExecTool(toolNameRaw)) {
             const code = String(toolInput.code ?? asRecord(toolInput.input)?.code ?? '');
@@ -7280,7 +7353,13 @@ export async function handleHookEvent(event) {
             if (inspection.taskClaimed ||
                 inspection.taskCompleted ||
                 inspection.note !== undefined) {
-                mutationsSinceNote = 0;
+                resetMutationsSinceNote(inspection.sessionId ??
+                    asString(event.session_id) ??
+                    asString(event.sessionID) ??
+                    activeSessionId, inspection.id ?? activeTaskId, asString(toolInput.worktree) ??
+                    asString(toolInput.cwd) ??
+                    asString(event.cwd) ??
+                    effectiveProjectRoot(config));
             }
             if (inspection.taskCompleted) {
                 if (activeTaskId)
@@ -7380,15 +7459,22 @@ export async function handleHookEvent(event) {
                 ? toolInputRaw
                 : payload;
             const shellExempt = isZeroActionExemptShellPayload(toolNameRaw, payload);
+            const projectRoot = effectiveProjectRoot(config);
+            const cwd = asString(callArgs.cwd) ??
+                asString(callArgs.workdir) ??
+                asString(event.cwd) ??
+                projectRoot;
+            const session_id = asString(callArgs.session_id) ??
+                asString(event.session_id) ??
+                activeSessionId ??
+                undefined;
+            const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId;
+            const targetFilePath = extractFilePath(toolInput, undefined, toolInputRaw);
+            const resolvedTargetPath = recalledFilePath ??
+                (targetFilePath ? absoluteToolPath(targetFilePath, cwd) : undefined);
+            const worktree = mutationWorktreeRoot(asString(callArgs.worktree) ?? resolvedTargetPath, cwd);
+            const scopedMutations = getMutationsSinceNote(session_id, active_task_id, worktree);
             if (config.strictMode) {
-                const projectRoot = effectiveProjectRoot(config);
-                const cwd = asString(callArgs.cwd) ?? asString(callArgs.workdir) ?? projectRoot;
-                const session_id = asString(callArgs.session_id) ??
-                    asString(event.session_id) ??
-                    activeSessionId ??
-                    undefined;
-                const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId;
-                const worktree = asString(callArgs.worktree) ?? cwd;
                 try {
                     if (!mcpClient)
                         throw new Error('no MCP client');
@@ -7402,7 +7488,7 @@ export async function handleHookEvent(event) {
                         cwd,
                         is_mutating: !shellExempt,
                         use_sandbox: false,
-                        mutations_since_note: mutationsSinceNote
+                        mutations_since_note: scopedMutations
                     });
                     const result = parseGuardValidate(text);
                     if (result.verdict === 'reject') {
@@ -7422,7 +7508,7 @@ export async function handleHookEvent(event) {
                 }
             }
             if (!shellExempt)
-                mutationsSinceNote++;
+                bumpMutationsSinceNote(session_id, active_task_id, worktree);
         }
         if (recalledFilePath)
             confirmPrefetchDelivery(config.namespace, recalledFilePath, delivery.handle);
@@ -7504,6 +7590,48 @@ function createOpenClawShim() {
     let activeSessionId = null;
     let activeTaskId = null;
     let mutationsSinceNote = 0;
+    const mutationsByScope = new Map();
+    function mutationScopeKey(sessionId, taskId, worktree) {
+        const wt = (worktree ?? sessionProjectDir ?? process.cwd()).trim() || process.cwd();
+        return JSON.stringify([
+            (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+                '__default_session__',
+            (taskId ?? activeTaskId ?? '__default_task__').trim() ||
+                '__default_task__',
+            canonicalRoot(wt) ?? wt
+        ]);
+    }
+    function getMutationsSinceNote(sessionId, taskId, worktree) {
+        return (mutationsByScope.get(mutationScopeKey(sessionId, taskId, worktree)) ?? 0);
+    }
+    function bumpMutationsSinceNote(sessionId, taskId, worktree) {
+        const key = mutationScopeKey(sessionId, taskId, worktree);
+        const next = (mutationsByScope.get(key) ?? 0) + 1;
+        mutationsByScope.set(key, next);
+        mutationsSinceNote = next;
+        return next;
+    }
+    function resetMutationsSinceNote(sessionId, taskId, worktree) {
+        const sid = (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+            '__default_session__';
+        const tid = (taskId ?? activeTaskId ?? '__default_task__').trim() ||
+            '__default_task__';
+        if (worktree && worktree.trim() !== '') {
+            mutationsByScope.set(mutationScopeKey(sid, tid, worktree), 0);
+        }
+        for (const existingKey of Array.from(mutationsByScope.keys())) {
+            try {
+                const [kSid, kTid] = JSON.parse(existingKey);
+                if (kSid === sid && kTid === tid) {
+                    mutationsByScope.set(existingKey, 0);
+                }
+            }
+            catch {
+                // ignore malformed key
+            }
+        }
+        mutationsSinceNote = 0;
+    }
     function asString(value) {
         return typeof value === 'string' && value.length > 0 ? value : undefined;
     }
@@ -7600,6 +7728,7 @@ function createOpenClawShim() {
         activeSessionId = null;
         activeTaskId = null;
         mutationsSinceNote = 0;
+        mutationsByScope.clear();
     }
     async function openClawInitialize(ctx) {
         resetOpenClawState();
@@ -7635,26 +7764,30 @@ function createOpenClawShim() {
             config: {}
         });
     }
-    async function runActionGuard(actionType, payload) {
+    async function runActionGuard(actionType, payload, opts) {
+        const cwd = process.cwd();
+        const session_id = opts?.sessionId ?? activeSessionId ?? 'unknown';
+        const active_task_id = opts?.taskId ?? activeTaskId;
+        const worktree = opts?.worktree ?? sessionProjectDir ?? cwd;
+        const scopedMutations = getMutationsSinceNote(session_id, active_task_id, worktree);
         if (!config.strictMode) {
-            mutationsSinceNote++;
+            bumpMutationsSinceNote(session_id, active_task_id, worktree);
             return { verdict: 'pass' };
         }
-        const cwd = process.cwd();
         try {
             if (!mcpClient)
                 throw new Error('NeuroStrata MCP client not initialized');
             const text = await mcpClient.callTool('neurostrata_guard_validate', {
                 namespace: config.namespace,
-                session_id: activeSessionId ?? 'unknown',
-                active_task_id: activeTaskId,
-                worktree: cwd,
+                session_id,
+                active_task_id,
+                worktree,
                 action_type: actionType,
                 payload,
                 cwd,
                 is_mutating: true,
                 use_sandbox: false,
-                mutations_since_note: mutationsSinceNote
+                mutations_since_note: scopedMutations
             });
             const result = parseGuardValidate(text);
             if (result.verdict === 'reject') {
@@ -7672,7 +7805,7 @@ function createOpenClawShim() {
         catch (error) {
             return { verdict: 'unavailable', message: String(error) };
         }
-        mutationsSinceNote++;
+        bumpMutationsSinceNote(session_id, active_task_id, worktree);
         return { verdict: 'pass' };
     }
     const OPENCLAW_FILE_OP_TOOLS = {
@@ -7730,6 +7863,17 @@ function createOpenClawShim() {
             return { continue: true };
         }
         const fileOpType = OPENCLAW_FILE_OP_TOOLS[toolName];
+        const hookOpts = {
+            sessionId: asString(toolInput.session_id) ??
+                asString(event.session_id) ??
+                activeSessionId,
+            taskId: asString(toolInput.active_task_id) ?? activeTaskId,
+            worktree: asString(toolInput.worktree) ??
+                asString(toolInput.cwd) ??
+                asString(event.cwd) ??
+                sessionProjectDir ??
+                process.cwd()
+        };
         if (fileOpType) {
             const path = asString(toolInput.path) ?? asString(toolInput.filePath) ?? '';
             await markFile(path, event.tool_use_id ?? event.toolUseId);
@@ -7739,19 +7883,32 @@ function createOpenClawShim() {
                 oldContent: asString(toolInput.oldContent),
                 newContent: asString(toolInput.newContent)
             });
-            return guardToHookResponse(await runActionGuard(fileOpType, payload));
+            return guardToHookResponse(await runActionGuard(fileOpType, payload, hookOpts));
         }
         if (OPENCLAW_SHELL_TOOLS.includes(toolName)) {
-            return guardToHookResponse(await runActionGuard(toolName, JSON.stringify(toolInput)));
+            return guardToHookResponse(await runActionGuard(toolName, JSON.stringify(toolInput), hookOpts));
         }
         const scoped = addSessionWorktree(toolName, toolInput, sessionProjectDir ?? asString(event.cwd) ?? process.cwd());
-        if (toolName.includes('neurostrata_task_claim')) {
+        if (toolName.includes('neurostrata_task_claim') ||
+            toolName.includes('neurostrata_task_update') ||
+            toolName.includes('neurostrata_task_complete')) {
             activeSessionId =
                 asString(toolInput.session_id) ??
                     asString(event.session_id) ??
                     activeSessionId;
-            activeTaskId = asString(toolInput.id) ?? activeTaskId;
-            mutationsSinceNote = 0;
+            const taskId = asString(toolInput.id) ?? activeTaskId;
+            if (toolName.includes('neurostrata_task_claim') ||
+                toolName.includes('neurostrata_task_complete') ||
+                toolInput.note !== undefined) {
+                resetMutationsSinceNote(activeSessionId, taskId, asString(toolInput.worktree) ??
+                    sessionProjectDir ??
+                    asString(event.cwd) ??
+                    process.cwd());
+            }
+            if (toolName.includes('neurostrata_task_complete'))
+                activeTaskId = null;
+            else if (taskId)
+                activeTaskId = taskId;
         }
         return {
             hookSpecificOutput: {
@@ -7784,7 +7941,7 @@ function createOpenClawShim() {
             }
         }
         if (!config.strictMode) {
-            mutationsSinceNote++;
+            bumpMutationsSinceNote(activeSessionId, activeTaskId, sessionProjectDir ?? process.cwd());
             return { allowed: true };
         }
         const actionType = op.type;
@@ -7836,7 +7993,7 @@ function createOpenClawShim() {
         if (lower.includes('neurostrata_task_claim') ||
             lower.includes('neurostrata_task_complete') ||
             (lower.includes('neurostrata_task_update') && lower.includes('note'))) {
-            mutationsSinceNote = 0;
+            resetMutationsSinceNote(sessionId ?? activeSessionId, taskId ?? activeTaskId, sessionProjectDir ?? process.cwd());
         }
         if (lower.includes('neurostrata_task_complete'))
             activeTaskId = null;

@@ -193,9 +193,14 @@ if [ -n "$out" ]; then
   case "$out_abs" in
     "$root_abs"|"$root_abs"/*)
       relative_out=${out_abs#"$root_abs"/}
-      if [ -e "$out_abs" ] || git -C "$root" ls-files --error-unmatch -- "$relative_out" >/dev/null 2>&1; then
-        # #491: allow rerunning to the same in-checkout path when it already
-        # holds a remediation-eval receipt this script wrote on a previous run.
+      if git -C "$root" ls-files --error-unmatch -- "$relative_out" >/dev/null 2>&1; then
+        reject_output "tracked repository file"
+      fi
+      if [ -e "$out_abs" ]; then
+        # #491: allow rerunning to the same untracked in-checkout path when it
+        # already holds a remediation-eval receipt this script wrote on a
+        # previous run. Tracked files are always rejected above so a post-lock
+        # removal can never dirty the git worktree.
         own_receipt=0
         if [ -f "$out_abs" ] && [ ! -L "$out_abs" ]; then
           if jq -e '(.run_id|type=="string") and (.suite|type=="string") and (.verdict|type=="string") and (.commit|type=="string") and (.expected|type=="array") and (.passed|type=="number") and (.failed|type=="number") and (.ignored|type=="number") and (.thresholds|type=="object") and (.schema=="remediation-eval-receipt")' "$out_abs" >/dev/null 2>&1; then

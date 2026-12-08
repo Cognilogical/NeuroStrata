@@ -93,6 +93,72 @@ function createOpenClawShim() {
   let activeSessionId: string | null = null
   let activeTaskId: string | null = null
   let mutationsSinceNote = 0
+  const mutationsByScope: Map<string, number> = new Map()
+
+  function mutationScopeKey(
+    sessionId?: string | null,
+    taskId?: string | null,
+    worktree?: string | null
+  ): string {
+    const wt =
+      (worktree ?? sessionProjectDir ?? process.cwd()).trim() || process.cwd()
+    return JSON.stringify([
+      (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+        '__default_session__',
+      (taskId ?? activeTaskId ?? '__default_task__').trim() ||
+        '__default_task__',
+      canonicalRoot(wt) ?? wt
+    ])
+  }
+
+  function getMutationsSinceNote(
+    sessionId?: string | null,
+    taskId?: string | null,
+    worktree?: string | null
+  ): number {
+    return (
+      mutationsByScope.get(mutationScopeKey(sessionId, taskId, worktree)) ?? 0
+    )
+  }
+
+  function bumpMutationsSinceNote(
+    sessionId?: string | null,
+    taskId?: string | null,
+    worktree?: string | null
+  ): number {
+    const key = mutationScopeKey(sessionId, taskId, worktree)
+    const next = (mutationsByScope.get(key) ?? 0) + 1
+    mutationsByScope.set(key, next)
+    mutationsSinceNote = next
+    return next
+  }
+
+  function resetMutationsSinceNote(
+    sessionId?: string | null,
+    taskId?: string | null,
+    worktree?: string | null
+  ): void {
+    const sid =
+      (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+      '__default_session__'
+    const tid =
+      (taskId ?? activeTaskId ?? '__default_task__').trim() ||
+      '__default_task__'
+    if (worktree && worktree.trim() !== '') {
+      mutationsByScope.set(mutationScopeKey(sid, tid, worktree), 0)
+    }
+    for (const existingKey of Array.from(mutationsByScope.keys())) {
+      try {
+        const [kSid, kTid] = JSON.parse(existingKey) as [string, string, string]
+        if (kSid === sid && kTid === tid) {
+          mutationsByScope.set(existingKey, 0)
+        }
+      } catch {
+        // ignore malformed key
+      }
+    }
+    mutationsSinceNote = 0
+  }
 
   function asString(value: unknown): string | undefined {
     return typeof value === 'string' && value.length > 0 ? value : undefined
@@ -207,6 +273,7 @@ function createOpenClawShim() {
     activeSessionId = null
     activeTaskId = null
     mutationsSinceNote = 0
+    mutationsByScope.clear()
   }
 
   async function openClawInitialize(
@@ -253,26 +320,39 @@ function createOpenClawShim() {
 
   async function runActionGuard(
     actionType: string,
-    payload: string
+    payload: string,
+    opts?: {
+      sessionId?: string | null
+      taskId?: string | null
+      worktree?: string | null
+    }
   ): Promise<OpenClawGuard> {
+    const cwd = process.cwd()
+    const session_id = opts?.sessionId ?? activeSessionId ?? 'unknown'
+    const active_task_id = opts?.taskId ?? activeTaskId
+    const worktree = opts?.worktree ?? sessionProjectDir ?? cwd
+    const scopedMutations = getMutationsSinceNote(
+      session_id,
+      active_task_id,
+      worktree
+    )
     if (!config.strictMode) {
-      mutationsSinceNote++
+      bumpMutationsSinceNote(session_id, active_task_id, worktree)
       return { verdict: 'pass' }
     }
-    const cwd = process.cwd()
     try {
       if (!mcpClient) throw new Error('NeuroStrata MCP client not initialized')
       const text = await mcpClient.callTool('neurostrata_guard_validate', {
         namespace: config.namespace,
-        session_id: activeSessionId ?? 'unknown',
-        active_task_id: activeTaskId,
-        worktree: cwd,
+        session_id,
+        active_task_id,
+        worktree,
         action_type: actionType,
         payload,
         cwd,
         is_mutating: true,
         use_sandbox: false,
-        mutations_since_note: mutationsSinceNote
+        mutations_since_note: scopedMutations
       })
       const result = parseGuardValidate(text)
       if (result.verdict === 'reject') {
@@ -290,7 +370,7 @@ function createOpenClawShim() {
     } catch (error) {
       return { verdict: 'unavailable', message: String(error) }
     }
-    mutationsSinceNote++
+    bumpMutationsSinceNote(session_id, active_task_id, worktree)
     return { verdict: 'pass' }
   }
 
@@ -355,6 +435,19 @@ function createOpenClawShim() {
     }
 
     const fileOpType = OPENCLAW_FILE_OP_TOOLS[toolName]
+    const hookOpts = {
+      sessionId:
+        asString(toolInput.session_id) ??
+        asString(event.session_id) ??
+        activeSessionId,
+      taskId: asString(toolInput.active_task_id) ?? activeTaskId,
+      worktree:
+        asString(toolInput.worktree) ??
+        asString(toolInput.cwd) ??
+        asString(event.cwd) ??
+        sessionProjectDir ??
+        process.cwd()
+    }
     if (fileOpType) {
       const path =
         asString(toolInput.path) ?? asString(toolInput.filePath) ?? ''
@@ -365,11 +458,13 @@ function createOpenClawShim() {
         oldContent: asString(toolInput.oldContent),
         newContent: asString(toolInput.newContent)
       })
-      return guardToHookResponse(await runActionGuard(fileOpType, payload))
+      return guardToHookResponse(
+        await runActionGuard(fileOpType, payload, hookOpts)
+      )
     }
     if (OPENCLAW_SHELL_TOOLS.includes(toolName)) {
       return guardToHookResponse(
-        await runActionGuard(toolName, JSON.stringify(toolInput))
+        await runActionGuard(toolName, JSON.stringify(toolInput), hookOpts)
       )
     }
     const scoped = addSessionWorktree(
@@ -377,13 +472,32 @@ function createOpenClawShim() {
       toolInput,
       sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
     )
-    if (toolName.includes('neurostrata_task_claim')) {
+    if (
+      toolName.includes('neurostrata_task_claim') ||
+      toolName.includes('neurostrata_task_update') ||
+      toolName.includes('neurostrata_task_complete')
+    ) {
       activeSessionId =
         asString(toolInput.session_id) ??
         asString(event.session_id) ??
         activeSessionId
-      activeTaskId = asString(toolInput.id) ?? activeTaskId
-      mutationsSinceNote = 0
+      const taskId = asString(toolInput.id) ?? activeTaskId
+      if (
+        toolName.includes('neurostrata_task_claim') ||
+        toolName.includes('neurostrata_task_complete') ||
+        toolInput.note !== undefined
+      ) {
+        resetMutationsSinceNote(
+          activeSessionId,
+          taskId,
+          asString(toolInput.worktree) ??
+            sessionProjectDir ??
+            asString(event.cwd) ??
+            process.cwd()
+        )
+      }
+      if (toolName.includes('neurostrata_task_complete')) activeTaskId = null
+      else if (taskId) activeTaskId = taskId
     }
     return {
       hookSpecificOutput: {
@@ -424,7 +538,11 @@ function createOpenClawShim() {
     }
 
     if (!config.strictMode) {
-      mutationsSinceNote++
+      bumpMutationsSinceNote(
+        activeSessionId,
+        activeTaskId,
+        sessionProjectDir ?? process.cwd()
+      )
       return { allowed: true }
     }
 
@@ -486,7 +604,11 @@ function createOpenClawShim() {
       lower.includes('neurostrata_task_complete') ||
       (lower.includes('neurostrata_task_update') && lower.includes('note'))
     ) {
-      mutationsSinceNote = 0
+      resetMutationsSinceNote(
+        sessionId ?? activeSessionId,
+        taskId ?? activeTaskId,
+        sessionProjectDir ?? process.cwd()
+      )
     }
     if (lower.includes('neurostrata_task_complete')) activeTaskId = null
     else if (taskId) activeTaskId = taskId
