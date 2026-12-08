@@ -110,10 +110,20 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                 // Another session (or the same one, as above) claimed through
                 // the fields: it holds the task by main's rules, and the
                 // object's record is kept.
-                Some(_) => {
-                    if let Some(ended) = claim.ended.take() {
-                        archive(&mut claim, ended);
-                    }
+                Some(s) => {
+                    // A holder the object still names as live was replaced
+                    // by the fields' holder; when is unknown, so its last
+                    // sighting stands in, as for a release above.
+                    let ended = claim.ended.take().unwrap_or_else(|| Ended {
+                        reason: EndReason::TakenOver,
+                        at: claim.seen_at.clone().unwrap_or_default(),
+                        by: Some(Holder {
+                            session_id: s.to_string(),
+                            agent_id: None,
+                        }),
+                        note: None,
+                    });
+                    archive(&mut claim, ended);
                     history = claim.history;
                 }
             },
@@ -529,6 +539,23 @@ mod tests {
         assert!(read_claim(&json!({})).is_none());
     }
 
+    /// An older daemon claims through the old fields only: a live holder the
+    /// object still names was replaced, and stays on the record.
+    #[test]
+    fn an_older_daemons_takeover_keeps_the_live_holder_in_history() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        task.insert("session_id".into(), json!("B"));
+        let c = read_claim(&Value::Object(task)).unwrap();
+        assert!(c.legacy);
+        assert_eq!(c.holder, holder("B"));
+        assert_eq!(c.history.len(), 1, "{:?}", c.history);
+        assert_eq!(c.history[0].holder, holder("A"));
+        assert_eq!(c.history[0].claimed_at, Some(ts(10)));
+        assert_eq!(c.history[0].ended.reason, EndReason::TakenOver);
+        assert_eq!(c.history[0].ended.by, Some(holder("B")));
+    }
+
     #[test]
     fn a_note_by_another_session_does_not_keep_a_claim_live() {
         let c = claim(2 * 3600);
@@ -691,8 +718,11 @@ mod tests {
         let read = read_claim(&Value::Object(task.clone())).unwrap();
         assert!(read.legacy);
         assert_eq!(read.holder.session_id, "C");
-        assert_eq!(read.history.len(), 1);
+        assert_eq!(read.history.len(), 2);
         assert_eq!(read.history[0].holder.session_id, "Z");
+        // The live holder that C replaced stays on record.
+        assert_eq!(read.history[1].holder.session_id, "A");
+        assert_eq!(read.history[1].ended.reason, EndReason::TakenOver);
 
         // An ended object stays on record when the fields name C.
         end_claim(&mut c, EndReason::Released, &ts(5), None, None);
