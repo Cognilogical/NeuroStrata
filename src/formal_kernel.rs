@@ -398,17 +398,18 @@ pub const fn evaluate_claim_decision(
 }
 
 /// Whether a session start that replaces the holder's session may move the
-/// claim to the new session: a live claim always; a claim its own session's
-/// end closed only within `grace_secs` of that end (on `/clear` the old
-/// session's end arrives just before the new start); any other claim never,
-/// so it is claimed the usual way.
+/// claim to the new session: only a claim its own session's end closed,
+/// within `grace_secs` of that end (on `/clear` the old session's end arrives
+/// just before the new start). The start's word that it replaces a session is
+/// no proof; the daemon's own record of that session's end is, so a live
+/// claim never moves and stays refused to every other session. Any other
+/// claim is claimed the usual way.
 pub const fn handover_allowed(
     state: KernelClaimState,
     secs_since_end: Option<i64>,
     grace_secs: i64,
 ) -> bool {
     match (state, secs_since_end) {
-        (KernelClaimState::Live, _) => true,
         (KernelClaimState::EndedByHolderSession, Some(s)) => s <= grace_secs,
         _ => false,
     }
@@ -4107,7 +4108,9 @@ mod tests {
     #[test]
     fn handover_outside_grace_refused() {
         use KernelClaimState as S;
-        assert!(handover_allowed(S::Live, None, 60));
+        for secs in [None, Some(0), Some(61)] {
+            assert!(!handover_allowed(S::Live, secs, 60), "live {secs:?}");
+        }
         assert!(handover_allowed(S::EndedByHolderSession, Some(0), 60));
         assert!(handover_allowed(S::EndedByHolderSession, Some(60), 60));
         assert!(!handover_allowed(S::EndedByHolderSession, Some(61), 60));

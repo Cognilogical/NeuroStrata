@@ -138,14 +138,22 @@ theorem revive_only_for_holder_session :
   cases status <;> cases relation <;> cases state <;> simp_all
 
 /-- Whether a session start that replaces the holder's session may rename the
-claim's holder: a live claim always; a claim its own session's end closed only
-within `grace` seconds of that end; any other claim never. -/
+claim's holder: only a claim its own session's end closed, within `grace`
+seconds of that end. A start names the session it replaces, but only the
+daemon's own record of that session's end proves the replacement, so a live
+claim never moves: it stays refused to every other session. -/
 @[simp]
 def handoverAllowed (state : ClaimState) (secsSinceEnd : Option Int) (grace : Int) : Bool :=
   match state, secsSinceEnd with
-  | .live, _ => true
   | .endedByHolderSession, some s => decide (s ≤ grace)
   | _, _ => false
+
+/-- A live claim is never handed over: a start that names its holder's session
+cannot take it while that session has not ended. -/
+theorem handover_never_for_live :
+    ∀ (secs : Option Int) (grace : Int), handoverAllowed .live secs grace = false := by
+  intro secs grace
+  cases secs <;> simp
 
 /-- A claim its own session ended longer ago than the grace is not handed over. -/
 theorem handover_outside_grace_refused :
