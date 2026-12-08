@@ -17406,6 +17406,19 @@ exit 0
         let task = stored_task(&store, &id).await;
         assert!(!task.to_string().contains(secret), "{task}");
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        // The reason survives with only the token replaced: the claim history
+        // and the task's own history keep the owner's explanation.
+        let kept = "owner said so, token [REDACTED:github_pat]";
+        let past = task["claim"]["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(past["ended"]["reason"], "taken_over", "{task}");
+        assert_eq!(past["ended"]["note"], kept, "{task}");
+        let last = task["history"].as_array().unwrap().last().unwrap();
+        assert!(
+            last["note"]
+                .as_str()
+                .is_some_and(|n| n.ends_with(&format!(": {kept})"))),
+            "{task}"
+        );
     }
 
     #[tokio::test]
