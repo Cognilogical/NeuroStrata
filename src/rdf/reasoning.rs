@@ -1193,55 +1193,24 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         if nb_iri(&ax.subject) != t.predicate.as_str() {
             continue;
         }
-        // Walk the rdf:List chain from the axiom object.
-        let mut chain: Vec<String> = Vec::new();
-        let mut cells: Vec<oxrdf::Triple> = Vec::new();
-        let mut cur = ax.object.clone();
-        // Finite fuel derived from graph size; a revisit means a cycle, which
-        // is not a valid finite rdf:List.
-        let fuel = g.all.len() + 1;
-        let mut visited: HashSet<oxrdf::Term> = HashSet::new();
-        for _ in 0..fuel {
-            if cur == named_term(RDF_NIL) {
-                break;
-            }
-            if !visited.insert(cur.clone()) {
-                return None;
-            }
-            let cur_nb = term_to_nb(&cur)?;
-            let mut first = None;
-            let mut rest = None;
-            for c in g.triples_with_pred(RDF_FIRST) {
-                if c.subject == cur_nb {
-                    first = Some(c.clone());
-                }
-            }
-            for c in g.triples_with_pred(RDF_REST) {
-                if c.subject == cur_nb {
-                    rest = Some(c.clone());
-                }
-            }
-            let (first, rest) = match (first, rest) {
-                (Some(f), Some(r)) => (f, r),
-                _ => return None, // malformed list – not a usable chain axiom
-            };
-            let pi = term_named(&first.object)?;
-            chain.push(pi.as_str().to_string());
-            cells.push(first);
-            cells.push(rest.clone());
-            cur = rest.object;
-        }
-        if chain.is_empty() {
+        // Walk the rdf:List chain from the axiom object. Malformed/cyclic
+        // lists are skipped (not a usable chain axiom) rather than aborting
+        // the whole audit, so other valid chain axioms can still be proven.
+        let Some((chain_nodes, cells)) = walk_list(g, &ax.object) else {
+            continue;
+        };
+        if chain_nodes.is_empty() {
             continue;
         }
-        // Chain the member triples from t.subject to t.object.
-        let mut members: Vec<oxrdf::Triple> = Vec::with_capacity(chain.len());
+        // Chain N member triples from t.subject to t.object across the full
+        // property list [p1, ..., pk] (supports >2-step chains).
+        let mut members: Vec<oxrdf::Triple> = Vec::with_capacity(chain_nodes.len());
         let mut cur_nb = t.subject.clone();
         let mut ok = true;
-        for (i, pi) in chain.iter().enumerate() {
-            let last = i + 1 == chain.len();
+        for (i, pi) in chain_nodes.iter().enumerate() {
+            let last = i + 1 == chain_nodes.len();
             let mut best: Option<oxrdf::Triple> = None;
-            for m in g.triples_with_pred(pi) {
+            for m in g.triples_with_pred(pi.as_str()) {
                 if member_nb(m) != &cur_nb {
                     continue;
                 }
@@ -1667,7 +1636,11 @@ fn audit_cls_int1(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         if nb_to_term(&ax.subject) != t.object {
             continue;
         }
-        let (members, cells) = walk_list(g, &ax.object)?;
+        // Malformed/cyclic/unterminated intersection lists are skipped (not a
+        // usable axiom) rather than aborting the whole audit.
+        let Some((members, cells)) = walk_list(g, &ax.object) else {
+            continue;
+        };
         if members.is_empty() {
             continue;
         }
@@ -2525,6 +2498,86 @@ mod tests {
     }
 
     #[test]
+    fn materialize_owl2_rl_property_chain_three_hop() {
+        // p owl:propertyChainAxiom (p1 p2 p3) and s p1 m1, m1 p2 m2, m2 p3 o => s p o
+        let base = vec![
+            ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/l1"),
+            ex_tb("http://ex.org/l1", EX_FIRST, "http://ex.org/p1"),
+            ex_tb("http://ex.org/l1", EX_REST, "http://ex.org/l2"),
+            ex_tb("http://ex.org/l2", EX_FIRST, "http://ex.org/p2"),
+            ex_tb("http://ex.org/l2", EX_REST, "http://ex.org/l3"),
+            ex_tb("http://ex.org/l3", EX_FIRST, "http://ex.org/p3"),
+            ex_tb("http://ex.org/l3", EX_REST, EX_NIL),
+            ex_tb("http://ex.org/s", "http://ex.org/p1", "http://ex.org/m1"),
+            ex_tb("http://ex.org/m1", "http://ex.org/p2", "http://ex.org/m2"),
+            ex_tb("http://ex.org/m2", "http://ex.org/p3", "http://ex.org/o"),
+        ];
+        let adapter = ReasoningAdapter::new();
+        let out = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("materialization must certify");
+        let want = "<http://ex.org/s> <http://ex.org/p> <http://ex.org/o> .";
+        let step = out
+            .certificate
+            .steps
+            .iter()
+            .find(|s| s.conclusion == want)
+            .expect("prp-spo2 3-hop derivation must be present");
+        assert_eq!(step.rule, Owl2RlRuleId::PrpSpo2);
+        assert!(
+            step.premises.len() >= 4,
+            "3-hop chain should include axiom+list cells+3 member premises: {:?}",
+            step.premises
+        );
+        all_inferred_are_certified(&out);
+    }
+
+    #[test]
+    fn prp_spo2_malformed_or_cyclic_list_does_not_panic_or_entail() {
+        // Cyclic list: l1 rest points back to l1.
+        let mut base = vec![
+            ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/l1"),
+            ex_tb("http://ex.org/l1", EX_FIRST, "http://ex.org/p1"),
+            ex_tb("http://ex.org/l1", EX_REST, "http://ex.org/l1"),
+            ex_tb("http://ex.org/s", "http://ex.org/p1", "http://ex.org/o"),
+        ];
+        let adapter = ReasoningAdapter::new();
+        let out = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("malformed cyclic chain list must not panic/fail certification");
+        assert!(
+            !out.inferred_triples.contains(&ex_tb(
+                "http://ex.org/s",
+                "http://ex.org/p",
+                "http://ex.org/o"
+            )),
+            "cyclic property chain must not produce a false entailment"
+        );
+
+        // Unterminated list: missing rdf:rest for l2.
+        base = vec![
+            ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/l1"),
+            ex_tb("http://ex.org/l1", EX_FIRST, "http://ex.org/p1"),
+            ex_tb("http://ex.org/l1", EX_REST, "http://ex.org/l2"),
+            ex_tb("http://ex.org/l2", EX_FIRST, "http://ex.org/p2"),
+            // no rdf:rest for l2
+            ex_tb("http://ex.org/s", "http://ex.org/p1", "http://ex.org/m"),
+            ex_tb("http://ex.org/m", "http://ex.org/p2", "http://ex.org/o"),
+        ];
+        let out = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("unterminated chain list must not panic/fail certification");
+        assert!(
+            !out.inferred_triples.contains(&ex_tb(
+                "http://ex.org/s",
+                "http://ex.org/p",
+                "http://ex.org/o"
+            )),
+            "unterminated property chain must not produce a false entailment"
+        );
+    }
+
+    #[test]
     fn materialize_owl2_rl_disjoint_violation_reported() {
         let base = vec![
             ex_tb("http://ex.org/C1", EX_DW, "http://ex.org/C2"),
@@ -3345,5 +3398,70 @@ mod tests {
             RDF_TYPE,
             "http://ex.org/I"
         )));
+    }
+
+    #[test]
+    fn cls_int1_malformed_or_cyclic_list_does_not_panic_or_entail() {
+        let adapter = ReasoningAdapter::new();
+        let want = ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/I");
+
+        let assert_no_false_entailment = |base: Vec<oxrdf::Triple>, case: &str| {
+            // No panic. If the forward reasoner infers from malformed list data,
+            // certification must fail closed (no uncertified output returned).
+            let res = adapter.materialize_owl2_rl_with_proofs(
+                &base,
+                "test/ns",
+                50_000,
+                ReasoningProfile::OwlRl,
+            );
+            match res {
+                Ok(out) => assert!(
+                    !out.inferred_triples.contains(&want),
+                    "{case}: malformed intersection list must not produce a false entailment"
+                ),
+                Err(ReasoningMaterializeError::ProofUnavailable { triple, .. }) => {
+                    // Fail-closed is safe: the entailment was not certified/emitted.
+                    // It must not be the malformed-list entailment we care about,
+                    // except we accept fail-closed rejection of that exact triple.
+                    let _ = triple;
+                }
+                Err(e) => panic!("{case}: unexpected error (not fail-closed proof miss): {e:?}"),
+            }
+        };
+
+        // Cyclic intersection list: l1 rest points back to l1.
+        assert_no_false_entailment(
+            vec![
+                ex_tb("http://ex.org/I", OWL_INTERSECTION_OF, "http://ex.org/l1"),
+                ex_tb("http://ex.org/l1", EX_FIRST, "http://ex.org/A"),
+                ex_tb("http://ex.org/l1", EX_REST, "http://ex.org/l1"),
+                ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/A"),
+            ],
+            "cyclic",
+        );
+
+        // Unterminated list: missing rdf:rest for the last cell.
+        assert_no_false_entailment(
+            vec![
+                ex_tb("http://ex.org/I", OWL_INTERSECTION_OF, "http://ex.org/l1"),
+                ex_tb("http://ex.org/l1", EX_FIRST, "http://ex.org/A"),
+                ex_tb("http://ex.org/l1", EX_REST, "http://ex.org/l2"),
+                ex_tb("http://ex.org/l2", EX_FIRST, "http://ex.org/B"),
+                // no rdf:rest for l2
+                ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/A"),
+                ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/B"),
+            ],
+            "unterminated",
+        );
+
+        // Missing rdf:first: list cell has rest but no first.
+        assert_no_false_entailment(
+            vec![
+                ex_tb("http://ex.org/I", OWL_INTERSECTION_OF, "http://ex.org/l1"),
+                ex_tb("http://ex.org/l1", EX_REST, EX_NIL),
+                ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/A"),
+            ],
+            "missing-first",
+        );
     }
 }
