@@ -188,9 +188,25 @@ pub fn is_blank(value: Option<&str>) -> bool {
     value.is_none_or(|s| s.trim().is_empty())
 }
 
-/// The holder session recorded on a search row's task.
-pub fn row_session(row: &crate::traits::SearchResult) -> Option<&str> {
-    legacy_view_of(row.payload.metadata.get("task")).session_id
+/// The session that holds `task` now, trimmed; `None` when no session holds
+/// it. Read from the compatibility copy, not the claim object: [`write_claim`]
+/// keeps it in step, a release or end clears it, and it costs no parse on
+/// every listed row.
+pub fn holder_of(task: Option<&Value>) -> Option<&str> {
+    legacy_view_of(task)
+        .session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// [`holder_of`] a search row's task.
+pub fn holder_session(row: &crate::traits::SearchResult) -> Option<&str> {
+    holder_of(row.payload.metadata.get("task"))
+}
+
+/// Whether `session` holds the row's task.
+pub fn held_by(row: &crate::traits::SearchResult, session: &str) -> bool {
+    holder_session(row) == Some(session)
 }
 
 /// Main's holder write for a caller without a session: the four fields as
@@ -823,6 +839,17 @@ mod tests {
         assert!(touch(&mut task, "A", NOW, &ts(0)));
         assert_eq!(task["claim"]["seen_at"], json!(ts(0)));
         assert!(!touch(&mut task, "A", NOW, &ts(0)), "not due again");
+    }
+
+    /// #598's holder read: a padded id is the session it names, and a blank
+    /// or missing one is no holder.
+    #[test]
+    fn the_holder_session_is_trimmed_and_blank_is_unheld() {
+        let padded = json!({ "session_id": " ses-a " });
+        assert_eq!(holder_of(Some(&padded)), Some("ses-a"));
+        assert_eq!(holder_of(Some(&json!({ "session_id": "  " }))), None);
+        assert_eq!(holder_of(Some(&json!({}))), None);
+        assert_eq!(holder_of(None), None);
     }
 
     #[test]

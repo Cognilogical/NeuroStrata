@@ -14492,11 +14492,7 @@ async fn handle_guard_validate(
             // preflight passes when an InProgress task exists in the namespace.
             let effective_session_id: String = if session_id.is_empty() || session_id == "unknown" {
                 active_task_row
-                    .and_then(|m| {
-                        crate::task::claim::legacy_view_of(m.payload.metadata.get("task"))
-                            .session_id
-                    })
-                    .filter(|s| !s.trim().is_empty())
+                    .and_then(crate::task::claim::holder_session)
                     .map(String::from)
                     .unwrap_or_default()
             } else {

@@ -4,7 +4,7 @@
 //! (snapshot, guard, lookup credit, receipts) asks [`active_task_for`], so they
 //! cannot disagree. A call without a session keeps each caller's own code.
 
-use crate::task::gate;
+use crate::task::{claim, gate};
 use crate::traits::SearchResult;
 
 /// A call that names its session. Built only when the session id is present.
@@ -24,16 +24,6 @@ pub struct Resolved<'a> {
     pub held_by_another: bool,
 }
 
-fn holder_session(row: &SearchResult) -> Option<&str> {
-    row.payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("session_id"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
 fn updated_at(row: &SearchResult) -> &str {
     row.payload
         .metadata
@@ -41,11 +31,6 @@ fn updated_at(row: &SearchResult) -> &str {
         .and_then(|t| t.get("updated_at"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
-}
-
-/// Whether `row` is held by the caller's own session.
-pub fn held_by(row: &SearchResult, caller: &Caller<'_>) -> bool {
-    holder_session(row) == Some(caller.session_id)
 }
 
 /// The latest of `rows` by `updated_at` (ISO stamps sort as text), then by
@@ -67,7 +52,7 @@ fn latest<'a>(rows: impl Iterator<Item = &'a SearchResult>) -> Option<&'a Search
 /// away, shows the row only when no other live session holds it:
 ///
 /// ```ignore
-/// match holder_session(row) {
+/// match claim::holder_session(row) {
 ///     None => true,
 ///     Some(s) if s == caller.session_id => true,
 ///     Some(_) => gate::age_secs(row.payload.metadata.get("task"), &["updated_at"], now)
@@ -103,8 +88,8 @@ pub fn active_task_for<'a>(
             .folder
             .is_some_and(|folder| gate::task_in_worktree(r, folder))
     };
-    let own = latest(active().filter(|r| held_by(r, caller) && in_folder(r)))
-        .or_else(|| latest(active().filter(|r| held_by(r, caller))));
+    let own = latest(active().filter(|r| claim::held_by(r, caller.session_id) && in_folder(r)))
+        .or_else(|| latest(active().filter(|r| claim::held_by(r, caller.session_id))));
     if let Some(row) = own {
         return Some(Resolved {
             row,
@@ -114,7 +99,7 @@ pub fn active_task_for<'a>(
     latest(active().filter(|r| in_folder(r) && fallback_allowed(r, caller, now))).map(|row| {
         Resolved {
             row,
-            held_by_another: holder_session(row).is_some_and(|h| h != caller.session_id),
+            held_by_another: claim::holder_session(row).is_some_and(|h| h != caller.session_id),
         }
     })
 }
@@ -135,7 +120,7 @@ pub fn accepts_named(
     let Some(named) = rows.iter().find(|r| r.id == named_id && is_active(r)) else {
         return false;
     };
-    held_by(named, caller)
+    claim::held_by(named, caller.session_id)
         || active_task_for(rows, caller, now, &is_active)
             .is_some_and(|resolved| resolved.row.id == named_id)
 }

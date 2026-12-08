@@ -1826,10 +1826,7 @@ fn persist_session_file_dropping_stale(
     }
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
-        let holder = claim::legacy_view_of(task_obj)
-            .session_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let holder = claim::holder_of(task_obj);
         // A claim without a session id leaves the map as it is.
         if let Some(holder) = holder {
             let status = task_obj
