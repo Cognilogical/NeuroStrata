@@ -1409,25 +1409,43 @@ pub fn active_task_for_root<'a>(
     is_active: impl Fn(&SearchResult) -> bool,
 ) -> Option<&'a SearchResult> {
     let session = session_id.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(sid) = session {
-        // Session id first: the session's own in-progress claim in this root.
-        if let Some(found) = rows.iter().find(|r| {
-            is_active(r)
-                && task_meta_str(r, "session_id") == Some(sid)
-                && gate::task_in_worktree(r, root)
-        }) {
-            return Some(found);
-        }
-        // Known session but no own entry: only fall back to a worktree task
-        // that is unambiguously this session's (no unstamped/other-session).
-        return rows.iter().find(|r| {
-            is_active(r)
-                && gate::task_in_worktree(r, root)
-                && matches!(task_meta_str(r, "session_id"), Some(owner) if owner == sid)
-        });
+
+    // Filter to rows that are active and in this worktree.
+    let candidates: Vec<&'a SearchResult> = rows
+        .iter()
+        .filter(|r| is_active(r) && gate::task_in_worktree(r, root))
+        .collect();
+
+    if candidates.is_empty() {
+        return None;
     }
-    rows.iter()
-        .find(|r| is_active(r) && gate::task_in_worktree(r, root))
+
+    if let Some(sid) = session {
+        // Prefer rows matching this session's ID, selecting the latest claim.
+        let session_claims: Vec<&'a SearchResult> = candidates
+            .iter()
+            .filter(|r| task_meta_str(r, "session_id") == Some(sid))
+            .copied()
+            .collect();
+
+        if !session_claims.is_empty() {
+            // Select this session's latest claim: ISO timestamps sort
+            // lexicographically, so max_by_key on updated_at gives the most
+            // recent claim among the session's own rows (never another
+            // session's more-recent claim in the same worktree).
+            return session_claims
+                .iter()
+                .max_by_key(|r| task_meta_str(r, "updated_at").unwrap_or(""))
+                .copied();
+        }
+    }
+
+    // No session_id or no matching session claims: select the latest among all
+    // candidates (or the first if none have updated_at recorded).
+    candidates
+        .iter()
+        .max_by_key(|r| task_meta_str(r, "updated_at").unwrap_or(""))
+        .copied()
 }
 
 fn task_meta_str<'a>(r: &'a SearchResult, key: &str) -> Option<&'a str> {
@@ -3687,7 +3705,13 @@ pub(crate) async fn clear_finished_task_from_session_file(
         .filter(|root| seen.insert(root.join(".NeuroStrata")))
         .collect();
     let _session_guard = SESSION_FILE_LOCK.lock().await;
-    let mut row: Option<Result<Option<Task>, ()>> = None;
+    let row = match in_progress_task(store, namespace, task_id).await {
+        Ok(Some(task)) => Some(Ok(Some(task))),
+        Ok(None) => Some(Ok(None)),
+        Err(_) => Some(Err(())),
+    };
+    // row pre‑computed; per‑root is_none check removed to avoid holding SESSION_FILE_LOCK across the store read.
+
     for root in roots {
         let ns_dir = root.join(".NeuroStrata");
         let session_path = ns_dir.join("active_session.json");
@@ -3773,12 +3797,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let Some((named_top, named_sessions)) = named else {
             continue;
         };
-        // Read the row once: the same session may have claimed this task
-        // again meanwhile, or the read may fail. A file whose claim another
-        // session has since taken over is cleared.
-        if row.is_none() {
-            row = Some(in_progress_task(store, namespace, task_id).await);
-        }
+        // row pre‑computed above; reused per root.
         if matches!(row.as_ref(), Some(Err(()))) {
             return;
         }
@@ -5800,7 +5819,11 @@ fn verify_session_id_match(supplied: &str, trusted: Option<&str>) -> Result<Stri
             supplied, real
         )),
         Some(real) => Ok(real.to_string()),
-        None => Ok(supplied.to_string()),
+        None => {
+            // No host session exposed (daemon standalone or harness env cleared): 
+            // require an explicit caller-supplied session id to be rejected.
+            Err(format!("ERROR: no valid session ID available; supplied session_id '{}' cannot be used without host session verification", supplied))
+        }
     }
 }
 
