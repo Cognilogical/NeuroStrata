@@ -9,6 +9,14 @@
 # Refuses tracked dirty trees unless EVAL_ALLOW_DIRTY=1. The runner requires
 # every expected test to print `test <name> ... ok` and requires zero ignored
 # tests, so a renamed test or a zero-match filter cannot pass silently.
+#
+# Same-path reruns: an in-checkout --json path that already holds a receipt
+# is accepted only when the receipt carries the schema marker this script
+# writes ("schema": "remediation-eval-receipt"). Receipts written before the
+# marker existed are refused like any other existing file; delete such a
+# pre-marker receipt once and rerun -- the new run writes a marked receipt
+# and later reruns to the same path work. The refusal prints this note when
+# it recognizes the legacy shape.
 set -euo pipefail
 
 suite=""
@@ -186,6 +194,13 @@ if [ -n "$out" ]; then
         if [ -f "$out_abs" ] && [ ! -L "$out_abs" ]; then
           if jq -e '(.run_id|type=="string") and (.suite|type=="string") and (.verdict|type=="string") and (.commit|type=="string") and (.expected|type=="array") and (.passed|type=="number") and (.failed|type=="number") and (.ignored|type=="number") and (.thresholds|type=="object") and (.schema=="remediation-eval-receipt")' "$out_abs" >/dev/null 2>&1; then
             own_receipt=1
+          elif jq -e '(.run_id|type=="string") and (.suite|type=="string") and ((.verdict=="PASS") or (.verdict=="FAIL")) and (.commit|type=="string") and (.expected|type=="array") and (.passed|type=="number") and (.failed|type=="number") and (.ignored|type=="number") and (.thresholds|type=="object") and (has("schema")|not)' "$out_abs" >/dev/null 2>&1; then
+            # F4: the file is a receipt written before the schema marker
+            # existed (the nine legacy fields, no marker). It stays refused
+            # -- the marker is what tells an own receipt from a look-alike
+            # -- but name the one-time manual step instead of refusing with
+            # no explanation.
+            echo "note: $out looks like a pre-marker receipt written before receipts carried the schema marker; delete it once and rerun -- the new run writes a marked receipt and later reruns to the same path work" >&2
           fi
         fi
         if [ "$own_receipt" -ne 1 ]; then

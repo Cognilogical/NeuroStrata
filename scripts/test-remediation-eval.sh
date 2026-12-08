@@ -381,4 +381,30 @@ EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
 jq -e '.schema == "remediation-eval-receipt"' "$r3_out" >/dev/null \
   || fail "R3: CLI receipt missing schema marker"
 
+# R4: a pre-marker (legacy) receipt -- the nine fields the pre-marker writer
+# emitted, no schema marker -- is refused, but the refusal names the one-time
+# manual step; after deleting it, consecutive reruns to the same path succeed
+# (F4: #491's own reproduction must not fail once per existing receipt with
+# no explanation).
+r4_dir=$(mktemp -d "$root/.r4-test.XXXXXX")
+r4_out="$r4_dir/r4-legacy.json"
+printf '{"suite":"quick-pass","commit":"abc","run_id":"legacy-1","passed":1,"failed":0,"ignored":0,"expected":["t1"],"thresholds":{"ignored":0},"verdict":"PASS"}\n' > "$r4_out"
+if EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$r4_out" >/dev/null 2>"$tmp/r4.err"; then
+  fail "R4: pre-marker receipt was accepted"
+fi
+case "$(cat "$tmp/r4.err")" in
+  *"pre-marker receipt"*) ;;
+  *) fail "R4: refusal did not name the pre-marker step: $(cat "$tmp/r4.err")" ;;
+esac
+[ -f "$r4_out" ] || fail "R4: refused legacy receipt was deleted"
+rm -f -- "$r4_out"
+EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$r4_out" >/dev/null \
+  || fail "R4: first run after deleting the legacy receipt failed"
+EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$r4_out" >/dev/null \
+  || fail "R4: second consecutive run to the same path failed"
+rm -rf "$r4_dir"
+
 echo "remediation-eval self-test: PASS"
