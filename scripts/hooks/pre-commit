@@ -342,3 +342,4 @@ fi
 # receipts are written post-dispatch by the graph/ontology tools themselves.
 
 exit 0
+# neurostrata-hook-sha256: ef76fa1ea69010c6a307895207edbd7f73429aafdedae3eac407ed9a9164a36f
