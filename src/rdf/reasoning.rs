@@ -1209,45 +1209,63 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             continue;
         }
         // Chain N member triples from t.subject to t.object across the full
-        // property list [p1, ..., pk] (supports >2-step chains).
-        let mut members: Vec<oxrdf::Triple> = Vec::with_capacity(chain_nodes.len());
-        let mut cur_nb = t.subject.clone();
-        let mut ok = true;
-        for (i, pi) in chain_nodes.iter().enumerate() {
-            let last = i + 1 == chain_nodes.len();
-            let mut best: Option<oxrdf::Triple> = None;
-            for m in g.triples_with_pred(pi.as_str()) {
-                if member_nb(m) != &cur_nb {
+        // property list [p1, ..., pk] (supports >2-step chains). Backtrack so a
+        // dead-end lexicographically-first branch at an intermediate hop does not
+        // mask a valid later branch (#602).
+        fn dfs_prp_spo2(
+            g: &AuditGraph,
+            chain: &[oxrdf::NamedNode],
+            hop: usize,
+            cur: &oxrdf::NamedOrBlankNode,
+            target: &oxrdf::Term,
+            path: &mut Vec<oxrdf::Triple>,
+            visited: &mut HashSet<(usize, oxrdf::NamedOrBlankNode)>,
+        ) -> bool {
+            if hop == chain.len() {
+                return false;
+            }
+            let last = hop + 1 == chain.len();
+            let mut candidates: Vec<oxrdf::Triple> = g
+                .triples_with_pred(chain[hop].as_str())
+                .filter(|m| member_nb(m) == cur)
+                .filter(|m| !last || &m.object == target)
+                .cloned()
+                .collect();
+            candidates.sort_by(|a, b| nt_triple(a).cmp(&nt_triple(b)));
+            for m in candidates {
+                if last {
+                    path.push(m);
+                    return true;
+                }
+                let Some(next_nb) = term_to_nb(&m.object) else {
+                    continue;
+                };
+                let state = (hop + 1, next_nb.clone());
+                if !visited.insert(state) {
                     continue;
                 }
-                if last && m.object != t.object {
-                    continue;
+                path.push(m.clone());
+                if dfs_prp_spo2(g, chain, hop + 1, &next_nb, target, path, visited) {
+                    return true;
                 }
-                match &best {
-                    Some(b) => {
-                        if nt_triple(m) < nt_triple(b) {
-                            best = Some(m.clone());
-                        }
-                    }
-                    None => best = Some(m.clone()),
-                }
+                path.pop();
+                // keep visited: same (hop,node) suffix is a dead end
             }
-            match best {
-                Some(m) => {
-                    let Some(nb) = term_to_nb(&m.object) else {
-                        ok = false;
-                        break;
-                    };
-                    cur_nb = nb;
-                    members.push(m);
-                }
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
+            false
         }
-        if !ok {
+
+        let mut members: Vec<oxrdf::Triple> = Vec::with_capacity(chain_nodes.len());
+        let mut visited: HashSet<(usize, oxrdf::NamedOrBlankNode)> = HashSet::new();
+        visited.insert((0, t.subject.clone()));
+        if !dfs_prp_spo2(
+            g,
+            &chain_nodes,
+            0,
+            &t.subject,
+            &t.object,
+            &mut members,
+            &mut visited,
+        ) {
             continue;
         }
         let mut premises = vec![ax.clone()];
@@ -1544,18 +1562,64 @@ fn audit_scm_spo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         .into_iter()
         .filter(|p| !p.iter().any(|x| nt_triple(x) == concl_nt))
         .collect();
-    // Prefer grounded, acyclic witnesses (#585): fewest non-base premises,
+    // Prefer grounded, acyclic witnesses (#585/#602): prefer candidates whose
+    // midpoint sits on a finite base-only rdfs:subPropertyOf chain s ->* mid ->* o,
+    // then shortest total grounded path length, then fewest non-base premises,
     // then lexicographic premise tuple for determinism.
+    fn base_spo_distance(
+        g: &AuditGraph,
+        src: &oxrdf::NamedOrBlankNode,
+        dst: &oxrdf::Term,
+    ) -> Option<usize> {
+        if &nb_to_term(src) == dst {
+            return Some(0);
+        }
+        let mut q: std::collections::VecDeque<(oxrdf::NamedOrBlankNode, usize)> =
+            std::collections::VecDeque::new();
+        let mut seen: HashSet<oxrdf::NamedOrBlankNode> = HashSet::new();
+        q.push_back((src.clone(), 0));
+        seen.insert(src.clone());
+        while let Some((cur, d)) = q.pop_front() {
+            for ax in g.triples_with_subject(&cur) {
+                if ax.predicate.as_str() != RDFS_SUBPROP_OF {
+                    continue;
+                }
+                if !g.is_base(&nt_triple(ax)) {
+                    continue;
+                }
+                if &ax.object == dst {
+                    return Some(d + 1);
+                }
+                let Some(nb) = term_to_nb(&ax.object) else {
+                    continue;
+                };
+                if seen.insert(nb.clone()) {
+                    q.push_back((nb, d + 1));
+                }
+            }
+        }
+        None
+    }
     let mut ranked = well_founded;
     ranked.sort_by(|a, b| {
-        let na = a.iter().filter(|p| !g.is_base(&nt_triple(p))).count();
-        let nb = b.iter().filter(|p| !g.is_base(&nt_triple(p))).count();
-        na.cmp(&nb).then_with(|| {
-            a.iter()
-                .map(nt_triple)
-                .collect::<Vec<_>>()
-                .cmp(&b.iter().map(nt_triple).collect::<Vec<_>>())
-        })
+        let key = |p: &Vec<oxrdf::Triple>| {
+            let (d1, d2) = if p.len() == 2 {
+                let mid = term_to_nb(&p[0].object);
+                let d1 = base_spo_distance(g, &t.subject, &p[0].object);
+                let d2 = mid
+                    .as_ref()
+                    .and_then(|m| base_spo_distance(g, m, &t.object));
+                (d1, d2)
+            } else {
+                (None, None)
+            };
+            let grounded = d1.is_some() && d2.is_some();
+            let total = d1.unwrap_or(usize::MAX / 2) + d2.unwrap_or(usize::MAX / 2);
+            let non_base = p.iter().filter(|x| !g.is_base(&nt_triple(x))).count();
+            let lex = p.iter().map(nt_triple).collect::<Vec<_>>();
+            (!grounded, total, non_base, lex)
+        };
+        key(a).cmp(&key(b))
     });
     ranked
         .into_iter()
@@ -1786,10 +1850,13 @@ fn audit_cls_oo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         // Walk the RDF list, considering all matching rdf:first/rdf:rest arcs
         // (malformed multi-arcs) and emitting a proof per matching member arc
         // using only the prefix cells needed to reach that member (#585).
-        let mut stack: Vec<(oxrdf::Term, Vec<oxrdf::Triple>, HashSet<String>)> =
-            vec![(ax.object.clone(), Vec::new(), HashSet::new())];
+        // Use a parent-pointer arena so prefixes are not cloned per cell; only the
+        // matching member's prefix is materialized (#602).
+        let mut arena: Vec<(oxrdf::Triple, oxrdf::Triple, Option<usize>)> = Vec::new();
+        let mut stack: Vec<(oxrdf::Term, Option<usize>, HashSet<String>)> =
+            vec![(ax.object.clone(), None, HashSet::new())];
         let mut fuel = g.all.len().saturating_mul(4).saturating_add(16);
-        while let Some((cur, path_cells, visited)) = stack.pop() {
+        while let Some((cur, prefix_tail, visited)) = stack.pop() {
             if fuel == 0 {
                 break;
             }
@@ -1822,15 +1889,25 @@ fn audit_cls_oo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             }
             for first in &firsts {
                 for rest in &rests {
-                    let mut prefix = path_cells.clone();
-                    prefix.push(first.clone());
-                    prefix.push(rest.clone());
+                    let idx = arena.len();
+                    arena.push((first.clone(), rest.clone(), prefix_tail));
                     if first.object == t_subject_term {
+                        let mut pairs: Vec<(oxrdf::Triple, oxrdf::Triple)> = Vec::new();
+                        let mut cur_idx = Some(idx);
+                        while let Some(i) = cur_idx {
+                            let (f, r, parent) = &arena[i];
+                            pairs.push((f.clone(), r.clone()));
+                            cur_idx = *parent;
+                        }
+                        pairs.reverse();
                         let mut premises = vec![ax.clone()];
-                        premises.extend(prefix.clone());
+                        for (f, r) in pairs {
+                            premises.push(f);
+                            premises.push(r);
+                        }
                         cand.push(premises);
                     }
-                    stack.push((rest.object.clone(), prefix, next_visited.clone()));
+                    stack.push((rest.object.clone(), Some(idx), next_visited.clone()));
                 }
             }
         }
@@ -2621,6 +2698,67 @@ mod tests {
             )),
             "unterminated property chain must not produce a false entailment"
         );
+    }
+
+    #[test]
+    fn prp_spo2_backtracks_over_dead_end_intermediate_hop() {
+        // 3-hop chain p1,p2,p3 => p. Hop 0 from :a has b1 (lexicographically
+        // first) and b2. b1 is a dead end for p2->p3, b2 reaches :d via :c.
+        let mut base = list_triples(
+            "http://ex.org/L",
+            &["http://ex.org/p1", "http://ex.org/p2", "http://ex.org/p3"],
+        );
+        base.push(ex_tb("http://ex.org/p", EX_CHAIN, "http://ex.org/L_c0"));
+        // dead-end first branch at hop 1
+        base.push(ex_tb(
+            "http://ex.org/a",
+            "http://ex.org/p1",
+            "http://ex.org/b1",
+        ));
+        // valid branch
+        base.push(ex_tb(
+            "http://ex.org/a",
+            "http://ex.org/p1",
+            "http://ex.org/b2",
+        ));
+        base.push(ex_tb(
+            "http://ex.org/b2",
+            "http://ex.org/p2",
+            "http://ex.org/c",
+        ));
+        base.push(ex_tb(
+            "http://ex.org/c",
+            "http://ex.org/p3",
+            "http://ex.org/d",
+        ));
+
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("dead-end branch must not block valid prp-spo2 certification");
+        let conclusion = ex_tb("http://ex.org/a", "http://ex.org/p", "http://ex.org/d");
+        assert!(
+            out.inferred_triples.contains(&conclusion),
+            "expected prp-spo2 conclusion to be inferred"
+        );
+        let step = out
+            .certificate
+            .steps
+            .iter()
+            .find(|s| s.rule == Owl2RlRuleId::PrpSpo2 && s.conclusion == nt_triple(&conclusion))
+            .expect("expected certified prp-spo2 step");
+        assert!(step.premises.iter().any(|p| p
+            == &nt_triple(&ex_tb(
+                "http://ex.org/a",
+                "http://ex.org/p1",
+                "http://ex.org/b2"
+            ))));
+        assert!(!step.premises.iter().any(|p| p
+            == &nt_triple(&ex_tb(
+                "http://ex.org/a",
+                "http://ex.org/p1",
+                "http://ex.org/b1"
+            ))));
+        all_inferred_are_certified(&out);
     }
 
     #[test]
@@ -3470,6 +3608,24 @@ mod tests {
         let out = ReasoningAdapter::new()
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
             .expect("grounded alternative should avoid cyclic proof rejection");
+        all_inferred_are_certified(&out);
+    }
+
+    #[test]
+    fn scm_spo_prefers_grounded_base_path_over_cyclic_codex_case() {
+        // Codex #602: C lexically before D. Base: A->C, C->A, A->D, D->E, E->B.
+        // Witness via C (A->C base, C->B inferred through C->A + A->B cycle) must not
+        // be chosen over grounded witness via D (A->D base, D->B grounded via D->E,E->B).
+        let base = vec![
+            ex_tb("http://ex.org/A", RDFS_SUBPROP_OF, "http://ex.org/C"),
+            ex_tb("http://ex.org/C", RDFS_SUBPROP_OF, "http://ex.org/A"),
+            ex_tb("http://ex.org/A", RDFS_SUBPROP_OF, "http://ex.org/D"),
+            ex_tb("http://ex.org/D", RDFS_SUBPROP_OF, "http://ex.org/E"),
+            ex_tb("http://ex.org/E", RDFS_SUBPROP_OF, "http://ex.org/B"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("grounded base-path witness must avoid cyclic scm-spo proof");
         all_inferred_are_certified(&out);
     }
 
