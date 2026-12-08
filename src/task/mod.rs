@@ -7148,20 +7148,24 @@ pub async fn handle_task_complete(
                     {
                         lbs.enrich_payload_for_batch(&namespace, &new_id, &mut payload)
                             .await;
-                        if let Ok((stub_writes, stub_edges)) = lbs
+                        let (stub_writes, stub_edges) = lbs
                             .rewrite_targets_and_stub_nodes_for_batch(
                                 &namespace,
                                 &new_id,
                                 &mut payload,
                             )
                             .await
-                        {
-                            for w in stub_writes {
-                                batch_writes.push(w);
-                            }
-                            for e in stub_edges {
-                                batch_edges.push(e);
-                            }
+                            .map_err(|e| {
+                                format!(
+                                    "ERROR: could not rewrite edge targets and stub nodes: {}",
+                                    e
+                                )
+                            })?;
+                        for w in stub_writes {
+                            batch_writes.push(w);
+                        }
+                        for e in stub_edges {
+                            batch_edges.push(e);
                         }
                         let mention_edges = lbs
                             .mention_edge_deltas_for_batch(&namespace, &new_id, &mut payload)
@@ -23390,63 +23394,91 @@ exit 0
     // --- #532 atomic completion acceptance ---
 
     #[tokio::test]
-    async fn completion_batch_fault_leaves_store_unchanged() {
+    async fn completion_batch_fault_leaves_store_unchanged_at_every_write_position() {
         let inner = store_with_namespace("MyProj").await;
         let id = create_task(&inner, "MyProj", "atomic work", 2).await;
         claim(&inner, &id).await;
-        // arm fail before commit (after 0 writes inside batch = pre-commit)
         let lbs = crate::traits::AsAny::as_any(inner.as_ref())
             .downcast_ref::<crate::store::ladybug::LadybugStore>()
             .expect("ladybug");
-        lbs.set_action_batch_fail_after_writes(Some(0));
 
-        let err = handle_task_complete(
-            json!({
-                "id": id,
-                "namespace": "MyProj",
-                "session_id": "sess-atomic-fault",
-                "follow_up_tasks": [{"title": "should not exist"}],
-                "memory": { "content": "lesson" }
-            }),
-            Arc::new(StubEmbedder),
-            inner.clone(),
-            None,
-            Arc::new(crate::events::ThalamicBus::new(16)),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.to_lowercase().contains("injected action batch"),
-            "expected injected batch failure, got: {err}"
-        );
+        // One line per row, order-independent: every field the batch can
+        // touch must come back byte-identical after a rolled-back attempt.
+        let snapshot = |rows: Vec<crate::traits::SearchResult>| {
+            let mut out: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}|{}|{}|{}",
+                        r.id, r.payload.content, r.payload.memory_type, r.payload.metadata
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let before = snapshot(inner.list("MyProj", None, None).await.unwrap());
 
-        let (task, _) = load_task(&inner, "MyProj", &id).await.unwrap();
-        assert_eq!(
-            task.status(),
-            Status::InProgress,
-            "parent must remain in_progress"
-        );
-        let rows = inner.list("MyProj", None, None).await.unwrap();
-        assert!(
-            rows.iter()
-                .all(|r| !r.payload.content.contains("should not exist")),
-            "no follow-up row"
-        );
-        assert!(
-            rows.iter().all(|r| r.id != completion_event_outbox_id(&id)),
-            "no outbox row"
-        );
-        // no extracted memory for this task
-        let extracted = rows.iter().any(|m| {
-            m.id != id
-                && m.payload
-                    .metadata
-                    .get("extracted_from")
-                    .and_then(|v| v.as_array())
-                    .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(id.as_str())))
-        });
-        assert!(!extracted, "no extracted memory");
+        // Fail after every staged write position in turn: the pre-commit
+        // position (0) and then after each parent/follow-up/extracted/
+        // registry/outbox row. The first limit past the batch's write count
+        // commits, which both proves the loop covered every position and
+        // leaves the store usable.
+        let mut failed_positions = Vec::new();
+        let mut committed_at = None;
+        for fail_after in 0..16 {
+            lbs.set_action_batch_fail_after_writes(Some(fail_after));
+            let result = handle_task_complete(
+                json!({
+                    "id": id,
+                    "namespace": "MyProj",
+                    "session_id": "sess-atomic-fault",
+                    "follow_up_tasks": [{"title": "should not exist"}],
+                    "memory": { "content": "lesson" }
+                }),
+                Arc::new(StubEmbedder),
+                inner.clone(),
+                None,
+                Arc::new(crate::events::ThalamicBus::new(16)),
+            )
+            .await;
+            match result {
+                Err(err) => {
+                    assert!(
+                        err.to_lowercase().contains("injected action batch"),
+                        "position {fail_after}: expected injected batch failure, got: {err}"
+                    );
+                    assert_eq!(
+                        snapshot(inner.list("MyProj", None, None).await.unwrap()),
+                        before,
+                        "position {fail_after}: a rolled-back batch must leave every row unchanged"
+                    );
+                    let (task, _) = load_task(&inner, "MyProj", &id).await.unwrap();
+                    assert_eq!(
+                        task.status(),
+                        Status::InProgress,
+                        "position {fail_after}: parent must remain in_progress"
+                    );
+                    failed_positions.push(fail_after);
+                }
+                Ok(_) => {
+                    committed_at = Some(fail_after);
+                    break;
+                }
+            }
+        }
         lbs.set_action_batch_fail_after_writes(None);
+        let committed_at =
+            committed_at.expect("the completion commits once the fault is past every write");
+        assert_eq!(
+            failed_positions,
+            (0..committed_at).collect::<Vec<_>>(),
+            "every write position before the commit must be exercised"
+        );
+        assert!(
+            committed_at >= 4,
+            "expected at least parent/follow-up/extracted/outbox positions, got {committed_at}"
+        );
     }
 
     #[tokio::test]
