@@ -137,4 +137,31 @@ theorem revive_only_for_holder_session :
   intro status relation state h
   cases status <;> cases relation <;> cases state <;> simp_all
 
+/-- Whether a session start that replaces the holder's session may rename the
+claim's holder: a live claim always; a claim its own session's end closed only
+within `grace` seconds of that end; any other claim never. -/
+@[simp]
+def handoverAllowed (state : ClaimState) (secsSinceEnd : Option Int) (grace : Int) : Bool :=
+  match state, secsSinceEnd with
+  | .live, _ => true
+  | .endedByHolderSession, some s => decide (s ≤ grace)
+  | _, _ => false
+
+/-- A claim its own session ended longer ago than the grace is not handed over. -/
+theorem handover_outside_grace_refused :
+    ∀ (secs grace : Int), grace < secs →
+      handoverAllowed .endedByHolderSession (some secs) grace = false := by
+  intro secs grace h
+  have hn : ¬ secs ≤ grace := Int.not_le.mpr h
+  simp [hn]
+
+/-- A claim that went stale, or that something other than its own session
+ended, is never handed over: another session claims it the usual way. -/
+theorem handover_never_for_other_ends :
+    ∀ (secs : Option Int) (grace : Int),
+      handoverAllowed .endedOther secs grace = false ∧
+      handoverAllowed .stale secs grace = false := by
+  intro secs grace
+  cases secs <;> simp
+
 end NeuroStrata.TaskClaim

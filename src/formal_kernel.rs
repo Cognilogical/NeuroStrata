@@ -397,6 +397,23 @@ pub const fn evaluate_claim_decision(
     }
 }
 
+/// Whether a session start that replaces the holder's session may move the
+/// claim to the new session: a live claim always; a claim its own session's
+/// end closed only within `grace_secs` of that end (on `/clear` the old
+/// session's end arrives just before the new start); any other claim never,
+/// so it is claimed the usual way.
+pub const fn handover_allowed(
+    state: KernelClaimState,
+    secs_since_end: Option<i64>,
+    grace_secs: i64,
+) -> bool {
+    match (state, secs_since_end) {
+        (KernelClaimState::Live, _) => true,
+        (KernelClaimState::EndedByHolderSession, Some(s)) => s <= grace_secs,
+        _ => false,
+    }
+}
+
 /// Tag string for a task-claim decision: "idempotent_same_session", "refuse_live_holder",
 /// "takeover_stale_holder", "claim_from_open", "delegate_to_fsm", "revive_own_ended".
 pub const fn claim_decision_tag(d: KernelClaimDecision) -> &'static str {
@@ -4084,6 +4101,21 @@ mod tests {
                 ),
                 KernelClaimDecision::ReviveOwnEnded
             );
+        }
+    }
+
+    #[test]
+    fn handover_outside_grace_refused() {
+        use KernelClaimState as S;
+        assert!(handover_allowed(S::Live, None, 60));
+        assert!(handover_allowed(S::EndedByHolderSession, Some(0), 60));
+        assert!(handover_allowed(S::EndedByHolderSession, Some(60), 60));
+        assert!(!handover_allowed(S::EndedByHolderSession, Some(61), 60));
+        assert!(!handover_allowed(S::EndedByHolderSession, None, 60));
+        for state in [S::EndedOther, S::Stale] {
+            for secs in [None, Some(0), Some(61)] {
+                assert!(!handover_allowed(state, secs, 60), "{state:?} {secs:?}");
+            }
         }
     }
 
