@@ -11995,3 +11995,207 @@ describe('session start, end and compaction reports', () => {
     }
   })
 })
+
+import { queuePendingSessionEvent } from './dist/index.js'
+
+describe('pending lifecycle reports stay until the daemon takes them', () => {
+  /** Records each report; `state.status` answers it ('hang' never does). */
+  function daemon(status = 200) {
+    const reports = []
+    const state = { status }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        if (req.url !== '/session/event') {
+          res.writeHead(503)
+          res.end()
+          return
+        }
+        if (state.status === 'hang') return
+        reports.push(JSON.parse(text))
+        res.writeHead(state.status, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({ ok: state.status === 200, did: [], skipped: null })
+        )
+      })
+    })
+    return new Promise((done) =>
+      server.listen(0, '127.0.0.1', () =>
+        done({
+          reports,
+          state,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          close() {
+            server.closeAllConnections?.()
+            server.close()
+          }
+        })
+      )
+    )
+  }
+
+  function folder() {
+    const root = mkdtempSync(join(tmpdir(), 'ns-pending-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    return root
+  }
+
+  const pendingOf = (root) =>
+    JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    ).pending_events ?? []
+
+  const report = (kind, session) => ({
+    namespace: 'LifecycleNs',
+    session_id: session,
+    folder: '/repo',
+    kind
+  })
+
+  it('a report in flight stays in the file, so a killed runner loses nothing', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      queuePendingSessionEvent(root, report('end', 'ses-a'))
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const flushing = client.flushSessionEvents(root)
+      await new Promise((r) => setTimeout(r, 200))
+      assert.equal(pendingOf(root).length, 1, 'still on disk while posting')
+      assert.equal(await flushing, false)
+      const [kept] = pendingOf(root)
+      assert.equal(kept.body.kind, 'end')
+      assert.equal(typeof kept.id, 'string')
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('reports go out oldest first and each leaves the file once taken', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      // Appended out of order, as a re-queue after a concurrent report was.
+      queuePendingSessionEvent(root, report('start', 'ses-b'), now - 1000)
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - 2000)
+      const ids = pendingOf(root).map((e) => e.id)
+      assert.equal(new Set(ids).size, 2, `distinct ids: ${ids}`)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => r.kind),
+        ['end', 'start']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report the daemon failed stays, the ones it took leave', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - 2000)
+      queuePendingSessionEvent(root, report('start', 'ses-b'), now - 1000)
+      const second = pendingOf(root)[1].id
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      // The daemon takes the first, then fails.
+      const original = client.postSessionEvent.bind(client)
+      let calls = 0
+      client.postSessionEvent = async (b) =>
+        ++calls === 1 ? original(b) : { ok: false, status: 503 }
+      assert.equal(await client.flushSessionEvents(root), false)
+      assert.deepEqual(
+        pendingOf(root).map((e) => [e.id, e.body.kind]),
+        [[second, 'start']]
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('a queued handoff keeps no transcript text in the checkout', () => {
+  it('the excerpt is read again from the transcript when the report goes out', async () => {
+    const reports = []
+    const state = { status: 503 }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        if (req.url === '/session/event') reports.push(JSON.parse(text))
+        res.writeHead(state.status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: state.status === 200, did: [] }))
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+    const root = mkdtempSync(join(tmpdir(), 'ns-excerpt-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const transcript = join(root, 'transcript.jsonl')
+    const said = 'The deploy key is in the vault entry named prod'
+    writeFileSync(
+      transcript,
+      JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: said }] }
+      })
+    )
+    try {
+      await lifecycleInitialize({
+        config: { endpoint, namespace: 'LifecycleNs', bearerToken: 't' },
+        projectDir: root
+      })
+      await writeSessionHandoff(
+        {
+          hook_event_name: 'SessionEnd',
+          session_id: 'ses-a',
+          reason: 'logout',
+          transcript_path: transcript
+        },
+        {}
+      )
+      assert.equal(reports[0].excerpt, said, 'the first try carries it')
+      const file = readFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        'utf8'
+      )
+      assert.ok(!file.includes(said), `the file keeps no excerpt: ${file}`)
+      assert.equal(JSON.parse(file).pending_events.length, 1)
+      state.status = 200
+      reports.length = 0
+      // The next report sends the pending one first.
+      await reportSessionStart({ session_id: 'ses-b', source: 'startup' }, {})
+      assert.deepEqual(
+        reports.map((r) => r.kind),
+        ['end', 'start']
+      )
+      assert.equal(reports[0].excerpt, said, 'the retry carries it again')
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})

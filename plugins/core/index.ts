@@ -38,7 +38,7 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 
@@ -2258,10 +2258,18 @@ export function renderHandoffs(handoffs: SessionHandoff[] | undefined): string {
 }
 
 interface PendingSessionEvent {
+  /** Names the report so the runner that delivers it removes only it. */
+  id: string
   at: number
+  /** The report without its excerpt: transcript text stays out of the
+   *  checkout, where `.NeuroStrata/` may be committed. */
   body: SessionEventBody
+  /** The transcript the excerpt is read from again when the report goes out. */
+  transcript_path?: string
 }
 
+/** The pending reports still worth sending, oldest first: a report queued
+ *  again after a failure must not go out after one queued meanwhile. */
 function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
   if (!Array.isArray(raw)) return []
   return raw
@@ -2273,7 +2281,11 @@ function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
         typeof (e as PendingSessionEvent).body === 'object' &&
         (e as PendingSessionEvent).body !== null
     )
+    .map((e, i) =>
+      typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` }
+    )
     .filter((e) => now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
+    .sort((a, b) => a.at - b.at)
     .slice(-SESSION_EVENT_PENDING_MAX)
 }
 
@@ -2281,44 +2293,82 @@ function sessionStatePath(projectRoot: string): string {
   return join(projectRoot, '.NeuroStrata', 'active_session.json')
 }
 
-/** Keeps a report for a retry in `active_session.json` (#467's lock). */
+/**
+ * Keeps a report for a retry in `active_session.json` (#467's lock). Its
+ * excerpt is not written: `transcriptPath` is, and the excerpt is read from
+ * it again when the report goes out.
+ */
 export function queuePendingSessionEvent(
   projectRoot: string,
   body: SessionEventBody,
-  now: number = Date.now()
+  now: number = Date.now(),
+  transcriptPath?: string
 ): boolean {
+  const { excerpt: _notKept, ...stored } = body
+  const entry: PendingSessionEvent = { id: randomUUID(), at: now, body: stored }
+  if (transcriptPath) entry.transcript_path = transcriptPath
   return mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
       const state = current ?? {}
-      const pending = livePendingEvents(state.pending_events, now)
-      pending.push({ at: now, body })
       return {
         ...state,
-        pending_events: pending.slice(-SESSION_EVENT_PENDING_MAX)
+        pending_events: livePendingEvents(
+          [
+            ...(Array.isArray(state.pending_events) ? state.pending_events : []),
+            entry
+          ],
+          now
+        )
       }
     }
   )
 }
 
-/** Takes every live pending report out of the session file. */
-function takePendingSessionEvents(
+/** The live pending reports, oldest first; the file keeps them until the
+ *  daemon takes each one, so a runner killed mid-send loses none. */
+function readPendingSessionEvents(
   projectRoot: string,
   now: number
 ): PendingSessionEvent[] {
-  let taken: PendingSessionEvent[] = []
+  let pending: PendingSessionEvent[] = []
+  mutateSessionFileLocked(
+    projectRoot,
+    sessionStatePath(projectRoot),
+    (current) => {
+      pending = livePendingEvents(current?.pending_events, now)
+      return undefined
+    }
+  )
+  return pending
+}
+
+/** Removes the report the daemon took (or will never take) from the file. */
+function dropPendingSessionEvent(
+  projectRoot: string,
+  id: string,
+  now: number
+): void {
   mutateSessionFileLocked(
     projectRoot,
     sessionStatePath(projectRoot),
     (current) => {
       if (current === null || !('pending_events' in current)) return undefined
-      taken = livePendingEvents(current.pending_events, now)
-      const { pending_events: _dropped, ...rest } = current
-      return rest
+      const rest = livePendingEvents(current.pending_events, now).filter(
+        (e) => e.id !== id
+      )
+      if (rest.length > 0) return { ...current, pending_events: rest }
+      const { pending_events: _done, ...state } = current
+      return state
     }
   )
-  return taken
+}
+
+/** The report as it is sent: its excerpt read again from the transcript. */
+function pendingBody(e: PendingSessionEvent): SessionEventBody {
+  const excerpt = lastAssistantExcerpt(e.transcript_path)
+  return excerpt ? { ...e.body, excerpt } : e.body
 }
 
 export class NeuroStrataMCPClient {
@@ -2440,37 +2490,40 @@ export class NeuroStrataMCPClient {
    */
   async sendSessionEvent(
     body: SessionEventBody,
-    projectRoot: string
+    projectRoot: string,
+    transcriptPath?: string
   ): Promise<SessionEventResult> {
-    if (!(await this.flushSessionEvents(projectRoot))) {
-      if (queuePendingSessionEvent(projectRoot, body))
+    const keep = () => {
+      if (queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath))
         this.pendingRoot = projectRoot
+    }
+    if (!(await this.flushSessionEvents(projectRoot))) {
+      keep()
       return { ok: false, status: 0 }
     }
     const result = await this.postSessionEvent(body)
-    if (!result.ok && sessionEventRetriable(result.status)) {
-      if (queuePendingSessionEvent(projectRoot, body))
-        this.pendingRoot = projectRoot
-    }
+    if (!result.ok && sessionEventRetriable(result.status)) keep()
     return result
   }
 
-  /** Sends the reports pending for `projectRoot`; the ones the daemon still
-   *  does not answer stay pending. Returns false when the daemon is away. */
+  /**
+   * Sends the reports pending for `projectRoot`, oldest first, removing each
+   * from the file once the daemon answers it. Returns false when the daemon
+   * is away; that report and the later ones stay. Two runners may send the
+   * same report: the daemon applies a replay as a no-op (an end finds the
+   * claim already ended, a start finds it already moved).
+   */
   async flushSessionEvents(projectRoot: string): Promise<boolean> {
     const now = Date.now()
-    const pending = takePendingSessionEvents(projectRoot, now)
+    const pending = readPendingSessionEvents(projectRoot, now)
     this.pendingRoot = null
-    for (let i = 0; i < pending.length; i++) {
-      const result = await this.postSessionEvent(pending[i].body)
+    for (const e of pending) {
+      const result = await this.postSessionEvent(pendingBody(e))
       if (!result.ok && sessionEventRetriable(result.status)) {
-        // The daemon is still away: keep this one and the rest, in order.
-        for (const e of pending.slice(i)) {
-          queuePendingSessionEvent(projectRoot, e.body, e.at)
-        }
         this.pendingRoot = projectRoot
         return false
       }
+      dropPendingSessionEvent(projectRoot, e.id, now)
     }
     return true
   }
@@ -9707,11 +9760,10 @@ export async function writeSessionHandoff(
         folder: root,
         at: Date.now()
       })
-    const excerpt = lastAssistantExcerpt(
-      asString(event.transcript_path ?? event.transcriptPath)
-    )
+    const transcript = asString(event.transcript_path ?? event.transcriptPath)
+    const excerpt = lastAssistantExcerpt(transcript)
     if (excerpt) body.excerpt = excerpt
-    return await mcpClient.sendSessionEvent(body, root)
+    return await mcpClient.sendSessionEvent(body, root, transcript)
   } catch {
     return undefined
   }
