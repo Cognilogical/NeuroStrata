@@ -550,9 +550,16 @@ pub fn evaluate_scoped(
                         detail,
                     });
                 }
-                if age_secs(meta, &["updated_at", "created_at"], now)
-                    .map(|a| a > STALE_AFTER_SECS)
-                    .unwrap_or(false)
+                // The liveness task_claim judges by: the claim's seen_at, and
+                // the task's last update only for a row without a claim object.
+                // A row with neither clock is not reported: absence of data is
+                // not evidence of a dead claim.
+                let claim = meta.and_then(super::claim::read_claim);
+                let updated = super::claim::updated_at_of(meta, now);
+                let has_clock = updated.is_some() || claim.as_ref().is_some_and(|c| !c.legacy);
+                if has_clock
+                    && super::claim::liveness(claim.as_ref(), updated, now)
+                        != crate::formal_kernel::KernelClaimState::Live
                 {
                     report.stale.push(Violation {
                         id: row.id.clone(),
@@ -2058,6 +2065,23 @@ mod tests {
         )];
         let report = evaluate(&memories, NOW);
         assert!(report.stale.is_empty());
+    }
+
+    /// A claim object's liveness is its holder's `seen_at`, as task_claim
+    /// judges it: another session's note does not freshen it, and a renewed
+    /// lease on an old row is not stale.
+    #[test]
+    fn the_stale_advisory_follows_the_claims_seen_at() {
+        let lease = |seen: i64, updated: i64| {
+            json!({ "status": "in_progress", "session_id": "S", "updated_at": iso(updated),
+                    "claim": { "holder": { "session_id": "S" },
+                               "claimed_at": iso(seen), "seen_at": iso(seen) } })
+        };
+        let renewed = task("ns-live", lease(60, DAY));
+        let expired = task("ns-dead", lease(DAY, 60));
+        let report = evaluate(&[renewed, expired], NOW);
+        let stale: Vec<_> = report.stale.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(stale, ["ns-dead"], "{:?}", report.stale);
     }
 
     // --- self-test (Q4.3 of docs/design-wiring-panel.md) -----------------
