@@ -235,16 +235,29 @@ pub struct BusMetrics {
     /// entered the queue, whether or not it was later dropped to make room.
     pub events_emitted: u64,
     /// Pulses the dispatcher has finished running through its subscribers.
-    /// Together with `queue_depth` and `drops_oldest` this closes the books on
-    /// `events_emitted`: every accepted pulse is in exactly one of those three
-    /// terms while the dispatcher is idle between pulses.
+    /// Together with `queue_depth`, `drops_oldest`, `poison_drops`, and
+    /// `poison_stranded` this closes the books on `events_emitted`: every
+    /// accepted pulse is in one of those terms while the dispatcher is idle
+    /// between pulses.
     pub dispatcher_handled: u64,
+    /// Pulses the dispatcher popped from the queue and skipped without invoking
+    /// subscribers because the subscriber-registry lock was poisoned. These
+    /// pulses are also included in `dispatcher_handled` so the idle accounting
+    /// invariant holds (#470).
+    pub dispatcher_skipped: u64,
     /// Subscribers currently registered.
     pub subscribers: usize,
     /// Pulses waiting for the dispatcher right now.
     pub queue_depth: usize,
     /// Pulses dropped from a full queue: the oldest pulse, dropped to make room.
     pub drops_oldest: u64,
+    /// Incoming pulses dropped because the queue lock was poisoned at push time
+    /// (#470). Never counted under `drops_oldest` or published as
+    /// [`BackpressureEvent::Dropped`], so queue-full metrics mean queue-full.
+    pub poison_drops: u64,
+    /// Previously queued pulses left unreachable inside a poisoned queue when
+    /// the queue transitions to poisoned (#470).
+    pub poison_stranded: u64,
     /// Subscriber panics caught by the dispatcher.
     pub subscriber_panics: u64,
     /// Subscriber invocations abandoned for exceeding their timeout.
