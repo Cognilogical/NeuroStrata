@@ -184,17 +184,23 @@ pub fn row_session(row: &crate::traits::SearchResult) -> Option<&str> {
 }
 
 /// Main's holder write for a caller without a session: the four fields as
-/// main stamped them (a missing scope part stored as `null`) and no `claim`
-/// object, so the row reads as a legacy claim. A leftover `claim` object goes
-/// too, or it would contradict the fields.
+/// main stamped them (a missing scope part stored as `null`), so the row
+/// reads as a legacy claim. An existing `claim` object stays as the record
+/// of earlier holders: a live one is ended as taken over by the caller, and
+/// [`read_claim`] carries its history beside the fields.
 pub fn write_legacy_holder(
     task: &mut Map<String, Value>,
     session: &str,
     branch: Option<&str>,
     worktree: Option<&str>,
     assignee: Option<&str>,
+    at: &str,
 ) {
-    task.remove("claim");
+    let by = Holder {
+        session_id: session.into(),
+        agent_id: None,
+    };
+    end_object(task, EndReason::TakenOver, at, Some(by));
     if let Some(a) = assignee {
         task.insert("assignee".into(), json!(a));
     }
@@ -213,12 +219,16 @@ pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {
 /// are: completion keeps them on the done row, as main does. A row without a
 /// `claim` object, or with an ended one, is left unchanged.
 pub fn end_held(task: &mut Map<String, Value>, reason: EndReason, at: &str) {
+    end_object(task, reason, at, None);
+}
+
+fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Option<Holder>) {
     let object = task
         .get("claim")
         .filter(|c| !c.is_null())
         .and_then(|c| serde_json::from_value::<Claim>(c.clone()).ok());
     if let Some(mut claim) = object.filter(|c| c.ended.is_none()) {
-        end_claim(&mut claim, reason, at, None, None);
+        end_claim(&mut claim, reason, at, by, None);
         task.insert(
             "claim".into(),
             serde_json::to_value(&claim).expect("claim serializes"),

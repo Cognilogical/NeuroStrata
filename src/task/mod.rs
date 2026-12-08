@@ -5746,7 +5746,8 @@ pub(crate) enum ClaimOutcome {
 /// and the claim's liveness, and this writes the result. `ctx` is the history
 /// entry of the claiming move. A caller without a session (absent, empty or
 /// `"unknown"`) is judged by the same liveness as any caller and writes
-/// main's fields, with no claim object.
+/// main's fields; a claim object stays only as the record of earlier
+/// holders.
 /// `scope` resolves and judges the caller's scope; it runs only on the paths
 /// that write, after the machine accepted the move, as on main.
 pub(crate) async fn claim_into(
@@ -5827,6 +5828,7 @@ pub(crate) async fn claim_into(
                         branch.as_deref(),
                         worktree.as_deref(),
                         None,
+                        &at,
                     );
                 }
                 return Ok(ClaimOutcome::Held {
@@ -5934,6 +5936,7 @@ pub(crate) async fn claim_into(
             scope.branch.as_deref(),
             scope.worktree.as_deref(),
             assignee,
+            &at,
         );
         return Ok(ClaimOutcome::Claimed {
             took_over_worktree,
@@ -17359,6 +17362,39 @@ exit 0
         assert_eq!(task["status"], "in_progress", "{takeover} {task}");
         assert_eq!(task["session_id"], "unknown", "{takeover} {task}");
         assert_eq!(task["assignee"], "agent-unknown", "{task}");
+    }
+
+    /// A caller without a session writes main's fields, and the claim
+    /// object's record of earlier holders stays.
+    #[tokio::test]
+    async fn a_sessionless_takeover_keeps_the_claim_history() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        age_claim(&store, &id).await;
+        let takeover = claim_as(&store, &id, "unknown").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["session_id"], "unknown", "{takeover} {task}");
+        let read = read_task(&store, &id).await;
+        let lease = &read["claim"];
+        assert_eq!(lease["holder"]["session_id"], "unknown", "{read}");
+        assert_eq!(
+            lease["history"][0]["holder"]["session_id"], "ses_a",
+            "{read}"
+        );
+        assert_eq!(lease["history"][0]["ended"]["reason"], "stale", "{read}");
+
+        // The next session's claim carries the whole record on.
+        age_claim(&store, &id).await;
+        let next = claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        let lease = &task["claim"];
+        assert_eq!(lease["holder"]["session_id"], "ses_b", "{next} {task}");
+        let history = lease["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2, "{task}");
+        assert_eq!(history[0]["holder"]["session_id"], "ses_a");
+        assert_eq!(history[1]["holder"]["session_id"], "unknown");
+        assert_eq!(history[1]["ended"]["reason"], "stale");
     }
 
     /// Claims are exclusive per session, so the session holding a task wrote
