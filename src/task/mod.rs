@@ -19780,7 +19780,9 @@ exit 0
 
     /// Concurrent update and completion of one task serialize on the claim
     /// lock: the completion always wins, the file never names the finished
-    /// task, and neither handler deadlocks.
+    /// task, and neither handler deadlocks. The completion carries the
+    /// winning holder's session, as a hooked call does, so the holder check
+    /// runs under the race.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_update_and_complete_leave_a_consistent_session_file() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
@@ -19841,17 +19843,32 @@ exit 0
                     .await
                 })
             };
+            // The claim race settles first: the completion is stamped with a
+            // session, as every hooked call is, so it must be the winner's.
+            let (update_reply, claim_reply) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    (update.await.unwrap(), claim.await.unwrap())
+                })
+                .await
+                .expect("no handler deadlocked");
+            let winner = stored_task(&store, &id).await["claim"]["holder"]["session_id"]
+                .as_str()
+                .expect("one session won the claim")
+                .to_string();
+            let loser = if winner == "ses_update" {
+                "ses_claim"
+            } else {
+                "ses_update"
+            };
             let complete = {
                 let store = store.clone();
                 let root = root.path().to_path_buf();
                 let id = id.clone();
-                // No session: whichever session wins the claim, a third one's
-                // completion would be refused by the holder check. Without one
-                // the completion runs as on main, as the winning holder.
+                let winner = winner.clone();
                 tokio::spawn(async move {
                     handle_task_complete(
                         json!({
-                            "namespace": "MyProj", "id": id,
+                            "namespace": "MyProj", "id": id, "session_id": winner,
                             "reason": "the lesson was extracted",
                             "cwd": root.to_string_lossy()
                         }),
@@ -19863,17 +19880,35 @@ exit 0
                     .await
                 })
             };
-            let (update_reply, complete_reply, claim_reply) =
-                tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                    (
-                        update.await.unwrap(),
-                        complete.await.unwrap(),
-                        claim.await.unwrap(),
+            // The loser blocking the task races the completion: refused
+            // before it as not the holder, after it as done.
+            let block = {
+                let store = store.clone();
+                let root = root.path().to_path_buf();
+                let id = id.clone();
+                tokio::spawn(async move {
+                    handle_task_update(
+                        json!({
+                            "namespace": "MyProj", "id": id, "status": "blocked",
+                            "session_id": loser,
+                            "cwd": root.to_string_lossy()
+                        }),
+                        emb(),
+                        store,
                     )
+                    .await
+                })
+            };
+            let (complete_reply, block_reply) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    (complete.await.unwrap(), block.await.unwrap())
                 })
                 .await
                 .expect("no handler deadlocked");
-
+            assert!(
+                block_reply.starts_with("ERROR"),
+                "iteration {iteration}: the loser may not block the winner's task: {block_reply}"
+            );
             assert!(
                 complete_reply.is_ok(),
                 "iteration {iteration}: completion must succeed: {complete_reply:?}"
