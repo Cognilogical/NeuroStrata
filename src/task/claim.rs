@@ -248,12 +248,18 @@ fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Op
 }
 
 /// Takes the holder off the row: a live `claim` object is ended with
-/// `reason`, and `assignee` and `session_id` go. `branch` and `worktree` go
-/// too when `drop_scope`; the machine's InProgress -> Open edge keeps them,
-/// as on main, and the release handlers drop them. A row without a `claim`
-/// object only loses the fields.
-pub fn clear_holder(task: &mut Map<String, Value>, reason: EndReason, at: &str, drop_scope: bool) {
-    end_held(task, reason, at);
+/// `reason` (and `by`, the caller taking over), and `assignee` and
+/// `session_id` go. `branch` and `worktree` go too when `drop_scope`; the
+/// machine's InProgress -> Open edge keeps them, as on main, and the release
+/// handlers drop them. A row without a `claim` object only loses the fields.
+pub fn clear_holder(
+    task: &mut Map<String, Value>,
+    reason: EndReason,
+    at: &str,
+    by: Option<Holder>,
+    drop_scope: bool,
+) {
+    end_object(task, reason, at, by);
     task.remove("assignee");
     task.remove("session_id");
     if drop_scope {
@@ -1118,14 +1124,14 @@ mod tests {
     fn clear_holder_ends_the_claim_and_keeps_the_scope_unless_asked() {
         let mut task = Map::new();
         write_claim(&mut task, &claim(10), Some("me"));
-        clear_holder(&mut task, EndReason::Released, &ts(0), false);
+        clear_holder(&mut task, EndReason::Released, &ts(0), None, false);
         assert!(task.get("assignee").is_none());
         assert!(task.get("session_id").is_none());
         assert_eq!(task["branch"], "b");
         assert_eq!(task["worktree"], "/w");
         assert_eq!(task["claim"]["ended"]["reason"], "released");
         // An ended claim keeps its first reason.
-        clear_holder(&mut task, EndReason::Stale, &ts(0), true);
+        clear_holder(&mut task, EndReason::Stale, &ts(0), None, true);
         assert_eq!(task["claim"]["ended"]["reason"], "released");
         assert!(task.get("branch").is_none());
         assert!(task.get("worktree").is_none());
@@ -1134,7 +1140,7 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        clear_holder(&mut legacy, EndReason::Released, &ts(0), false);
+        clear_holder(&mut legacy, EndReason::Released, &ts(0), None, false);
         assert_eq!(Value::Object(legacy), json!({"branch": "b"}));
     }
 

@@ -229,7 +229,13 @@ pub fn apply(task: &Task, to: Status, ctx: &Ctx) -> Result<Task, TransitionError
     // holder's marks. (Only unclaim: reopening a Done row is not a claim, and
     // Done rows may still say who finished them.)
     if outcome.clear_claim {
-        super::claim::clear_holder(&mut task_obj, super::claim::EndReason::Released, &at, false);
+        super::claim::clear_holder(
+            &mut task_obj,
+            super::claim::EndReason::Released,
+            &at,
+            None,
+            false,
+        );
     }
 
     let mut history = match task_obj.get("history").and_then(|h| h.as_array()) {

@@ -5902,12 +5902,14 @@ pub(crate) async fn claim_into(
                 .as_deref()
                 .filter(|w| !w.trim().is_empty())
                 .map(std::path::PathBuf::from);
-            // The stale holder's claim ends as stale before the release
-            // edge, which would otherwise record it as released.
+            // The stale holder's claim ends as stale, naming the caller who
+            // took it, before the release edge, which would otherwise record
+            // it as released.
             claim::clear_holder(
                 task_obj_mut(&mut task.payload),
                 claim::EndReason::Stale,
                 &at,
+                Some(holder.clone()),
                 false,
             );
             // InProgress -> Open is a legal edge; taking over releases first
@@ -6692,6 +6694,7 @@ pub async fn handle_task_update(
                         task_obj_mut(&mut task.payload),
                         claim::EndReason::Released,
                         &machine::timestamp(),
+                        None,
                         true,
                     );
                 } else if let Some(a) = &new_assignee {
@@ -17149,6 +17152,31 @@ exit 0
         assert!(secs_ago(&lease["claimed_at"]) < 60, "{task}");
         assert_eq!(lease["history"][0]["holder"]["session_id"], "ses_a");
         assert_eq!(lease["history"][0]["ended"]["reason"], "stale", "{task}");
+    }
+
+    /// The stale holder's record says who took the task over, for a caller
+    /// with a session and for one without.
+    #[tokio::test]
+    async fn a_stale_takeover_names_who_took_over() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        age_claim(&store, &id).await;
+        claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        let ended = &task["claim"]["history"][0]["ended"];
+        assert_eq!(ended["reason"], "stale", "{task}");
+        assert_eq!(ended["by"]["session_id"], "ses_b", "{task}");
+
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        claim_as(&store, &other, "ses_a").await;
+        age_claim(&store, &other).await;
+        let reply = claim_as(&store, &other, "unknown").await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &other).await;
+        let ended = &task["claim"]["ended"];
+        assert_eq!(ended["reason"], "stale", "{task}");
+        assert_eq!(ended["by"]["session_id"], "unknown", "{task}");
     }
 
     #[tokio::test]
