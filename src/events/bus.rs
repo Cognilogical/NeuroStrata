@@ -37,7 +37,7 @@ use futures::FutureExt;
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch, Notify};
@@ -69,14 +69,17 @@ const CHECKED_DELIVERY_TIMEOUT: Duration = Duration::from_secs(2);
 /// parks for this short backstop, not the old five-second registration wait.
 const MISSING_CLASS_BACKOFF: Duration = Duration::from_millis(20);
 
-/// The six counters `BusMetrics` snapshots. Plain atomics: `emit` and the
+/// The counters `BusMetrics` snapshots. Plain atomics: `emit` and the
 /// dispatcher both bump them from different tasks, and none of them ever needs
 /// a read-modify-write across events.
 #[derive(Default)]
 struct AtomicMetrics {
     events_emitted: AtomicU64,
     dispatcher_handled: AtomicU64,
+    dispatcher_skipped: AtomicU64,
     drops_oldest: AtomicU64,
+    poison_drops: AtomicU64,
+    poison_stranded: AtomicU64,
     subscriber_panics: AtomicU64,
     subscriber_timeouts: AtomicU64,
     recursion_blocks: AtomicU64,
@@ -236,14 +239,38 @@ struct Queue {
     /// mutex, so re-logging it on every push/pop/len would let sustained
     /// traffic after one panic flood the log unboundedly (review, PR #447).
     poison_reported: AtomicBool,
+    /// Last known queue depth from a healthy lock acquisition, claimed once on
+    /// the first poisoned acquisition to account for pulses stranded inside
+    /// the poisoned deque (#470).
+    last_healthy_len: AtomicUsize,
+    /// Shared metrics handle so the first poisoned acquisition can transfer
+    /// `last_healthy_len` into `poison_stranded` (#470).
+    metrics: Arc<AtomicMetrics>,
+}
+
+/// Outcome of pushing one pulse into [`Queue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushOutcome {
+    /// The pulse entered the queue and evicted `evicted` older lossy pulses.
+    Evicted(usize),
+    /// The queue lock was poisoned, so the incoming pulse was dropped without
+    /// touching the deque (#470).
+    Poisoned,
 }
 
 impl Queue {
     /// Log a poisoned acquisition once per queue, however many operations
-    /// hit the poisoned lock afterwards. The degradation itself (drop /
-    /// empty / depth 0) happens on every call; only the log is once-only.
+    /// hit the poisoned lock afterwards, and transfer any stranded pulses into
+    /// `poison_stranded` (#470). The degradation itself (drop / empty / depth 0)
+    /// happens on every call; only the log and stranded transfer are once-only.
     fn note_poison(&self, site: &str, error: crate::util::LockPoisoned) {
         if !self.poison_reported.swap(true, Ordering::Relaxed) {
+            let stranded = self.last_healthy_len.swap(0, Ordering::Relaxed) as u64;
+            if stranded > 0 {
+                self.metrics
+                    .poison_stranded
+                    .fetch_add(stranded, Ordering::Relaxed);
+            }
             tracing::error!("{site}: queue mutex is poisoned; further poison errors from this queue are suppressed: {error}");
         }
     }
@@ -251,13 +278,12 @@ impl Queue {
     /// Push one pulse, trimming the oldest lossy pulse when the lossy part of
     /// the queue is over `capacity`. Durable pulses are exempt from the bound:
     /// the outbox already holds them, and dropping one from the queue would
-    /// defer its delivery to the next start for no reason. Returns the exact
-    /// number of pulses evicted: at capacity 0 the pulse just pushed (if
-    /// lossy) is also the oldest, and goes, but a queue that already exceeds
-    /// the bound can shed several at once. The caller counts every eviction as
-    /// a drop. A poisoned queue reports one drop -- the incoming pulse -- and
-    /// leaves the deque untouched.
-    fn push(&self, mut pulse: QueuedPulse, capacity: usize) -> usize {
+    /// defer its delivery to the next start for no reason. Returns
+    /// [`PushOutcome::Evicted`] with the exact number of lossy pulses evicted,
+    /// or [`PushOutcome::Poisoned`] when the queue lock is poisoned (leaving the
+    /// deque untouched so the caller accounts the incoming pulse under
+    /// `poison_drops` rather than `drops_oldest`, #470).
+    fn push(&self, mut pulse: QueuedPulse, capacity: usize) -> PushOutcome {
         let mut items = match lock_or_err(&self.items) {
             Ok(items) => items,
             Err(error) => {
@@ -265,7 +291,7 @@ impl Queue {
                 if let Some(tx) = pulse.confirm_tx.take() {
                     let _ = tx.send(false);
                 }
-                return 1;
+                return PushOutcome::Poisoned;
             }
         };
         items.push_back(pulse);
@@ -287,11 +313,12 @@ impl Queue {
             evicted += 1;
             lossy -= 1;
         }
+        self.last_healthy_len.store(items.len(), Ordering::Relaxed);
         // Release before waking: the waker only needs the edge, and it takes
         // the lock itself to pop.
         drop(items);
         self.notify.notify_one();
-        evicted
+        PushOutcome::Evicted(evicted)
     }
 
     /// How many durable pulses are currently in memory. Callers refuse a new
@@ -301,7 +328,10 @@ impl Queue {
     /// authoritative backlog.
     fn durable_len(&self) -> usize {
         match lock_or_err(&self.items) {
-            Ok(items) => items.iter().filter(|q| q.delivery.is_some()).count(),
+            Ok(items) => {
+                self.last_healthy_len.store(items.len(), Ordering::Relaxed);
+                items.iter().filter(|q| q.delivery.is_some()).count()
+            }
             Err(error) => {
                 self.note_poison("events::bus::Queue::durable_len: reporting depth 0", error);
                 0
@@ -317,7 +347,10 @@ impl Queue {
     /// panicking; its durable record replays on the next start.
     fn push_front(&self, pulse: QueuedPulse) {
         match lock_or_err(&self.items) {
-            Ok(mut items) => items.push_front(pulse),
+            Ok(mut items) => {
+                items.push_front(pulse);
+                self.last_healthy_len.store(items.len(), Ordering::Relaxed);
+            }
             Err(error) => {
                 self.note_poison("events::bus::Queue::push_front: dropping pulse", error);
                 return;
@@ -370,13 +403,18 @@ impl Queue {
             })
             .unwrap_or(items.len());
         items.insert(insert_at, pulse);
+        self.last_healthy_len.store(items.len(), Ordering::Relaxed);
         drop(items);
         self.notify.notify_one();
     }
 
     fn pop(&self) -> Option<QueuedPulse> {
         match lock_or_err(&self.items) {
-            Ok(mut items) => items.pop_front(),
+            Ok(mut items) => {
+                let popped = items.pop_front();
+                self.last_healthy_len.store(items.len(), Ordering::Relaxed);
+                popped
+            }
             Err(error) => {
                 self.note_poison("events::bus::Queue::pop: reporting empty", error);
                 None
@@ -386,7 +424,11 @@ impl Queue {
 
     fn len(&self) -> usize {
         match lock_or_err(&self.items) {
-            Ok(items) => items.len(),
+            Ok(items) => {
+                let len = items.len();
+                self.last_healthy_len.store(len, Ordering::Relaxed);
+                len
+            }
             Err(error) => {
                 self.note_poison("events::bus::Queue::len: reporting depth 0", error);
                 0
@@ -422,6 +464,9 @@ impl Default for OutboxConfig {
 pub struct ThalamicBus {
     queue: Arc<Queue>,
     subs: Arc<Mutex<Vec<Arc<dyn MemorySubscriber>>>>,
+    /// Set on the first poisoned acquisition of `subs` so repeated calls to
+    /// `register`, `metrics`, or `dispatch` do not flood the log (#470).
+    subs_poison_reported: Arc<AtomicBool>,
     metrics: Arc<AtomicMetrics>,
     bp_tx: watch::Sender<BackpressureEvent>,
     /// Stated capacity, kept so `emit` can trim without a second lookup.
@@ -459,6 +504,15 @@ pub struct ThalamicBus {
     /// Consecutive failures per durable delivery, driving bounded exponential
     /// backoff. A successful ack clears the entry.
     retry_backoff: Arc<Mutex<HashMap<(u64, u64), u32>>>,
+}
+
+/// Log a poisoned subscriber-registry acquisition once per bus (#470).
+fn note_subs_poison(reported: &AtomicBool, site: &str, error: crate::util::LockPoisoned) {
+    if !reported.swap(true, Ordering::Relaxed) {
+        tracing::error!(
+            "{site}: subscriber registry mutex is poisoned; further poison errors from this registry are suppressed: {error}"
+        );
+    }
 }
 
 impl ThalamicBus {
@@ -522,17 +576,21 @@ impl ThalamicBus {
         // `Idle` is the seed: a consumer that reads before the first event
         // must not mistake a zero-count drop for real backpressure.
         let (bp_tx, _) = watch::channel(BackpressureEvent::Idle);
+        let metrics = Arc::new(AtomicMetrics::default());
         let queue = Arc::new(Queue {
             items: Mutex::new(VecDeque::new()),
             notify: Arc::new(Notify::new()),
             poison_reported: AtomicBool::new(false),
+            last_healthy_len: AtomicUsize::new(0),
+            metrics: metrics.clone(),
         });
         let subs: Arc<Mutex<Vec<Arc<dyn MemorySubscriber>>>> = Arc::new(Mutex::new(Vec::new()));
-        let metrics = Arc::new(AtomicMetrics::default());
+        let subs_poison_reported = Arc::new(AtomicBool::new(false));
         let store = Arc::new(OnceLock::<Arc<dyn VectorStore>>::new());
         Self {
             queue,
             subs,
+            subs_poison_reported,
             metrics,
             bp_tx,
             capacity,
@@ -554,6 +612,7 @@ impl ThalamicBus {
                 handle.spawn(dispatch(
                     self.queue.clone(),
                     self.subs.clone(),
+                    self.subs_poison_reported.clone(),
                     self.metrics.clone(),
                     self.bp_tx.clone(),
                     self.store.clone(),
@@ -675,15 +734,18 @@ impl ThalamicBus {
         }
     }
 
-    /// Register a subscriber. Returns its id for later introspection. The
-    /// registry is append-only: ids are stable, and dispatch always sees the
-    /// full list as of the pulse it is handling.
+    /// Register a subscriber. Returns its id for later introspection, or
+    /// [`SubscriberId::MAX`] as a failure sentinel if the subscriber-registry
+    /// mutex is poisoned (#470). The registry is append-only: ids are stable,
+    /// and dispatch always sees the full list as of the pulse it is handling.
     pub fn register(&self, sub: Box<dyn MemorySubscriber>) -> SubscriberId {
         let mut subs = match lock_or_err(&self.subs) {
             Ok(subs) => subs,
             Err(error) => {
-                tracing::error!(
-                    "events::bus::ThalamicBus::register: subscriber registry is poisoned; refusing subscriber: {error}"
+                note_subs_poison(
+                    &self.subs_poison_reported,
+                    "events::bus::ThalamicBus::register: refusing subscriber",
+                    error,
                 );
                 return SubscriberId::MAX;
             }
@@ -779,7 +841,7 @@ impl ThalamicBus {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(key, tx);
-                Some(rx)
+                Some((key, rx))
             } else {
                 None
             };
@@ -788,14 +850,25 @@ impl ThalamicBus {
             let _ = required;
             ack
         };
-        if let Some(rx) = ack {
+        if let Some((key, rx)) = ack {
             match tokio::time::timeout(CHECKED_DELIVERY_TIMEOUT, rx).await {
                 Ok(Ok(true)) => Ok(()),
                 Ok(Ok(false)) => Err(EventOutboxError::DeliveryFailed),
-                Ok(Err(_closed)) => Err(EventOutboxError::DeliveryTimeout),
+                Ok(Err(_closed)) => {
+                    self.checked_acks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    Err(EventOutboxError::DeliveryTimeout)
+                }
                 Err(_elapsed) => {
-                    // The entry stays pending in the outbox for replay; the
-                    // caller must not report a sync record it never confirmed.
+                    // Clean up the abandoned sender so timed-out entries do not
+                    // accumulate in checked_acks if a subscriber is permanently
+                    // wedged. The entry stays pending in the outbox for replay.
+                    self.checked_acks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
                     Err(EventOutboxError::DeliveryTimeout)
                 }
             }
@@ -936,16 +1009,22 @@ impl ThalamicBus {
                 return;
             }
         }
-        let evicted = self.queue.push(
+        match self.queue.push(
             QueuedPulse {
                 event,
                 delivery,
                 confirm_tx,
             },
             self.capacity,
-        );
-        for _ in 0..evicted {
-            self.note_drop();
+        ) {
+            PushOutcome::Evicted(evicted) => {
+                for _ in 0..evicted {
+                    self.note_drop();
+                }
+            }
+            PushOutcome::Poisoned => {
+                self.metrics.poison_drops.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -971,24 +1050,30 @@ impl ThalamicBus {
     /// A point-in-time snapshot of what the bus has done, for
     /// `POST /bus/metrics`. While the dispatcher is idle between pulses the
     /// snapshot satisfies `events_emitted + outbox_replayed ==
-    /// dispatcher_handled + queue_depth + drops_oldest` (the replayed term is
-    /// zero on a bus without an outbox).
+    /// dispatcher_handled + queue_depth + drops_oldest + poison_drops +
+    /// poison_stranded` (the replayed term is zero on a bus without an outbox).
     pub fn metrics(&self) -> BusMetrics {
         let subscribers = match lock_or_err(&self.subs) {
             Ok(subs) => subs.len(),
             Err(error) => {
-                tracing::error!(
-                    "events::bus::ThalamicBus::metrics: subscriber registry is poisoned; reporting none: {error}"
+                note_subs_poison(
+                    &self.subs_poison_reported,
+                    "events::bus::ThalamicBus::metrics: reporting no subscribers",
+                    error,
                 );
                 0
             }
         };
+        let queue_depth = self.queue.len();
         BusMetrics {
             events_emitted: self.metrics.events_emitted.load(Ordering::Relaxed),
             dispatcher_handled: self.metrics.dispatcher_handled.load(Ordering::Relaxed),
+            dispatcher_skipped: self.metrics.dispatcher_skipped.load(Ordering::Relaxed),
             subscribers,
-            queue_depth: self.queue.len(),
+            queue_depth,
             drops_oldest: self.metrics.drops_oldest.load(Ordering::Relaxed),
+            poison_drops: self.metrics.poison_drops.load(Ordering::Relaxed),
+            poison_stranded: self.metrics.poison_stranded.load(Ordering::Relaxed),
             subscriber_panics: self.metrics.subscriber_panics.load(Ordering::Relaxed),
             subscriber_timeouts: self.metrics.subscriber_timeouts.load(Ordering::Relaxed),
             recursion_blocks: self.metrics.recursion_blocks.load(Ordering::Relaxed),
@@ -1276,6 +1361,7 @@ fn note_delivery(
 async fn dispatch(
     queue: Arc<Queue>,
     subs: Arc<Mutex<Vec<Arc<dyn MemorySubscriber>>>>,
+    subs_poison_reported: Arc<AtomicBool>,
     metrics: Arc<AtomicMetrics>,
     bp_tx: watch::Sender<BackpressureEvent>,
     store: Arc<OnceLock<Arc<dyn VectorStore>>>,
@@ -1364,14 +1450,18 @@ async fn dispatch(
         let registered: Vec<Arc<dyn MemorySubscriber>> = match lock_or_err(&subs) {
             Ok(subs) => subs.clone(),
             Err(error) => {
-                tracing::error!(
-                    "events::bus::dispatch: subscriber registry is poisoned; skipping pulse: {error}"
+                note_subs_poison(
+                    &subs_poison_reported,
+                    "events::bus::dispatch: skipping pulse",
+                    error,
                 );
                 if let Some(tx) = confirm_tx.take() {
                     let _ = tx.send(false);
                 }
-                // One pulse skipped, not the dispatcher: keep the loop alive
-                // and keep the handled accounting invariant intact.
+                // One pulse skipped, not the dispatcher: keep the loop alive,
+                // record the skip explicitly (#470), and keep the handled
+                // accounting invariant intact.
+                metrics.dispatcher_skipped.fetch_add(1, Ordering::Relaxed);
                 metrics.dispatcher_handled.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -3348,15 +3438,19 @@ mod tests {
         assert!(handle.join().is_err(), "the poisoner must unwind");
     }
 
-    /// A poisoned queue must drop the incoming pulse (counted as a drop),
-    /// report empty, and report depth 0 -- never recover the half-mutated
-    /// deque.
+    /// A poisoned queue must drop the incoming pulse (counted under
+    /// `poison_drops`, never `drops_oldest`), transfer any previously queued
+    /// pulses into `poison_stranded`, report empty, and report depth 0 -- never
+    /// recover the half-mutated deque (#470).
     #[test]
     fn poisoned_queue_degrades_not_panics() {
+        let metrics = Arc::new(AtomicMetrics::default());
         let queue = Arc::new(Queue {
             items: Mutex::new(VecDeque::new()),
             notify: Arc::new(Notify::new()),
             poison_reported: AtomicBool::new(false),
+            last_healthy_len: AtomicUsize::new(0),
+            metrics: Arc::clone(&metrics),
         });
         // Seed a pulse BEFORE poisoning: the assertions below are only
         // discriminating if the deque provably held a pulse a
@@ -3373,7 +3467,7 @@ mod tests {
                 },
                 16
             ),
-            0,
+            PushOutcome::Evicted(0),
             "seeding a healthy queue evicts nothing"
         );
         assert_eq!(queue.len(), 1, "the seeded pulse must be queued");
@@ -3398,8 +3492,13 @@ mod tests {
                 },
                 16
             ),
+            PushOutcome::Poisoned,
+            "a poisoned push must return PushOutcome::Poisoned rather than pretending to evict"
+        );
+        assert_eq!(
+            metrics.poison_stranded.load(Ordering::Relaxed),
             1,
-            "a poisoned push must count the incoming pulse as dropped"
+            "the seeded pulse stranded inside the poisoned queue must be transferred to poison_stranded"
         );
         assert!(
             queue.pop().is_none(),
@@ -3414,6 +3513,75 @@ mod tests {
         assert!(
             queue.poison_reported.load(Ordering::Relaxed),
             "the first poisoned acquisition must mark the queue's poison as reported, so later ones stay out of the log"
+        );
+    }
+
+    /// When a queue is poisoned after holding pulses and then receives new
+    /// emits, `poison_stranded` accounts for the stranded pulses, `poison_drops`
+    /// accounts for the post-poison emits, `drops_oldest` stays 0,
+    /// `BackpressureEvent::Dropped` is not fired, and the idle invariant
+    /// `events_emitted + outbox_replayed == dispatcher_handled + queue_depth +
+    /// drops_oldest + poison_drops + poison_stranded` holds (#470).
+    #[test]
+    fn poisoned_queue_bus_metrics_distinguish_poison_drops_and_preserve_invariant() {
+        // Construct outside a Tokio runtime so the dispatcher does not pop the
+        // seeded pulses before we poison the queue.
+        let bus = ThalamicBus::new(16);
+        let mut bp = bus.backpressure();
+        for id in ["seeded-1", "seeded-2"] {
+            bus.emit(
+                ThalamicPulse::Archived {
+                    id: id.into(),
+                    namespace: "n".into(),
+                },
+                &RecursionToken::root(),
+            );
+        }
+        assert_eq!(bus.metrics().queue_depth, 2);
+
+        let queue_ref = Arc::clone(&bus.queue);
+        let handle = std::thread::spawn(move || {
+            let _guard = queue_ref.items.lock().expect("queue lock");
+            panic!("poison the bus queue on purpose");
+        });
+        assert!(handle.join().is_err(), "the poisoner must unwind");
+
+        bus.emit(
+            ThalamicPulse::Archived {
+                id: "post-poison".into(),
+                namespace: "n".into(),
+            },
+            &RecursionToken::root(),
+        );
+
+        let m = bus.metrics();
+        assert_eq!(m.events_emitted, 3);
+        assert_eq!(m.queue_depth, 0);
+        assert_eq!(
+            m.drops_oldest, 0,
+            "poison drops must not inflate queue-full drops_oldest: {m:?}"
+        );
+        assert_eq!(
+            m.poison_drops, 1,
+            "post-poison emit must be counted under poison_drops: {m:?}"
+        );
+        assert_eq!(
+            m.poison_stranded, 2,
+            "pre-poison queued pulses must be counted under poison_stranded: {m:?}"
+        );
+        assert_eq!(
+            *bp.borrow_and_update(),
+            BackpressureEvent::Idle,
+            "poison drops must not publish BackpressureEvent::Dropped"
+        );
+        assert_eq!(
+            m.events_emitted + m.outbox_replayed,
+            m.dispatcher_handled
+                + m.queue_depth as u64
+                + m.drops_oldest
+                + m.poison_drops
+                + m.poison_stranded,
+            "idle accounting invariant must hold after queue poisoning: {m:?}"
         );
     }
 
@@ -3435,6 +3603,10 @@ mod tests {
             bus.metrics().subscribers,
             0,
             "a poisoned registry must report no subscribers instead of its recovered contents"
+        );
+        assert!(
+            bus.subs_poison_reported.load(Ordering::Relaxed),
+            "the first poisoned registry acquisition must mark subs_poison_reported (#470)"
         );
     }
 
@@ -3477,6 +3649,10 @@ mod tests {
         assert_eq!(
             m.dispatcher_handled, 2,
             "every skipped pulse is still accounted: {m:?}"
+        );
+        assert_eq!(
+            m.dispatcher_skipped, 2,
+            "skipped pulses must also be distinguished in dispatcher_skipped (#470): {m:?}"
         );
         assert_eq!(
             m.subscribers, 0,
