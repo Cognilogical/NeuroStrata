@@ -1,0 +1,132 @@
+# Session-Start Context Planner — Design Spec (issue #420, items 7 and 8)
+
+Date: 2026-12-08
+Namespace: `NeuroStrata`
+Task: `neurostrata-kh97`
+Status: implemented
+
+This spec covers items 7 and 8 of issue #420:
+
+7. **Session-start snapshot:** a byte budget and named sections; the handoff
+   note, Golden Rules as whole rules, then the rest by first sentence.
+8. **Session start on every harness:** one injection per epoch on Claude Code,
+   Codex, Copilot and OpenCode; rules that did not fit arrive on later tool
+   calls; session start does not wait for a daemon that is still starting.
+
+It is implemented by
+`docs/superpowers/plans/2026-12-08-session-start-context-planner.md`.
+
+## 1. Problem
+
+Agents keep breaking rules NeuroStrata already holds, because the rule never
+reaches the agent:
+
+- `get_snapshot` took 4.9 s at the median, so 18 of 26 session starts hit the
+  plugin's 5 s timeout and the agent started with no rules.
+- Rules run about 1,400 characters at the median, but Golden Rules in the task
+  block were cut at 280 characters, often mid-sentence.
+- Session events on some harnesses never injected the working-set context at
+  all, and a manifest line was the only trace of rules that did not fit a
+  frame.
+
+## 2. Item 7: the session-start snapshot
+
+### 2.1 One byte budget, named sections
+
+`src/task/mod.rs` exposes `SESSION_START_SECTION_MAX_BYTES` (4096) for the two
+named sections written to `.NeuroStrata/active_session.json`:
+
+- `handoff_note`: the latest note on the active task's history, rendered
+  first. It is capped at `SESSION_START_HANDOFF_MAX_BYTES` (a quarter of the
+  section budget) with `truncate_bytes`, which cuts on a character boundary
+  and marks a cut with `...`.
+- `golden_rules`: packed by `pack_golden_rules` into the rest of the budget.
+
+`session_start_sections` composes them. The count-of-dropped-rules notice
+(`(+N more Golden Rules: call neurostrata_get_snapshot)`) is charged to the
+same budget: packed lines are shed, and counted as dropped, until the notice
+fits. A rule is never silently lost without its count.
+
+### 2.2 Whole rules first, then the first sentence
+
+`pack_golden_rules` keeps a rule whole while its rendered line fits the
+remaining budget. When it does not, the rule is rendered from
+`first_sentence`, never a fixed-character slice, so a line never ends
+mid-sentence. `format_golden_rules_section` (the snapshot body) and the
+`active_session.json` writer use the same packer, so the two surfaces cannot
+diverge.
+
+`persist_session_file_dropping_stale` writes `handoff_note` and the budgeted
+`golden_rules`. When the active task has no note, a previous task's
+`handoff_note` is removed rather than left stale.
+
+### 2.3 Plugin side
+
+The core plugin reads the named sections. `wsHandoffLine` renders
+`[NeuroStrata Handoff] ...` immediately after the frame header and before the
+Golden Rules heading, in both the full working-set frame and the tier-0
+prefix. Golden rules remain immortal nodes; the frame keeps as many as fit.
+
+## 3. Item 8: session start on every harness
+
+### 3.1 Harness matrix
+
+The working-set frame is delivered at `SessionStart` through each harness's
+hook runner:
+
+| Harness | Runner | Session start | Tool calls |
+| --- | --- | --- | --- |
+| Claude Code | `plugins/claude/cli-hook.mjs` | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
+| Codex | `plugins/codex/cli-hook.mjs` | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
+| Copilot (github-cli) | `plugins/github-cli/cli-hook.mjs` | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
+| OpenCode | `plugins/opencode/cli-hook.mjs` | `runWorkingSetContextCycle` | `runWorkingSetToolCycle` |
+
+OpenCode's CLI runner previously answered `SessionStart`, `UserPromptSubmit`
+and `PostToolUse` with a no-op. It now mirrors the Claude runner: context at
+session start, prompt anchors on submit, and the tool cycle after each tool.
+
+### 3.2 One injection per epoch
+
+The frame is upserted, never appended: a context sink holds at most one
+working-set frame. Within an epoch the persisted `last_injected_fingerprint`
+makes an unchanged frame a no-op, while a changed frame replaces the previous
+one. Compaction increments the epoch and clears the injection memory, so the
+next context hook re-injects the baseline. Re-injection after a change is
+intentional: it replaces, it does not duplicate.
+
+### 3.3 Rules that did not fit arrive later
+
+When even the shortened Golden Rules cannot fit, the frame renders the
+manifest (`count`, `ids_sha256`, expand hint) and then a window of the rules
+themselves. The window starts at `(turn_seq + rule_window_seq) % count`:
+`turn_seq` advances with turns, and `rule_window_seq` advances on every tool
+cycle that does not advance a turn, so each later tool call starts where the
+previous one stopped and every rule is delivered within `count` calls. The
+manifest keeps the set identifiable while the window drains it.
+
+### 3.4 A cold daemon does not hold session start
+
+Startup capability negotiation is a probe, not a request. `listToolNames`
+accepts a timeout override and `negotiateCapabilities` passes
+`STARTUP_CAPABILITY_TIMEOUT_MS` (750 ms) instead of the full request timeout
+(5 s by default). The session-start context path is file-backed
+(`active_session.json` and the working set) and works without the daemon; tool
+calls keep the full timeout and retry the daemon normally.
+
+## 4. Non-Goals
+
+- No ranking, embedding, or retrieval-weight changes.
+- No new harness plugin for hosts outside the four named in #420; their hook
+  contracts are their own.
+- No weakening of the working-set frame cap (`WORKING_SET_MAX_FRAME_BYTES`).
+
+## 5. Verification
+
+- Rust: `task::session_start_section_tests` (byte budget, character boundary,
+  first-sentence packing, shared budget, dropped-rule notice), the
+  `first_sentence` tests, and the active-session persistence test.
+- Node: core working-set rendering tests (manifest rotation, handoff
+  ordering), the session-context epoch test, and the OpenCode runner
+  `SessionStart` injection test.
+- `bash scripts/check-plugin-dist-drift.sh` after rebuilding the adapter
+  bundles.

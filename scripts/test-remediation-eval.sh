@@ -117,14 +117,16 @@ if (cd "$tmp/linked" && EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY
 fi
 cmp -s "$external_git/HEAD" "$tmp/head.before" || fail "external git metadata was modified"
 
-# With the GNU resolver unavailable, final symlinks must still be resolved.
+# Raw --json symlinks are rejected before resolver fallback (review 4838325033).
 tool_dir "$tmp/no-realpath" realpath
 ln -s "$tmp/path-registry.json" "$tmp/registry-link.json"
+printf '{"keep":true}\n' > "$tmp/symlink-target.json"
 ln -s "$tmp/symlink-target.json" "$tmp/output-link.json"
-PATH="$tmp/no-realpath" EVAL_REGISTRY="$tmp/registry-link.json" EVAL_ALLOW_DIRTY=1 \
-  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/output-link.json" >"$tmp/sym.out" 2>/dev/null \
-  || fail "symlink fallback run failed"
-jq -e '.verdict == "PASS"' "$tmp/symlink-target.json" >/dev/null || fail "symlink output target was not updated"
+if PATH="$tmp/no-realpath" EVAL_REGISTRY="$tmp/registry-link.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/output-link.json" >"$tmp/sym.out" 2>/dev/null; then
+  fail "symlink --json output was accepted"
+fi
+jq -e '.keep == true' "$tmp/symlink-target.json" >/dev/null || fail "symlink output target was modified"
 ln -s "$tmp/path-registry.json" "$tmp/output-registry-link.json"
 if PATH="$tmp/no-realpath" EVAL_REGISTRY="$tmp/registry-link.json" EVAL_ALLOW_DIRTY=1 \
   bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/output-registry-link.json" >/dev/null 2>&1; then
@@ -341,5 +343,82 @@ f3_b_id=$(sed -n 's/^run_id=//p' "$tmp/f3-b.out" | head -1)
 jq -e --arg a "$f3_a_id" --arg b "$f3_b_id" \
   '.verdict == "PASS" and (.run_id == $a or .run_id == $b)' "$f3_out" >/dev/null \
   || fail "F3: published verdict is not one coherent run"
+
+# R1: a file with the field types but missing the schema marker inside the
+# repository root is NOT recognized as a valid receipt, so reruns to that path
+# are rejected and the original file is preserved.
+r1_dir=$(mktemp -d "$root/.r1-test.XXXXXX")
+r1_out="$r1_dir/r1-fake.json"
+printf '{"run_id":"r1","suite":"x","verdict":"PASS","commit":"abc","expected":[],"passed":1,"failed":0,"ignored":0,"thresholds":{}}\n' > "$r1_out"
+if EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$r1_out" >/dev/null 2>&1; then
+  fail "R1: file without schema marker was accepted as own receipt"
+fi
+[ -f "$r1_out" ] || fail "R1: original file was deleted"
+# Content unchanged: still has no schema marker
+jq -e '.schema == "remediation-eval-receipt"' "$r1_out" >/dev/null \
+  && fail "R1: file was overwritten despite missing schema marker"
+rm -rf "$r1_dir"
+
+# R2: a failed rerun removes the prior receipt (#491: the post-lock removal
+# means no stale PASS evidence survives a run that failed). Write a valid
+# receipt with schema marker inside the repo root, then fail a rerun
+# targeting it. The prior receipt must be gone afterwards.
+r2_dir=$(mktemp -d "$root/.r2-test.XXXXXX")
+r2_out="$r2_dir/r2-valid.json"
+printf '{"run_id":"r2-orig","suite":"x","verdict":"PASS","commit":"abc","expected":[],"passed":1,"failed":0,"ignored":0,"thresholds":{},"schema":"remediation-eval-receipt"}\n' > "$r2_out"
+if EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-fail --json "$r2_out" >/dev/null 2>&1; then
+  fail "R2: failing rerun unexpectedly passed"
+fi
+[ ! -e "$r2_out" ] || fail "R2: prior receipt survived a failed rerun (stale PASS evidence)"
+rm -rf "$r2_dir"
+
+# R3: overlapping prefetch dedup - shared ownership tracked separately from
+# delivered snippets. This is exercised via the TypeScript plugin; here we
+# verify the CLI emits the schema marker in its receipts.
+r3_out="$tmp/r3.json"
+EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$r3_out" >/dev/null
+jq -e '.schema == "remediation-eval-receipt"' "$r3_out" >/dev/null \
+  || fail "R3: CLI receipt missing schema marker"
+
+# R4: a pre-marker (legacy) receipt -- the nine fields the pre-marker writer
+# emitted, no schema marker -- is refused, but the refusal names the one-time
+# manual step; after deleting it, consecutive reruns to the same path succeed
+# (F4: #491's own reproduction must not fail once per existing receipt with
+# no explanation).
+r4_dir=$(mktemp -d "$root/.r4-test.XXXXXX")
+r4_out="$r4_dir/r4-legacy.json"
+printf '{"suite":"quick-pass","commit":"abc","run_id":"legacy-1","passed":1,"failed":0,"ignored":0,"expected":["t1"],"thresholds":{"ignored":0},"verdict":"PASS"}\n' > "$r4_out"
+if EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$r4_out" >/dev/null 2>"$tmp/r4.err"; then
+  fail "R4: pre-marker receipt was accepted"
+fi
+case "$(cat "$tmp/r4.err")" in
+  *"pre-marker receipt"*) ;;
+  *) fail "R4: refusal did not name the pre-marker step: $(cat "$tmp/r4.err")" ;;
+esac
+[ -f "$r4_out" ] || fail "R4: refused legacy receipt was deleted"
+rm -f -- "$r4_out"
+EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$r4_out" >/dev/null \
+  || fail "R4: first run after deleting the legacy receipt failed"
+EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$r4_out" >/dev/null \
+  || fail "R4: second consecutive run to the same path failed"
+rm -rf "$r4_dir"
+
+# R5: a tracked file that carries the schema marker and all receipt fields is
+# STILL rejected before any post-lock deletion, so a rerun can never delete a
+# tracked file or dirty the worktree.
+printf '{"run_id":"r5-tracked","suite":"x","verdict":"PASS","commit":"abc","expected":[],"passed":1,"failed":0,"ignored":0,"thresholds":{},"schema":"remediation-eval-receipt"}\n' > "$f2_repo/tracked-receipt.json"
+git -C "$f2_repo" add tracked-receipt.json
+git -C "$f2_repo" -c user.name=t -c user.email=t@t commit -q -m "add tracked receipt"
+r5_status=0
+(cd "$f2_repo" && EVAL_REGISTRY="$tmp/f2-registry.json" \
+  bash "$root/scripts/remediation-eval.sh" clean-pass --json "$f2_repo/tracked-receipt.json" >/dev/null 2>&1) || r5_status=$?
+[ "$r5_status" -eq 2 ] || fail "R5: tracked receipt file was not refused (exit $r5_status)"
+[ -f "$f2_repo/tracked-receipt.json" ] || fail "R5: tracked receipt file was deleted"
 
 echo "remediation-eval self-test: PASS"

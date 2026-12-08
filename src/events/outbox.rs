@@ -1356,7 +1356,36 @@ fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxEr
 }
 
 #[cfg(not(unix))]
-fn reject_unsafe_path(_path: &Path, _expect_dir: bool) -> Result<(), EventOutboxError> {
+fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxError> {
+    // Best-effort on non-Unix: refuse symlinks/junction-like reparse points.
+    for ancestor in path.ancestors() {
+        if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
+            if meta.file_type().is_symlink() {
+                return Err(EventOutboxError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing symlinked outbox ancestor {}", ancestor.display()),
+                )));
+            }
+        }
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let kind = meta.file_type();
+    let wrong = kind.is_symlink()
+        || if expect_dir {
+            !kind.is_dir()
+        } else {
+            !kind.is_file()
+        };
+    if wrong {
+        return Err(EventOutboxError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing unsafe outbox path {}", path.display()),
+        )));
+    }
     Ok(())
 }
 
