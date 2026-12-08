@@ -128,6 +128,42 @@ pub fn legacy_view_of(task: Option<&Value>) -> LegacyView<'_> {
     }
 }
 
+/// Whether `session` names a session: absent, empty and `"unknown"` do not,
+/// and such a caller keeps main's code path.
+pub fn is_session(session: Option<&str>) -> bool {
+    session.is_some_and(|s| !s.is_empty() && s != "unknown")
+}
+
+/// Whether a compatibility value is missing or only whitespace.
+pub fn is_blank(value: Option<&str>) -> bool {
+    value.is_none_or(|s| s.trim().is_empty())
+}
+
+/// The holder session recorded on a search row's task.
+pub fn row_session(row: &crate::traits::SearchResult) -> Option<&str> {
+    legacy_view_of(row.payload.metadata.get("task")).session_id
+}
+
+/// Main's holder write for a caller without a session: the four fields as
+/// main stamped them (a missing scope part stored as `null`) and no `claim`
+/// object, so the row reads as a legacy claim. A leftover `claim` object goes
+/// too, or it would contradict the fields.
+pub fn write_legacy_holder(
+    task: &mut Map<String, Value>,
+    session: &str,
+    branch: Option<&str>,
+    worktree: Option<&str>,
+    assignee: Option<&str>,
+) {
+    task.remove("claim");
+    if let Some(a) = assignee {
+        task.insert("assignee".into(), json!(a));
+    }
+    task.insert("session_id".into(), json!(session));
+    task.insert("branch".into(), json!(branch));
+    task.insert("worktree".into(), json!(worktree));
+}
+
 /// Sets `assignee` alone: an assignment that does not change who holds the
 /// claim (a compatibility copy, not part of `claim`).
 pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {
@@ -189,10 +225,10 @@ pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Optio
     }
 }
 
-// Read once claiming decides through the kernel on the claim's own liveness.
-#[allow(dead_code)]
 /// Liveness of the claim. A legacy claim follows the task `updated_at` rule;
 /// any other claim follows its own `seen_at`.
+// Read once claiming decides through the kernel on the claim's own liveness.
+#[allow(dead_code)]
 pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     if claim.legacy {
         return match task_updated_at {
@@ -221,17 +257,15 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
     }
 }
 
-#[allow(dead_code)]
 /// Relation of the caller's session to the holder; the agent id is ignored so
 /// a subagent of the holder session counts as the holder.
+#[allow(dead_code)]
 pub fn relation_of(claim: Option<&Claim>, caller_session: Option<&str>) -> KernelHolderRelation {
     let Some(c) = claim.filter(|c| !c.holder.session_id.is_empty()) else {
         return KernelHolderRelation::Unheld;
     };
     match caller_session {
-        Some(s) if !s.is_empty() && s != "unknown" && s == c.holder.session_id => {
-            KernelHolderRelation::Caller
-        }
+        Some(s) if is_session(Some(s)) && s == c.holder.session_id => KernelHolderRelation::Caller,
         _ => KernelHolderRelation::Other,
     }
 }
@@ -260,8 +294,8 @@ fn archive(claim: &mut Claim, ended: Ended) {
     });
 }
 
-#[allow(dead_code)]
 /// Moves the claim to `to`, recording the previous holder as handed over.
+#[allow(dead_code)]
 pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
     let ended = Ended {
         reason: EndReason::HandedOver,
@@ -299,8 +333,8 @@ pub fn revive(claim: &mut Claim, at: &str) {
     claim.seen_at = Some(at.into());
 }
 
-#[allow(dead_code)]
 /// `{holder, live, claimed_at, seen_at, ended, history}` for `task_get`.
+#[allow(dead_code)]
 pub fn claim_view(claim: Option<&Claim>, state: KernelClaimState) -> Value {
     match claim {
         None => json!({"holder": null, "live": false, "history": []}),
@@ -586,10 +620,11 @@ mod tests {
                 i = k + 1;
             } else if c[i] == '\'' {
                 let close = if c.get(i + 1) == Some(&'\\') {
-                    c[(i + 2).min(c.len())..]
+                    // The escaped char may itself be a quote, as in '\''.
+                    c[(i + 3).min(c.len())..]
                         .iter()
                         .position(|&x| x == '\'')
-                        .map(|p| i + 2 + p)
+                        .map(|p| i + 3 + p)
                 } else if c.get(i + 2) == Some(&'\'') {
                     Some(i + 2)
                 } else {
@@ -733,6 +768,26 @@ mod tests {
         ),
     ];
 
+    /// `"key": "value"` literals with one of the four keys that are not
+    /// task-row writes, by file, whitespace removed.
+    const NOT_ROW_WRITES: &[(&str, &str, &str)] = &[
+        (
+            "src/task/gate.rs",
+            r#""assignee":"agent-self""#,
+            "gate self-test fixture: a row in main's shape the gate must still judge",
+        ),
+        (
+            "src/task/mod.rs",
+            r#""assignee":"this-session""#,
+            "task_claim arguments in the setup instructions",
+        ),
+        (
+            "src/task/mod.rs",
+            r#""session_id":"this-session""#,
+            "task_claim arguments in the setup instructions",
+        ),
+    ];
+
     #[test]
     fn the_compatibility_fields_are_touched_only_in_claim_rs() {
         const KEYS: &str = "assignee|session_id|branch|worktree";
@@ -744,9 +799,11 @@ mod tests {
         ))
         .unwrap();
         let helper = regex::Regex::new(&format!(
-            r#"\b(task_field|field)\(\s*"({KEYS})"|\b(task_meta|task_matches)\(\s*[^,()]+,\s*"({KEYS})""#
+            r#"\b(task_field|field)\(\s*"({KEYS})"|\b(task_meta|task_matches)\(\s*[^,()]+,\s*"({KEYS})"|\[\s*"({KEYS})"\s*\]|\bpointer(_mut)?\(\s*"/task/({KEYS})""#
         ))
         .unwrap();
+        // A row written as a literal: `"session_id": "..."`.
+        let literal = regex::Regex::new(&format!(r#""({KEYS})"\s*:\s*"[^"]*""#)).unwrap();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         rust_files(&root.join("src"), &mut files);
@@ -777,6 +834,16 @@ mod tests {
                 let access: String = m.as_str().split_whitespace().collect();
                 sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
             }
+            for m in literal.find_iter(&code) {
+                let access: String = m.as_str().split_whitespace().collect();
+                if NOT_ROW_WRITES
+                    .iter()
+                    .any(|(file, allowed, _)| *file == rel && *allowed == access)
+                {
+                    continue;
+                }
+                sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
+            }
         }
         assert!(
             sites.is_empty(),
@@ -790,10 +857,16 @@ mod tests {
     fn the_source_scan_skips_tests_comments_and_strings() {
         let src = "fn a(t: &V) { t.get(\"x\"); } // t.get(\"session_id\")\n\
                    #[cfg(test)]\nmod tests { fn b() { let c = '{'; t.get(\"session_id\"); } }\n\
-                   /* t.get(\"session_id\") */ fn c<'a>() { let s = \"}\"; t.get(\"session_id\"); }";
+                   /* t.get(\"session_id\") */ fn c<'a>() { let s = \"}\"; t.get(\"session_id\"); }\n\
+                   #[cfg(test)]\nfn d() { let q = ('\\'','{'); t[\"worktree\"]; }\n\
+                   fn e() { t[\"branch\"]; }";
         let code = production_code(src);
         assert_eq!(code.matches("session_id").count(), 1);
         assert!(code.contains("t.get(\"session_id\"); }"));
+        // The escaped quote does not hide the `{` after it, so the test item
+        // ends where it should.
+        assert!(!code.contains("worktree"));
+        assert!(code.contains("t[\"branch\"]"));
     }
 
     #[test]

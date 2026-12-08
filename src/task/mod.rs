@@ -5723,16 +5723,32 @@ async fn resolve_task_scope(
     (chosen_root, scope)
 }
 
-/// A live claim for `session` in `scope`, stamped now. The row's earlier
-/// claim object moves into its history, so who held the task stays readable;
-/// the same session's live claim is renewed instead.
-fn claim_for_session(task: Option<&Value>, session: &str, scope: &gate::GateScope) -> claim::Claim {
+/// Stamps `session` as the holder in `scope`. A real session gets a live
+/// claim stamped now: the row's earlier claim object moves into its history,
+/// so who held the task stays readable, and the same session's live claim is
+/// renewed instead. A caller without one (`"unknown"`) gets main's fields only.
+fn stamp_holder(
+    task: &mut MemoryPayload,
+    session: &str,
+    scope: &gate::GateScope,
+    assignee: Option<&str>,
+) {
+    if !claim::is_session(Some(session)) {
+        claim::write_legacy_holder(
+            task_obj_mut(task),
+            session,
+            scope.branch.as_deref(),
+            scope.worktree.as_deref(),
+            assignee,
+        );
+        return;
+    }
     let now = machine::timestamp();
     let holder = claim::Holder {
         session_id: session.to_string(),
         agent_id: None,
     };
-    let mut held = match task.and_then(claim::read_claim) {
+    let mut held = match task.metadata.get("task").and_then(claim::read_claim) {
         Some(mut c) if !c.legacy => {
             if c.ended.is_none() && c.holder.session_id == session {
                 claim::revive(&mut c, &now);
@@ -5754,7 +5770,7 @@ fn claim_for_session(task: Option<&Value>, session: &str, scope: &gate::GateScop
     };
     held.branch = scope.branch.clone();
     held.worktree = scope.worktree.clone();
-    held
+    claim::write_claim(task_obj_mut(task), &held, assignee);
 }
 
 /// A resolved scope is persisted exactly like an explicit one, so the
@@ -6032,33 +6048,25 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
             if let Some(rejection) = scan_resolved_scope(&scope, "task_claim") {
                 return rejection;
             }
-            let blank = |v: Option<&str>| v.map(|s| s.trim().is_empty()).unwrap_or(true);
             let fields = task.claim_fields();
-            let branch_missing = blank(fields.branch);
-            let worktree_missing = blank(fields.worktree);
-            // Same session, so the row has a holder and a claim to read.
-            let mut held = task
-                .payload
-                .metadata
-                .get("task")
-                .and_then(claim::read_claim)
-                .unwrap_or_else(|| claim_for_session(None, &session, &scope));
+            let branch_missing = claim::is_blank(fields.branch);
+            let worktree_missing = claim::is_blank(fields.worktree);
+            let mut branch = fields.branch.map(String::from);
+            let mut worktree = fields.worktree.map(String::from);
             let mut backfilled = false;
             if branch_missing && scope.branch.is_some() {
-                held.branch = scope.branch.clone();
+                branch = scope.branch.clone();
                 backfilled = true;
             }
             if worktree_missing && scope.worktree.is_some() {
-                held.worktree = scope.worktree.clone();
+                worktree = scope.worktree.clone();
                 backfilled = true;
             }
             if backfilled {
-                // A legacy row becomes a claim object here; its holder is
-                // the caller, seen now.
-                if held.legacy {
-                    held.seen_at = Some(machine::timestamp());
-                }
-                claim::write_claim(task_obj_mut(&mut task.payload), &held, None);
+                let filled = gate::GateScope { branch, worktree };
+                // Same session, so the holder is the caller: a legacy row
+                // becomes a claim object here, seen now.
+                stamp_holder(&mut task.payload, &session, &filled, None);
                 if let Err(e) = save_task(
                     &store,
                     &namespace,
@@ -6192,8 +6200,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         return rejection;
     }
     {
-        let held = claim_for_session(task.payload.metadata.get("task"), &session, &scope);
-        claim::write_claim(task_obj_mut(&mut task.payload), &held, Some(&assignee));
+        stamp_holder(&mut task.payload, &session, &scope, Some(&assignee));
     }
 
     // No re-read guard here: the per-task claim lock above is held across
@@ -6550,9 +6557,8 @@ pub async fn handle_task_update(
                 else if from == Status::Open && to == Status::InProgress {
                     let mut moved = moved;
                     let caller_session = caller_session_id(arg_str(&args, "session_id"));
-                    let blank = |v: Option<&str>| v.map(|s| s.trim().is_empty()).unwrap_or(true);
-                    let unclaimed = blank(moved.claim_fields().session_id);
-                    let unassigned = blank(moved.claim_fields().assignee);
+                    let unclaimed = claim::is_blank(moved.claim_fields().session_id);
+                    let unassigned = claim::is_blank(moved.claim_fields().assignee);
                     // A scope is attributable only to a real new session
                     // claim: an Open row with no holder and a caller-provided
                     // session. A holder-less transition stamps nothing, and a
@@ -6570,13 +6576,7 @@ pub async fn handle_task_update(
                         if let Some(rejection) = scan_resolved_scope(&scope, "task_update") {
                             return rejection;
                         }
-                        let held =
-                            claim_for_session(moved.payload.metadata.get("task"), session, &scope);
-                        claim::write_claim(
-                            task_obj_mut(&mut moved.payload),
-                            &held,
-                            new_assignee.as_deref(),
-                        );
+                        stamp_holder(&mut moved.payload, session, &scope, new_assignee.as_deref());
                     } else if let Some(a) = &new_assignee {
                         // A transition without a session names an assignee
                         // but claims nothing.
@@ -16749,6 +16749,131 @@ exit 0
             "the release says why: {:?}",
             history[1]["note"]
         );
+    }
+
+    async fn stored_task(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        let (_, payload) = store.get("MyProj", id).await.unwrap().unwrap();
+        payload.metadata["task"].clone()
+    }
+
+    #[tokio::test]
+    async fn a_claim_writes_the_lease() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a",
+                    "session_id": "ses_a", "branch": "feat/lease" }),
+            store.clone(),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        let lease = &task["claim"];
+        assert_eq!(lease["holder"]["session_id"], "ses_a", "{task}");
+        assert!(lease["ended"].is_null(), "{task}");
+        assert_eq!(lease["branch"], "feat/lease");
+        assert_eq!(lease["branch"], task["branch"]);
+        assert_eq!(lease["worktree"], task["worktree"]);
+        assert_eq!(lease["claimed_at"], lease["seen_at"]);
+        assert_eq!(task["session_id"], "ses_a");
+        assert_eq!(task["assignee"], "agent-a");
+    }
+
+    #[tokio::test]
+    async fn release_and_completion_end_the_claim_with_history() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
+            store.clone(),
+        )
+        .await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "open",
+                    "note": "handing back", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "open", "{reply}");
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        for key in ["assignee", "session_id", "branch", "worktree"] {
+            assert!(task.get(key).is_none(), "{key} stays after release: {task}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_takeover_records_the_stale_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a" }),
+            store.clone(),
+        )
+        .await;
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]["updated_at"] = json!("2020-01-01T00:00:00Z");
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+        handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
+            store.clone(),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        let lease = &task["claim"];
+        assert_eq!(lease["holder"]["session_id"], "ses_b", "{task}");
+        assert!(lease["ended"].is_null(), "{task}");
+        assert_eq!(lease["history"][0]["holder"]["session_id"], "ses_a");
+        assert_eq!(lease["history"][0]["ended"]["reason"], "stale", "{task}");
+    }
+
+    #[tokio::test]
+    async fn task_update_to_in_progress_writes_a_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let with_session = create_task(&store, "MyProj", "claimed by update", 2).await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": with_session, "status": "in_progress",
+                    "session_id": "ses_u", "assignee": "agent-u" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let task = stored_task(&store, &with_session).await;
+        assert_eq!(
+            task["claim"]["holder"]["session_id"], "ses_u",
+            "{reply} {task}"
+        );
+        assert_eq!(task["session_id"], "ses_u");
+        assert_eq!(task["assignee"], "agent-u");
+
+        let without = create_task(&store, "MyProj", "moved without a session", 2).await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": without, "status": "in_progress",
+                    "assignee": "agent-v" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let task = stored_task(&store, &without).await;
+        assert_eq!(task["status"], "in_progress", "{reply} {task}");
+        assert_eq!(task["assignee"], "agent-v");
+        assert!(task.get("claim").is_none(), "{task}");
+        assert!(task.get("session_id").is_none(), "{task}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_session_claims_as_on_main_without_a_claim_object() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "unknown" }),
+            store.clone(),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["session_id"], "unknown", "{task}");
+        assert_eq!(task["assignee"], "agent-a");
+        assert!(task.get("claim").is_none(), "{task}");
     }
 
     /// Claims are exclusive per session, so the session holding a task wrote
