@@ -1569,7 +1569,9 @@ impl OpenProvenance {
 
 pub struct LadybugStore {
     local_path: PathBuf,
-    /// Resolved hard cap on the store's bytes (#414); 0 means no cap.
+    /// Resolved byte-admission limit for the store (#414): a growing write
+    /// is admitted against the current size plus a conservative estimate of
+    /// what it will add; 0 means no limit.
     max_db_bytes: u64,
     dimensions: usize,
     db: Arc<Database>,
@@ -1590,6 +1592,12 @@ pub struct LadybugStore {
     /// transactions to drain, so holding writers out for its duration would
     /// recreate the stall it was moved out of the request path to avoid.
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Monotonic count of writes dispatched on this database, shared by every
+    /// handle opened on the same file (it lives beside `write_lock`). The
+    /// row-identity audit samples it around its keyset walk: a balanced
+    /// insert+delete leaves COUNT(*) unchanged, but it cannot hide a moved
+    /// write generation (#579).
+    write_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Set once the tables exist. init() is called on the way into add, move
     /// and -- because it is cheap to write and expensive to mean -- every
     /// search, and each call issued CREATE NODE TABLE only to be told it
@@ -1903,6 +1911,10 @@ fn read_store_state_for_path(path: &std::path::Path) -> crate::model_choice::Sto
 /// stale classification survive a changed embedder configuration.
 struct DbAliasState {
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Bumped by every write turn on this database, so an observer (the
+    /// row-identity audit) can witness writes that leave row counts
+    /// unchanged. Shared across handles exactly like `write_lock` (#579).
+    write_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
@@ -1917,6 +1929,7 @@ fn db_alias_state(path: &std::path::Path) -> Arc<DbAliasState> {
         .or_insert_with(|| {
             Arc::new(DbAliasState {
                 write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                write_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
         })
         .clone()
@@ -2151,7 +2164,9 @@ fn resolve_store_limits(
 }
 
 /// The configured byte limits. A missing config file is the normal case and
-/// says nothing; an unreadable one warns and leaves the defaults in force.
+/// says nothing. An unreadable config or an undeterminable config path is a
+/// hard error: opening without the configured cap would be unsafe, so this
+/// panics instead of silently falling back to defaults.
 fn configured_store_limits() -> (Option<u64>, Option<u64>) {
     match crate::config::Config::default_path() {
         Ok(path) if !path.exists() => (None, None),
@@ -6684,6 +6699,7 @@ impl LadybugStore {
             dirty: Arc::new(Dirty::default()),
             checkpoints,
             write_lock: Arc::clone(&alias_state.write_lock),
+            write_generation: Arc::clone(&alias_state.write_generation),
             schema_ready: std::sync::atomic::AtomicBool::new(false),
             ontology: Arc::new(arc_swap::ArcSwap::from_pointee(
                 std::collections::BTreeMap::new(),
@@ -7252,6 +7268,12 @@ impl LadybugStore {
         // Keyset pagination has no snapshot. A row count before and after the
         // walk is a cheap witness: if it changed, an insert or delete landed
         // mid-survey and the result cannot be an all-clear (#457 re-review).
+        // A balanced insert+delete cancels the count delta, so the write
+        // generation is sampled too: it moves on every write turn (even one
+        // that leaves COUNT(*) equal) and cannot be fooled that way (#579).
+        let start_write_gen = self
+            .write_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         let start_remaining = ROW_IDENTITY_AUDIT_BUDGET.saturating_sub(started.elapsed());
         let start_count = if start_remaining.is_zero() {
             None
@@ -7347,8 +7369,15 @@ impl LadybugStore {
             .ok()
             .flatten()
         };
+        let end_write_gen = self
+            .write_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         audit.concurrent_writes = match (start_count, end_count) {
-            (Some(before), Some(after)) => before != after,
+            // The count witness catches unbalanced writes; the generation
+            // witness catches balanced ones (a replacement or delete+insert
+            // that leaves COUNT(*) equal) and any write that started after
+            // the start count but committed before the end count.
+            (Some(before), Some(after)) => before != after || start_write_gen != end_write_gen,
             // Without a witness, conservatively report the walk as
             // potentially incomplete rather than claim an all-clear.
             _ => true,
@@ -8047,6 +8076,7 @@ impl LadybugStore {
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
         let write_lock = Arc::clone(&self.write_lock);
+        let write_generation = Arc::clone(&self.write_generation);
         let db = self.db.clone();
         let latch = self.checkpoints.clone();
         let local_path = self.local_path.clone();
@@ -8089,7 +8119,14 @@ impl LadybugStore {
             // busy instead of waiting indefinitely for its turn. Giving up
             // while merely waiting for the turn leaks nothing -- no statement
             // has been started yet.
+            // Two bumps bracket the wait: one when the write is submitted and
+            // one when it owns the turn. A writer queued before a sample but
+            // committing after it therefore still moves the generation, so a
+            // balanced write cannot pass for an all-clear (#579). Reads take
+            // this same turn but never reach this path.
+            write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let mut turn = write_lock.lock_owned().await;
+            write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
             // Serialize the measurement against every handle and process that
             // honours this cap. The in-process turn alone cannot order a second
@@ -10147,15 +10184,19 @@ impl<'a> KnownIds<'a> {
         }
 
         // A rule target stored without a generation (`ns::path`) names the
-        // same logical path in whichever generation is indexed. A remainder
-        // that is itself `G::path` is a pinned id, which only matches exactly.
+        // same logical path in whichever generation is indexed. A generation-
+        // scoped declaration (`ns::G::path`) is pinned when it resolves exactly;
+        // if that exact row is no longer active (superseded generation), remap it
+        // onto the active generation's row for the same logical path (#556).
         if let Some((namespace, rest)) =
             declared.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
         {
-            if crate::parser::ingest::split_scoped_id(&declared).is_none() {
-                if let Some(found) = self.by_ns_path.get(&(namespace, rest)) {
+            if let Some((scoped_ns, _, bare)) = crate::parser::ingest::split_scoped_id(&declared) {
+                if let Some(found) = self.by_ns_path.get(&(scoped_ns.as_str(), bare.as_str())) {
                     return found.map(str::to_string);
                 }
+            } else if let Some(found) = self.by_ns_path.get(&(namespace, rest)) {
+                return found.map(str::to_string);
             }
         }
 
@@ -18448,6 +18489,15 @@ impl LadybugStore {
         }
         self.guard_first_write()?;
         self.check_data_bearing_identity()?;
+
+        // Reject empty embedding vectors; a real vector is required for
+        // machine‑made records. An all‑zero vector of the correct length is
+        // handled separately (skip the side‑car flip) so the store does not
+        // prematurely mark itself data‑bearing.
+        if vector.is_empty() {
+            anyhow::bail!("empty embedding vector supplied to machine-made record; a non-empty vector is required");
+        }
+
         let first_write_flip = self.first_write_flip(false);
 
         let mut payload = payload;
@@ -18530,7 +18580,14 @@ impl LadybugStore {
             } else {
                 conn.query(&create)?;
             }
-            first_write_flip.flip_store_state_to_data();
+            // Only flip the sidecar to data‑bearing if the vector is non‑zero.
+            // An all‑zero vector of the correct length is treated as metadata‑only
+            // so the store does not prematurely mark itself data‑bearing before a
+            // real vector lands (#587).
+            let should_flip = !vector.iter().all(|&f| f == 0.0);
+            if should_flip {
+                first_write_flip.flip_store_state_to_data();
+            }
             Ok(())
         })
         .await?;
@@ -19204,10 +19261,44 @@ impl VectorStore for LadybugStore {
         // store is open). Checked before any engine write, so a refused
         // upsert lands nothing.
         self.guard_first_write()?;
-        // Metadata-only writes carry no vector: they must neither consult
-        // the marker identity nor fail for an unresolvable model
-        // (#457 re-review). Real vectors keep every gate below.
-        if !skip_identity {
+        let raw_id = id.to_string();
+        let id_was_canonicalized = raw_id != canonical_id;
+        // `#408`: a qualified id from a re-ingest must land on the row an older
+        // binary wrote as a bare id, not create a second row. Resolved before
+        // the lexical doc, mentions, edges and the report so the whole write
+        // path sees the legacy row's stored identity; the write turn re-resolves
+        // because a publication can repoint the alias after this read.
+        //
+        // Resolved before the `preserves_real_vector` probe below: that probe
+        // reads through `get_row`, which swallows a failed alias load as a read
+        // miss, so a transient alias-load failure must fail closed here first
+        // instead of being consumed by the probe.
+        let requested_id = canonical_id.clone();
+        let id = match self.resolve_legacy_alias(&namespace, &requested_id).await? {
+            Some(stored_id) if stored_id != requested_id => {
+                tracing::debug!(
+                    "store-open migration resolved memory id '{}' to legacy row '{}'",
+                    requested_id,
+                    stored_id
+                );
+                stored_id
+            }
+            _ => requested_id.clone(),
+        };
+        // A metadata-only upsert preserves whatever embedding the target row
+        // already holds, so when that row is vector-bearing this write still
+        // touches an embedding space: the identity gates must run for it. A
+        // pointer onto a row with no real vector keeps bypassing them, and
+        // must not fail for an unresolvable model (#457 re-review, #523).
+        let preserves_real_vector = if skip_identity {
+            match self.get(&namespace, &id).await? {
+                Some((existing, _)) => existing.iter().any(|component| *component != 0.0),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if !skip_identity || preserves_real_vector {
             // The same entry point refuses a
             // write under a serving descriptor different from a
             // data-bearing store's recorded one — the vector paths that
@@ -19222,12 +19313,10 @@ impl VectorStore for LadybugStore {
 
         // The first-data flip handle, snapshotted at entry: one clone
         // moves into the write closure below, so the task that commits
-        // the first write records the transition itself.
-        // A metadata-only row is still a row: the sidecar's data-bearing
-        // flip is preserved. Only the persisted *embedding identity* marker
-        // is skipped, since a zero vector names no producer (#457
-        // re-review).
-        let first_write_flip = self.first_write_flip(false);
+        // the first real vector write records the transition itself.
+        // Metadata-only zero vectors are not embedder output: they must not
+        // flip the sidecar to data-bearing before real vectors land (#523).
+        let first_write_flip = self.first_write_flip(skip_identity);
         // #409: the marker write shares that writer turn: it lands before
         // the first vector MERGE, and a failure refuses the upsert with zero
         // vectors written.
@@ -19237,25 +19326,6 @@ impl VectorStore for LadybugStore {
         // the namespace; anomalies surface through the rolling detector. The
         // sample is taken only after the write lands, so a refused legacy
         // address is never counted as data.
-        let raw_id = id.to_string();
-        let id_was_canonicalized = raw_id != canonical_id;
-        // `#408`: a qualified id from a re-ingest must land on the row an older
-        // binary wrote as a bare id, not create a second row. Resolved before
-        // the lexical doc, mentions, edges and the report so the whole write
-        // path sees the legacy row's stored identity; the write turn re-resolves
-        // because a publication can repoint the alias after this read.
-        let requested_id = canonical_id.clone();
-        let id = match self.resolve_legacy_alias(&namespace, &requested_id).await? {
-            Some(stored_id) if stored_id != requested_id => {
-                tracing::debug!(
-                    "store-open migration resolved memory id '{}' to legacy row '{}'",
-                    requested_id,
-                    stored_id
-                );
-                stored_id
-            }
-            _ => requested_id.clone(),
-        };
         // Deterministic race window (`#6`): a `begin_generation` that lands
         // after the alias lookup above but before the write turn is what the
         // `requested_id` reset inside the turn exists to survive. Tests arm
@@ -19832,10 +19902,19 @@ impl VectorStore for LadybugStore {
                 if row_exists {
                     // Update only the row this namespace owns. A foreign row with
                     // the same id was refused above and is never touched.
-                    let update_query = format!(
-                        "MATCH (m:Memory {{id: '{}', namespace: '{}'}}) SET m.content = '{}', m.user_id = '{}', m.memory_type = '{}', m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', m.metadata = '{}', m.embedding = {}",
-                        safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
-                    );
+                    // A metadata-only zero vector must not erase a stored real
+                    // embedding on an existing row: preserve the vector (#523).
+                    let update_query = if skip_identity {
+                        format!(
+                            "MATCH (m:Memory {{id: '{}', namespace: '{}'}}) SET m.content = '{}', m.user_id = '{}', m.memory_type = '{}', m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', m.metadata = '{}'",
+                            safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata
+                        )
+                    } else {
+                        format!(
+                            "MATCH (m:Memory {{id: '{}', namespace: '{}'}}) SET m.content = '{}', m.user_id = '{}', m.memory_type = '{}', m.agent_name = '{}', m.location = '{}', m.location_lines = '{}', m.metadata = '{}', m.embedding = {}",
+                            safe_id, safe_ns, safe_content, safe_user_id, safe_memory_type, safe_agent_name, safe_location, safe_location_lines, safe_metadata, vec_str
+                        )
+                    };
                     conn.query(&update_query)?;
                 } else {
                     // Strict new write: no row exists for this id anywhere, so a
@@ -21323,9 +21402,22 @@ impl VectorStore for LadybugStore {
         let active_gen = self.active_generation(namespace, source_key).await?;
         let memories = self.list(namespace, None, None).await?;
 
-        // The published generation's logical paths. A stub materialised before
-        // the file was ingested is a placeholder; once the real node arrives it
-        // must be retired so the placeholder never shadows the real tree.
+        // Source-scoped rows: mention detection and the mention-relink gate use
+        // only the requested source's rows, so a legacy unscoped source (or a
+        // different source) cannot enable or influence mention relinking (#587).
+        let source_memories: Vec<&SearchResult> = memories
+            .iter()
+            .filter(|m| {
+                row_source_key(&m.payload.metadata)
+                    .map(|sk| sk == source_key)
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        // The published generation's logical paths, namespace-wide. A stub
+        // materialised before the file was ingested is a placeholder; once the
+        // real node arrives it must be retired so the placeholder never shadows
+        // the real tree.
         let active_paths: std::collections::HashSet<String> = memories
             .iter()
             .filter_map(|m| match crate::parser::ingest::split_scoped_id(&m.id) {
@@ -21335,6 +21427,20 @@ impl VectorStore for LadybugStore {
                 _ => None,
             })
             .collect();
+        // #487 + #587: mention relinking is gated on the *requested source*
+        // having an active symbol index. A legacy store has no source-scoped
+        // rows, so this is empty and mention rediscovery/cleanup is skipped;
+        // another source's rows must never enable it for this source.
+        let mention_active_paths: std::collections::HashSet<String> = source_memories
+            .iter()
+            .filter_map(|m| match crate::parser::ingest::split_scoped_id(&m.id) {
+                Some((_, gen, _)) if gen == active_gen => {
+                    Some(crate::parser::ingest::logical_path_of(&m.id).to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        let mention_relink_enabled = !mention_active_paths.is_empty();
 
         // Ids stored before node ids became repository-relative are absolute, so
         // a rule written to match them declares C:/proj/src/foo.rs and matches
@@ -21343,10 +21449,23 @@ impl VectorStore for LadybugStore {
         // active generation's nodes are reachable: a rule always re-attaches to
         // this source's published tree, never to a superseded one.
         let known = KnownIds::active(memories.iter().map(|m| m.id.as_str()), active_gen);
+        // The mention candidate index is scoped to the requested source (#587):
+        // a rule relinked under one source resolves mentions only against that
+        // source's published symbols.
+        let mention_known =
+            KnownIds::active(source_memories.iter().map(|m| m.id.as_str()), active_gen);
         // Cache warm-up for the mention pass below: derives the candidate
         // map once; every `detect_mentions` call thereafter reads the
         // memoized map instead of rebuilding it per memory.
-        let _ = known.mention_candidates();
+        let _ = mention_known.mention_candidates();
+        // Mention ownership (#587): rows explicitly stamped with another
+        // source's key are never rewritten or cleaned by this source's mention
+        // pass. Unscoped normative rows stay in scope, as they always were.
+        let mention_scope_ids: std::collections::HashSet<String> = memories
+            .iter()
+            .filter(|m| row_source_key(&m.payload.metadata).map_or(true, |sk| sk == source_key))
+            .map(|m| m.id.clone())
+            .collect();
 
         let namespace_ids: std::collections::HashSet<&str> =
             memories.iter().map(|m| m.id.as_str()).collect();
@@ -21486,11 +21605,14 @@ impl VectorStore for LadybugStore {
             }
 
             // Mention linking (OxiRS §1.8): rediscover mentions against new index.
-            if memory.payload.user_id != "auto-ingestor" {
+            if mention_relink_enabled
+                && memory.payload.user_id != "auto-ingestor"
+                && row_source_key(&memory.payload.metadata).map_or(true, |sk| sk == source_key)
+            {
                 let mut mentions = crate::mention::detect_mentions(
                     &memory.payload.content,
                     &memory.payload.location,
-                    &known,
+                    &mention_known,
                 );
                 mentions.retain(|m| m != &memory.id);
                 if let Some(arr) = memory
@@ -21686,45 +21808,65 @@ impl VectorStore for LadybugStore {
                 created += create_missing_edges(conn, rel_type, pairs, &relink_replay)?;
             }
             // Only delete existing mention-detector edges if any are stale
-            // (not present in the current mention_pairs set).
-            let wanted_mention_set: std::collections::HashSet<&(String, String)> =
-                mention_pairs.iter().collect();
-            let existing_mention_q = format!(
-                "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) WHERE a.namespace = '{}' AND r.extractor = 'mention-detector' RETURN a.id, b.id",
-                escape_ladybug_string(&namespace_owned)
-            );
-            let mut has_stale_mention_edges = false;
-            for row in conn.query(&existing_mention_q)? {
-                let row = row.row_result()?;
-                let pair = (format!("{}", row[0]), format!("{}", row[1]));
-                if !wanted_mention_set.contains(&pair) {
-                    has_stale_mention_edges = true;
-                    break;
-                }
-            }
-            if has_stale_mention_edges {
-                let del_q = format!(
-                    "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) WHERE a.namespace = '{}' AND r.extractor = 'mention-detector' AND {} DELETE r",
-                    escape_ladybug_string(&namespace_owned),
-                    non_quarantine_predicate("b")
+            // (not present in the current mention_pairs set). Skip entirely when
+            // mention relink is disabled (#487: legacy unscoped stores have no
+            // active-generation symbol index to rediscover against).
+            if mention_relink_enabled {
+                let wanted_mention_set: std::collections::HashSet<&(String, String)> =
+                    mention_pairs.iter().collect();
+                let existing_mention_q = format!(
+                    "MATCH (a:Memory)-[r:RELATES_TO]->(b:Memory) WHERE a.namespace = '{}' AND r.extractor = 'mention-detector' RETURN a.id, b.id",
+                    escape_ladybug_string(&namespace_owned)
                 );
-                conn.query(&del_q).map_err(|e| {
-                    anyhow::anyhow!("relink: mention-detector edge cleanup failed: {e}")
-                })?;
-            }
-            if !mention_pairs.is_empty() {
-                created += create_missing_edges(
-                    conn,
-                    "RELATES_TO",
-                    &mention_pairs,
-                    &EdgeReplay {
-                        namespace: &namespace_owned,
-                        generation: active_gen,
-                        now: relink_now,
-                        extractor: "mention-detector",
-                        citations: None,
-                    },
-                )?;
+                // Only edges owned by this source's rows (or unscoped rows)
+                // are candidates: another source's mention edges belong to
+                // its own relink (#587).
+                let mut stale_mention_pairs: Vec<(String, String)> = Vec::new();
+                for row in conn.query(&existing_mention_q)? {
+                    let row = row.row_result()?;
+                    let pair = (format!("{}", row[0]), format!("{}", row[1]));
+                    if mention_scope_ids.contains(&pair.0) && !wanted_mention_set.contains(&pair) {
+                        stale_mention_pairs.push(pair);
+                    }
+                }
+                // Delete only the stale pairs, batched: a namespace-wide wipe
+                // would also strip another source's mention edges (#587).
+                for chunk in stale_mention_pairs.chunks(100) {
+                    let list = chunk
+                        .iter()
+                        .map(|(a, b)| {
+                            format!(
+                                "{{a: '{}', b: '{}'}}",
+                                escape_ladybug_string(a),
+                                escape_ladybug_string(b)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let del_q = format!(
+                        "UNWIND [{}] AS u MATCH (a:Memory {{id: u.a}})-[r:RELATES_TO]->(b:Memory {{id: u.b}}) WHERE a.namespace = '{}' AND r.extractor = 'mention-detector' AND {} DELETE r",
+                        list,
+                        escape_ladybug_string(&namespace_owned),
+                        non_quarantine_predicate("b")
+                    );
+                    conn.query(&del_q).map_err(|e| {
+                        anyhow::anyhow!("relink: mention-detector edge cleanup failed: {e}")
+                    })?;
+                }
+                if !mention_pairs.is_empty() {
+                    created += create_missing_edges(
+                        conn,
+                        "RELATES_TO",
+                        &mention_pairs,
+                        &EdgeReplay {
+                            namespace: &namespace_owned,
+                            generation: active_gen,
+                            now: relink_now,
+                            extractor: "mention-detector",
+                            citations: None,
+                        },
+                    )?;
+                }
             }
             Ok(created)
             })();
@@ -34419,8 +34561,13 @@ eurostrata\src\daemon.rs",
             known.resolve("ns::src/hello.rs").as_deref(),
             Some("ns::4::src/hello.rs")
         );
-        // A pinned id matches only exactly; an unknown namespace never strips.
-        assert_eq!(known.resolve("ns::3::src/hello.rs"), None);
+        // A superseded generation-scoped declaration (`ns::3::path`) remaps
+        // onto the active generation's row for the same logical path (#556);
+        // an unknown namespace never strips.
+        assert_eq!(
+            known.resolve("ns::3::src/hello.rs").as_deref(),
+            Some("ns::4::src/hello.rs")
+        );
         assert_eq!(known.resolve("elsewhere::src/hello.rs"), None);
         assert_eq!(
             known.resolve("ns::4::src/hello.rs").as_deref(),
@@ -34431,6 +34578,9 @@ eurostrata\src\daemon.rs",
         let both = KnownIds::new(["ns::4::src/hello.rs", "ns::5::src/hello.rs"]);
         assert_eq!(both.resolve("ns::src/hello.rs"), None);
         assert_eq!(both.resolve("src/hello.rs"), None);
+        // A superseded declaration against two live generations stays ambiguous:
+        // there is no single active row to remap onto (#556).
+        assert_eq!(both.resolve("ns::3::src/hello.rs"), None);
 
         // `ns::path` never leaves its namespace.
         let two_ns = KnownIds::new(["a::1::x.rs", "b::1::y.rs", "b::1::x.rs"]);
@@ -35304,6 +35454,349 @@ eurostrata\src\daemon.rs",
         assert_eq!(governs_count(&store).await, 2);
     }
 
+    /// A rule that declares a file by a superseded generation-scoped id
+    /// (`probe::1::src/a.rs`) relinks onto the active generation's row
+    /// (`probe::2::src/a.rs`) instead of stranding on the stale id (#556).
+    #[tokio::test]
+    async fn relink_remaps_a_superseded_scoped_declaration_onto_the_active_generation() {
+        let dir =
+            std::env::temp_dir().join(format!("ns-relink-superseded-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
+        store.test_cleanup_dir = Some(TestCleanupDir(dir));
+        store.init("probe").await.expect("create the schema");
+
+        let seed = |id: &str, metadata: &str| {
+            format!(
+                "CREATE (m:Memory {{id: '{}', namespace: 'probe', content: 'c', user_id: 'u', memory_type: 't', agent_name: 'a', location: '', location_lines: '', metadata: '{}', embedding: [0.0,0.0,0.0,0.0]}})",
+                escape_ladybug_string(id),
+                escape_ladybug_string(metadata)
+            )
+        };
+        // The rule names the file by its generation-1 id, but generation 2 is
+        // the published tree, so generation 1 is superseded and unreachable.
+        let file_id = crate::parser::ingest::generation_scoped_id("probe", 2, "src/a.rs");
+        let rows = [
+            seed("rule", r#"{"governs": ["probe::1::src/a.rs"]}"#),
+            seed(&file_id, "{}"),
+        ];
+        for row in rows {
+            store
+                .with_conn(move |conn| {
+                    conn.query(&row)?;
+                    Ok(())
+                })
+                .await
+                .expect("seed a memory");
+        }
+        store
+            .publish_generation("probe", PROBE_SOURCE, 2)
+            .await
+            .expect("publish generation 2");
+
+        let created = store
+            .relink_edges("probe", PROBE_SOURCE)
+            .await
+            .expect("relink");
+        assert_eq!(created, 1, "the superseded declaration still relinks");
+        assert!(
+            store
+                .has_edge("probe", "rule", "GOVERNS", &file_id)
+                .await
+                .unwrap(),
+            "the edge lands on the active generation-2 row"
+        );
+        assert!(
+            !store
+                .has_edge("probe", "rule", "GOVERNS", "probe::1::src/a.rs")
+                .await
+                .unwrap(),
+            "no edge strands on the superseded generation-1 id"
+        );
+    }
+
+    /// `#523` (thread 3): a metadata-only zero-vector update on an existing
+    /// row must not erase the row's stored real embedding.
+    #[tokio::test]
+    async fn a_metadata_only_upsert_preserves_an_existing_embedding() {
+        let store = retired_test_store().await;
+        let id = "vector-row";
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![1.0, 0.0, 0.0, 0.0],
+                retired_test_payload("file", "auto-ingestor", json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "probe",
+                id,
+                vec![0.0; 4],
+                retired_test_payload("file", "auto-ingestor", json!({ "note": "metadata only" })),
+            )
+            .await
+            .unwrap();
+
+        let (vector, payload) = store
+            .get("probe", id)
+            .await
+            .unwrap()
+            .expect("the row still exists");
+        assert!(
+            vector.iter().any(|c| *c != 0.0),
+            "the real embedding must survive a metadata-only upsert"
+        );
+        assert_eq!(
+            payload.metadata.get("note").and_then(|v| v.as_str()),
+            Some("metadata only"),
+            "the metadata update still lands"
+        );
+    }
+
+    /// #587: write_machine_record (and thus append_record/put_record) rejects
+    /// an empty embedding vector at the entry point.
+    #[tokio::test]
+    async fn write_machine_record_rejects_empty_vector() {
+        let store = retired_test_store().await;
+        let payload = retired_test_payload("fact", "agent", json!({}));
+        let err = store
+            .write_machine_record("probe", "mem-1", vec![], payload, false)
+            .await
+            .expect_err("empty vector must be rejected");
+        assert!(
+            err.to_string().contains("empty embedding vector"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// #587: an all-zero vector of the correct length is treated as
+    /// metadata-only so the store does not prematurely mark itself data-bearing.
+    #[tokio::test]
+    async fn write_machine_record_all_zero_vector_is_metadata_only() {
+        let store = retired_test_store().await;
+        let payload = retired_test_payload("fact", "agent", json!({}));
+        store
+            .write_machine_record("probe", "mem-1", vec![0.0; 4], payload, false)
+            .await
+            .expect("all-zero vector is accepted");
+        let (_, fetched) = store.get("probe", "mem-1").await.unwrap().unwrap();
+        assert_eq!(fetched.content, "a fact row");
+        // An all-zero vector must not flip the sidecar to data-bearing.
+        match store.cached_store_state() {
+            CachedStoreState::Recorded(recorded) => assert!(
+                !recorded.has_data,
+                "an all-zero vector must leave the sidecar metadata-only"
+            ),
+            // A fresh test store has no sidecar yet: nothing has recorded data.
+            CachedStoreState::FreshUnrecorded => {}
+            _ => panic!("unexpected store state after a metadata-only write"),
+        }
+    }
+
+    /// #579: `concurrent_writes` is a witness, not a constant. A quiet walk
+    /// reports an all-clear; a balanced write (a replacement that leaves
+    /// COUNT(*) unchanged) is still flagged because the store's write
+    /// generation moved between the audit's samples.
+    #[tokio::test]
+    async fn row_identity_audit_flags_balanced_writes_and_clears_when_quiet() {
+        let quiet = retired_test_store().await;
+        let audit = quiet.last_row_identity_audit().expect("audit recorded");
+        assert!(
+            !audit.concurrent_writes,
+            "no write during the walk must report an all-clear"
+        );
+
+        let store = retired_test_store().await;
+        store
+            .append_record(
+                "probe",
+                "audit-row",
+                vec![1.0, 0.0, 0.0, 0.0],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .expect("seed a row to replace");
+        // A completed audit is permanent; clear it so a second walk runs.
+        *store.last_row_identity_audit.lock().unwrap() = None;
+
+        // Hold the writer turn so the audit is mid-walk when the replacement
+        // is submitted, then release it. The replacement keeps COUNT(*)
+        // equal, so only the write generation can witness it.
+        let held = Arc::clone(&store.write_lock).lock_owned().await;
+        let audit_fut = store.audit_row_identity_at_init();
+        let write_fut = store.put_record(
+            "probe",
+            "audit-row",
+            vec![0.0, 1.0, 0.0, 0.0],
+            retired_test_payload("fact", "agent", json!({ "replaced": true })),
+        );
+        drop(held);
+        let ((), write_result) = tokio::join!(audit_fut, write_fut);
+        write_result.expect("the balanced replacement lands");
+
+        let audit = store
+            .last_row_identity_audit()
+            .expect("second audit recorded");
+        assert!(
+            audit.concurrent_writes,
+            "a balanced write during the walk must be flagged, not reported as an all-clear"
+        );
+    }
+
+    /// #587: relink_edges scopes the mention index to the requested source, so
+    /// a rule relinked under `src-a` resolves mentions only against `src-a`'s
+    /// published symbols — a symbol owned by another source stays out of scope.
+    #[tokio::test]
+    async fn relink_edges_scopes_mention_detection_to_the_requested_source() {
+        let store = retired_test_store().await;
+
+        // src-b publishes a symbol the rule names, at its own generation.
+        let sym_b = crate::parser::ingest::generation_scoped_id(
+            "probe",
+            1,
+            "src/b.rs#functions:src_b_symbol",
+        );
+        store
+            .upsert(
+                "probe",
+                &sym_b,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-b" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-b", 1).await.unwrap();
+
+        // src-a publishes its own, differently-named symbol at generation 1.
+        let sym_a = crate::parser::ingest::generation_scoped_id(
+            "probe",
+            1,
+            "src/a.rs#functions:src_a_symbol",
+        );
+        store
+            .upsert(
+                "probe",
+                &sym_a,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-a", 1).await.unwrap();
+
+        // A src-a rule names both symbols; only the in-scope one resolves.
+        let mut rule = retired_test_payload("rule", "agent", json!({ "source_key": "src-a" }));
+        rule.content = "see src_a_symbol and src_b_symbol".into();
+        store
+            .upsert("probe", "rule-a", vec![0.0; 4], rule)
+            .await
+            .unwrap();
+
+        store
+            .relink_edges("probe", "src-a")
+            .await
+            .expect("relink on src-a");
+
+        assert!(
+            store
+                .has_edge("probe", "rule-a", "RELATES_TO", &sym_a)
+                .await
+                .unwrap(),
+            "the in-scope src-a symbol resolves"
+        );
+        assert!(
+            !store
+                .has_edge("probe", "rule-a", "RELATES_TO", &sym_b)
+                .await
+                .unwrap(),
+            "the out-of-scope src-b symbol must not resolve"
+        );
+    }
+
+    /// #587: the mention pass of `relink_edges` is scoped to the requested
+    /// source. A row explicitly owned by another source keeps its
+    /// mention-detector edge and its `metadata.mentions` even while `src-a`
+    /// relinks against its own active symbol index.
+    #[tokio::test]
+    async fn relink_edges_preserves_another_sources_mention_edges_and_metadata() {
+        let store = retired_test_store().await;
+
+        // src-a publishes an active-generation symbol, so mention relinking
+        // is enabled for src-a.
+        let sym_a = crate::parser::ingest::generation_scoped_id(
+            "probe",
+            1,
+            "src/a.rs#functions:src_a_symbol",
+        );
+        store
+            .upsert(
+                "probe",
+                &sym_a,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-a", 1).await.unwrap();
+
+        // src-b owns a symbol and a document that already mentions it.
+        let sym_b = crate::parser::ingest::generation_scoped_id(
+            "probe",
+            1,
+            "src/b.rs#functions:src_b_symbol",
+        );
+        store
+            .upsert(
+                "probe",
+                &sym_b,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-b" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-b", 1).await.unwrap();
+        let mut doc_b = retired_test_payload(
+            "doc_section",
+            "agent",
+            json!({ "source_key": "src-b", "mentions": ["src_b_symbol"] }),
+        );
+        doc_b.content = "see src_b_symbol".into();
+        store
+            .upsert("probe", "doc-b", vec![0.0; 4], doc_b)
+            .await
+            .unwrap();
+        // upsert itself materializes the mention edge and metadata; snapshot
+        // them so relink can be checked for leaving them untouched.
+        let (_, before) = store.get("probe", "doc-b").await.unwrap().unwrap();
+        let mentions_before = before.metadata.get("mentions").cloned();
+        assert!(
+            mentions_before.is_some(),
+            "upsert records the src-b mention before relink"
+        );
+
+        store
+            .relink_edges("probe", "src-a")
+            .await
+            .expect("relink on src-a");
+
+        assert!(
+            store
+                .has_edge("probe", "doc-b", "RELATES_TO", &sym_b)
+                .await
+                .unwrap(),
+            "another source's mention edge must survive src-a's relink"
+        );
+        let (_, doc) = store.get("probe", "doc-b").await.unwrap().unwrap();
+        assert_eq!(
+            doc.metadata.get("mentions").cloned(),
+            mentions_before,
+            "another source's mentions metadata must survive src-a's relink"
+        );
+    }
+
     /// Relinking runs at the end of every ingest, so running it twice must not
     /// double the graph. The count is of edges actually created, not of
     /// statements that did not error -- the loop this replaced reported the
@@ -35343,7 +35836,11 @@ eurostrata\src\daemon.rs",
                 "probe",
                 &sym_id,
                 vec![0.0; 4],
-                retired_test_payload("symbol", "auto-ingestor", json!({})),
+                retired_test_payload(
+                    "symbol",
+                    "auto-ingestor",
+                    json!({ "source_key": PROBE_SOURCE }),
+                ),
             )
             .await
             .unwrap();
@@ -35389,7 +35886,11 @@ eurostrata\src\daemon.rs",
                 "probe",
                 &sym_id_gen2,
                 vec![0.0; 4],
-                retired_test_payload("symbol", "auto-ingestor", json!({})),
+                retired_test_payload(
+                    "symbol",
+                    "auto-ingestor",
+                    json!({ "source_key": PROBE_SOURCE }),
+                ),
             )
             .await
             .unwrap();
@@ -41234,7 +41735,12 @@ eurostrata\src\daemon.rs",
         assert_eq!(sidecar["descriptor"]["model"], json!("BGESmallENV15"));
 
         store
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("first upsert");
         assert!(
@@ -41325,7 +41831,9 @@ eurostrata\src\daemon.rs",
         // write_timeout() is read at invocation; the guard restores the
         // process-wide override only after this test's write has ended.
         let _timeout_guard = WriteTimeoutEnvGuard::set("1");
-        let timed_out = store.upsert("probe", "m1", vec![0.0; 4], payload).await;
+        let timed_out = store
+            .upsert("probe", "m1", vec![0.1, 0.2, 0.3, 0.4], payload)
+            .await;
         let err = timed_out.expect_err("the slow first write must time out to the caller");
         assert!(
             err.to_string().contains("the database is busy"),
@@ -41387,7 +41895,12 @@ eurostrata\src\daemon.rs",
             .with_serving_descriptor(Some(serving_descriptor_for("BGESmallENV15")));
         store.init("probe").await.expect("init");
         store
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("upsert");
         assert!(crate::model_choice::store_has_data(&fx.db));
@@ -41577,7 +42090,12 @@ eurostrata\src\daemon.rs",
             "a pristine store opened under a new model records that model"
         );
         store2
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("first upsert under the recorded model succeeds");
         assert!(crate::model_choice::store_has_data(&fx.db));
@@ -41670,7 +42188,12 @@ eurostrata\src\daemon.rs",
             "a fresh store records the served fallback under strict equality"
         );
         store
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("the first write must not be refused for a mistyped name");
         assert_eq!(read_sidecar(&fx.db)["has_data"], json!(true));
@@ -41704,7 +42227,12 @@ eurostrata\src\daemon.rs",
             "the recorded-pristine store is adopted instead of refused forever"
         );
         store
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("the adopted store accepts its first write");
         assert_eq!(read_sidecar(&fx.db)["has_data"], json!(true));
@@ -41755,7 +42283,12 @@ eurostrata\src\daemon.rs",
             "adoption keeps the store pristine"
         );
         store2
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("first upsert under the remote model succeeds");
         let sidecar = read_sidecar(&fx.db);
@@ -63160,6 +63693,59 @@ mod store_migration {
             "both edges survive the tenant cleanup passes"
         );
     }
+
+    /// `#487`: on a legacy store whose memories carry unscoped ids and no
+    /// published generation, `relink_edges` must not delete a pre-existing
+    /// mention-detector edge or scrub `metadata.mentions` — there is no active
+    /// symbol index to rediscover against.
+    #[tokio::test]
+    async fn relink_edges_preserves_mention_edges_on_a_legacy_unscoped_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy-mention.lbug");
+        let mention_edge = "MATCH (a:Memory {id: 'doc'}), (b:Memory {id: 'symbol'}) \
+                            CREATE (a)-[:RELATES_TO {source: 'alpha', extractor: 'mention-detector'}]->(b)";
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[
+                rel_table_ddl(),
+                &insert_row("doc", Some("alpha"), r#"{"mentions": ["symbol"]}"#),
+                &insert_row("symbol", Some("alpha"), "{}"),
+                mention_edge,
+            ],
+        );
+
+        let store = open(&db);
+        store.init("alpha").await.expect("legacy store opens");
+
+        let created = store
+            .relink_edges("alpha", "src")
+            .await
+            .expect("relink on a legacy store");
+        assert_eq!(created, 0, "no active generation means no edge work");
+
+        assert_eq!(
+            query_count(
+                &store,
+                "MATCH (a:Memory {id: 'doc'})-[r:RELATES_TO]->(b:Memory {id: 'symbol'}) \
+                 WHERE r.extractor = 'mention-detector' RETURN count(r)"
+                    .to_string()
+            )
+            .await,
+            1,
+            "the pre-existing mention-detector edge survives relink"
+        );
+        let (_vector, payload) = store
+            .get("alpha", "doc")
+            .await
+            .expect("read the doc")
+            .expect("the doc row exists");
+        assert_eq!(
+            payload.metadata.get("mentions"),
+            Some(&serde_json::json!(["symbol"])),
+            "metadata.mentions survives relink verbatim"
+        );
+    }
 }
 mod store_identity {
     use super::*;
@@ -63459,6 +64045,63 @@ mod store_identity {
             row_count(&store).await,
             1,
             "the refused write lands no second vector"
+        );
+    }
+
+    /// A metadata-only update preserves the row's stored embedding, so when
+    /// that row already holds a real vector the write is still vector work:
+    /// the marker gates must run and refuse a different embedding space. A
+    /// pointer onto a row with no real vector stays identity-free (#523).
+    #[tokio::test]
+    async fn a_metadata_only_update_of_a_vector_row_runs_the_marker_gates() {
+        let fx = fixture("metadata-only-vector-row");
+        seeded_store(&fx, "m1", "owner").await;
+        std::fs::remove_file(crate::model_choice::store_state_path(&fx.db))
+            .expect("remove the sidecar to prove the marker alone carries identity");
+
+        let store = open(&fx, "NomicEmbedTextV15");
+        store
+            .init("probe")
+            .await
+            .expect("a marker mismatch never blocks the open");
+
+        let error = store
+            .upsert("probe", "m1", vec![0.0; 4], payload("owner"))
+            .await
+            .expect_err("a metadata-only update of a vector row is still vector work");
+        assert!(
+            format!("{error:#}").contains("persisted embedding marker"),
+            "the refusal names the persisted marker: {error:#}"
+        );
+        let (vector, _) = store
+            .get("probe", "m1")
+            .await
+            .expect("read the preserved row")
+            .expect("the row still exists");
+        assert!(
+            vector.iter().any(|component| *component != 0.0),
+            "the refused update leaves the stored embedding untouched"
+        );
+
+        // A pointer onto a row with no real vector carries no vector work: it
+        // lands under any process and records no producer identity, on insert
+        // and on update alike.
+        store
+            .upsert("probe", "pointer", vec![0.0; 4], payload("owner"))
+            .await
+            .expect("a metadata-only insert of a non-vector row is not vector work");
+        store
+            .upsert("probe", "pointer", vec![0.0; 4], payload("owner"))
+            .await
+            .expect("a metadata-only update of a non-vector row is not vector work");
+        let marker = store
+            .read_store_identity_marker()
+            .await
+            .expect("read marker")
+            .expect("the seeded vector's marker survives");
+        assert_eq!(
+            marker.model, "BGESmallENV15",
+            "zero-vector pointers neither flip nor restamp the marker"
         );
     }
 
