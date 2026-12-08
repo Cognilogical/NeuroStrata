@@ -697,8 +697,8 @@ export declare const injectedMemoryIds: Set<string>;
  * settles the record its own prefetch created.
  */
 export interface PrefetchDeliveryHandle {
-    claimed: string[];
-    delivered: string[];
+    readonly claimed: readonly string[];
+    readonly delivered: readonly string[];
 }
 export declare const pendingIdOwners: Map<string, number>;
 export interface FileMemoryHit {
@@ -736,6 +736,12 @@ export declare function confirmPrefetchDelivery(namespace: string, filePath: str
  * governing rules.
  */
 export declare function restorePrefetchDelivery(namespace: string, filePath: string, handle?: PrefetchDeliveryHandle): void;
+/**
+ * Release a warm prefetch claim without pinning delivered ids as
+ * caller-confirmed. Keeps the path cache so subagent prompt warming can still
+ * reuse it, but frees owner counts so future real deliveries are not blocked.
+ */
+export declare function releasePrefetchDelivery(namespace: string, filePath: string, handle?: PrefetchDeliveryHandle): void;
 export declare function formatFileTouchRecallBlock(filePath: string, snippets: string[]): string;
 export declare const SUBAGENT_CONTEXT_MARKER = "### NeuroStrata Task & Graph Context";
 export declare function isReadOnlySubagentAgent(agentId?: string | null): boolean;

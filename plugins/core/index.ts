@@ -6325,8 +6325,15 @@ export const injectedMemoryIds = new Set<string>()
  * settles the record its own prefetch created.
  */
 export interface PrefetchDeliveryHandle {
+  readonly claimed: readonly string[]
+  readonly delivered: readonly string[]
+}
+
+interface PrefetchDeliveryRecord {
   claimed: string[]
   delivered: string[]
+  populatedPathCache: boolean
+  handle: PrefetchDeliveryHandle
 }
 
 /**
@@ -6340,10 +6347,7 @@ export interface PrefetchDeliveryHandle {
  * previous one, so one call's confirm/restore can no longer consume another
  * call's record.
  */
-const pendingPrefetchDeliveries = new Map<
-  string,
-  PrefetchDeliveryHandle[]
->()
+const pendingPrefetchDeliveries = new Map<string, PrefetchDeliveryRecord[]>()
 // #534: shared ownership so a denied overlapping prefetch does not strip
 // another file's already-delivered recall. pendingIdOwners counts pending
 // prefetches that claimed an id; confirmedInjectedIds pins ids that were
@@ -6636,20 +6640,35 @@ export async function prefetchMemoriesForFile(
   // (which claims nothing but is still settled by its caller's confirm).
   const claimed: string[] = []
   const delivered: string[] = []
+  let populatedPathCache = false
   const registerDelivery = (): void => {
-    const rec: PrefetchDeliveryHandle = { claimed, delivered }
+    // Do not enqueue no-op records: cache hits / empty results with no
+    // ownership claim and no path-cache population have nothing to settle.
+    if (claimed.length === 0 && delivered.length === 0 && !populatedPathCache) {
+      return
+    }
+    const handle: PrefetchDeliveryHandle = Object.freeze({
+      claimed: Object.freeze([...claimed]),
+      delivered: Object.freeze([...delivered])
+    })
+    const rec: PrefetchDeliveryRecord = {
+      claimed: [...claimed],
+      delivered: [...delivered],
+      populatedPathCache,
+      handle
+    }
     const queue = pendingPrefetchDeliveries.get(key)
     if (queue) queue.push(rec)
     else pendingPrefetchDeliveries.set(key, [rec])
-    if (opts?.delivery) opts.delivery.handle = rec
+    if (opts?.delivery) opts.delivery.handle = handle
   }
   if (prefetchedPaths.has(key)) {
     touchPrefetchedPath(key)
-    registerDelivery()
+    // Cache hit: no new IDs claimed/delivered and this call did not populate
+    // the path cache, so there is no delivery record to settle.
     return []
   }
   if (!mcpClient) {
-    registerDelivery()
     return []
   }
   try {
@@ -6660,6 +6679,7 @@ export async function prefetchMemoriesForFile(
       max_chars: PREFETCH_MAX_CHARS
     })
     recordPrefetchedPath(key)
+    populatedPathCache = true
     if (opts?.resolved) {
       try {
         const resolved = JSON.parse(text).resolved_path
@@ -6761,12 +6781,12 @@ export async function prefetchMemoriesForFile(
 function takePendingDelivery(
   key: string,
   handle?: PrefetchDeliveryHandle
-): PrefetchDeliveryHandle | undefined {
+): PrefetchDeliveryRecord | undefined {
   const queue = pendingPrefetchDeliveries.get(key)
   if (!queue || queue.length === 0) return undefined
   let idx = 0
   if (handle !== undefined) {
-    idx = queue.indexOf(handle)
+    idx = queue.findIndex((r) => r.handle === handle)
     if (idx < 0) return undefined
   }
   const [rec] = queue.splice(idx, 1)
@@ -6839,7 +6859,40 @@ export function restorePrefetchDelivery(
       pendingIdOwners.set(id, n)
     }
   }
-  prefetchedPaths.delete(key)
+  // Only evict the path cache when this invocation populated it. A cache-hit
+  // denial must not evict a path entry populated by another call.
+  const remaining = pendingPrefetchDeliveries.get(key)
+  const hasRemainingOwner = !!remaining && remaining.length > 0
+  if (rec.populatedPathCache && !hasRemainingOwner) {
+    prefetchedPaths.delete(key)
+  }
+}
+
+/**
+ * Release a warm prefetch claim without pinning delivered ids as
+ * caller-confirmed. Keeps the path cache so subagent prompt warming can still
+ * reuse it, but frees owner counts so future real deliveries are not blocked.
+ */
+export function releasePrefetchDelivery(
+  namespace: string,
+  filePath: string,
+  handle?: PrefetchDeliveryHandle
+): void {
+  const normalized = filePath.trim()
+  if (!normalized) return
+  const key = `${namespace}:${normalized}`
+  const rec = takePendingDelivery(key, handle)
+  if (rec === undefined) return
+  for (const id of rec.claimed) {
+    const n = (pendingIdOwners.get(id) ?? 1) - 1
+    if (n <= 0) {
+      pendingIdOwners.delete(id)
+      if (!confirmedInjectedIds.has(id)) injectedMemoryIds.delete(id)
+    } else {
+      pendingIdOwners.set(id, n)
+    }
+  }
+  // Intentionally do NOT pin rec.delivered and do NOT delete prefetchedPaths.
 }
 
 async function recallMemoriesForSubagentFile(
@@ -8321,11 +8374,12 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
           delivery
         })
         // Cache warming delivers to nobody: its point is the subagent
-        // recall cache the prefetch fills. Settle the claim immediately
-        // (confirm-on-warm) so warmed ids do not sit in the session dedup
-        // under owner counts no later settle can ever decrement (W3).
+        // recall cache the prefetch fills. Settle the claim immediately so
+        // warmed ids do not sit in the session dedup under owner counts no
+        // later settle can ever decrement (W3), but do not pin delivered ids
+        // as caller-confirmed before any caller consumes the snippet.
         if (delivery.handle)
-          confirmPrefetchDelivery(config.namespace, fp, delivery.handle)
+          releasePrefetchDelivery(config.namespace, fp, delivery.handle)
       } catch {
         // prefetch never blocks execution
       }
@@ -8724,11 +8778,11 @@ export async function handleHookEvent(
         try {
           const delivery: { handle?: PrefetchDeliveryHandle } = {}
           await prefetchMemoriesForFile(config.namespace, fp, { delivery })
-          // Confirm-on-warm, as at the post-tool warming site: warming
-          // delivers to nobody, so its claims are settled immediately
-          // instead of leaking owner counts (W3).
+          // Warming delivers to nobody, so settle the claim immediately
+          // instead of leaking owner counts (W3), but do not pin delivered ids
+          // as caller-confirmed before any caller consumes the snippet.
           if (delivery.handle)
-            confirmPrefetchDelivery(config.namespace, fp, delivery.handle)
+            releasePrefetchDelivery(config.namespace, fp, delivery.handle)
         } catch {
           // prefetch never blocks execution
         }

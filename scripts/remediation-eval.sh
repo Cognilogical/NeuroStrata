@@ -164,6 +164,12 @@ secure_lock_root() {
 
 if [ -n "$out" ]; then
   mkdir -p "$(dirname "$out")"
+  # Reject symlinked output paths before resolution so a symlink inside an
+  # untrusted checkout cannot redirect lock/removal to an arbitrary target.
+  if [ -L "$out" ]; then
+    echo "refusing --json path that is a symlink: $out" >&2
+    exit 2
+  fi
   out_abs=$(abspath "$out")
   script_abs=$(abspath "$root/scripts/remediation-eval.sh")
   reject_output() {
@@ -301,13 +307,6 @@ if [ -n "$out" ]; then
     lock_owned=1
   fi
 
-  # #491: remove a pre-existing output now that the lock is held, so a
-  # failed rerun cannot leave stale PASS evidence behind. The guard above
-  # has already accepted this path (an own receipt, or a path outside the
-  # checkout); publication replaces it atomically on success.
-  if [ -e "$out_abs" ]; then
-    rm -f -- "$out_abs"
-  fi
   printf 'run_id=%s\n' "$run_id"
 fi
 
@@ -316,6 +315,15 @@ if [ "${EVAL_ALLOW_DIRTY:-0}" != "1" ]; then
     echo "refusing to run on a tracked dirty tree (set EVAL_ALLOW_DIRTY=1 for local TDD)" >&2
     exit 3
   fi
+fi
+
+# #491: remove a pre-existing output only after the lock is held and the
+# dirty-tree preflight has passed, so a dirty-tree exit does not delete a
+# tracked receipt before evaluation starts. The guard above has already
+# accepted this path; publication replaces it atomically on success, and a
+# later suite/evaluation failure leaves no stale PASS receipt behind.
+if [ -n "${out_abs:-}" ] && [ -e "$out_abs" ]; then
+  rm -f -- "$out_abs"
 fi
 
 entry=$(jq -c --arg s "$suite" '.suites[$s] // empty' "$reg_snapshot")

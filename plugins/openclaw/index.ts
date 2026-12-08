@@ -4,6 +4,7 @@ import * as openClawPath from 'node:path'
 import {
   NeuroStrataMCPClient,
   addSessionWorktree,
+  confirmPrefetchDelivery,
   currentSessionEpoch,
   detectTaskIntentsLocal,
   discoverProjectNamespace,
@@ -16,6 +17,7 @@ import {
   resolveConfig,
   resolveHookProjectDir,
   resolveProjectRoot,
+  restorePrefetchDelivery,
   runWorkingSetTurnBoundary,
   upsertWorkingSetFrame,
   usableNamespace,
@@ -395,18 +397,25 @@ function createOpenClawShim() {
   async function wrapFileOp(op: FileOperation): Promise<FileOpResult> {
     await markFile(op.path, asRecord(op).id)
     if (op.path && op.path.trim() !== '') {
+      const delivery: {
+        handle?: import('@neurostrata/plugin-core').PrefetchDeliveryHandle
+      } = {}
       try {
         const snippets = await prefetchMemoriesForFile(
           config.namespace,
           op.path,
-          { projectRoot: sessionProjectDir }
+          { projectRoot: sessionProjectDir, delivery }
         )
         if (snippets.length > 0) {
           await requireCtx().conversation?.injectSystemMessage?.(
             `[NeuroStrata] Governing memories for ${op.path}:\n${snippets.join('\n')}`
           )
+          confirmPrefetchDelivery(config.namespace, op.path, delivery.handle)
+        } else {
+          restorePrefetchDelivery(config.namespace, op.path, delivery.handle)
         }
       } catch (error) {
+        restorePrefetchDelivery(config.namespace, op.path, delivery.handle)
         requireCtx().logger?.warn?.('File-touch prefetch failed', {
           path: op.path,
           error: String(error)

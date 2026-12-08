@@ -117,14 +117,16 @@ if (cd "$tmp/linked" && EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY
 fi
 cmp -s "$external_git/HEAD" "$tmp/head.before" || fail "external git metadata was modified"
 
-# With the GNU resolver unavailable, final symlinks must still be resolved.
+# Raw --json symlinks are rejected before resolver fallback (review 4838325033).
 tool_dir "$tmp/no-realpath" realpath
 ln -s "$tmp/path-registry.json" "$tmp/registry-link.json"
+printf '{"keep":true}\n' > "$tmp/symlink-target.json"
 ln -s "$tmp/symlink-target.json" "$tmp/output-link.json"
-PATH="$tmp/no-realpath" EVAL_REGISTRY="$tmp/registry-link.json" EVAL_ALLOW_DIRTY=1 \
-  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/output-link.json" >"$tmp/sym.out" 2>/dev/null \
-  || fail "symlink fallback run failed"
-jq -e '.verdict == "PASS"' "$tmp/symlink-target.json" >/dev/null || fail "symlink output target was not updated"
+if PATH="$tmp/no-realpath" EVAL_REGISTRY="$tmp/registry-link.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/output-link.json" >"$tmp/sym.out" 2>/dev/null; then
+  fail "symlink --json output was accepted"
+fi
+jq -e '.keep == true' "$tmp/symlink-target.json" >/dev/null || fail "symlink output target was modified"
 ln -s "$tmp/path-registry.json" "$tmp/output-registry-link.json"
 if PATH="$tmp/no-realpath" EVAL_REGISTRY="$tmp/registry-link.json" EVAL_ALLOW_DIRTY=1 \
   bash "$root/scripts/remediation-eval.sh" quick-pass --json "$tmp/output-registry-link.json" >/dev/null 2>&1; then

@@ -15,6 +15,8 @@ import {
   markWorkingSetTouches,
   parseGuardValidate,
   prefetchMemoriesForFile,
+  confirmPrefetchDelivery,
+  restorePrefetchDelivery,
   resetState,
   resolveConfig,
   resolveHookProjectDir,
@@ -398,18 +400,25 @@ function createHermesShim() {
         asString(input?.filePath) ??
         asString(input?.path)
       if (filePath) {
+        const delivery: {
+          handle?: import('@neurostrata/plugin-core').PrefetchDeliveryHandle
+        } = {}
         try {
           const snippets = await prefetchMemoriesForFile(
             config.namespace,
             filePath,
-            { projectRoot: sessionProjectDir }
+            { projectRoot: sessionProjectDir, delivery }
           )
           if (snippets.length > 0) {
             console.info(
               `[NeuroStrata] File-touch recall for ${filePath}\n${snippets.join('\n')}`
             )
+            confirmPrefetchDelivery(config.namespace, filePath, delivery.handle)
+          } else {
+            restorePrefetchDelivery(config.namespace, filePath, delivery.handle)
           }
         } catch (error) {
+          restorePrefetchDelivery(config.namespace, filePath, delivery.handle)
           console.warn('[NeuroStrata] File-touch prefetch failed', {
             file: filePath,
             error: String(error)
