@@ -4388,7 +4388,7 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
           args: { path: 'src/f.rs' },
           session_id: 'ses-1'
         })
-        const derived = realpathSync(repo)
+        const derived = realpathSync.native(repo)
         assert.equal(counters.guardArgs[4].worktree, derived)
         assert.equal(counters.guardArgs[4].mutations_since_note, 0)
         assert.equal(counters.guardArgs[5].worktree, derived)
