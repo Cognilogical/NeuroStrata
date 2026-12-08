@@ -1569,7 +1569,9 @@ impl OpenProvenance {
 
 pub struct LadybugStore {
     local_path: PathBuf,
-    /// Resolved hard cap on the store's bytes (#414); 0 means no cap.
+    /// Resolved byte-admission limit for the store (#414): a growing write
+    /// is admitted against the current size plus a conservative estimate of
+    /// what it will add; 0 means no limit.
     max_db_bytes: u64,
     dimensions: usize,
     db: Arc<Database>,
@@ -19183,10 +19185,20 @@ impl VectorStore for LadybugStore {
         // store is open). Checked before any engine write, so a refused
         // upsert lands nothing.
         self.guard_first_write()?;
-        // Metadata-only writes carry no vector: they must neither consult
-        // the marker identity nor fail for an unresolvable model
-        // (#457 re-review). Real vectors keep every gate below.
-        if !skip_identity {
+        // A metadata-only upsert preserves whatever embedding the target row
+        // already holds, so when that row is vector-bearing this write still
+        // touches an embedding space: the identity gates must run for it. A
+        // pointer onto a row with no real vector keeps bypassing them, and
+        // must not fail for an unresolvable model (#457 re-review, #523).
+        let preserves_real_vector = if skip_identity {
+            match self.get(&namespace, &canonical_id).await? {
+                Some((existing, _)) => existing.iter().any(|component| *component != 0.0),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if !skip_identity || preserves_real_vector {
             // The same entry point refuses a
             // write under a serving descriptor different from a
             // data-bearing store's recorded one — the vector paths that
@@ -63612,6 +63624,63 @@ mod store_identity {
             row_count(&store).await,
             1,
             "the refused write lands no second vector"
+        );
+    }
+
+    /// A metadata-only update preserves the row's stored embedding, so when
+    /// that row already holds a real vector the write is still vector work:
+    /// the marker gates must run and refuse a different embedding space. A
+    /// pointer onto a row with no real vector stays identity-free (#523).
+    #[tokio::test]
+    async fn a_metadata_only_update_of_a_vector_row_runs_the_marker_gates() {
+        let fx = fixture("metadata-only-vector-row");
+        seeded_store(&fx, "m1", "owner").await;
+        std::fs::remove_file(crate::model_choice::store_state_path(&fx.db))
+            .expect("remove the sidecar to prove the marker alone carries identity");
+
+        let store = open(&fx, "NomicEmbedTextV15");
+        store
+            .init("probe")
+            .await
+            .expect("a marker mismatch never blocks the open");
+
+        let error = store
+            .upsert("probe", "m1", vec![0.0; 4], payload("owner"))
+            .await
+            .expect_err("a metadata-only update of a vector row is still vector work");
+        assert!(
+            format!("{error:#}").contains("persisted embedding marker"),
+            "the refusal names the persisted marker: {error:#}"
+        );
+        let (vector, _) = store
+            .get("probe", "m1")
+            .await
+            .expect("read the preserved row")
+            .expect("the row still exists");
+        assert!(
+            vector.iter().any(|component| *component != 0.0),
+            "the refused update leaves the stored embedding untouched"
+        );
+
+        // A pointer onto a row with no real vector carries no vector work: it
+        // lands under any process and records no producer identity, on insert
+        // and on update alike.
+        store
+            .upsert("probe", "pointer", vec![0.0; 4], payload("owner"))
+            .await
+            .expect("a metadata-only insert of a non-vector row is not vector work");
+        store
+            .upsert("probe", "pointer", vec![0.0; 4], payload("owner"))
+            .await
+            .expect("a metadata-only update of a non-vector row is not vector work");
+        let marker = store
+            .read_store_identity_marker()
+            .await
+            .expect("read marker")
+            .expect("the seeded vector's marker survives");
+        assert_eq!(
+            marker.model, "BGESmallENV15",
+            "zero-vector pointers neither flip nor restamp the marker"
         );
     }
 
