@@ -205,6 +205,7 @@ import {
   TOOL_GC_HEAD_BYTES,
   TOOL_GC_TAIL_BYTES,
   TOOL_GC_STUB_MAX_BYTES,
+  STARTUP_CAPABILITY_TIMEOUT_MS,
   WORKING_SET_SUMMARY_MAX_BYTES,
   WORKING_SET_FRAME_OPEN,
   WORKING_SET_FRAME_CLOSE,
@@ -511,6 +512,38 @@ describe('resolveConfig namespace priority (never hardcodes NeuroStrata)', () =>
     assert.equal(cfg.requestTimeoutMs, 5000)
     assert.equal(cfg.intentDetection.enabled, true)
     assert.equal(cfg.intentDetection.injectReminder, true)
+  })
+})
+
+describe('startup capability negotiation timeout', () => {
+  it('probes with STARTUP_CAPABILITY_TIMEOUT_MS, not the full request timeout', async () => {
+    // A server that accepts the request and never answers: only the probe
+    // timeout can end the wait, so the elapsed time proves which was used.
+    const server = http.createServer(() => {})
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    try {
+      resetClientForTesting()
+      const started = Date.now()
+      await initialize({
+        config: {
+          namespace: 'ns-startup-probe',
+          endpoint: `http://127.0.0.1:${port}/mcp`,
+          bearerToken: 'tok',
+          requestTimeoutMs: 5000
+        },
+        hooks: {}
+      })
+      const elapsed = Date.now() - started
+      assert.ok(
+        elapsed < STARTUP_CAPABILITY_TIMEOUT_MS * 4,
+        `startup probe capped (${elapsed}ms) instead of the 5000ms request timeout`
+      )
+    } finally {
+      resetModuleState()
+      server.closeAllConnections?.()
+      server.close()
+    }
   })
 })
 

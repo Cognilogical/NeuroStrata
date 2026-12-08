@@ -7320,7 +7320,7 @@ async function negotiateCapabilities() {
     if (!mcpClient)
         return;
     try {
-        const available = new Set(await mcpClient.listToolNames());
+        const available = new Set(await mcpClient.listToolNames(STARTUP_CAPABILITY_TIMEOUT_MS));
         const missing = REQUIRED_TOOLS.filter((t) => !available.has(t));
         setStatus({
             state: missing.length > 0 ? 'degraded' : 'ready',
