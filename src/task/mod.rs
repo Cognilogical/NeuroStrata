@@ -450,199 +450,6 @@ async fn follow_up_may_proceed(
     follow_up_committed(store, namespace, id, &parent).await
 }
 
-/// Matches staged children to retry specs one-to-one (title order, so two
-/// specs with the same title consume two distinct rows) and returns the ids
-/// that no spec claims. Those orphans were staged by a stopped attempt whose
-/// retry changed or dropped them: leaving them parked would hide them from
-/// every listing forever, so the caller removes them during reconciliation.
-async fn reconcile_staged_follow_ups(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    parent_id: &str,
-    committed: &HashSet<String>,
-    titles: &[String],
-) -> (Vec<Option<String>>, Vec<String>) {
-    let mut by_title: HashMap<String, Vec<String>> = HashMap::new();
-    if let Ok(rows) = store.list(namespace, None, Some("task")).await {
-        for r in rows {
-            if r.id == parent_id || committed.contains(&r.id) {
-                continue;
-            }
-            if spawned_from_of(&r.payload).as_deref() != Some(parent_id)
-                || !follow_up_is_staged(&r.payload)
-            {
-                continue;
-            }
-            by_title
-                .entry(r.payload.content.clone())
-                .or_default()
-                .push(r.id.clone());
-        }
-    }
-    let mut matched = Vec::with_capacity(titles.len());
-    for title in titles {
-        let id = by_title.get_mut(title).and_then(|ids| ids.pop());
-        matched.push(id);
-    }
-    let orphans: Vec<String> = by_title.into_values().flatten().collect();
-    (matched, orphans)
-}
-
-/// Rewrites a reused staged child with the fields the retry actually asked
-/// for. Reuse by title alone would silently keep the crashed attempt's
-/// description, priority and labels when the caller changed them.
-async fn restage_follow_up(
-    store: &Arc<dyn VectorStore>,
-    emb: &Arc<dyn Embedder>,
-    namespace: &str,
-    id: &str,
-    spec: &(String, Option<String>, String, i64, Vec<String>),
-) -> Result<(), String> {
-    let (title, description, task_type, priority, labels) = spec;
-    let lock = claim_lock(id);
-    let _guard = lock.lock().await;
-    let (_, mut payload) = store
-        .get(namespace, id)
-        .await
-        .map_err(|e| format!("ERROR: could not restage follow-up {}: {}", id, e))?
-        .ok_or_else(|| format!("ERROR: staged follow-up {} no longer exists", id))?;
-    payload.content = title.clone();
-    let vector = emb
-        .embed(&payload.content)
-        .await
-        .map_err(|e| format!("ERROR: could not embed restaged follow-up {}: {}", id, e))?;
-    if let Some(obj) = payload.metadata.as_object_mut() {
-        if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
-            t.insert("priority".to_string(), json!(*priority));
-            t.insert("task_type".to_string(), json!(task_type));
-            match description {
-                Some(d) => {
-                    t.insert("description".to_string(), json!(d));
-                }
-                None => {
-                    t.remove("description");
-                }
-            }
-            if labels.is_empty() {
-                t.remove("labels");
-            } else {
-                t.insert("labels".to_string(), json!(labels));
-            }
-        }
-    }
-    store
-        .upsert(namespace, id, vector, payload)
-        .await
-        .map_err(|e| format!("ERROR: could not restage follow-up {}: {}", id, e))?;
-    Ok(())
-}
-
-/// Opens a staged child after its parent's completion has committed. The
-/// parked `done` status and staged flag are protocol state, not a decision the
-/// child made: the parent's completion owns the transition back to open work.
-/// The vector is reused -- activation changes metadata, not the title -- so
-/// the same function can be called by startup recovery without an embedder.
-async fn commit_staged_follow_up(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    id: &str,
-) -> Result<(), String> {
-    let lock = claim_lock(id);
-    let _guard = lock.lock().await;
-    let (vector, mut payload) = store
-        .get(namespace, id)
-        .await
-        .map_err(|e| format!("ERROR: could not commit follow-up {}: {}", id, e))?
-        .ok_or_else(|| format!("ERROR: committed follow-up {} no longer exists", id))?;
-    if !follow_up_is_staged(&payload) {
-        return Ok(());
-    }
-    let Some(parent) = spawned_from_of(&payload) else {
-        return Ok(());
-    };
-    if !follow_up_committed(store, namespace, id, &parent).await {
-        return Err(format!(
-            "ERROR: follow-up {} is not committed by {} and cannot be opened",
-            id, parent
-        ));
-    }
-    if let Some(obj) = payload.metadata.as_object_mut() {
-        if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
-            t.remove("follow_up_staged");
-        }
-    }
-    let task = machine::Task {
-        id: id.to_string(),
-        payload: payload.clone(),
-    };
-    if task.status() != Status::Open {
-        let ctx = machine::Ctx {
-            reason: "follow-up committed with parent completion".to_string(),
-            extraction_edge_exists: false,
-            actor: "system".to_string(),
-            session: String::new(),
-        };
-        let opened = machine::apply(&task, Status::Open, &ctx)
-            .map_err(|e| format!("ERROR: could not open committed follow-up {}: {}", id, e))?;
-        payload = opened.payload;
-    }
-    store
-        .upsert(namespace, id, vector, payload)
-        .await
-        .map_err(|e| format!("ERROR: could not commit follow-up {}: {}", id, e))?;
-    Ok(())
-}
-
-/// Outcome of one [`activate_committed_follow_ups`] pass. `pending` is the
-/// half the failed-id list alone cannot express: a scan that failed (the
-/// namespace list, or one namespace's rows) may have left staged children
-/// it never saw, so "no failures" is not "no work remains". The daemon's
-/// recovery loop exits only when a pass reports neither failures nor
-/// pending work.
-pub struct ActivationPass {
-    pub failed: Vec<String>,
-    pub pending: bool,
-}
-
-/// Opens children a committed completion left parked. A stop between the
-/// parent save and the child activation, or a transient write failure, leaves
-/// the staged flag in place; the commit list on the done parent is the durable
-/// authority for reopening them on the next start.
-pub async fn activate_committed_follow_ups(store: &Arc<dyn VectorStore>) -> ActivationPass {
-    let mut failed = Vec::new();
-    let mut pending = false;
-    let namespaces = match store.list_namespaces().await {
-        Ok(namespaces) => namespaces,
-        Err(e) => {
-            tracing::warn!("follow-up activation could not list namespaces: {}", e);
-            return ActivationPass {
-                failed,
-                pending: true,
-            };
-        }
-    };
-    for namespace in namespaces {
-        let rows = match store.list(&namespace, None, Some("task")).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                tracing::warn!("follow-up activation could not list '{}': {}", namespace, e);
-                pending = true;
-                continue;
-            }
-        };
-        let committed = committed_follow_ups(&rows);
-        for row in rows {
-            if !follow_up_is_staged(&row.payload) || !committed.contains(&row.id) {
-                continue;
-            }
-            if let Err(e) = commit_staged_follow_up(store, &namespace, &row.id).await {
-                tracing::warn!("follow-up activation failed for {}: {}", row.id, e);
-                failed.push(row.id);
-            }
-        }
-    }
-    ActivationPass { failed, pending }
-}
 
 /// `ready` (section 3.2): open AND every blocker done. A blocker that is
 /// missing cannot be done, so the task stays unready -- conservative by
@@ -1011,228 +818,6 @@ async fn store_new_task(
 
 /// Removes follow-up rows a failed completion created, so a mid-loop error
 /// leaves zero partial children behind. Returns the ids whose deletion
-/// failed: the caller surfaces them in its error, because a swallowed
-/// rollback failure would report a clean refusal while partial follow-up
-/// rows remain visible.
-async fn rollback_follow_up_tasks(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    ids: &[String],
-) -> Vec<String> {
-    let mut failed = Vec::new();
-    for id in ids {
-        // Coordinate with the child's own claim/update lock: a mutation that
-        // started before this rollback must finish before the row is read or
-        // deleted, so a staged child cannot be changed out from under us.
-        let child_lock = claim_lock(id);
-        let _child_guard = child_lock.lock().await;
-        // A row another session has claimed is active work, even if the
-        // claim raced this rollback. Never delete it: report it instead so
-        // the caller cannot claim a clean refusal while a live claim dangles.
-        match store.get(namespace, id).await {
-            Ok(Some((_, payload))) => {
-                let holder = payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("session_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if !holder.is_empty() {
-                    tracing::warn!(
-                        "follow-up task {} was claimed by {}; leaving it in place",
-                        id,
-                        holder
-                    );
-                    failed.push(id.clone());
-                    continue;
-                }
-            }
-            Ok(None) => continue,
-            Err(e) => {
-                tracing::warn!(
-                    "could not read follow-up task {} before rollback: {}",
-                    id,
-                    e
-                );
-                failed.push(id.clone());
-                continue;
-            }
-        }
-        if let Err(e) = store.delete(namespace, id).await {
-            tracing::warn!("failed to roll back follow-up task {}: {}", id, e);
-            failed.push(id.clone());
-        }
-    }
-    failed
-}
-
-/// Appends the rollback-failure notice to a completion error, when any. A
-/// swallowed cleanup failure would report a clean refusal while partial
-/// follow-ups or extraction edges remain, so the caller surfaces every id.
-fn with_rollback_failures(error: String, failed: &[String]) -> String {
-    if failed.is_empty() {
-        error
-    } else {
-        format!(
-            "{} (rollback incomplete: {} could not be cleaned up and remain visible)",
-            error,
-            failed.join(", ")
-        )
-    }
-}
-
-/// Removes `parent_id` from a row's `extracted_from` edge list, in place.
-/// Returns true when other tasks' edges remain on the row.
-fn remove_extraction_edge(payload: &mut MemoryPayload, parent_id: &str) -> bool {
-    let Some(arr) = payload
-        .metadata
-        .as_object_mut()
-        .and_then(|obj| obj.get_mut("extracted_from"))
-        .and_then(Value::as_array_mut)
-    else {
-        return false;
-    };
-    arr.retain(|v| v.as_str() != Some(parent_id));
-    !arr.is_empty()
-}
-
-/// Undoes this task's contribution to an extraction edge after a later step
-/// failed: another task may have linked the same lesson and completed against
-/// it, so its edge must survive. A row nobody else references is deleted
-/// (inline creation); a linked or dedup-linked row simply loses this task's
-/// edge. Returns every id whose cleanup failed so the caller can report it.
-async fn rollback_extraction_edges(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    parent_id: &str,
-    linked_before: &Option<(String, Vec<f32>, MemoryPayload, bool)>,
-    inline_created: &Option<String>,
-    dedup_linked_id: &Option<String>,
-) -> Vec<String> {
-    let mut failed = Vec::new();
-    if let Some(created_id) = inline_created {
-        // A concurrent completion can touch the same lesson row. Serialize
-        // this read-modify-write with the edge-add path on the row's own lock
-        // so neither side overwrites the other's edge.
-        let lock = claim_lock(created_id);
-        let _guard = lock.lock().await;
-        match store.get(namespace, created_id).await {
-            Ok(Some((vector, mut payload))) => {
-                if remove_extraction_edge(&mut payload, parent_id) {
-                    if let Err(e) = store.upsert(namespace, created_id, vector, payload).await {
-                        tracing::warn!(
-                            "failed to unlink rolled-back extraction {}: {}",
-                            created_id,
-                            e
-                        );
-                        failed.push(created_id.clone());
-                    }
-                } else if let Err(e) = store.delete(namespace, created_id).await {
-                    tracing::warn!("failed to roll back extraction {}: {}", created_id, e);
-                    failed.push(created_id.clone());
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(
-                    "failed to read extraction {} for rollback: {}",
-                    created_id,
-                    e
-                );
-                failed.push(created_id.clone());
-            }
-        }
-    }
-    for (link_id, edge_added) in linked_before
-        .as_ref()
-        .map(|(id, _, _, added)| (id.clone(), *added))
-        .into_iter()
-        .chain(dedup_linked_id.clone().map(|id| (id, true)))
-    {
-        // A row that already carried this task's edge before the completion
-        // is history: rolling it back must not erase an older association.
-        if !edge_added {
-            continue;
-        }
-        let lock = claim_lock(&link_id);
-        let _guard = lock.lock().await;
-        match store.get(namespace, &link_id).await {
-            Ok(Some((vector, mut payload))) => {
-                remove_extraction_edge(&mut payload, parent_id);
-                if let Err(e) = store.upsert(namespace, &link_id, vector, payload).await {
-                    tracing::warn!("failed to unlink linked memory {}: {}", link_id, e);
-                    failed.push(link_id);
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                tracing::warn!(
-                    "failed to read linked memory {} for rollback: {}",
-                    link_id,
-                    e
-                );
-                failed.push(link_id);
-            }
-        }
-    }
-    failed
-}
-
-/// Registry state captured around a completion's registry write. The row
-/// is a namespace-wide cache shared with concurrent writers, so the undo
-/// carries all three images rollback needs to stay concurrency-safe: the
-/// prior row, the row as this write left it, and the domains this write
-/// added. See `registry::rollback_registry_delta`.
-#[derive(Clone)]
-struct RegistryUndo {
-    before: Option<(Vec<f32>, MemoryPayload)>,
-    after: Option<(Vec<f32>, MemoryPayload)>,
-    added: Vec<String>,
-}
-
-/// Undoes every write a failed completion made: follow-up rows, all three
-/// extraction paths, and any domain-registry cache entry it added. Returns
-/// every id whose cleanup failed; callers must surface them rather than
-/// report a clean refusal over partial state.
-async fn rollback_completion(
-    store: &Arc<dyn VectorStore>,
-    namespace: &str,
-    parent_id: &str,
-    follow_up_ids: &[String],
-    linked_before: &Option<(String, Vec<f32>, MemoryPayload, bool)>,
-    inline_created: &Option<String>,
-    dedup_linked_id: &Option<String>,
-    registry_undo: Option<&RegistryUndo>,
-) -> Vec<String> {
-    let mut failed = rollback_follow_up_tasks(store, namespace, follow_up_ids).await;
-    failed.extend(
-        rollback_extraction_edges(
-            store,
-            namespace,
-            parent_id,
-            linked_before,
-            inline_created,
-            dedup_linked_id,
-        )
-        .await,
-    );
-    if let Some(undo) = registry_undo {
-        if let Some(err) = crate::registry::rollback_registry_delta(
-            store,
-            namespace,
-            undo.before.clone(),
-            undo.after.clone(),
-            &undo.added,
-        )
-        .await
-        {
-            tracing::warn!("failed to roll back the domain registry: {}", err);
-            failed.push(format!("domain registry in '{}'", namespace));
-        }
-    }
-    failed
-}
-
 /// Memory types treated as normative (governing constraints) for reserved slots.
 const NORMATIVE_MEMORY_TYPES: &[&str] =
     &["rule", "fact", "decision", "procedure", "thesis", "concept"];
@@ -7345,12 +6930,29 @@ pub async fn handle_task_complete(
                 edge = true;
             } else {
                 let new_id = uuid::Uuid::new_v4().to_string();
-                // Minimal enrichment parity: stamp concept_iri/facets/mentions via store helper if available.
+                // Upsert-parity enrichment (issue #532): concept_iri/facets,
+                // then edge-target rewriting with stub file nodes, then
+                // mentions — the same order an upsert enriches a payload.
                 if let Some(lbs) = crate::traits::AsAny::as_any(store.as_ref())
                     .downcast_ref::<crate::store::ladybug::LadybugStore>()
                 {
                     lbs.enrich_payload_for_batch(&namespace, &new_id, &mut payload)
                         .await;
+                    if let Ok((stub_writes, stub_edges)) = lbs
+                        .rewrite_targets_and_stub_nodes_for_batch(
+                            &namespace,
+                            &new_id,
+                            &mut payload,
+                        )
+                        .await
+                    {
+                        for w in stub_writes {
+                            batch_writes.push(w);
+                        }
+                        for e in stub_edges {
+                            batch_edges.push(e);
+                        }
+                    }
                     if let Ok(mention_edges) = lbs
                         .mention_edge_deltas_for_batch(&namespace, &new_id, &mut payload)
                         .await
@@ -23040,92 +22642,6 @@ exit 0
     }
 
     #[tokio::test]
-    async fn rollback_preserves_a_preexisting_extraction_edge() {
-        let store = store_with_namespace("MyProj").await;
-        let vector = emb().embed("a lesson written earlier").await.unwrap();
-        let payload = MemoryPayload {
-            content: "a lesson written earlier".to_string(),
-            user_id: "kenton".to_string(),
-            memory_type: "fact".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({ "extracted_from": ["parent"] }),
-        };
-        store
-            .upsert("MyProj", "lesson", vector.clone(), payload.clone())
-            .await
-            .unwrap();
-        // The edge predates this completion: `false` says this attempt did not
-        // add it, so rollback must leave the historical association intact.
-        let linked = Some(("lesson".to_string(), vector, payload, false));
-        let failed =
-            rollback_extraction_edges(&store, "MyProj", "parent", &linked, &None, &None).await;
-        assert!(failed.is_empty(), "{failed:?}");
-        let (_, after) = store.get("MyProj", "lesson").await.unwrap().unwrap();
-        assert_eq!(
-            after.metadata["extracted_from"],
-            json!(["parent"]),
-            "a prior association is history, not this attempt's write"
-        );
-        // When this attempt did add the edge, rollback still removes it.
-        let added = Some((
-            "lesson".to_string(),
-            emb().embed("a lesson").await.unwrap(),
-            MemoryPayload {
-                metadata: json!({ "extracted_from": ["parent"] }),
-                ..after.clone()
-            },
-            true,
-        ));
-        let failed =
-            rollback_extraction_edges(&store, "MyProj", "parent", &added, &None, &None).await;
-        assert!(failed.is_empty(), "{failed:?}");
-        let (_, after) = store.get("MyProj", "lesson").await.unwrap().unwrap();
-        assert_eq!(after.metadata["extracted_from"], json!([]));
-    }
-
-    #[tokio::test]
-    async fn registry_rollback_restores_or_removes_the_captured_row() {
-        let store = store_with_namespace("MyProj").await;
-        let rid = crate::registry::registry_row_id("MyProj");
-        let vector = emb().embed("registry").await.unwrap();
-        let original = MemoryPayload {
-            content: "registry".to_string(),
-            user_id: "system".to_string(),
-            memory_type: "registry".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({ "domain_registry": ["alpha"] }),
-        };
-        store
-            .upsert("MyProj", &rid, vector.clone(), original.clone())
-            .await
-            .unwrap();
-        let before = store.get("MyProj", &rid).await.unwrap();
-        let changed = MemoryPayload {
-            metadata: json!({ "domain_registry": ["beta"] }),
-            ..original.clone()
-        };
-        store
-            .upsert("MyProj", &rid, vector.clone(), changed)
-            .await
-            .unwrap();
-        let before_json = serde_json::to_string(&before).unwrap();
-        let err = crate::registry::rollback_registry(&store, "MyProj", before).await;
-        assert!(err.is_none(), "{err:?}");
-        assert_eq!(
-            serde_json::to_string(&store.get("MyProj", &rid).await.unwrap()).unwrap(),
-            before_json
-        );
-        // A completion that created the row restores a namespace with no row.
-        let err = crate::registry::rollback_registry(&store, "MyProj", None).await;
-        assert!(err.is_none(), "{err:?}");
-        assert!(store.get("MyProj", &rid).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
     async fn staged_child_cannot_complete_before_its_parent_commits() {
         let store = store_with_namespace("MyProj").await;
         let parent = create_task(&store, "MyProj", "parent", 2).await;
@@ -23165,108 +22681,6 @@ exit 0
             "a staged child refuses completion: {err}"
         );
         assert_eq!(payload_rows(&store, "MyProj").await, before);
-    }
-
-    #[tokio::test]
-    async fn retry_matches_staged_children_one_to_one_and_applies_new_fields() {
-        let store = store_with_namespace("MyProj").await;
-        let parent = create_task(&store, "MyProj", "parent", 2).await;
-        for priority in [1, 2] {
-            let mut meta = Map::new();
-            meta.insert("spawned_from".to_string(), json!(parent));
-            meta.insert("follow_up_staged".to_string(), json!(true));
-            meta.insert("status".to_string(), json!("done"));
-            meta.insert("priority".to_string(), json!(priority));
-            meta.insert("description".to_string(), json!("old description"));
-            store_new_task(
-                &store,
-                &emb(),
-                "MyProj",
-                "same title",
-                "unknown",
-                None,
-                meta,
-                Map::new(),
-                "task_follow_up",
-            )
-            .await
-            .expect("staged child");
-        }
-        let titles = vec!["same title".to_string(), "same title".to_string()];
-        let (matched, orphans) =
-            reconcile_staged_follow_ups(&store, "MyProj", &parent, &HashSet::new(), &titles).await;
-        assert_eq!(matched.len(), 2);
-        assert!(matched[0].is_some() && matched[1].is_some());
-        assert_ne!(
-            matched[0], matched[1],
-            "same-title specs keep distinct rows"
-        );
-        assert!(orphans.is_empty());
-        let spec = (
-            "same title".to_string(),
-            Some("new description".to_string()),
-            "bug".to_string(),
-            5,
-            vec!["ops".to_string()],
-        );
-        restage_follow_up(
-            &store,
-            &emb(),
-            "MyProj",
-            matched[0].as_ref().unwrap(),
-            &spec,
-        )
-        .await
-        .unwrap();
-        let (_, payload) = store
-            .get("MyProj", matched[0].as_ref().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        let task = &payload.metadata["task"];
-        assert_eq!(task["description"], json!("new description"));
-        assert_eq!(task["priority"], json!(5));
-        assert_eq!(task["task_type"], json!("bug"));
-        assert_eq!(task["labels"], json!(["ops"]));
-    }
-
-    #[tokio::test]
-    async fn retry_removes_staged_children_the_new_specs_drop() {
-        let store = store_with_namespace("MyProj").await;
-        let parent = create_task(&store, "MyProj", "parent", 2).await;
-        for title in ["keep", "drop"] {
-            let mut meta = Map::new();
-            meta.insert("spawned_from".to_string(), json!(parent));
-            meta.insert("follow_up_staged".to_string(), json!(true));
-            meta.insert("status".to_string(), json!("done"));
-            store_new_task(
-                &store,
-                &emb(),
-                "MyProj",
-                title,
-                "unknown",
-                None,
-                meta,
-                Map::new(),
-                "task_follow_up",
-            )
-            .await
-            .expect("staged child");
-        }
-        let (matched, orphans) = reconcile_staged_follow_ups(
-            &store,
-            "MyProj",
-            &parent,
-            &HashSet::new(),
-            &["keep".to_string()],
-        )
-        .await;
-        assert_eq!(matched.iter().filter(|id| id.is_some()).count(), 1);
-        assert_eq!(orphans.len(), 1);
-        assert!(rollback_follow_up_tasks(&store, "MyProj", &orphans)
-            .await
-            .is_empty());
-        assert!(store.get("MyProj", &orphans[0]).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -23365,62 +22779,6 @@ exit 0
             .is_none());
     }
 
-    #[tokio::test]
-    async fn parked_follow_up_is_activated_from_the_committed_parent() {
-        let store = store_with_namespace("MyProj").await;
-        let parent = create_task(&store, "MyProj", "parent", 2).await;
-        claim(&store, &parent).await;
-        handle_task_complete(
-            json!({
-                "namespace": "MyProj",
-                "id": parent,
-                "memory": { "content": "a lesson worth keeping" },
-                "follow_up_tasks": [{ "title": "child work" }],
-            }),
-            emb(),
-            store.clone(),
-            None,
-            quiet_bus(),
-        )
-        .await
-        .expect("the parent completion commits");
-
-        let child = store
-            .list("MyProj", None, Some("task"))
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|r| {
-                r.payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("spawned_from"))
-                    .and_then(Value::as_str)
-                    == Some(parent.as_str())
-            })
-            .expect("the child was committed")
-            .id;
-        // Simulate a stop between the parent save and child activation: the
-        // child is still parked, but the done parent names it as committed.
-        let (vector, mut payload) = store.get("MyProj", &child).await.unwrap().unwrap();
-        {
-            let t = payload.metadata["task"].as_object_mut().unwrap();
-            t.insert("status".to_string(), json!("done"));
-            t.insert("follow_up_staged".to_string(), json!(true));
-        }
-        store
-            .upsert("MyProj", &child, vector, payload)
-            .await
-            .unwrap();
-        assert_eq!(status_of(&store, "MyProj", &child).await, Status::Done);
-
-        let failed = activate_committed_follow_ups(&store).await.failed;
-        assert!(failed.is_empty(), "{failed:?}");
-        assert_eq!(status_of(&store, "MyProj", &child).await, Status::Open);
-        let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
-        assert!(!follow_up_is_staged(&after));
-        claim(&store, &child).await;
-    }
 
     /// A store wrapper with switchable faults for the recovery/rollback
     /// regression tests: `list` starts failing once the row named by
@@ -23705,127 +23063,6 @@ exit 0
     /// The blind before-image restore did exactly that (and deleted the row
     /// outright when the completion had created it).
     #[tokio::test]
-    async fn registry_delta_rollback_preserves_concurrent_domains() {
-        let store = store_with_namespace("MyProj").await;
-        let rid = crate::registry::registry_row_id("MyProj");
-        let vector = emb().embed("registry").await.unwrap();
-        let payload_with = |domains: &[&str]| MemoryPayload {
-            content: "registry".to_string(),
-            user_id: "system".to_string(),
-            memory_type: "fact".to_string(),
-            agent_name: None,
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: crate::registry::registry_metadata(
-                &domains.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            ),
-        };
-        let domains_of =
-            |payload: &MemoryPayload| crate::registry::registry_domains(&payload.metadata);
-
-        store
-            .upsert("MyProj", &rid, vector.clone(), payload_with(&["alpha"]))
-            .await
-            .unwrap();
-        let before = store.get("MyProj", &rid).await.unwrap();
-        // The completion's write adds "beta"; that is its after-image.
-        store
-            .upsert(
-                "MyProj",
-                &rid,
-                vector.clone(),
-                payload_with(&["alpha", "beta"]),
-            )
-            .await
-            .unwrap();
-        let after = store.get("MyProj", &rid).await.unwrap();
-        // A concurrent registration lands after the completion's write.
-        store
-            .upsert(
-                "MyProj",
-                &rid,
-                vector.clone(),
-                payload_with(&["alpha", "beta", "gamma"]),
-            )
-            .await
-            .unwrap();
-
-        let err = crate::registry::rollback_registry_delta(
-            &store,
-            "MyProj",
-            before.clone(),
-            after.clone(),
-            &["beta".to_string()],
-        )
-        .await;
-        assert!(err.is_none(), "{err:?}");
-        let (_, kept) = store.get("MyProj", &rid).await.unwrap().unwrap();
-        assert_eq!(
-            domains_of(&kept),
-            vec!["alpha".to_string(), "gamma".to_string()],
-            "only the failed completion's domain is removed; the concurrent one survives"
-        );
-
-        // Untouched row: the exact before-image is restored, byte for byte.
-        store
-            .upsert(
-                "MyProj",
-                &rid,
-                vector.clone(),
-                payload_with(&["alpha", "beta"]),
-            )
-            .await
-            .unwrap();
-        let err = crate::registry::rollback_registry_delta(
-            &store,
-            "MyProj",
-            before.clone(),
-            after.clone(),
-            &["beta".to_string()],
-        )
-        .await;
-        assert!(err.is_none(), "{err:?}");
-        assert_eq!(
-            serde_json::to_string(&store.get("MyProj", &rid).await.unwrap()).unwrap(),
-            serde_json::to_string(&before).unwrap(),
-            "an untouched row restores the exact before-image"
-        );
-
-        // Created-row case: the completion created the row (before = None)
-        // and a concurrent writer has since added its own domain -- the row
-        // must survive with only the concurrent domain left.
-        store
-            .upsert("MyProj", &rid, vector.clone(), payload_with(&["beta"]))
-            .await
-            .unwrap();
-        let created_after = store.get("MyProj", &rid).await.unwrap();
-        store
-            .upsert(
-                "MyProj",
-                &rid,
-                vector.clone(),
-                payload_with(&["beta", "gamma"]),
-            )
-            .await
-            .unwrap();
-        let err = crate::registry::rollback_registry_delta(
-            &store,
-            "MyProj",
-            None,
-            created_after,
-            &["beta".to_string()],
-        )
-        .await;
-        assert!(err.is_none(), "{err:?}");
-        let (_, kept) = store.get("MyProj", &rid).await.unwrap().unwrap();
-        assert_eq!(domains_of(&kept), vec!["gamma".to_string()]);
-    }
-
-    /// Regression (pass-2 finding d): a recovery pass whose scan fails must
-    /// report pending work, not an empty result the daemon loop reads as
-    /// "recovery complete". A retained outbox row (parent read failed) is
-    /// pending too, even though nothing was emitted.
-    #[tokio::test]
     async fn recovery_passes_report_pending_when_a_scan_fails() {
         let inner = store_with_namespace("MyProj").await;
         let parent = create_task(&inner, "MyProj", "the work", 2).await;
@@ -23873,23 +23110,17 @@ exit 0
             "the outbox row is retained for the retry"
         );
 
-        // Namespace scan fails: both passes report pending.
+        // Namespace scan fails: the replay pass reports pending.
         let mut fault = FaultStore::new(inner.clone());
         fault.fail_namespaces = true;
         let store: Arc<dyn VectorStore> = Arc::new(fault);
         let pass = replay_pending_completion_events(&store, &quiet_bus()).await;
         assert!(pass.pending, "a failed namespace scan is pending work");
-        let pass = activate_committed_follow_ups(&store).await;
-        assert!(pass.pending, "a failed namespace scan is pending work");
-        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
 
         // Healthy store: the same work replays and the pass is complete.
         let pass = replay_pending_completion_events(&inner, &quiet_bus()).await;
         assert_eq!(pass.emitted, vec![parent.clone()]);
         assert!(!pass.pending);
-        let pass = activate_committed_follow_ups(&inner).await;
-        assert!(!pass.pending);
-        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
     }
 
     // --- #532 atomic completion acceptance ---
@@ -23952,6 +23183,114 @@ exit 0
         });
         assert!(!extracted, "no extracted memory");
         lbs.set_action_batch_fail_after_writes(None);
+    }
+
+    #[tokio::test]
+    async fn completion_memory_gets_upsert_target_enrichment_and_stub_nodes() {
+        let inner = store_with_namespace("MyProj").await;
+        // A resolvable target: an ingested file row the rewrite must qualify.
+        let vec_hello = StubEmbedder.embed("hello module").await.unwrap();
+        inner
+            .upsert(
+                "MyProj",
+                "MyProj::src/hello.rs",
+                vec_hello,
+                MemoryPayload {
+                    content: "hello module".to_string(),
+                    user_id: "auto-ingestor".to_string(),
+                    memory_type: "file".to_string(),
+                    agent_name: None,
+                    location: "src/hello.rs".to_string(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .expect("seed file row");
+
+        let id = create_task(&inner, "MyProj", "enrichment work", 2).await;
+        claim(&inner, &id).await;
+        handle_task_complete(
+            json!({
+                "id": id,
+                "namespace": "MyProj",
+                "session_id": "sess-enrich",
+                "memory": {
+                    "content": "govern the seeded file and a missing one",
+                    "memory_type": "rule",
+                    "metadata": { "governs": ["src/hello.rs", "src/gone/module.rs"] }
+                }
+            }),
+            Arc::new(StubEmbedder),
+            inner.clone(),
+            None,
+            Arc::new(crate::events::ThalamicBus::new(16)),
+        )
+        .await
+        .unwrap();
+
+        // The committed lesson: the row whose extracted_from names the task.
+        let rows = inner.list("MyProj", None, None).await.unwrap();
+        let lesson = rows
+            .iter()
+            .find(|r| {
+                r.payload
+                    .metadata
+                    .get("extracted_from")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| a.iter().any(|t| t.as_str() == Some(id.as_str())))
+            })
+            .expect("committed lesson row")
+            .clone();
+        // Upsert parity: the resolvable target is rewritten to its qualified
+        // (unpinned) spelling; the missing target keeps its declared spelling.
+        let governs = lesson
+            .payload
+            .metadata
+            .get("governs")
+            .and_then(|v| v.as_array())
+            .expect("governs metadata")
+            .clone();
+        assert!(
+            governs
+                .iter()
+                .any(|g| g.as_str() == Some("MyProj::src/hello.rs")),
+            "resolvable target rewritten: {governs:?}"
+        );
+        assert!(
+            governs
+                .iter()
+                .any(|g| g.as_str() == Some("src/gone/module.rs")),
+            "missing target keeps its declared spelling: {governs:?}"
+        );
+
+        // The missing governs target materialises the stub file node upsert
+        // would create, and the lesson governs it.
+        let stub = rows
+            .iter()
+            .find(|r| r.id == "MyProj::src/gone/module.rs")
+            .expect("stub file row");
+        assert_eq!(stub.payload.memory_type, "file");
+        assert_eq!(
+            stub.payload.agent_name.as_deref(),
+            Some("neurostrata-stub")
+        );
+        assert_eq!(
+            stub.payload.metadata.get("stub").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let edges = inner.list_edges("MyProj").await.unwrap();
+        assert!(
+            edges.iter().any(|(s, rel, t, _)| {
+                s == &lesson.id && rel == "GOVERNS" && t == "MyProj::src/gone/module.rs"
+            }),
+            "lesson governs the stub: {:?}",
+            edges
+                .iter()
+                .map(|(s, r, t, _)| format!("{s}-{r}->{t}"))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

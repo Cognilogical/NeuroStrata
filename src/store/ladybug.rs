@@ -53529,6 +53529,161 @@ impl LadybugStore {
         Ok(out)
     }
 
+    /// Upsert-parity edge-target enrichment for a batch-staged memory row
+    /// (issue #532): rewrite unqualified targets in `payload.metadata` to
+    /// their resolved, unpinned spelling when unambiguous, and stage the stub
+    /// file or directory node a rule's unqualified `governs` target names
+    /// when it resolves to nothing yet, together with the `GOVERNS` edge
+    /// delta that anchors it. `exact_edge_targets` opts out exactly as it
+    /// does for an upsert.
+    pub async fn rewrite_targets_and_stub_nodes_for_batch(
+        &self,
+        namespace: &str,
+        id: &str,
+        payload: &mut MemoryPayload,
+    ) -> Result<
+        (
+            Vec<crate::rdf::action::StagedMemoryWrite>,
+            Vec<crate::rdf::action::EdgeDelta>,
+        ),
+        String,
+    > {
+        use crate::rdf::action::{EdgeDelta, EdgeMutationOp, StagedMemoryWrite};
+        const EDGE_KEYS: [&str; 5] = [
+            "related_to",
+            "contained_by",
+            "governs",
+            "extracted_from",
+            "depends_on",
+        ];
+        if payload
+            .metadata
+            .get("exact_edge_targets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let has_unqualified = EDGE_KEYS.iter().any(|key| {
+            payload
+                .metadata
+                .get(*key)
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|item| {
+                        item.as_str().is_some_and(|s| {
+                            !s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+                        })
+                    })
+                })
+        });
+        if !has_unqualified {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // Fresh symbol list, not `mention_symbol_ids`: that cache is keyed to
+        // the active generations and assumes symbol rows only ever appear
+        // through ingest (which bumps a generation). A completion can name a
+        // file row written since the cache was seeded — a direct API upsert,
+        // or a stub materialised by an earlier upsert — so the one-shot batch
+        // path pays for a fresh read instead of trusting a stale entry.
+        let ids = self
+            .symbol_ids(namespace)
+            .await
+            .map_err(|e| e.to_string())?;
+        let known = KnownIds::new(ids.iter().map(|s| s.as_str()));
+        let mut stub_writes: Vec<StagedMemoryWrite> = Vec::new();
+        let mut stub_edges: Vec<EdgeDelta> = Vec::new();
+        for key in EDGE_KEYS {
+            let Some(arr) = payload.metadata.get(key).and_then(|v| v.as_array()).cloned()
+            else {
+                continue;
+            };
+            let mut new_arr = Vec::with_capacity(arr.len());
+            let mut changed = false;
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    new_arr.push(item);
+                    continue;
+                };
+                if s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
+                    new_arr.push(Value::String(s.to_string()));
+                    continue;
+                }
+                if let Some(resolved) = known.resolve(s) {
+                    // Never pin a rule to one ingest generation: the stored
+                    // spelling is the unpinned `ns::path` form, as in upsert.
+                    let stored = match crate::parser::ingest::unpinned_target(&resolved) {
+                        Some(stored) => stored,
+                        None => resolved,
+                    };
+                    new_arr.push(Value::String(stored));
+                    changed = true;
+                    continue;
+                }
+                // Unqualified and unresolvable: a rule's governs target
+                // stages the same stub file node an upsert would
+                // materialise (spec §3.2), so the declaration still anchors
+                // instead of deferring forever.
+                if key == "governs" && payload.memory_type == "rule" {
+                    let node_path = crate::parser::ingest::normalize_node_path(s);
+                    if node_path.is_empty() {
+                        new_arr.push(Value::String(s.to_string()));
+                        continue;
+                    }
+                    let stub_id = crate::parser::ingest::qualified_id(namespace, &node_path);
+                    let already_staged = stub_writes.iter().any(|w| w.id == stub_id);
+                    let exists = if already_staged {
+                        true
+                    } else {
+                        self.get(namespace, &stub_id)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .is_some()
+                    };
+                    if !exists {
+                        stub_writes.push(StagedMemoryWrite {
+                            id: stub_id.clone(),
+                            // The same zero vector an upsert's stub carries
+                            // (R16): zeros of the store's width, not embedder
+                            // output, so no producer identity is recorded.
+                            vector: vec![0.0f32; self.dimensions],
+                            payload: MemoryPayload {
+                                content: String::new(),
+                                user_id: "auto-ingestor".to_string(),
+                                memory_type: if s.ends_with('/') {
+                                    "directory".to_string()
+                                } else {
+                                    "file".to_string()
+                                },
+                                agent_name: Some("neurostrata-stub".to_string()),
+                                location: node_path.clone(),
+                                location_lines: String::new(),
+                                metadata: serde_json::json!({
+                                    "stub": true,
+                                    "absolute_path": node_path,
+                                }),
+                            },
+                        });
+                    }
+                    stub_edges.push(EdgeDelta {
+                        source: id.to_string(),
+                        relation: "GOVERNS".to_string(),
+                        target: stub_id,
+                        existed_before: false,
+                        op: EdgeMutationOp::EnsurePresent,
+                    });
+                }
+                new_arr.push(Value::String(s.to_string()));
+            }
+            if changed {
+                if let Some(obj) = payload.metadata.as_object_mut() {
+                    obj.insert(key.to_string(), Value::Array(new_arr));
+                }
+            }
+        }
+        Ok((stub_writes, stub_edges))
+    }
+
     /// Atomically commit a staged kinetic `ActionWriteSet` inside a single LadybugDB write turn
     /// (`BEGIN TRANSACTION` -> ExpectedHead CAS -> row writes + edge mutations -> `COMMIT`,
     /// with `ROLLBACK` on any failure). Derived FTS and ontology indexes are refreshed only after
