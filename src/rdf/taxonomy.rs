@@ -3908,13 +3908,26 @@ fn parse_legacy_concept_version_and_slug(
         return None;
     }
     let version = version_s.parse::<u64>().ok()?;
-    let slug = payload
+    // Concept payloads store the canonical slug at `metadata.concept.slug`;
+    // only fall back to the top-level slug and then the legacy ID segment.
+    let nested_slug = payload
         .metadata
-        .get("slug")
+        .get("concept")
+        .and_then(|v| v.get("slug"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+        .map(|s| s.to_string());
+    let slug = nested_slug
+        .or_else(|| {
+            payload
+                .metadata
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
         .unwrap_or_else(|| slug_from_id.to_string());
     Some((slug, version))
 }
@@ -4614,6 +4627,50 @@ mod tests {
         assert_eq!(report2.conflicts, 0, "{:?}", report2.details);
         assert_eq!(report2.failed, 0, "{:?}", report2.details);
         assert!(report2.skipped >= 3, "{:?}", report2.details);
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_uses_nested_concept_slug_before_legacy_id_fallback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        // Legacy row whose nested canonical slug differs from its ID segment:
+        // migration must mint the canonical id from metadata.concept.slug.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "concept-team~2eproj--core-concept-v1",
+            "concept",
+            json!({
+                "concept": {
+                    "slug": "memory-architecture",
+                    "pref_label": "Seeded Label",
+                    "definition": "Seeded definition"
+                },
+                "concept_version": 1,
+                "valid_from": 0
+            }),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.scanned, 1, "{:?}", report.details);
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+
+        let canonical_id = concept_row_id(ns, "memory-architecture", 1);
+        assert_eq!(canonical_id, "concept-team.2e.proj--memory-architecture-v1");
+        assert!(store.get(ns, &canonical_id).await.unwrap().is_some());
+        let (_, old) = store
+            .get(ns, "concept-team~2eproj--core-concept-v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.metadata["superseded_by"], canonical_id);
     }
 
     #[tokio::test]
