@@ -2,15 +2,18 @@
 //!
 //! A harness plugin reports that a session started (perhaps replacing an
 //! earlier session in the same harness process, as `/clear` does), ended, or
-//! compacted. The daemon moves the replaced session's claims to the new
-//! session, ends an ending session's claims, and writes a handoff note on
-//! each task the session held. Session ids, agent ids and reasons are opaque
+//! compacted. The daemon ends an ending session's live claims, moves the
+//! claims that end closed to the session that replaces it, and writes a
+//! handoff note on each task the session held. Session ids are used as given,
+//! as on every other route (one daemon serves every session; the harness
+//! plugin stamps the real id): exclusivity is what protects a live claim, so
+//! a start never moves a claim whose session the daemon has not seen end. Session ids, agent ids and reasons are opaque
 //! strings: the daemon knows nothing about the harness that sent them.
 
 use super::claim::{self, EndReason, Holder};
 use super::machine::{annotate, Ctx, Status, Task};
 use super::{claim_lock, gate, load_task, redact_into, save_task, task_obj_mut};
-use crate::formal_kernel::handover_allowed;
+use crate::formal_kernel::{handover_allowed, KernelClaimState};
 use crate::traits::{SearchResult, VectorStore};
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -98,11 +101,15 @@ impl SessionEvent {
 }
 
 /// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
-/// the namespace does not own, else 200 (a skipped report is still accepted,
-/// so the plugin does not retry what can never succeed).
+/// the namespace does not own; 503 when the store failed a read or a write,
+/// so the plugin keeps the report and sends it again (a replay of what did
+/// land is a no-op); else 200 (a skipped report is still accepted, so the
+/// plugin does not retry what can never succeed).
 pub fn http_status(reply: &Value) -> u16 {
     if reply.get("skipped").and_then(Value::as_str) == Some(FOLDER_NOT_AUTHORIZED) {
         403
+    } else if reply.get("error").is_some_and(|e| !e.is_null()) {
+        503
     } else {
         200
     }
@@ -114,6 +121,24 @@ fn reply(did: Vec<Value>, skipped: Option<&str>) -> Value {
         "did": did,
         "skipped": skipped,
     })
+}
+
+/// What a report did, and the store failures that kept it from finishing.
+#[derive(Default)]
+struct Outcome {
+    did: Vec<Value>,
+    failed: Vec<String>,
+}
+
+impl Outcome {
+    fn into_reply(self) -> Value {
+        let mut out = reply(self.did, None);
+        if !self.failed.is_empty() {
+            out["ok"] = json!(false);
+            out["error"] = json!(self.failed.join("; "));
+        }
+        out
+    }
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -179,7 +204,7 @@ pub(crate) async fn handle_session_event_at(
         REASON_MAX_CHARS,
     );
     let excerpt = ev.excerpt.as_deref().map(|e| cut(e, EXCERPT_MAX_CHARS));
-    let mut did = Vec::new();
+    let mut did = Outcome::default();
     match kind {
         SessionEventKind::Start => {
             if let Some(old) = ev
@@ -193,8 +218,14 @@ pub(crate) async fn handle_session_event_at(
                 .await;
             }
             // The start frame shows where this session's work stopped.
-            let rows = in_progress_tasks(&store, &namespace).await;
-            let mut out = reply(did, None);
+            let rows = match in_progress_tasks(&store, &namespace).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    did.failed.push(e);
+                    Vec::new()
+                }
+            };
+            let mut out = did.into_reply();
             out["handoffs"] = json!(handoffs_for(&rows, session, &root.to_string_lossy()));
             return out;
         }
@@ -217,12 +248,12 @@ pub(crate) async fn handle_session_event_at(
             compact_session(&store, &namespace, session, &handoff, now, &mut did).await;
         }
     }
-    reply(did, None)
+    did.into_reply()
 }
 
 /// Start replacing `old`: with `replaced_ended` the old session's end runs
-/// first (its handoff, no excerpt), then its claims move to `new`, and the
-/// folder's session file follows.
+/// first (its handoff, no excerpt), then the claims that end closed move to
+/// `new`, and the folder's session file follows.
 #[allow(clippy::too_many_arguments)]
 async fn replace_session(
     store: &Arc<dyn VectorStore>,
@@ -233,7 +264,7 @@ async fn replace_session(
     reason: &str,
     ev: &SessionEvent,
     now: i64,
-    did: &mut Vec<Value>,
+    did: &mut Outcome,
 ) {
     if ev.replaced_ended {
         let paths = looked_up_paths(root, old);
@@ -348,23 +379,27 @@ fn note_ctx(task: &Task, session: &str, note: String) -> Ctx {
     }
 }
 
-async fn in_progress_tasks(store: &Arc<dyn VectorStore>, namespace: &str) -> Vec<SearchResult> {
+async fn in_progress_tasks(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> Result<Vec<SearchResult>, String> {
     let now = chrono::Utc::now().timestamp();
-    store
+    let rows = store
         .list(namespace, None, Some("task"))
         .await
-        .unwrap_or_default()
+        .map_err(|e| format!("listing the tasks failed: {e}"))?;
+    Ok(rows
         .into_iter()
         .filter(|r| {
             gate::is_task(r)
                 && !gate::is_retired(&r.payload.metadata, now)
                 && gate::task_status(r) == Status::InProgress
         })
-        .collect()
+        .collect())
 }
 
 /// Writes the handoff note on each task `session` holds and, when `end` is
-/// set, ends that claim. One locked write per task.
+/// set, ends that claim if it is live. One locked write per task.
 async fn note_session_tasks(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -372,21 +407,39 @@ async fn note_session_tasks(
     handoff: &Handoff<'_>,
     end: bool,
     now: i64,
-    did: &mut Vec<Value>,
+    did: &mut Outcome,
 ) {
-    for row in in_progress_tasks(store, namespace).await {
+    let rows = match in_progress_tasks(store, namespace).await {
+        Ok(rows) => rows,
+        Err(e) => return did.failed.push(e),
+    };
+    for row in rows {
         if held_claim(&row_task(&row), session).is_none() {
             continue;
         }
         let lock = claim_lock(&row.id);
         let _guard = lock.lock().await;
-        let Ok((task, vector)) = load_task(store, namespace, &row.id).await else {
-            continue;
+        let (task, vector) = match load_task(store, namespace, &row.id).await {
+            Ok(found) => found,
+            Err(e) => {
+                did.failed.push(format!("{}: {e}", row.id));
+                continue;
+            }
         };
         // Re-read under the lock: another session may have claimed it since.
         let Some(mut held) = held_claim(&task, session) else {
             continue;
         };
+        // Only a live claim is ended: an end makes a claim transferable to the
+        // session that replaces this one, and a claim already stale must
+        // never move (the kernel's handover rule). It keeps its handoff note
+        // and stays free to claim the usual way.
+        let live = claim::liveness(
+            Some(&held),
+            claim::updated_at_of(Some(&task_value(&task)), now),
+            now,
+        ) == KernelClaimState::Live;
+        let end = end && live;
         let at = utc(now);
         let mut redactions = Vec::new();
         let note = redact_into(&handoff.note(task.status().as_str(), &at), &mut redactions);
@@ -400,6 +453,7 @@ async fn note_session_tasks(
         }
         if let Err(e) = save_task(store, namespace, &task.id, vector, task.payload).await {
             tracing::warn!("session {session}: handoff on {} not saved: {e}", task.id);
+            did.failed.push(format!("{}: {e}", task.id));
             continue;
         }
         let mut entry = Map::new();
@@ -411,20 +465,20 @@ async fn note_session_tasks(
         if !redactions.is_empty() {
             entry.insert("redactions".into(), json!(redactions));
         }
-        did.push(Value::Object(entry));
+        did.did.push(Value::Object(entry));
     }
 }
 
 /// End: a handoff note on every claim the session holds, in any folder of
-/// the namespace and whichever of its agents holds it, then the claim ends.
-/// The task stays in progress; releasing it remains an explicit act.
+/// the namespace and whichever of its agents holds it, then a live claim
+/// ends. The task stays in progress; releasing it remains an explicit act.
 async fn end_session(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     session: &str,
     handoff: &Handoff<'_>,
     now: i64,
-    did: &mut Vec<Value>,
+    did: &mut Outcome,
 ) {
     note_session_tasks(store, namespace, session, handoff, true, now, did).await;
 }
@@ -436,13 +490,15 @@ async fn compact_session(
     session: &str,
     handoff: &Handoff<'_>,
     now: i64,
-    did: &mut Vec<Value>,
+    did: &mut Outcome,
 ) {
     note_session_tasks(store, namespace, session, handoff, false, now, did).await;
 }
 
-/// The claim `old` holds (or held, until its own end) on `task` in `root`,
-/// when the kernel lets it be handed over now.
+/// The claim `old` held on `task` in `root` until its own end, when the
+/// kernel lets it be handed over now: the daemon recorded that end within
+/// the grace. A claim `old` still holds never moves; the start's word that
+/// it replaces `old` proves nothing.
 fn handover_candidate(task: &Task, old: &str, root: &str, now: i64) -> Option<claim::Claim> {
     if task.status() != Status::InProgress {
         return None;
@@ -464,9 +520,9 @@ fn handover_candidate(task: &Task, old: &str, root: &str, now: i64) -> Option<cl
     handover_allowed(state, since_end, HANDOVER_GRACE_SECS).then_some(c)
 }
 
-/// Start replacing `old`: every claim `old` holds in `root`, or that its own
-/// end closed within the grace, moves to `new` (the same agent id) with one
-/// write per task. Returns the last task moved, for the session-file refresh.
+/// Start replacing `old`: every claim in `root` that `old`'s own end closed
+/// within the grace moves to `new` (the same agent id) with one write per
+/// task. Returns the last task moved, for the session-file refresh.
 #[allow(clippy::too_many_arguments)]
 async fn hand_over_session(
     store: &Arc<dyn VectorStore>,
@@ -476,18 +532,29 @@ async fn hand_over_session(
     new: &str,
     reason: &str,
     now: i64,
-    did: &mut Vec<Value>,
+    did: &mut Outcome,
 ) -> Option<(String, crate::traits::MemoryPayload)> {
     let root_str = root.to_string_lossy().into_owned();
     let mut moved = None;
-    for row in in_progress_tasks(store, namespace).await {
+    let rows = match in_progress_tasks(store, namespace).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            did.failed.push(e);
+            return None;
+        }
+    };
+    for row in rows {
         if handover_candidate(&row_task(&row), old, &root_str, now).is_none() {
             continue;
         }
         let lock = claim_lock(&row.id);
         let _guard = lock.lock().await;
-        let Ok((task, vector)) = load_task(store, namespace, &row.id).await else {
-            continue;
+        let (task, vector) = match load_task(store, namespace, &row.id).await {
+            Ok(found) => found,
+            Err(e) => {
+                did.failed.push(format!("{}: {e}", row.id));
+                continue;
+            }
         };
         let Some(mut c) = handover_candidate(&task, old, &root_str, now) else {
             continue;
@@ -507,9 +574,11 @@ async fn hand_over_session(
                 "session {old} -> {new}: handover of {} not saved: {e}",
                 task.id
             );
+            did.failed.push(format!("{}: {e}", task.id));
             continue;
         }
-        did.push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
+        did.did
+            .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
         moved = Some((task.id, task.payload));
     }
     moved
@@ -583,6 +652,7 @@ mod tests {
     use super::*;
     use crate::guard::testkit::StubEmbedder;
     use crate::traits::{Embedder, MemoryPayload};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const NS: &str = "LifecycleNs";
     const NOW: i64 = 1_800_000_000;
@@ -723,6 +793,280 @@ mod tests {
         handle_session_event_at(SessionEvent::from_json(&body), f.store.clone(), now).await
     }
 
+    /// A store that fails its writes or its listing on demand.
+    struct FlakyStore {
+        inner: Arc<dyn VectorStore>,
+        fail_writes: AtomicBool,
+        fail_list: AtomicBool,
+    }
+
+    impl crate::traits::AsAny for FlakyStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for FlakyStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: crate::traits::MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            if self.fail_writes.load(Ordering::SeqCst) {
+                anyhow::bail!("injected write failure for {id}");
+            }
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+
+        async fn reconcile_declared_edges(
+            &self,
+            namespace: &str,
+            id: &str,
+            rel_type: &str,
+            keep: &[String],
+        ) -> anyhow::Result<usize> {
+            self.inner
+                .reconcile_declared_edges(namespace, id, rel_type, keep)
+                .await
+        }
+
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+
+        async fn begin_generation(&self, namespace: &str, source_key: &str) -> anyhow::Result<u64> {
+            self.inner.begin_generation(namespace, source_key).await
+        }
+
+        async fn publish_generation(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            generation: u64,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .publish_generation(namespace, source_key, generation)
+                .await
+        }
+
+        async fn abort_generation(
+            &self,
+            namespace: &str,
+            source_key: &str,
+            generation: u64,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .abort_generation(namespace, source_key, generation)
+                .await
+        }
+
+        async fn active_generation(
+            &self,
+            namespace: &str,
+            source_key: &str,
+        ) -> anyhow::Result<u64> {
+            self.inner.active_generation(namespace, source_key).await
+        }
+
+        async fn generation_nodes(
+            &self,
+            namespace: &str,
+            generation: u64,
+        ) -> anyhow::Result<Vec<String>> {
+            self.inner.generation_nodes(namespace, generation).await
+        }
+
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<crate::traits::SearchResult>> {
+            if self.fail_list.load(Ordering::SeqCst) {
+                anyhow::bail!("injected list failure");
+            }
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+
+        async fn generation_summary(
+            &self,
+            namespace: &str,
+            generation: u64,
+        ) -> anyhow::Result<Vec<crate::traits::GenerationRow>> {
+            self.inner.generation_summary(namespace, generation).await
+        }
+
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, crate::traits::MemoryPayload)>> {
+            self.inner.get(namespace, id).await
+        }
+
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+    }
+
+    /// A start's word that it replaces a session is no proof: without the
+    /// daemon's own record of that session's end, its live claim stays put.
+    #[tokio::test]
+    async fn a_start_never_takes_a_live_claim_whose_session_has_not_ended() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let mut ev = event("start", "ses-c", &f.root());
+        ev["replaces"] = json!("ses-a");
+        let reply = send(&f, ev, NOW + 5).await;
+        assert_eq!(reply["did"], json!([]), "{reply}");
+        let c = claim_of(&f.store, "t-1").await;
+        assert_eq!(c.holder.session_id, "ses-a");
+        assert!(c.ended.is_none());
+    }
+
+    /// A claim that went stale before its session ended never becomes
+    /// transferable through that end: not on Codex's start that reports the
+    /// end itself, nor on an end followed by the start that replaces it.
+    #[tokio::test]
+    async fn a_claim_stale_before_the_end_is_never_handed_over() {
+        let f = fixture().await;
+        let stale = NOW - gate::STALE_AFTER_SECS - 10;
+        seed(&f.store, "t-codex", ("ses-a", None), &f.root(), stale).await;
+        let mut ev = event("start", "ses-c", &f.root());
+        ev["replaces"] = json!("ses-a");
+        ev["replaced_ended"] = json!(true);
+        send(&f, ev, NOW).await;
+        assert_eq!(
+            claim_of(&f.store, "t-codex").await.holder.session_id,
+            "ses-a"
+        );
+
+        seed(&f.store, "t-claude", ("ses-x", None), &f.root(), stale).await;
+        send(&f, event("end", "ses-x", &f.root()), NOW).await;
+        let mut start = event("start", "ses-y", &f.root());
+        start["replaces"] = json!("ses-x");
+        send(&f, start, NOW + 1).await;
+        let task = task_of(&f.store, "t-claude").await;
+        assert_eq!(claim::read_claim(&task).unwrap().holder.session_id, "ses-x");
+        assert!(
+            notes(&task).iter().any(|n| n.starts_with("handoff (end, ")),
+            "the handoff is still written"
+        );
+    }
+
+    /// A write the store refuses is not acknowledged, so the plugin keeps
+    /// the report; the replay finishes the work, and a replay of a report
+    /// already applied changes nothing.
+    #[tokio::test]
+    async fn a_failed_write_is_not_acknowledged_and_a_replay_is_harmless() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let flaky = Arc::new(FlakyStore {
+            inner: f.store.clone(),
+            fail_writes: AtomicBool::new(true),
+            fail_list: AtomicBool::new(false),
+        });
+        let store: Arc<dyn VectorStore> = flaky.clone();
+        let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
+        let reply = handle_session_event_at(end.clone(), store.clone(), NOW + 5).await;
+        assert_eq!(reply["ok"], json!(false), "{reply}");
+        assert_eq!(http_status(&reply), 503, "{reply}");
+        assert!(claim_of(&f.store, "t-1").await.ended.is_none());
+
+        flaky.fail_writes.store(false, Ordering::SeqCst);
+        flaky.fail_list.store(true, Ordering::SeqCst);
+        let reply = handle_session_event_at(end.clone(), store.clone(), NOW + 5).await;
+        assert_eq!(http_status(&reply), 503, "a failed listing: {reply}");
+
+        flaky.fail_list.store(false, Ordering::SeqCst);
+        let reply = handle_session_event_at(end.clone(), store.clone(), NOW + 6).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        let start = SessionEvent::from_json(&start);
+        handle_session_event_at(start.clone(), store.clone(), NOW + 7).await;
+        let before = task_of(&f.store, "t-1").await;
+        assert_eq!(
+            claim::read_claim(&before).unwrap().holder.session_id,
+            "ses-c"
+        );
+
+        // Replays: the end finds no claim of ses-a left, the start finds
+        // nothing ses-a still holds or ended in the grace.
+        let again = handle_session_event_at(end, store.clone(), NOW + 8).await;
+        assert_eq!(again["did"], json!([]), "{again}");
+        let again = handle_session_event_at(start, store, NOW + 9).await;
+        assert_eq!(again["did"], json!([]), "{again}");
+        assert_eq!(task_of(&f.store, "t-1").await, before);
+    }
+
     #[tokio::test]
     async fn a_start_that_replaces_moves_only_that_sessions_claims() {
         let f = fixture().await;
@@ -737,6 +1081,8 @@ mod tests {
             NOW,
         )
         .await;
+        // The daemon records ses-a's end first; that end is the proof.
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
         let mut ev = event("start", "ses-c", &f.root());
         ev["replaces"] = json!("ses-a");
         ev["reason"] = json!("clear");
@@ -792,7 +1138,7 @@ mod tests {
         start["replaces"] = json!("ses-a");
         send(&f, start, NOW + 1).await;
 
-        let rows = in_progress_tasks(&f.store, NS).await;
+        let rows = in_progress_tasks(&f.store, NS).await.unwrap();
         let root = f.root();
         let resolved = |session: &str| {
             let caller = crate::task::resolve::Caller {
@@ -945,6 +1291,7 @@ mod tests {
         );
         let wt = worktree.to_string_lossy().into_owned();
         seed(&f.store, "t-wt", ("ses-a", None), &wt, NOW).await;
+        send(&f, event("end", "ses-a", &wt), NOW).await;
         let mut ev = event("start", "ses-c", &wt);
         ev["replaces"] = json!("ses-a");
         let ok = send(&f, ev, NOW + 5).await;
