@@ -689,6 +689,18 @@ export declare const PREFETCH_LRU_CAP = 128;
 export declare const PREFETCH_MAX_CHARS = 6500;
 export declare const prefetchedPaths: Map<string, number>;
 export declare const injectedMemoryIds: Set<string>;
+/**
+ * One prefetch invocation's delivery bookkeeping: the ids it claimed
+ * ownership of and the subset whose snippet it actually returned. The
+ * record object itself is the invocation's handle -- callers pass it back
+ * to confirmPrefetchDelivery / restorePrefetchDelivery so a settle always
+ * settles the record its own prefetch created.
+ */
+export interface PrefetchDeliveryHandle {
+    claimed: string[];
+    delivered: string[];
+}
+export declare const pendingIdOwners: Map<string, number>;
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
@@ -707,20 +719,23 @@ export declare function prefetchMemoriesForFile(namespace: string, filePath: str
     resolved?: {
         path?: string;
     };
+    delivery?: {
+        handle?: PrefetchDeliveryHandle;
+    };
 }): Promise<string[]>;
 /**
  * Mark a prefetch as delivered: its memories were handed to the caller, so the
  * dedup state stays and a later touch of the same file does not re-inject
  * them.
  */
-export declare function confirmPrefetchDelivery(namespace: string, filePath: string): void;
+export declare function confirmPrefetchDelivery(namespace: string, filePath: string, handle?: PrefetchDeliveryHandle): void;
 /**
  * Roll back the dedup state of a prefetch whose recall was never delivered
  * (the guard denied the edit). The path is un-marked and the memory ids the
  * prefetch consumed are returned, so the allowed retry still sees the
  * governing rules.
  */
-export declare function restorePrefetchDelivery(namespace: string, filePath: string): void;
+export declare function restorePrefetchDelivery(namespace: string, filePath: string, handle?: PrefetchDeliveryHandle): void;
 export declare function formatFileTouchRecallBlock(filePath: string, snippets: string[]): string;
 export declare const SUBAGENT_CONTEXT_MARKER = "### NeuroStrata Task & Graph Context";
 export declare function isReadOnlySubagentAgent(agentId?: string | null): boolean;

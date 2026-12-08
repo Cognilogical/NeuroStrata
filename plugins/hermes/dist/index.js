@@ -5210,13 +5210,18 @@ export const injectedMemoryIds = new Set();
  * edit never delivers its recall block, so the ids it consumed have to be
  * given back -- otherwise the allowed retry finds the path and the memories
  * already marked as delivered and returns no snippets at all.
+ *
+ * Records are queued per path (#534 race 2): overlapping prefetches for the
+ * same path each register their own record instead of overwriting the
+ * previous one, so one call's confirm/restore can no longer consume another
+ * call's record.
  */
 const pendingPrefetchDeliveries = new Map();
 // #534: shared ownership so a denied overlapping prefetch does not strip
 // another file's already-delivered recall. pendingIdOwners counts pending
 // prefetches that claimed an id; confirmedInjectedIds pins ids that were
 // handed to a caller at least once.
-const pendingIdOwners = new Map();
+export const pendingIdOwners = new Map();
 const confirmedInjectedIds = new Set();
 function recordPrefetchedPath(key) {
     prefetchedPaths.set(key, Date.now());
@@ -5458,12 +5463,30 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
     if (normalized === '')
         return [];
     const key = `${namespace}:${normalized}`;
+    // #534 race 2: register a pending record for THIS invocation on every
+    // path that returns snippets-or-nothing, including the dedup early return
+    // (which claims nothing but is still settled by its caller's confirm).
+    const claimed = [];
+    const delivered = [];
+    const registerDelivery = () => {
+        const rec = { claimed, delivered };
+        const queue = pendingPrefetchDeliveries.get(key);
+        if (queue)
+            queue.push(rec);
+        else
+            pendingPrefetchDeliveries.set(key, [rec]);
+        if (opts?.delivery)
+            opts.delivery.handle = rec;
+    };
     if (prefetchedPaths.has(key)) {
         touchPrefetchedPath(key);
+        registerDelivery();
         return [];
     }
-    if (!mcpClient)
+    if (!mcpClient) {
+        registerDelivery();
         return [];
+    }
     try {
         const text = await mcpClient.callTool('neurostrata_memories_for_file', {
             namespace,
@@ -5525,8 +5548,6 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
         // `claimed` are ids this prefetch took ownership of (decremented on
         // confirm/restore). `delivered` are the subset of claimed ids whose
         // snippet actually reached `out` -- only those may be pinned as delivered.
-        const claimed = [];
-        const delivered = [];
         for (const entry of entries) {
             if (entry.dedupKey) {
                 if (injectedMemoryIds.has(entry.dedupKey)) {
@@ -5552,24 +5573,48 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
             }
             out.push(entry.snippet);
         }
-        pendingPrefetchDeliveries.set(key, { claimed, delivered });
+        registerDelivery();
         return out;
     }
     catch {
+        registerDelivery();
         return [];
     }
+}
+/**
+ * Take one pending record out of a path's queue. With a handle, the record
+ * is the one that invocation registered -- a handle that is no longer queued
+ * (already settled, or cleared by a session reset) settles nothing, so one
+ * call can never consume another call's record (#534 race 2). Without a
+ * handle, the oldest outstanding record is taken (the pre-handle call
+ * shape, unambiguous when only one prefetch is outstanding for the path).
+ */
+function takePendingDelivery(key, handle) {
+    const queue = pendingPrefetchDeliveries.get(key);
+    if (!queue || queue.length === 0)
+        return undefined;
+    let idx = 0;
+    if (handle !== undefined) {
+        idx = queue.indexOf(handle);
+        if (idx < 0)
+            return undefined;
+    }
+    const [rec] = queue.splice(idx, 1);
+    if (queue.length === 0)
+        pendingPrefetchDeliveries.delete(key);
+    return rec;
 }
 /**
  * Mark a prefetch as delivered: its memories were handed to the caller, so the
  * dedup state stays and a later touch of the same file does not re-inject
  * them.
  */
-export function confirmPrefetchDelivery(namespace, filePath) {
+export function confirmPrefetchDelivery(namespace, filePath, handle) {
     const normalized = filePath.trim();
     if (!normalized)
         return;
     const key = `${namespace}:${normalized}`;
-    const rec = pendingPrefetchDeliveries.get(key);
+    const rec = takePendingDelivery(key, handle);
     if (rec !== undefined) {
         for (const id of rec.claimed) {
             const n = (pendingIdOwners.get(id) ?? 1) - 1;
@@ -5593,7 +5638,6 @@ export function confirmPrefetchDelivery(namespace, filePath) {
             }
         }
     }
-    pendingPrefetchDeliveries.delete(key);
 }
 /**
  * Roll back the dedup state of a prefetch whose recall was never delivered
@@ -5601,12 +5645,12 @@ export function confirmPrefetchDelivery(namespace, filePath) {
  * prefetch consumed are returned, so the allowed retry still sees the
  * governing rules.
  */
-export function restorePrefetchDelivery(namespace, filePath) {
+export function restorePrefetchDelivery(namespace, filePath, handle) {
     const normalized = filePath.trim();
     if (!normalized)
         return;
     const key = `${namespace}:${normalized}`;
-    const rec = pendingPrefetchDeliveries.get(key);
+    const rec = takePendingDelivery(key, handle);
     // Only a prefetch that is still pending was consumed but not delivered.
     // A path whose recall was already delivered keeps its dedup state.
     if (rec === undefined)
@@ -5624,7 +5668,6 @@ export function restorePrefetchDelivery(namespace, filePath) {
             pendingIdOwners.set(id, n);
         }
     }
-    pendingPrefetchDeliveries.delete(key);
     prefetchedPaths.delete(key);
 }
 async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) {
@@ -6722,10 +6765,12 @@ const executeAfterHandler = async (output, secondArg) => {
             const seen = sessionSeenFiles(sessionId);
             if (!seen.has(dedupKey)) {
                 let snippets = [];
+                const delivery = {};
                 try {
                     snippets = await prefetchMemoriesForFile(config.namespace, fp, {
                         recordLedgerDir: config.projectRoot,
-                        resolved
+                        resolved,
+                        delivery
                     });
                     // Only mark the path as seen once the prefetch has actually run;
                     // a failed/empty prefetch leaves the path unmarked so a retry
@@ -6735,8 +6780,12 @@ const executeAfterHandler = async (output, secondArg) => {
                 catch {
                     snippets = [];
                 }
+                // Settle unconditionally, as the other handler sites do: an
+                // all-shared-claims prefetch returns no snippets, but its claims
+                // still have to be released or their owner counts leak (F5).
+                if (delivery.handle)
+                    confirmPrefetchDelivery(config.namespace, fp, delivery.handle);
                 if (snippets.length > 0) {
-                    confirmPrefetchDelivery(config.namespace, fp);
                     let block = `[NeuroStrata File Context — ${resolved.path ?? fp}]\n${snippets.join('\n')}`;
                     if (scope)
                         block = await dehydrateWorkingSetRecall(scope, block);
@@ -6865,10 +6914,18 @@ const executeBeforeHandler = async (input) => {
         }
         for (const fp of inspection.queriedFiles) {
             try {
+                const delivery = {};
                 await prefetchMemoriesForFile(config.namespace, fp, {
                     recordLedgerDir: config.projectRoot,
-                    projectRoot: config.projectRoot
+                    projectRoot: config.projectRoot,
+                    delivery
                 });
+                // Cache warming delivers to nobody: its point is the subagent
+                // recall cache the prefetch fills. Settle the claim immediately
+                // (confirm-on-warm) so warmed ids do not sit in the session dedup
+                // under owner counts no later settle can ever decrement (W3).
+                if (delivery.handle)
+                    confirmPrefetchDelivery(config.namespace, fp, delivery.handle);
             }
             catch {
                 // prefetch never blocks execution
@@ -6925,6 +6982,7 @@ const executeBeforeHandler = async (input) => {
     let filePath;
     let recallPath;
     const resolved = {};
+    const delivery = {};
     if (isFileTouchTool(toolName)) {
         filePath = extractFilePath(args, altArgs, input?.input);
         if (filePath) {
@@ -6933,7 +6991,8 @@ const executeBeforeHandler = async (input) => {
                 snippets = await prefetchMemoriesForFile(config.namespace, recallPath, {
                     recordLedgerDir: config.projectRoot,
                     projectRoot: config.projectRoot,
-                    resolved
+                    resolved,
+                    delivery
                 });
             }
             catch {
@@ -6952,7 +7011,7 @@ const executeBeforeHandler = async (input) => {
         if (block)
             enqueuePendingRecall(block, asRecord(input), args);
         if (recallPath)
-            confirmPrefetchDelivery(config.namespace, recallPath);
+            confirmPrefetchDelivery(config.namespace, recallPath, delivery.handle);
         return { additionalContext: block, neurostrataContext: block, snippets };
     }
     // Mutating tool guard (fail closed). A provably read-only / verification
@@ -7012,7 +7071,7 @@ const executeBeforeHandler = async (input) => {
                 // prefetch dedup state is rolled back: an allowed retry must still
                 // see the governing rules.
                 if (recallPath)
-                    restorePrefetchDelivery(config.namespace, recallPath);
+                    restorePrefetchDelivery(config.namespace, recallPath, delivery.handle);
                 if (message.includes('Zero-Action Start violation:') ||
                     message.includes('Guard rejected'))
                     throw err;
@@ -7023,7 +7082,7 @@ const executeBeforeHandler = async (input) => {
             mutationsSinceNote++;
     }
     if (recallPath)
-        confirmPrefetchDelivery(config.namespace, recallPath);
+        confirmPrefetchDelivery(config.namespace, recallPath, delivery.handle);
     if (block) {
         enqueuePendingRecall(block, asRecord(input), args);
         return { additionalContext: block, neurostrataContext: block, snippets };
@@ -7190,7 +7249,13 @@ export async function handleHookEvent(event) {
             }
             for (const fp of inspection.queriedFiles) {
                 try {
-                    await prefetchMemoriesForFile(config.namespace, fp);
+                    const delivery = {};
+                    await prefetchMemoriesForFile(config.namespace, fp, { delivery });
+                    // Confirm-on-warm, as at the post-tool warming site: warming
+                    // delivers to nobody, so its claims are settled immediately
+                    // instead of leaking owner counts (W3).
+                    if (delivery.handle)
+                        confirmPrefetchDelivery(config.namespace, fp, delivery.handle);
                 }
                 catch {
                     // prefetch never blocks execution
@@ -7213,13 +7278,14 @@ export async function handleHookEvent(event) {
         // File-touch tools: prefetch governing memories, build recall block.
         let recallBlock;
         let recalledFilePath;
+        const delivery = {};
         if (isFileTouchTool(toolNameRaw)) {
             const filePath = extractFilePath(toolInput, undefined, toolInputRaw);
             if (filePath) {
                 recalledFilePath = absoluteToolPath(filePath, asString(event.cwd) ?? process.cwd());
                 try {
                     const resolved = {};
-                    const snippets = await prefetchMemoriesForFile(config.namespace, recalledFilePath, { resolved });
+                    const snippets = await prefetchMemoriesForFile(config.namespace, recalledFilePath, { resolved, delivery });
                     if (snippets.length > 0)
                         recallBlock = formatFileTouchRecallBlock(resolved.path ?? recalledFilePath, snippets);
                 }
@@ -7234,7 +7300,7 @@ export async function handleHookEvent(event) {
         // the rules that blocked it.
         const denyWithRecall = (reason) => {
             if (recalledFilePath)
-                restorePrefetchDelivery(config.namespace, recalledFilePath);
+                restorePrefetchDelivery(config.namespace, recalledFilePath, delivery.handle);
             return {
                 ...(recallBlock ? { systemMessage: recallBlock } : {}),
                 hookSpecificOutput: {
@@ -7310,7 +7376,7 @@ export async function handleHookEvent(event) {
                 mutationsSinceNote++;
         }
         if (recalledFilePath)
-            confirmPrefetchDelivery(config.namespace, recalledFilePath);
+            confirmPrefetchDelivery(config.namespace, recalledFilePath, delivery.handle);
         return {
             ...(recallBlock ? { systemMessage: recallBlock } : {}),
             hookSpecificOutput: {
