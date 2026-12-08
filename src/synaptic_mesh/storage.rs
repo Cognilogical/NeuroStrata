@@ -420,6 +420,55 @@ pub(crate) fn git_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Deterministic seam for the #481 read-before-append snapshot race: a test
+/// can arm a one-shot pause that a pipe reader hits after it consumed a chunk
+/// from its pipe but before the chunk is appended to the shared buffer, then
+/// [`drain_within`] releases it once cancellation is published. That is
+/// exactly the interleaving a snapshot taken too early would truncate.
+#[cfg(test)]
+mod append_seam {
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::Mutex;
+
+    /// Only a chunk carrying this marker pauses: other tests spawn git
+    /// concurrently in the same process, and the seam must never steal their
+    /// readers. The test shim prints it (`.seam-git`).
+    pub(crate) const TOKEN: &str = "append-seam-payload";
+
+    static REACHED: Mutex<Option<Sender<()>>> = Mutex::new(None);
+    static RELEASE_TX: Mutex<Option<Sender<()>>> = Mutex::new(None);
+    static RELEASE_RX: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+
+    /// Arm a one-shot pause for the next read that carries [`TOKEN`].
+    pub(crate) fn arm(reached: Sender<()>, release_tx: Sender<()>, release_rx: Receiver<()>) {
+        *REACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(reached);
+        *RELEASE_TX.lock().unwrap_or_else(|p| p.into_inner()) = Some(release_tx);
+        *RELEASE_RX.lock().unwrap_or_else(|p| p.into_inner()) = Some(release_rx);
+    }
+
+    /// Reader side: pause once, between the pipe read and the buffer append.
+    pub(crate) fn pause_after_read(bytes: &[u8]) {
+        let token = TOKEN.as_bytes();
+        if !bytes.windows(token.len()).any(|window| window == token) {
+            return;
+        }
+        if let Some(reached) = REACHED.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = reached.send(());
+            if let Some(release) = RELEASE_RX.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                let _ = release.recv();
+            }
+        }
+    }
+
+    /// Drain side: let a paused reader append and report its stream end before
+    /// the snapshot is taken. No-op when no seam is armed.
+    pub(crate) fn release_paused_reader() {
+        if let Some(release) = RELEASE_TX.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = release.send(());
+        }
+    }
+}
+
 /// Run one git subcommand non-interactively (`GIT_TERMINAL_PROMPT=0`: a
 /// credential prompt would wedge the daemon) inside the mesh checkout, bounded
 /// by [`git_timeout`].
@@ -501,10 +550,16 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
                     continue;
                 }
                 Err(_) => break StreamEnd::Error,
-                Ok(read) => stdout_sink
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .extend_from_slice(&chunk[..read]),
+                Ok(read) => {
+                    // #481 test seam: bytes left the pipe but are not in the
+                    // shared buffer yet.
+                    #[cfg(test)]
+                    append_seam::pause_after_read(&chunk[..read]);
+                    stdout_sink
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .extend_from_slice(&chunk[..read]);
+                }
             }
         };
         let _ = stdout_tx.send(end);
@@ -539,10 +594,16 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
                     continue;
                 }
                 Err(_) => break StreamEnd::Error,
-                Ok(read) => stderr_sink
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .extend_from_slice(&chunk[..read]),
+                Ok(read) => {
+                    // #481 test seam: bytes left the pipe but are not in the
+                    // shared buffer yet.
+                    #[cfg(test)]
+                    append_seam::pause_after_read(&chunk[..read]);
+                    stderr_sink
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .extend_from_slice(&chunk[..read]);
+                }
             }
         };
         let _ = stderr_tx.send(end);
@@ -645,6 +706,31 @@ fn read_pipe_chunk<R: Read>(pipe: &mut R, chunk: &mut [u8]) -> std::io::Result<u
     pipe.read(chunk)
 }
 
+/// The action a Windows pipe peek authorizes: only a successful peek that
+/// reports buffered bytes may issue a blocking read; everything else must
+/// stay cancellable or surface the real error. Pure (no Windows types), so
+/// the policy is unit-tested on every platform even though only Windows
+/// reaches it.
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum PeekAction {
+    /// A read cannot block: bytes are buffered, or the peek failed and the
+    /// read will return the pending EOF or the underlying error.
+    Read,
+    /// The pipe is empty but its writer is alive: report `WouldBlock` so the
+    /// reader loop re-checks its cancel flag instead of parking in `read`.
+    WouldBlock,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn peek_action(peeked: bool, available: u32) -> PeekAction {
+    if peeked && available == 0 {
+        PeekAction::WouldBlock
+    } else {
+        PeekAction::Read
+    }
+}
+
 /// Windows variant: `PeekNamedPipe` reports how many bytes are buffered
 /// without blocking, so an empty pipe with its writer still open maps to
 /// `WouldBlock` (exactly like a nonblocking unix read) and the reader loop
@@ -671,13 +757,10 @@ fn read_pipe_chunk<R: Read + std::os::windows::io::AsRawHandle>(
             std::ptr::null_mut(),
         )
     };
-    if peeked == 0 {
-        return pipe.read(chunk);
+    match peek_action(peeked != 0, available) {
+        PeekAction::WouldBlock => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        PeekAction::Read => pipe.read(chunk),
     }
-    if available == 0 {
-        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
-    }
-    pipe.read(chunk)
 }
 
 /// `BOOL PeekNamedPipe(HANDLE, LPVOID, DWORD, LPDWORD, LPDWORD, LPDWORD)`
@@ -757,12 +840,32 @@ fn terminate_child(child: &mut std::process::Child) {
     }
 }
 
+/// Bounded-wait policy for a helper process (the Windows `taskkill` tree
+/// walk): keep polling only while it is still running and its grace has not
+/// elapsed. Pure so the Windows-only policy is unit-tested on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn helper_wait_should_poll(
+    elapsed: Duration,
+    grace: Duration,
+    status: std::io::Result<Option<ExitStatus>>,
+) -> bool {
+    elapsed < grace && matches!(status, Ok(None))
+}
+
 /// Forcibly terminate the child and, on unix, its whole process group: git's
 /// helpers inherit the pipes and can outlive a direct-child-only kill,
 /// continuing work after the call has already timed out. The group was
 /// created for this child at spawn (`process_group(0)`), so the group kill
-/// cannot reach unrelated processes. On Windows, kill the whole tree so
-/// helper processes do not keep reader threads blocked (#483).
+/// cannot reach unrelated processes.
+///
+/// Platform scope (#483): unix uses signals to the child's process group
+/// (`SIGTERM` then `SIGKILL`), which reaches every helper that inherited the
+/// pipes. Windows has neither process groups nor nonblocking pipes, so
+/// cancellation relies on `PeekNamedPipe` polling in the reader (see
+/// [`read_pipe_chunk`]) and termination goes through `taskkill /T /F`: the
+/// forced tree walk is bounded by [`TASKKILL_GRACE`] so a stalled helper can
+/// never hold the caller past the Git timeout that triggered the kill. The
+/// direct `child.kill()` remains the fallback after the tree walk.
 fn kill_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -782,9 +885,7 @@ fn kill_child(child: &mut std::process::Child) {
         // threads blocked. Kill the whole tree first, waiting only a short
         // bounded time for taskkill to walk the tree while the child's
         // process record still exists: killing the direct child first can
-        // race the walk and strand descendants (#4823145893). The wait is
-        // strictly bounded: a stalled taskkill must never hold the caller
-        // past the Git timeout that triggered this kill (#4823145868).
+        // race the walk and strand descendants (#4823145893).
         let pid = child.id().to_string();
         if let Ok(mut killer) = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid])
@@ -794,11 +895,8 @@ fn kill_child(child: &mut std::process::Child) {
             .spawn()
         {
             let started = Instant::now();
-            while started.elapsed() < TASKKILL_GRACE {
-                match killer.try_wait() {
-                    Ok(None) => std::thread::sleep(GIT_POLL_INTERVAL),
-                    _ => break,
-                }
+            while helper_wait_should_poll(started.elapsed(), TASKKILL_GRACE, killer.try_wait()) {
+                std::thread::sleep(GIT_POLL_INTERVAL);
             }
         }
     }
@@ -912,12 +1010,18 @@ fn drain_within(
     // chunk cannot be missing from the returned snapshot. Nonblocking readers
     // observe cancel within one poll interval; a killed-tree reader sees EOF.
     if !stdout_complete {
+        // #481 test seam: a paused reader holds a consumed-but-unappended
+        // chunk; release it before waiting so this wait observes its end.
+        #[cfg(test)]
+        append_seam::release_paused_reader();
         stdout_complete = matches!(
             stdout_rx.recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4)),
             Ok(StreamEnd::Eof) | Ok(StreamEnd::CancelledIdle)
         );
     }
     if !stderr_complete {
+        #[cfg(test)]
+        append_seam::release_paused_reader();
         stderr_complete = matches!(
             stderr_rx.recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4)),
             Ok(StreamEnd::Eof) | Ok(StreamEnd::CancelledIdle)
@@ -1008,6 +1112,9 @@ pub(crate) mod git_test_support {
     /// - `.grandchild-git` leaves a background grandchild (`sleep 30`)
     ///   holding both inherited pipes and exits 0 immediately, which is how
     ///   the normal-exit test proves EOF is not a precondition for return.
+    /// - `.seam-git` prints the append-seam token, closes both pipes and
+    ///   leaves a background grandchild, which is how the #481 test parks a
+    ///   reader between its pipe read and its buffer append.
     /// - `.hangtree-git` hangs like `.hang-git` but first spawns a
     ///   `sleep 60` descendant in the same process group (its pid lands in
     ///   `git-grandchild.pid` next to the pid file), which is how the
@@ -1052,6 +1159,12 @@ pub(crate) mod git_test_support {
                  \thead -c 1048576 /dev/zero >&2\n\
                  \texit 0\n\
                  fi\n\
+                 if [ -f \"$target/.seam-git\" ]; then\n\
+                 \tprintf '{token}\\n'\n\
+                 \texec 1>&- 2>&-\n\
+                 \tsleep 30 &\n\
+                 \texit 0\n\
+                 fi\n\
                  if [ -f \"$target/.grandchild-git\" ]; then\n\
                  \tprintf 'grandchild-payload\\n'\n\
                  \tsleep 30 &\n\
@@ -1083,6 +1196,7 @@ pub(crate) mod git_test_support {
                  exec '{real}' \"$@\"\n",
                 pid = pid_file.display(),
                 gpid = pid_file.with_file_name("git-grandchild.pid").display(),
+                token = super::append_seam::TOKEN,
                 real = real,
             );
             let path = dir.join("git");
@@ -1177,6 +1291,9 @@ mod tests {
 
     #[test]
     fn init_creates_dir_repo_and_manifest() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("init");
         let mesh = init_under(&base);
 
@@ -1208,6 +1325,9 @@ mod tests {
 
     #[test]
     fn manifest_round_trips_to_disk() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("roundtrip");
         let mesh = init_under(&base);
         let original = mesh.manifest().clone();
@@ -1219,6 +1339,9 @@ mod tests {
 
     #[test]
     fn open_refuses_unknown_schema_version() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("schema-mismatch");
         let mesh = init_under(&base);
         let path = mesh.root().join(MANIFEST_FILE_NAME);
@@ -1271,6 +1394,9 @@ mod tests {
 
     #[test]
     fn commit_all_records_a_commit_and_author() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("commit");
         let mesh = init_under(&base);
 
@@ -1298,6 +1424,9 @@ mod tests {
 
     #[test]
     fn push_and_pull_between_two_checkouts() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("sync");
         let remote = base.join("remote.git");
         let out = Command::new("git")
@@ -1378,6 +1507,9 @@ mod tests {
 
     #[test]
     fn push_without_remote_errors() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("no-remote");
         let mesh = init_under(&base);
         assert!(mesh.manifest().remote.is_none());
@@ -1396,6 +1528,9 @@ mod tests {
 
     #[test]
     fn commit_all_never_stages_or_commits_the_signing_key() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("signing-key");
         let mesh = init_under(&base);
 
@@ -1442,6 +1577,9 @@ mod tests {
 
     #[test]
     fn init_ignores_drain_bundles_and_never_duplicates_the_rule() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("bundles-ignored");
         let mesh = init_under(&base);
 
@@ -1502,6 +1640,9 @@ mod tests {
     /// scratch repo carrying the old pattern).
     #[test]
     fn a_namespace_named_bundles_still_publishes_its_records() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("bundles-namespace");
         let mesh = init_under(&base);
 
@@ -1577,8 +1718,12 @@ mod tests {
         let msg = format!("{err:#}");
 
         // Worst legitimate path: 1s configured bound + 0.1s term grace +
-        // 1s reap grace + 2 x 1s per-stream drain grace = 4.1s; 7s leaves
-        // scheduling margin under load (#4823145909).
+        // 0.9s reap grace + 2 x 1s per-stream drain grace ≈ 4.1s. The 7s
+        // ceiling catches ≥3s regressions beyond that budget (a 30s default
+        // timeout slipping in, an unkilled grandchild holding a reader, a
+        // dropped post-cancel wait) while leaving scheduling margin under
+        // load; it cannot catch sub-3s regressions without risking CI flake
+        // on a loaded runner (#4823145909).
         assert!(
             elapsed < Duration::from_millis(7000),
             "NEUROSTRATA_GIT_TIMEOUT_SECS=1 must bound the call, took {elapsed:?}"
@@ -1680,6 +1825,22 @@ mod tests {
             "git lock file must be cleaned by SIGTERM handler before forced kill"
         );
         assert_reaped(read_pid(&pid_file));
+
+        // #489: cleanup must leave the checkout usable for the next real git
+        // call, not merely delete the lock file.
+        std::fs::remove_file(root.join(".termtrap-git")).unwrap();
+        let init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            init.status.success(),
+            "git init after the timed-out call: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+        run_ok(&root, &["status", "--porcelain"])
+            .expect("a real git operation must succeed after the timed-out call cleaned up");
     }
 
     /// Large output past any OS pipe buffer must not deadlock: both streams
@@ -1771,6 +1932,46 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim(),
             "grandchild-payload",
             "output written before the grandchild held the pipe must survive the bounded drain"
+        );
+    }
+
+    /// #481 regression: a chunk that left the pipe but had not been appended
+    /// when the drain grace expired must still be in the returned snapshot.
+    /// The append seam parks a reader exactly in that window; `drain_within`
+    /// must release it and wait for its stream end before taking the buffer.
+    /// Dropping that wait loses the payload.
+    #[cfg(unix)]
+    #[test]
+    fn git_drain_waits_for_consumed_chunk_before_snapshot() {
+        use super::append_seam;
+        use super::git_test_support::{EnvRestore, GitShim};
+        use std::sync::mpsc;
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = scratch("git-append-race");
+        let pid_file = root.join("git.pid");
+        let shim = GitShim::install("append-race", &pid_file);
+        let _path = shim.activate();
+        let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "30");
+        std::fs::write(root.join(".seam-git"), b"").unwrap();
+
+        let (reached_tx, reached_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        append_seam::arm(reached_tx, release_tx, release_rx);
+
+        let out = run(&root, &["log", "--oneline"]).expect("bounded run must succeed");
+
+        assert!(out.status.success());
+        assert!(
+            reached_rx.try_recv().is_ok(),
+            "the seam must have parked a reader between its read and its append"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            append_seam::TOKEN,
+            "a chunk consumed before the snapshot must be in it (#481)"
         );
     }
 
@@ -1915,8 +2116,80 @@ mod tests {
         );
     }
 
+    /// #483: the Windows-only cancellation and tree-kill policies are pure
+    /// helpers, so their decisions are verified on every platform: an empty
+    /// pipe with a live writer stays cancellable, buffered bytes or a failed
+    /// peek read, and a stalled/errored/exited taskkill helper stops the walk
+    /// at the grace boundary instead of holding the caller.
+    #[test]
+    fn windows_pipe_and_tree_kill_policies_stay_bounded() {
+        use std::time::Duration;
+
+        assert_eq!(peek_action(true, 0), PeekAction::WouldBlock);
+        assert_eq!(peek_action(true, 4096), PeekAction::Read);
+        assert_eq!(peek_action(false, 0), PeekAction::Read);
+        assert_eq!(peek_action(false, 4096), PeekAction::Read);
+
+        let grace = Duration::from_millis(100);
+        assert!(helper_wait_should_poll(Duration::ZERO, grace, Ok(None)));
+        assert!(
+            !helper_wait_should_poll(grace, grace, Ok(None)),
+            "the walk must stop once the grace is spent"
+        );
+        assert!(
+            !helper_wait_should_poll(
+                Duration::ZERO,
+                grace,
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "taskkill stalled"
+                ))
+            ),
+            "a stalled helper must not extend the wait"
+        );
+        let exited = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .status()
+            .expect("the test binary must be runnable");
+        assert!(
+            !helper_wait_should_poll(Duration::ZERO, grace, Ok(Some(exited))),
+            "an exited helper must not be polled again"
+        );
+    }
+
+    /// #483: only Windows takes the `taskkill /T /F` path; prove it terminates
+    /// a live child within the bound instead of stalling the caller.
+    #[cfg(windows)]
+    #[test]
+    fn windows_tree_kill_terminates_child_within_bound() {
+        use std::time::{Duration, Instant};
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut child = Command::new("cmd")
+            .args(["/C", "ping -n 60 127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("cmd must spawn on Windows");
+        let started = Instant::now();
+        kill_child(&mut child);
+        let _ = child.wait();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the bounded tree kill must not hold the caller, took {:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn git_failure_surfaces_stderr() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = scratch("git-stderr");
         let init = Command::new("git")
             .args(["init", "-q"])
@@ -1952,6 +2225,9 @@ mod tests {
     /// same stdout bytes, empty stderr, exit status preserved.
     #[test]
     fn git_success_path_unchanged() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("git-success");
         let mesh = init_under(&base);
 

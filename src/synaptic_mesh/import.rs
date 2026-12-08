@@ -7687,5 +7687,25 @@ mod tests {
             Some(head.as_str()),
             "cursor must not advance past a failed bundle listing (#482)"
         );
+
+        // #482 recovery: once the bundle listing is healthy again, a retry
+        // must apply the pending record and accept the new head, proving the
+        // withheld cursor lost nothing.
+        std::fs::remove_file(mesh.root().join(".hang-ls-files-git")).unwrap();
+        let new_head = current_head(mesh.root()).unwrap().unwrap();
+        let store = fresh_store("cursor-pin-retry").await;
+        let report = apply_changed(&mesh, &["probe".to_string()], store, emb())
+            .await
+            .expect("a healthy bundle listing must let the retry apply");
+        assert!(
+            report.applied_ids.contains(&id.to_string()),
+            "the record pending behind the failed listing must be recovered on retry, \
+             report: {report:?}"
+        );
+        assert_eq!(
+            load_cursor(mesh.root(), &mesh_id).as_deref(),
+            Some(new_head.as_str()),
+            "cursor must advance once the retry succeeds (#482)"
+        );
     }
 }
