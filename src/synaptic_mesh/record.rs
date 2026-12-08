@@ -93,8 +93,9 @@ pub struct MeshRecord {
     /// outbox generation has already delivered to this record. Preserved
     /// across origin changes so an intervened replay (an older pending event
     /// retried after a newer event from another generation landed) is
-    /// recognised instead of overwriting the newer state. Ordering metadata
-    /// like `bus_generation`, so it is excluded from the v1 signature payload.
+    /// recognised instead of overwriting the newer state. Like
+    /// `bus_generation`, it is covered by the signature: a tampered watermark
+    /// fails verification.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub applied_origins: BTreeMap<u64, AppliedOrigin>,
     /// The mesh epoch when this record was first published. Two gates compare

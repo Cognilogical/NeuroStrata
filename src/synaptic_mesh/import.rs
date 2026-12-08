@@ -2500,6 +2500,27 @@ pub fn verify_record_signature(
             None
         }
     };
+    // A v1 signature covers the payload without the ordering metadata. Offer
+    // that stripped payload only while the record carries neither field: once
+    // either is present, accepting the legacy payload would bless exactly the
+    // bytes v1 never covered.
+    let payload_json_legacy =
+        if record.bus_generation.is_none() && record.applied_origins.is_empty() {
+            match super::worker::legacy_signing_value(record)
+                .and_then(|v| crate::did::canonical_signing_bytes(&v))
+            {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    tracing::warn!(
+                        "[neurostrata:mesh] legacy signing bytes unavailable for {}: {e}",
+                        record.id
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
     // The two payload branches are tracked separately: they do not cover
     // the same bytes. The canonical-JSON payload covers the whole record
@@ -2511,10 +2532,10 @@ pub fn verify_record_signature(
         .as_ref()
         .map(|p| crate::did::verify(p, &pub_bytes, &sig_bytes))
         .unwrap_or(false);
-    let verified_json = payload_json
-        .as_ref()
-        .map(|p| crate::did::verify(p, &pub_bytes, &sig_bytes))
-        .unwrap_or(false);
+    let verified_json = [payload_json.as_ref(), payload_json_legacy.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|p| crate::did::verify(p, &pub_bytes, &sig_bytes));
 
     if !verified_rdf && !verified_json {
         return SignatureDisposition::Invalid("Ed25519 signature verification failed".to_string());

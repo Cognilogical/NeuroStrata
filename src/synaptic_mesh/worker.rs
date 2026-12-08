@@ -225,19 +225,42 @@ fn newest_lifecycle_timestamp(record: &MeshRecord) -> i64 {
     newest
 }
 
-/// The newest mutation time this record has accepted, across every origin's
+/// Total order over events from independent outboxes: event time first (the
+/// only clock shared ACROSS origins), then the durable identity (generation,
+/// sequence, idempotency key). Epoch seconds are coarse: two independent
+/// events commonly share one, and without the identity tail the stored state
+/// would be decided by drain order.
+type EventKey = (i64, Option<u64>, Option<u64>, Uuid);
+
+/// The newest event identity this record has accepted, across every origin's
 /// applied watermark and its lifecycle timestamps.
 ///
 /// A supersession leaves `created_at` untouched and carries no retirement
 /// timestamp of its own, so the lifecycle fields alone under-report how recent
 /// the stored state is. The watermark is written on every apply, so it holds
-/// the event time of that supersession even though the record does not.
-fn newest_applied_time(record: &MeshRecord) -> i64 {
+/// the event time of that supersession even though the record does not. The
+/// latest revision's own identity is a candidate too: a legacy entry without a
+/// generation leaves no watermark to compare against.
+fn newest_applied_key(record: &MeshRecord) -> EventKey {
     record
         .applied_origins
-        .values()
-        .map(|watermark| watermark.at)
-        .fold(newest_lifecycle_timestamp(record), i64::max)
+        .iter()
+        .map(|(generation, watermark)| {
+            (
+                watermark.at,
+                Some(*generation),
+                Some(watermark.seq),
+                record.update_id,
+            )
+        })
+        .chain(std::iter::once((
+            newest_lifecycle_timestamp(record),
+            record.bus_generation,
+            record.bus_seq,
+            record.update_id,
+        )))
+        .max()
+        .expect("the chain always contains the lifecycle candidate")
 }
 
 fn apply_one(
@@ -438,8 +461,15 @@ fn apply_one(
                 // Two independent counters, so the number carries no order. The
                 // event time does: a delayed event older than the stored state is
                 // stale, and one at or after it is the later mutation. Without
-                // this, whichever outbox drained last would win.
-                entry.ts < newest_applied_time(&existing)
+                // this, whichever outbox drained last would win. Equal seconds
+                // are broken by the durable identity (`EventKey`), never by
+                // arrival order.
+                (
+                    entry.ts,
+                    entry.bus_generation(),
+                    entry.bus_seq,
+                    entry.stable_op_id,
+                ) < newest_applied_key(&existing)
             } else {
                 match (existing.bus_seq, record.bus_seq) {
                     (Some(committed), Some(incoming)) => incoming <= committed,
@@ -780,15 +810,25 @@ fn sign_record_with_keypair(
     Ok(())
 }
 
-/// The canonical-JSON value a mesh signature covers.
+/// The canonical-JSON value a mesh signature covers: the whole record,
+/// ordering metadata (`bus_generation`, `applied_origins`) included.
 ///
-/// `bus_generation` and `applied_origins` are excluded on purpose. They are
-/// ordering metadata added after the v1 signature scheme: a peer running the
-/// previous implementation drops the unknown fields on deserialize and
-/// reconstructs the payload without them, so signing over them would make a
-/// valid record fail verification on that peer. Both sides of the seal
-/// therefore canonicalise through this one function.
+/// Those two fields were excluded from the v1 scheme so a peer running the
+/// previous implementation could still verify a record: it drops unknown
+/// fields on deserialize and reconstructs the payload without them. The cost
+/// was that neither field was authenticated, so a tampered generation or
+/// watermark rode along under a valid signature. They are covered now;
+/// [`legacy_signing_value`] survives only to verify old signatures.
 pub(crate) fn signing_value(record: &MeshRecord) -> Result<serde_json::Value, String> {
+    serde_json::to_value(record).map_err(|e| e.to_string())
+}
+
+/// The pre-hardening v1 signing value: `bus_generation` and
+/// `applied_origins` removed. Verification may fall back to it ONLY while
+/// the record carries neither field (absent/default), because that is the
+/// only case where the stripped payload authenticates every byte the full
+/// payload would. Never sign with it.
+pub(crate) fn legacy_signing_value(record: &MeshRecord) -> Result<serde_json::Value, String> {
     let mut val = serde_json::to_value(record).map_err(|e| e.to_string())?;
     if let Some(object) = val.as_object_mut() {
         object.remove("bus_generation");
@@ -3041,12 +3081,14 @@ mod tests {
         );
     }
 
-    /// The v1 signature payload must not cover `bus_generation`. A peer running
-    /// the previous implementation drops the unknown field on deserialize, so
-    /// signing over it would make a valid record fail verification there.
+    /// The signature must cover the ordering metadata. `bus_generation` and
+    /// `applied_origins` were excluded from the v1 payload, so a tampered
+    /// generation or watermark rode along under a signature that still
+    /// verified.
     #[test]
-    fn the_signing_payload_excludes_the_outbox_generation() {
-        let (mesh, outbox) = fixture("signing-payload-generation", None);
+    fn the_signing_payload_covers_the_origin_metadata() {
+        let (mesh, outbox) = fixture("signing-payload-origin", None);
+        let _key_path = signing_key(&mesh);
         let id = Uuid::now_v7();
         let mut create = created(&id.to_string(), shareable_metadata());
         create.bus_seq = Some(7);
@@ -3056,16 +3098,81 @@ mod tests {
 
         let mut record = stored_record(&mesh, &id);
         assert_eq!(record.bus_generation, Some(3), "origin is recorded");
-        let value = super::signing_value(&record).unwrap();
         assert!(
-            value.get("bus_generation").is_none(),
-            "the signed payload must not carry the origin: {value}"
+            !record.applied_origins.is_empty(),
+            "the applied watermark is recorded"
         );
-        // Removing the field is what an older peer reconstructs, so its
-        // verification payload matches this one byte for byte.
+        let value = super::signing_value(&record).unwrap();
+        assert_eq!(
+            value.get("bus_generation"),
+            Some(&json!(3)),
+            "the signed payload must carry the origin: {value}"
+        );
+        assert!(
+            value.get("applied_origins").is_some(),
+            "the signed payload must carry the watermarks: {value}"
+        );
+
+        // A field the old payload excluded now fails verification when
+        // tampered, instead of riding along under the valid signature.
+        record.bus_generation = Some(4);
+        assert!(matches!(
+            verify_record_signature(&record, &mesh.manifest().signers),
+            SignatureDisposition::Invalid(_)
+        ));
+    }
+
+    /// A v1 signature over the stripped payload is still accepted while the
+    /// record carries no ordering metadata: stripping then hides nothing.
+    /// Once either field is present the fallback is refused, because the
+    /// stripped payload would leave it unauthenticated.
+    #[test]
+    fn a_legacy_stripped_signature_only_verifies_without_origin_metadata() {
+        /// The v1 payload exactly as an older peer reconstructed it: the
+        /// record minus the two ordering fields. Deliberately local, so the
+        /// test pins the legacy definition instead of trusting the helper
+        /// that implements it.
+        fn stripped(record: &MeshRecord) -> serde_json::Value {
+            let mut value = serde_json::to_value(record).unwrap();
+            let object = value.as_object_mut().unwrap();
+            object.remove("bus_generation");
+            object.remove("applied_origins");
+            value
+        }
+
+        let dir = scratch("legacy-signature-origin");
+        let key_path = dir.join("signing.key");
+        let (pkey, did, pubkey) = crate::did::load_or_generate_keypair(&key_path).unwrap();
+        let id = Uuid::now_v7();
+        let mut record = super::build_record(
+            &created(&id.to_string(), shareable_metadata()),
+            id,
+            None,
+            "node-a",
+            1,
+        );
         record.bus_generation = None;
-        let as_old_peer_sees_it = super::signing_value(&record).unwrap();
-        assert_eq!(value, as_old_peer_sees_it);
+        record.applied_origins = Default::default();
+        record.signer_did = Some(did);
+        record.public_key = Some(hex::encode(pubkey));
+        let legacy_payload = crate::did::canonical_signing_bytes(&stripped(&record)).unwrap();
+        let signature = crate::did::sign(&legacy_payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&signature));
+
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::Verified,
+            "a v1 signature with no ordering metadata still verifies"
+        );
+
+        record.bus_generation = Some(1);
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "the stripped fallback must not bless an unauthenticated generation"
+        );
     }
 
     /// A supersession keeps the original `created_at` and stamps no retirement
@@ -3177,6 +3284,76 @@ mod tests {
             stored_record(&mesh, &id).lifecycle.state,
             LifecycleState::Archived,
             "the intervening archive must survive the replay"
+        );
+    }
+
+    /// Two independent origins can stamp the same epoch second. With equal
+    /// event times neither event causally knows the other, and "whichever
+    /// outbox drained last wins" would make the stored state depend on
+    /// delivery order. The durable identity (generation, sequence, op id)
+    /// breaks the tie, so both delivery orders converge on the same winner.
+    #[test]
+    fn equal_second_independent_events_converge_on_one_winner() {
+        fn run(high_first: bool) -> (Option<Uuid>, ApplyOutcome) {
+            let (mesh, _outbox) = fixture("equal-second-order", None);
+            let id = Uuid::now_v7();
+            let policy = mesh.manifest().policy.clone();
+            let epoch = mesh.manifest().epoch;
+            let at = 1_700_000_000;
+            let target_high = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"equal-second-high");
+            let target_low = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"equal-second-low");
+
+            let mut create = created(&id.to_string(), shareable_metadata());
+            create.ts = at - 100;
+            create.bus_seq = Some(10);
+            create.bus_key = Some("0:10:create".to_string());
+            let (outcome, _) = apply_one(&create, &mesh, "node-a", &policy, epoch).unwrap();
+            assert!(matches!(outcome, ApplyOutcome::Applied));
+
+            // Same second, independent origins: the durable identity decides,
+            // not arrival order. (generation 2, seq 1) sorts after (1, 100).
+            let mut high = created(&id.to_string(), shareable_metadata());
+            high.op = OP_SUPERSEDED.to_string();
+            high.superseded_by = Some(target_high.to_string());
+            high.ts = at;
+            high.bus_seq = Some(1);
+            high.bus_key = Some("2:1:retire".to_string());
+            high.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:1:retire");
+
+            let mut low = created(&id.to_string(), shareable_metadata());
+            low.op = OP_SUPERSEDED.to_string();
+            low.superseded_by = Some(target_low.to_string());
+            low.ts = at;
+            low.bus_seq = Some(100);
+            low.bus_key = Some("1:100:retire".to_string());
+            low.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"1:100:retire");
+
+            let (first, second) = if high_first { (high, low) } else { (low, high) };
+            let (first_outcome, _) = apply_one(&first, &mesh, "node-a", &policy, epoch).unwrap();
+            assert!(matches!(first_outcome, ApplyOutcome::Applied));
+            let (second_outcome, _) = apply_one(&second, &mesh, "node-a", &policy, epoch).unwrap();
+            (
+                stored_record(&mesh, &id).lifecycle.superseded_by,
+                second_outcome,
+            )
+        }
+
+        let (forward_target, forward_second) = run(true);
+        let (reverse_target, reverse_second) = run(false);
+        let high = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"equal-second-high");
+        assert_eq!(forward_target, Some(high), "the higher identity wins");
+        assert_eq!(
+            reverse_target,
+            Some(high),
+            "the same winner in either delivery order"
+        );
+        assert!(
+            matches!(forward_second, ApplyOutcome::AlreadyApplied),
+            "the lower identity is stale once the higher one landed"
+        );
+        assert!(
+            matches!(reverse_second, ApplyOutcome::Applied),
+            "the higher identity applies over the lower one"
         );
     }
 
