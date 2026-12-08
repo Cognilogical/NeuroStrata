@@ -1987,6 +1987,178 @@ describe('prefetch shared-ID ownership (#569)', () => {
   })
 })
 
+describe('prefetch same-path overlap (#534 race 2)', () => {
+  // Same mock daemon as the #569 block, but the memories_for_file reply is
+  // delayed so two prefetches for the same path are genuinely in flight at
+  // once (both pass the prefetchedPaths gate before either records it).
+  async function delayedFileRecallDaemon(bodies, delayMs) {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => {
+        raw += c
+      })
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const params = payload.params ?? {}
+        if (params.name === 'neurostrata_memories_for_file') {
+          calls.push(params.arguments)
+          const sent = String(params.arguments.path).replace(/\\/g, '/')
+          const key =
+            sent in bodies
+              ? sent
+              : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
+          const body = key
+            ? { resolved_path: key, ...bodies[key] }
+            : { memories: [] }
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: payload.id ?? 0,
+                result: {
+                  content: [{ type: 'text', text: JSON.stringify(body) }]
+                }
+              })
+            )
+          }, delayMs)
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            error: { code: -32601, message: 'Unknown tool' }
+          })
+        )
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${server.address().port}/mcp`
+    resetClientForTesting()
+    await initialize({
+      config: {
+        namespace: 'race2-ns',
+        endpoint: url,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 5000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    return { server, calls }
+  }
+
+  const xBody = {
+    'src/a.ts': {
+      memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
+    }
+  }
+
+  it('concurrent same-path prefetches: deny original, confirm overlap releases the id', async () => {
+    const { server } = await delayedFileRecallDaemon(xBody, 120)
+    try {
+      const boxA = {}
+      const boxB = {}
+      const [a, b] = await Promise.all([
+        prefetchMemoriesForFile('race2-ns', 'src/a.ts', { delivery: boxA }),
+        prefetchMemoriesForFile('race2-ns', 'src/a.ts', { delivery: boxB })
+      ])
+      assert.deepEqual(
+        [a.length, b.length].sort(),
+        [0, 1],
+        'one prefetch delivers the snippet, the overlap shares the claim only'
+      )
+      const original = a.length === 1 ? boxA : boxB
+      const overlap = a.length === 1 ? boxB : boxA
+
+      restorePrefetchDelivery('race2-ns', 'src/a.ts', original.handle)
+      confirmPrefetchDelivery('race2-ns', 'src/a.ts', overlap.handle)
+
+      assert.ok(
+        !injectedMemoryIds.has('mem-x:'),
+        'an id delivered only to a denied call must be released from session dedup'
+      )
+      const retry = await prefetchMemoriesForFile('race2-ns', 'src/a.ts')
+      assert.equal(
+        retry.length,
+        1,
+        'the allowed retry must receive the governing rule'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('concurrent same-path prefetches: confirm overlap, deny original releases the id', async () => {
+    const { server } = await delayedFileRecallDaemon(xBody, 120)
+    try {
+      const boxA = {}
+      const boxB = {}
+      const [a, b] = await Promise.all([
+        prefetchMemoriesForFile('race2-ns', 'src/a.ts', { delivery: boxA }),
+        prefetchMemoriesForFile('race2-ns', 'src/a.ts', { delivery: boxB })
+      ])
+      assert.deepEqual([a.length, b.length].sort(), [0, 1])
+      const original = a.length === 1 ? boxA : boxB
+      const overlap = a.length === 1 ? boxB : boxA
+
+      confirmPrefetchDelivery('race2-ns', 'src/a.ts', overlap.handle)
+      restorePrefetchDelivery('race2-ns', 'src/a.ts', original.handle)
+
+      assert.ok(
+        !injectedMemoryIds.has('mem-x:'),
+        'confirming the overlap must not pin an id it never delivered'
+      )
+      const retry = await prefetchMemoriesForFile('race2-ns', 'src/a.ts')
+      assert.equal(retry.length, 1)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('sequential same-path overlap: the LRU-hit call settles only its own record', async () => {
+    const { server } = await delayedFileRecallDaemon(xBody, 0)
+    try {
+      const boxA = {}
+      const boxB = {}
+      const a = await prefetchMemoriesForFile('race2-ns', 'src/a.ts', {
+        delivery: boxA
+      })
+      assert.equal(a.length, 1)
+      const b = await prefetchMemoriesForFile('race2-ns', 'src/a.ts', {
+        delivery: boxB
+      })
+      assert.deepEqual(b, [], 'second prefetch is served by the path dedup')
+
+      // The overlapping call is allowed and settles first; the original is
+      // then denied. The overlap's confirm must not consume the original's
+      // record, and the original's restore must still roll its delivery back.
+      confirmPrefetchDelivery('race2-ns', 'src/a.ts', boxB.handle)
+      restorePrefetchDelivery('race2-ns', 'src/a.ts', boxA.handle)
+
+      assert.ok(
+        !injectedMemoryIds.has('mem-x:'),
+        'an id delivered only to a denied call must be released from session dedup'
+      )
+      const retry = await prefetchMemoriesForFile('race2-ns', 'src/a.ts')
+      assert.equal(
+        retry.length,
+        1,
+        'the allowed retry must receive the governing rule'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+})
+
 describe('recordLocalSessionQuery ledger object format', () => {
   it('writes { namespace, queries } object form, converting a legacy array, and preserves namespace', async () => {
     const { server, url } = await createMockDaemonServer()

@@ -6318,14 +6318,31 @@ export const prefetchedPaths = new Map<string, number>()
 export const injectedMemoryIds = new Set<string>()
 
 /**
+ * One prefetch invocation's delivery bookkeeping: the ids it claimed
+ * ownership of and the subset whose snippet it actually returned. The
+ * record object itself is the invocation's handle -- callers pass it back
+ * to confirmPrefetchDelivery / restorePrefetchDelivery so a settle always
+ * settles the record its own prefetch created.
+ */
+export interface PrefetchDeliveryHandle {
+  claimed: string[]
+  delivered: string[]
+}
+
+/**
  * Memory ids injected by a prefetch that has not been delivered yet. A denied
  * edit never delivers its recall block, so the ids it consumed have to be
  * given back -- otherwise the allowed retry finds the path and the memories
  * already marked as delivered and returns no snippets at all.
+ *
+ * Records are queued per path (#534 race 2): overlapping prefetches for the
+ * same path each register their own record instead of overwriting the
+ * previous one, so one call's confirm/restore can no longer consume another
+ * call's record.
  */
 const pendingPrefetchDeliveries = new Map<
   string,
-  { claimed: string[]; delivered: string[] }
+  PrefetchDeliveryHandle[]
 >()
 // #534: shared ownership so a denied overlapping prefetch does not strip
 // another file's already-delivered recall. pendingIdOwners counts pending
@@ -6608,16 +6625,33 @@ export async function prefetchMemoriesForFile(
     recordLedgerDir?: string
     projectRoot?: string
     resolved?: { path?: string }
+    delivery?: { handle?: PrefetchDeliveryHandle }
   }
 ): Promise<string[]> {
   const normalized = filePath.trim()
   if (normalized === '') return []
   const key = `${namespace}:${normalized}`
+  // #534 race 2: register a pending record for THIS invocation on every
+  // path that returns snippets-or-nothing, including the dedup early return
+  // (which claims nothing but is still settled by its caller's confirm).
+  const claimed: string[] = []
+  const delivered: string[] = []
+  const registerDelivery = (): void => {
+    const rec: PrefetchDeliveryHandle = { claimed, delivered }
+    const queue = pendingPrefetchDeliveries.get(key)
+    if (queue) queue.push(rec)
+    else pendingPrefetchDeliveries.set(key, [rec])
+    if (opts?.delivery) opts.delivery.handle = rec
+  }
   if (prefetchedPaths.has(key)) {
     touchPrefetchedPath(key)
+    registerDelivery()
     return []
   }
-  if (!mcpClient) return []
+  if (!mcpClient) {
+    registerDelivery()
+    return []
+  }
   try {
     const text = await mcpClient.callTool('neurostrata_memories_for_file', {
       namespace,
@@ -6680,8 +6714,6 @@ export async function prefetchMemoriesForFile(
     // `claimed` are ids this prefetch took ownership of (decremented on
     // confirm/restore). `delivered` are the subset of claimed ids whose
     // snippet actually reached `out` -- only those may be pinned as delivered.
-    const claimed: string[] = []
-    const delivered: string[] = []
     for (const entry of entries) {
       if (entry.dedupKey) {
         if (injectedMemoryIds.has(entry.dedupKey)) {
@@ -6710,11 +6742,36 @@ export async function prefetchMemoriesForFile(
       }
       out.push(entry.snippet)
     }
-    pendingPrefetchDeliveries.set(key, { claimed, delivered })
+    registerDelivery()
     return out
   } catch {
+    registerDelivery()
     return []
   }
+}
+
+/**
+ * Take one pending record out of a path's queue. With a handle, the record
+ * is the one that invocation registered -- a handle that is no longer queued
+ * (already settled, or cleared by a session reset) settles nothing, so one
+ * call can never consume another call's record (#534 race 2). Without a
+ * handle, the oldest outstanding record is taken (the pre-handle call
+ * shape, unambiguous when only one prefetch is outstanding for the path).
+ */
+function takePendingDelivery(
+  key: string,
+  handle?: PrefetchDeliveryHandle
+): PrefetchDeliveryHandle | undefined {
+  const queue = pendingPrefetchDeliveries.get(key)
+  if (!queue || queue.length === 0) return undefined
+  let idx = 0
+  if (handle !== undefined) {
+    idx = queue.indexOf(handle)
+    if (idx < 0) return undefined
+  }
+  const [rec] = queue.splice(idx, 1)
+  if (queue.length === 0) pendingPrefetchDeliveries.delete(key)
+  return rec
 }
 
 /**
@@ -6724,12 +6781,13 @@ export async function prefetchMemoriesForFile(
  */
 export function confirmPrefetchDelivery(
   namespace: string,
-  filePath: string
+  filePath: string,
+  handle?: PrefetchDeliveryHandle
 ): void {
   const normalized = filePath.trim()
   if (!normalized) return
   const key = `${namespace}:${normalized}`
-  const rec = pendingPrefetchDeliveries.get(key)
+  const rec = takePendingDelivery(key, handle)
   if (rec !== undefined) {
     for (const id of rec.claimed) {
       const n = (pendingIdOwners.get(id) ?? 1) - 1
@@ -6750,7 +6808,6 @@ export function confirmPrefetchDelivery(
       }
     }
   }
-  pendingPrefetchDeliveries.delete(key)
 }
 
 /**
@@ -6761,12 +6818,13 @@ export function confirmPrefetchDelivery(
  */
 export function restorePrefetchDelivery(
   namespace: string,
-  filePath: string
+  filePath: string,
+  handle?: PrefetchDeliveryHandle
 ): void {
   const normalized = filePath.trim()
   if (!normalized) return
   const key = `${namespace}:${normalized}`
-  const rec = pendingPrefetchDeliveries.get(key)
+  const rec = takePendingDelivery(key, handle)
   // Only a prefetch that is still pending was consumed but not delivered.
   // A path whose recall was already delivered keeps its dedup state.
   if (rec === undefined) return
@@ -6781,7 +6839,6 @@ export function restorePrefetchDelivery(
       pendingIdOwners.set(id, n)
     }
   }
-  pendingPrefetchDeliveries.delete(key)
   prefetchedPaths.delete(key)
 }
 
