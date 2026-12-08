@@ -10582,12 +10582,32 @@ describe("two sessions in one project folder: each frame shows its session's own
     }
   })
 
-  it('a session with no entry of its own sees the top-level task, as before', async () => {
+  it("a session with no entry of its own does not surface another session's task", async () => {
     const root = canonicalTempDir('ns-core-own-task-none-')
     try {
       claimedByAThenB(root)
-      // A claim made under a label (before stamping, OpenCode Code Mode, a
-      // subagent) has no entry under the harness's session id.
+      // A session with no own map entry fails closed: B's top-level task is
+      // not surfaced to an unrelated session (spoof/foreign-session guard).
+      const c = wsScope(root, { sessionId: 'session-c' })
+      const frameC = (await runWorkingSetContextCycle(c)).frame
+      assert.ok(
+        frameC.includes('Active Task: - [-]'),
+        `got: ${frameC}`
+      )
+      assert.ok(!frameC.includes('task-b'), `got: ${frameC}`)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a file without the map (older daemon) keeps the top-level task for any session', async () => {
+    const root = canonicalTempDir('ns-core-own-task-legacy-')
+    try {
+      // Older daemon wrote no `sessions` map: the top-level task is the shared
+      // project task, so an unrelated session still sees it.
+      wsParent(root, wsState(wsScope(root, { sessionId: 'session-b' })), {
+        task_id: 'task-b'
+      })
       const c = wsScope(root, { sessionId: 'session-c' })
       const frameC = (await runWorkingSetContextCycle(c)).frame
       assert.ok(

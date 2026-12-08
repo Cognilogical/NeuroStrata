@@ -575,17 +575,35 @@ fn widen_legacy_session_scope(
         if entry.get("matcher").and_then(Value::as_str) != Some(LEGACY_SESSION_SCOPE_MATCHER) {
             continue;
         }
-        let ours = entry
-            .get("hooks")
-            .and_then(Value::as_array)
-            .is_some_and(|hooks| {
-                hooks.iter().any(|hook| {
-                    ["command", "commandWindows"]
-                        .iter()
-                        .any(|key| hook.get(key).and_then(Value::as_str).is_some_and(&owned))
-                })
-            });
-        if ours {
+        let hooks_arr = entry.get("hooks").and_then(Value::as_array);
+        let Some(hooks_arr) = hooks_arr else {
+            continue;
+        };
+        let mut has_owned = false;
+        let mut has_non_owned = false;
+        for hook in hooks_arr {
+            let mut hook_owned = false;
+            let mut hook_has_cmd = false;
+            for key in ["command", "commandWindows"] {
+                if let Some(cmd) = hook.get(key).and_then(Value::as_str) {
+                    hook_has_cmd = true;
+                    if owned(cmd) {
+                        hook_owned = true;
+                    } else {
+                        has_non_owned = true;
+                    }
+                }
+            }
+            if hook_owned {
+                has_owned = true;
+            } else if hook_has_cmd {
+                has_non_owned = true;
+            }
+        }
+        // Only widen when the entry's commands are installer-owned; a mixed
+        // hand-edited entry keeps its original matcher so user commands do not
+        // run on the widened scope.
+        if has_owned && !has_non_owned {
             entry["matcher"] = json!(SESSION_SCOPE_MATCHER);
         }
     }

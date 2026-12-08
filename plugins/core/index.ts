@@ -1969,6 +1969,7 @@ export function stampHarnessSessionId(
   const tool = canonicalToolName(toolName)
   const stamp =
     tool === 'neurostrata_task_claim' ||
+    tool === 'neurostrata_get_snapshot' ||
     (tool === 'neurostrata_task_update' &&
       asString(args.session_id) !== undefined)
   if (!stamp || args.session_id === sessionId) return false
@@ -5357,27 +5358,46 @@ function wsActiveParent(scope: WorkingSetScope): Record<string, unknown> {
  * fields name the latest claim there, whichever session made it. The daemon
  * also keeps each session's own claim under `sessions` (keyed by the claim's
  * session id). A session with its own entry sees that task; a session without
- * one sees the top-level fields, as before the map existed, because claims
- * made before the harness's id was stamped, from OpenCode Code Mode, or by
- * OpenCode subagents carry other ids and must not lose their task.
+ * one fails closed when the file carries the per-session map, because the
+ * top-level task may belong to another session. A file without the map (an
+ * older daemon) keeps the top-level task, as before the map existed.
  */
 export function sessionOwnParent(
   parent: Record<string, unknown>,
   sessionId: string | undefined
 ): Record<string, unknown> {
   const own = sessionOwnClaim(parent, sessionId)
-  if (!own) return parent
-  const view: Record<string, unknown> = {
-    ...parent,
-    task_id: own.taskId,
-    status: own.status ?? 'in_progress',
-    session_id: sessionId
+  if (own) {
+    const view: Record<string, unknown> = {
+      ...parent,
+      task_id: own.taskId,
+      status: own.status ?? 'in_progress',
+      session_id: sessionId
+    }
+    delete view.active_task_id
+    // The saved task block belongs to the top-level task.
+    if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+      delete view.subagent_prompt_injection
+    return view
   }
-  delete view.active_task_id
-  // The saved task block belongs to the top-level task.
-  if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+  // No own entry. When the file carries the daemon's per-session `sessions`
+  // map, another session's top-level task must not surface (fail closed). A
+  // file without the map (an older daemon) keeps the top-level task.
+  const sessions = parent.sessions
+  if (
+    typeof sessions === 'object' &&
+    sessions !== null &&
+    !Array.isArray(sessions)
+  ) {
+    const view: Record<string, unknown> = { ...parent }
+    delete view.task_id
+    delete view.active_task_id
+    delete view.status
     delete view.subagent_prompt_injection
-  return view
+    delete view.session_id
+    return view
+  }
+  return parent
 }
 /** This session's own entry in the session file's `sessions` map, if any. */
 function sessionOwnClaim(

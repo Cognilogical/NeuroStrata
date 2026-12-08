@@ -147,8 +147,10 @@ function createOpenClawShim() {
   ): WorkingSetScope | null {
     const canonical = canonicalRoot(root)
     if (!canonical) return null
-    const stableSession =
-      asString(sessionId) ?? parentSessionId(canonical) ?? activeSessionId
+    // Never borrow the top-level file session_id: it may belong to another
+    // session that last claimed in this folder. Without a host session id we
+    // fail closed (no session-scoped match) rather than spoofing identity.
+    const stableSession = asString(sessionId) ?? activeSessionId ?? undefined
     const ns = usableNamespace(namespace) ?? discoverProjectNamespace(canonical)
     if (!stableSession || !ns) return null
     return {
