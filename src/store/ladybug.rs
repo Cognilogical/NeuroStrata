@@ -3597,7 +3597,7 @@ fn sha256_regular_file(path: &std::path::Path) -> Option<[u8; 32]> {
     Some(hasher.finalize().into())
 }
 
-fn copy_regular_file_create_new_0600(
+pub(crate) fn copy_regular_file_create_new_0600(
     src: &std::path::Path,
     dst: &std::path::Path,
 ) -> std::io::Result<u64> {
