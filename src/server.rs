@@ -2227,7 +2227,7 @@ async fn _with_watch(
                                     crate::task::tool_receipts::build_dispatch_receipt(
                                         uuid::Uuid::new_v4().to_string(),
                                         chrono::Utc::now().timestamp(),
-                                        crate::task::current_session_id(),
+                                        receipt_session(args_ref),
                                         ns.clone(),
                                         name.to_string(),
                                         query_raw,
@@ -4090,6 +4090,24 @@ async fn ast_neighborhood_for_forms(
     merge_ast_neighborhood_results(results)
 }
 
+/// Session attributed to a dispatch receipt: the caller's verified id when it
+/// supplied one, else the host session (or the process-local fallback). A
+/// mismatched id never wins: the receipt names the host session instead.
+fn receipt_session(args: Option<&Value>) -> String {
+    let supplied = args
+        .and_then(|a| a.get("session_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match crate::task::resolve_verified_session_id(
+        supplied,
+        crate::task::host_session_id().as_deref(),
+    ) {
+        Ok(Some(session)) => session,
+        _ => crate::task::current_session_id(),
+    }
+}
+
 /// Stamp one graph-first lookup on the caller's own in-progress task.
 ///
 /// The shared recorder attributes a lookup to the lowest-id in-progress row in
@@ -4103,6 +4121,7 @@ async fn record_graph_query_for_caller_root(
     tool_name: &str,
     query_hint: &str,
     caller_root: Option<&str>,
+    caller_session: Option<&str>,
 ) {
     // A search hint is free text: redact it before it is stamped into the
     // task's recent_queries or the session ledger, so a pasted credential
@@ -4134,7 +4153,20 @@ async fn record_graph_query_for_caller_root(
             .and_then(|v| v.as_str())
     }
     let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
-    let session = crate::task::host_session_id();
+    // The caller's own id, verified against the host session when one is
+    // exposed: a lookup is credited to the session that made it, never to
+    // another session's task. A mismatched id falls back to the host session;
+    // with no host session the supplied id is self-attested (standalone daemon).
+    let session = match crate::task::resolve_verified_session_id(
+        caller_session,
+        crate::task::host_session_id().as_deref(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(reason) => {
+            tracing::warn!(operation = "record_graph_query", "{reason}");
+            crate::task::host_session_id()
+        }
+    };
 
     // Specificity: root+session > root > session > lowest-id fallback. The last
     // tier keeps the one-task (no worktree stamped) case working.
@@ -4368,12 +4400,14 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             // it. The post-dispatch events[] receipt alone cannot -- it keeps
             // digests, not paths. Attribute by caller_root/session so another
             // worktree's in-progress task is never credited with this lookup.
+            let caller_session = arguments.get("session_id").and_then(Value::as_str);
             record_graph_query_for_caller_root(
                 &ledger_store,
                 &namespace,
                 "neurostrata_memories_for_file",
                 original_path,
                 project_root,
+                caller_session,
             )
             .await;
             let hits = retrieval.hits;
@@ -18568,6 +18602,7 @@ mod tests {
             "neurostrata_memories_for_file",
             &format!("find {key}"),
             Some(&caller_root),
+            None,
         )
         .await;
 
@@ -18583,6 +18618,57 @@ mod tests {
             row.metadata["task"]["graph_queries_count"].as_i64(),
             Some(1),
             "the dispatch is still counted, not dropped"
+        );
+    }
+
+    /// #517/#433 point 2: a lookup is credited to the caller's own session
+    /// task, not to the first in-progress row in the folder.
+    #[tokio::test]
+    async fn graph_query_credits_the_caller_session_task() {
+        let store: Arc<dyn VectorStore> = Arc::new(crate::guard::testkit::MockStore::new());
+        let ns = "CallerSessionQueryCredit";
+        for (id, session, updated) in [
+            ("task-a", "ses-a", "2026-01-01T00:00:00Z"),
+            ("task-b", "ses-b", "2026-01-02T00:00:00Z"),
+        ] {
+            let vector = StubEmbedder.embed(id).await.unwrap();
+            let mut task = payload("a task");
+            task.memory_type = "task".to_string();
+            task.metadata = serde_json::json!({
+                "task": {
+                    "status": "in_progress",
+                    "title": "a task",
+                    "session_id": session,
+                    "updated_at": updated,
+                }
+            });
+            store.upsert(ns, id, vector, task).await.expect("seed task");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let caller_root = tmp.path().to_str().unwrap().to_string();
+
+        record_graph_query_for_caller_root(
+            &store,
+            ns,
+            "neurostrata_memories_for_file",
+            "src/lib.rs",
+            Some(&caller_root),
+            Some("ses-b"),
+        )
+        .await;
+
+        let b = store.get(ns, "task-b").await.unwrap().unwrap().1;
+        assert_eq!(
+            b.metadata["task"]["graph_queries_count"].as_i64(),
+            Some(1),
+            "the caller's own session task is credited"
+        );
+        let a = store.get(ns, "task-a").await.unwrap().unwrap().1;
+        assert_eq!(
+            a.metadata["task"]["graph_queries_count"].as_i64(),
+            None,
+            "another session's task is never credited"
         );
     }
 

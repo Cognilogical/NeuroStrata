@@ -188,13 +188,11 @@ export declare function isSessionScopedTool(toolName: string): boolean;
  */
 export declare function addSessionWorktree(toolName: string, args: Record<string, unknown>, projectDir: string | undefined): boolean;
 /**
- * A claim records the harness's own session id. The agent cannot see that id
- * and often passes a label, so the daemon's per-session entry in
- * `.NeuroStrata/active_session.json` (keyed by the claim's session_id) would
- * not be found by the session that reads it. task_claim always gets the id;
- * task_update only when it carries a session_id, since adding one to a
- * holderless update turns it into a claim. Changes `args` in place; true when
- * it did.
+ * Stamp the harness's own session id on every task-scoped call and graph-first
+ * lookup (#433 point 2). A claim records the id, an update carries it even when
+ * the agent passed none (a holderless update becomes the caller's claim), a
+ * completion attributes its receipt, and a lookup credits the caller's task.
+ * Changes `args` in place; true when it did.
  */
 export declare function stampHarnessSessionId(toolName: string, args: Record<string, unknown>, sessionId: string | undefined): boolean;
 /**

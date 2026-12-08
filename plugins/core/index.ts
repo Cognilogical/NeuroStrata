@@ -1901,6 +1901,25 @@ const SESSION_SCOPED_TOOLS = [
 ]
 
 /**
+ * The NeuroStrata tools that carry the harness session id: every task-scoped
+ * call plus the graph-first lookups that credit the caller's task. The id is
+ * the host's own, never a caller-supplied label (#517, #433 point 2).
+ */
+const SESSION_STAMPED_TOOLS = [
+  'neurostrata_task_claim',
+  'neurostrata_task_update',
+  'neurostrata_task_complete',
+  'neurostrata_get_snapshot',
+  'neurostrata_memories_for_file',
+  'neurostrata_related',
+  'neurostrata_search_memory',
+  'neurostrata_sparql_query',
+  'neurostrata_retrieve_context',
+  'neurostrata_get_memory',
+  'neurostrata_get_neighborhood'
+]
+
+/**
  * The bare `neurostrata_<tool>` name of a NeuroStrata MCP tool, however a
  * harness spells it (`mcp__<server>__neurostrata_task_claim` in Claude Code,
  * `<server>_neurostrata_task_claim` in OpenCode, `<server>.neurostrata_task_claim`).
@@ -1952,13 +1971,11 @@ export function addSessionWorktree(
 }
 
 /**
- * A claim records the harness's own session id. The agent cannot see that id
- * and often passes a label, so the daemon's per-session entry in
- * `.NeuroStrata/active_session.json` (keyed by the claim's session_id) would
- * not be found by the session that reads it. task_claim always gets the id;
- * task_update only when it carries a session_id, since adding one to a
- * holderless update turns it into a claim. Changes `args` in place; true when
- * it did.
+ * Stamp the harness's own session id on every task-scoped call and graph-first
+ * lookup (#433 point 2). A claim records the id, an update carries it even when
+ * the agent passed none (a holderless update becomes the caller's claim), a
+ * completion attributes its receipt, and a lookup credits the caller's task.
+ * Changes `args` in place; true when it did.
  */
 export function stampHarnessSessionId(
   toolName: string,
@@ -1967,12 +1984,8 @@ export function stampHarnessSessionId(
 ): boolean {
   if (!sessionId || args === null || typeof args !== 'object') return false
   const tool = canonicalToolName(toolName)
-  const stamp =
-    tool === 'neurostrata_task_claim' ||
-    tool === 'neurostrata_get_snapshot' ||
-    (tool === 'neurostrata_task_update' &&
-      asString(args.session_id) !== undefined)
-  if (!stamp || args.session_id === sessionId) return false
+  if (!SESSION_STAMPED_TOOLS.includes(tool)) return false
+  if (args.session_id === sessionId) return false
   args.session_id = sessionId
   return true
 }

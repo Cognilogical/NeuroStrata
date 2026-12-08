@@ -5915,6 +5915,29 @@ fn scan_raw_task_args(args: &Value, surface: &str) -> Option<String> {
     None
 }
 
+/// Harness environment variables that name the session a process belongs to.
+/// A shared daemon serves every session, so it must never inherit these from
+/// the session that happened to start it: the daemon spawn strips them all
+/// ([`strip_host_session_env`]) and identity travels per call instead.
+pub(crate) const HOST_SESSION_ENV_VARS: [&str; 7] = [
+    "OPENCODE_SESSION_ID",
+    "NEUROSTRATA_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEX_SESSION_ID",
+    "HERMES_SESSION_ID",
+    "OPENCLAW_SESSION_ID",
+    "GH_CLI_SESSION_ID",
+];
+
+/// Strip every host session variable from a child command's environment.
+/// Used for the detached daemon, which is shared by all sessions and must not
+/// answer as the one that spawned it (#433, #517).
+pub(crate) fn strip_host_session_env(cmd: &mut std::process::Command) {
+    for var in HOST_SESSION_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
 /// The server's own session identity from the host harness environment. Each
 /// candidate is filtered before the next is considered, so a blank or
 /// `unknown` `OPENCODE_SESSION_ID` does not mask a valid
@@ -7216,6 +7239,17 @@ pub async fn handle_task_complete(
         return Err(rejection.to_string());
     }
 
+    // A supplied session id is the caller's identity claim: verify it against
+    // the host session exactly as claim and update do, so a completion cannot
+    // attribute its history entry or receipt to another session (#517).
+    let caller_session = match arg_str(&args, "session_id")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(supplied) => Some(verify_session_id_match(supplied, host_session_id().as_deref())?),
+        None => None,
+    };
+
     // Resolve the effective row id before taking the claim lock, exactly
     // as claim and update do: two spellings of one task must contend on the
     // same lock, or a case-variant completion can run its whole
@@ -7884,13 +7918,11 @@ pub async fn handle_task_complete(
 
     // The completing session travels into the "done" history entry: without
     // it the claim/exclusivity trail stops at the finish line.
-    let caller_session = arg_str(&args, "session_id")
-        .map(|s| s.to_string())
-        .or_else(|| {
-            task.task_field("session_id")
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        });
+    let caller_session = caller_session.clone().or_else(|| {
+        task.task_field("session_id")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    });
 
     // With the edge in place the ExtractionRequired guard is satisfied.
     let from_status = task.status();
@@ -7903,7 +7935,7 @@ pub async fn handle_task_complete(
         reason: reason.clone(),
         extraction_edge_exists: true,
         actor,
-        session: caller_session.unwrap_or_default(),
+        session: caller_session.clone().unwrap_or_default(),
     };
     let mut completed = match apply(&task, Status::Done, &ctx) {
         Ok(done) => done,
@@ -8131,15 +8163,13 @@ pub async fn handle_task_complete(
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("complete-{}", id))
         .to_string();
-    let session_for_receipt = arg_str(&args, "session_id")
-        .map(String::from)
-        .unwrap_or_else(|| {
-            completed
-                .task_field("session_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        });
+    let session_for_receipt = caller_session.clone().unwrap_or_else(|| {
+        completed
+            .task_field("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    });
     {
         let mut r = TASK_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
         // Bind the completion receipt to the worktree state captured right now
@@ -10739,6 +10769,26 @@ mod tests {
             verify_session_id_match("ses_legacy", None).unwrap(),
             "ses_legacy"
         );
+    }
+
+    /// The shared daemon is spawned detached by a session: every harness
+    /// session variable is stripped from the child command so it cannot
+    /// inherit the starter's identity (#433 point 1, #517).
+    #[test]
+    fn daemon_spawn_strips_every_host_session_var() {
+        let mut cmd = std::process::Command::new("true");
+        strip_host_session_env(&mut cmd);
+        let removed: std::collections::HashMap<std::ffi::OsString, Option<std::ffi::OsString>> =
+            cmd.get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+                .collect();
+        for var in HOST_SESSION_ENV_VARS {
+            assert_eq!(
+                removed.get(std::ffi::OsStr::new(var)),
+                Some(&None),
+                "{var} must be removed from the daemon environment"
+            );
+        }
     }
 
     /// R5: an "installed" hook must carry the executable bit, so fixtures

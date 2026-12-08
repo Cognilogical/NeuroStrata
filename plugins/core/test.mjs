@@ -194,6 +194,7 @@ import {
   daemonTokenPath,
   addSessionWorktree,
   isSessionScopedTool,
+  stampHarnessSessionId,
   WORKING_SET_MAX_FRAME_BYTES,
   WORKING_SET_MAX_IDLE_TURNS,
   WORKING_SET_STUB_MAX_BYTES,
@@ -10744,7 +10745,7 @@ describe("task claims carry the harness's own session id", () => {
     }
   })
 
-  it('task_update gets the id only when it names a holder; other tools and id-less events are left alone', async () => {
+  it('every task-scoped call and lookup gets the harness id; unrelated tools are left alone', async () => {
     try {
       const tool = 'mcp__neurostrata__neurostrata_task_update'
       const named = await preToolUse(
@@ -10763,8 +10764,26 @@ describe("task claims carry the harness's own session id", () => {
       )
       assert.equal(
         holderless.hookSpecificOutput.updatedInput.session_id,
-        undefined
+        'claude-ses-1',
+        'a holderless update carries the id too'
       )
+      for (const stamped of [
+        'mcp__neurostrata__neurostrata_task_complete',
+        'mcp__neurostrata__neurostrata_memories_for_file',
+        'mcp__neurostrata__neurostrata_search_memory',
+        'mcp__neurostrata__neurostrata_sparql_query'
+      ]) {
+        const out = await preToolUse(
+          stamped,
+          { id: 'task-sid', path: 'src/lib.rs' },
+          'claude-ses-1'
+        )
+        assert.equal(
+          out.hookSpecificOutput.updatedInput.session_id,
+          'claude-ses-1',
+          stamped
+        )
+      }
       const create = await preToolUse(
         'mcp__neurostrata__neurostrata_task_create',
         { namespace: 'NeuroStrata', title: 't' },
