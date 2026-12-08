@@ -4326,27 +4326,23 @@ mod tests {
         outcome
     }
 
-    /// `#212a`: the staged copy is created exclusively and never opened
-    /// through a symlink, so a link planted at the stage path cannot redirect
-    /// a restore's bytes onto another file.
+    /// `#212a`: the staging step creates its destination exclusively and
+    /// refuses a symlink there rather than writing through it.
     #[cfg(unix)]
     #[test]
-    fn restore_copy_refuses_a_symlinked_stage_path() {
-        let root = std::env::temp_dir().join(format!("mcp-restore-symlink-{}", std::process::id()));
+    fn stage_snapshot_member_refuses_a_symlinked_destination() {
+        let root = std::env::temp_dir().join(format!("mcp-stage-symlink-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let snapshot = root.join("snapshot");
-        std::fs::create_dir_all(&snapshot).unwrap();
-        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
-
-        let target = root.join("restored");
+        let from = root.join("member");
+        std::fs::write(&from, b"store-bytes").unwrap();
         let victim = root.join("victim");
         std::fs::write(&victim, b"untouched").unwrap();
-        let stage = root.join(format!("restored.restore-tmp-{}", std::process::id()));
+        let stage = root.join("member-0");
         std::os::unix::fs::symlink(&victim, &stage).unwrap();
 
-        let err = copy_snapshot_into_place(&snapshot, &target)
-            .expect_err("a symlinked stage path is refused");
+        let err = stage_snapshot_member(&from, &stage)
+            .expect_err("a symlinked stage destination is refused");
         assert!(
             err.to_string().contains("symlink"),
             "the refusal names the symlink: {err}"
@@ -4354,7 +4350,52 @@ mod tests {
         assert_eq!(
             std::fs::read(&victim).unwrap(),
             b"untouched",
-            "nothing is written through the planted symlink"
+            "nothing is written through the rejected link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&stage)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the refused entry is left in place, not unlinked"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#212a` review finding: a refused restore must not delete a foreign
+    /// entry at a stage path. Staging now lives inside a private directory, so
+    /// a link planted at the old sibling path is neither followed nor removed.
+    #[cfg(unix)]
+    #[test]
+    fn restore_copy_leaves_a_foreign_stage_symlink_alone() {
+        let root = std::env::temp_dir().join(format!("mcp-restore-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        // A directory where the WAL companion belongs fails the staging step.
+        std::fs::create_dir_all(snapshot.join("ladybug.store.wal")).unwrap();
+
+        let target = root.join("restored");
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let foreign = root.join(format!("restored.restore-tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &foreign).unwrap();
+
+        let _ = copy_snapshot_into_place(&snapshot, &target)
+            .expect_err("the WAL member is a directory");
+        assert!(
+            std::fs::symlink_metadata(&foreign)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "a foreign entry at the legacy stage path survives the failed restore"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"untouched",
+            "the foreign link's target is never written"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4389,15 +4430,9 @@ mod tests {
         );
         assert!(
             !root
-                .join(format!("restored.restore-tmp-{}", std::process::id()))
+                .join(format!(".restored.restore-{}", std::process::id()))
                 .exists(),
-            "the staged store copy is removed on failure"
-        );
-        assert!(
-            !root
-                .join(format!("restored.wal.restore-tmp-{}", std::process::id()))
-                .exists(),
-            "the staged WAL copy is removed on failure"
+            "the private staging directory is removed on failure"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8623,19 +8658,58 @@ fn copy_snapshot_into_place(
         }
     }
 
-    // Step A: stage every member the snapshot carries beside the target.
+    // Step A: stage every member the snapshot carries inside a private
+    // staging directory beside the target.
+    //
+    // The directory is created 0700, so no other account can add or replace an
+    // entry inside it between the checksum re-hash and the rename: the file
+    // that is verified is the file that is installed. A same-account actor can
+    // still move the directory itself, but every rename then fails and the
+    // restore aborts instead of installing bytes nobody verified. Nothing
+    // outside this directory is ever removed, so a foreign entry at a stage
+    // path we refuse is left exactly as found.
+    let stage_dir = match target.file_name().and_then(|n| n.to_str()) {
+        Some(name) => target
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(format!(".{name}.restore-{pid}")),
+        None => {
+            return Err(anyhow::anyhow!(
+                "cannot stage a restore for a target without a file name: {}",
+                target.display()
+            ))
+        }
+    };
+    if stage_dir.exists() {
+        // A crashed restore left its private directory behind; it is ours by
+        // construction, so clearing it cannot delete anyone else's state.
+        std::fs::remove_dir_all(&stage_dir).map_err(|e| {
+            anyhow::anyhow!(
+                "could not clear the stale staging directory {}: {e}",
+                stage_dir.display()
+            )
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::DirBuilder::new().create(&stage_dir)?;
+
     let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     let mut staged_from: Vec<std::path::PathBuf> = Vec::new();
     for (index, (from, to)) in members.iter().enumerate() {
         if index > 0 && !from.exists() {
             continue;
         }
-        let stage = appended(to, &format!(".restore-tmp-{pid}"));
+        let stage = stage_dir.join(format!("member-{index}"));
         if let Err(e) = stage_snapshot_member(from, &stage) {
-            for (_, staged_path) in &staged {
-                let _ = std::fs::remove_file(staged_path);
-            }
-            let _ = std::fs::remove_file(&stage);
+            // Remove only our own directory. The member that was refused is
+            // left untouched: the previous staging copy unlinked whatever sat
+            // at the stage path, including the symlink it had just rejected.
+            let _ = std::fs::remove_dir_all(&stage_dir);
             return Err(e.into());
         }
         staged.push((to.clone(), stage));
@@ -8686,9 +8760,7 @@ fn copy_snapshot_into_place(
             Ok(())
         })();
         if let Err(e) = staged_check {
-            for (_, staged_path) in &staged {
-                let _ = std::fs::remove_file(staged_path);
-            }
+            let _ = std::fs::remove_dir_all(&stage_dir);
             return Err(e);
         }
     }
@@ -8703,9 +8775,7 @@ fn copy_snapshot_into_place(
         }
         let prev = appended(target, &format!("{}.prev-tmp-{pid}", suffix));
         if let Err(e) = std::fs::rename(&path, &prev) {
-            for (_, staged_path) in &staged {
-                let _ = std::fs::remove_file(staged_path);
-            }
+            let _ = std::fs::remove_dir_all(&stage_dir);
             for (prev_path, dest) in &stashed {
                 let _ = std::fs::rename(prev_path, dest);
             }
@@ -8728,9 +8798,7 @@ fn copy_snapshot_into_place(
         for (prev, dest) in &stashed {
             let _ = std::fs::rename(prev, dest);
         }
-        for (_, stage) in &staged {
-            let _ = std::fs::remove_file(stage);
-        }
+        let _ = std::fs::remove_dir_all(&stage_dir);
     };
 
     for (index, (dest, stage)) in staged.iter().enumerate() {
@@ -8749,6 +8817,8 @@ fn copy_snapshot_into_place(
     for (prev, _) in &stashed {
         let _ = std::fs::remove_file(prev);
     }
+    // The staging directory is empty once every member is renamed into place.
+    let _ = std::fs::remove_dir_all(&stage_dir);
     Ok(())
 }
 
