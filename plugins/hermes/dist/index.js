@@ -1676,6 +1676,24 @@ const SESSION_SCOPED_TOOLS = [
     'neurostrata_get_snapshot'
 ];
 /**
+ * The NeuroStrata tools that carry the harness session id: every task-scoped
+ * call plus the graph-first lookups that credit the caller's task. The id is
+ * the host's own, never a caller-supplied label (#517, #433 point 2).
+ */
+const SESSION_STAMPED_TOOLS = [
+    'neurostrata_task_claim',
+    'neurostrata_task_update',
+    'neurostrata_task_complete',
+    'neurostrata_get_snapshot',
+    'neurostrata_memories_for_file',
+    'neurostrata_related',
+    'neurostrata_search_memory',
+    'neurostrata_sparql_query',
+    'neurostrata_retrieve_context',
+    'neurostrata_get_memory',
+    'neurostrata_get_neighborhood'
+];
+/**
  * The bare `neurostrata_<tool>` name of a NeuroStrata MCP tool, however a
  * harness spells it (`mcp__<server>__neurostrata_task_claim` in Claude Code,
  * `<server>_neurostrata_task_claim` in OpenCode, `<server>.neurostrata_task_claim`).
@@ -1720,22 +1738,19 @@ export function addSessionWorktree(toolName, args, projectDir) {
     return true;
 }
 /**
- * A claim records the harness's own session id. The agent cannot see that id
- * and often passes a label, so the daemon's per-session entry in
- * `.NeuroStrata/active_session.json` (keyed by the claim's session_id) would
- * not be found by the session that reads it. task_claim always gets the id;
- * task_update only when it carries a session_id, since adding one to a
- * holderless update turns it into a claim. Changes `args` in place; true when
- * it did.
+ * Stamp the harness's own session id on every task-scoped call and graph-first
+ * lookup (#433 point 2). A claim records the id, an update carries it even when
+ * the agent passed none (a holderless update becomes the caller's claim), a
+ * completion attributes its receipt, and a lookup credits the caller's task.
+ * Changes `args` in place; true when it did.
  */
 export function stampHarnessSessionId(toolName, args, sessionId) {
     if (!sessionId || args === null || typeof args !== 'object')
         return false;
     const tool = canonicalToolName(toolName);
-    const stamp = tool === 'neurostrata_task_claim' ||
-        (tool === 'neurostrata_task_update' &&
-            asString(args.session_id) !== undefined);
-    if (!stamp || args.session_id === sessionId)
+    if (!SESSION_STAMPED_TOOLS.includes(tool))
+        return false;
+    if (args.session_id === sessionId)
         return false;
     args.session_id = sessionId;
     return true;
@@ -4437,25 +4452,43 @@ function wsActiveParent(scope) {
  * fields name the latest claim there, whichever session made it. The daemon
  * also keeps each session's own claim under `sessions` (keyed by the claim's
  * session id). A session with its own entry sees that task; a session without
- * one sees the top-level fields, as before the map existed, because claims
- * made before the harness's id was stamped, from OpenCode Code Mode, or by
- * OpenCode subagents carry other ids and must not lose their task.
+ * one fails closed when the file carries the per-session map, because the
+ * top-level task may belong to another session (#517). A file without the map
+ * (an older daemon) keeps the top-level task, as before the map existed.
  */
 export function sessionOwnParent(parent, sessionId) {
     const own = sessionOwnClaim(parent, sessionId);
-    if (!own)
-        return parent;
-    const view = {
-        ...parent,
-        task_id: own.taskId,
-        status: own.status ?? 'in_progress',
-        session_id: sessionId
-    };
-    delete view.active_task_id;
-    // The saved task block belongs to the top-level task.
-    if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+    if (own) {
+        const view = {
+            ...parent,
+            task_id: own.taskId,
+            status: own.status ?? 'in_progress',
+            session_id: sessionId
+        };
+        delete view.active_task_id;
+        // The saved task block belongs to the top-level task.
+        if (asString(parent.task_id ?? parent.active_task_id) !== own.taskId)
+            delete view.subagent_prompt_injection;
+        return view;
+    }
+    // No own entry. The per-session map is authoritative: another session's
+    // top-level task must not surface (fail closed). A file without the map
+    // (an older daemon) keeps the top-level task.
+    if (hasSessionsMap(parent)) {
+        const view = { ...parent };
+        delete view.task_id;
+        delete view.active_task_id;
+        delete view.status;
         delete view.subagent_prompt_injection;
-    return view;
+        delete view.session_id;
+        return view;
+    }
+    return parent;
+}
+/** Whether the file carries the daemon's per-session `sessions` map. */
+function hasSessionsMap(parent) {
+    const sessions = parent?.sessions;
+    return (typeof sessions === 'object' && sessions !== null && !Array.isArray(sessions));
 }
 /** This session's own entry in the session file's `sessions` map, if any. */
 function sessionOwnClaim(parent, sessionId) {
@@ -6295,10 +6328,13 @@ export function resetClientForTesting() {
     resetState();
 }
 export function getTrackingState(worktree) {
-    const count = worktree && worktree.trim() !== ''
-        ? getMutationsSinceNote(activeSessionId, activeTaskId, worktree)
-        : mutationsSinceNote;
-    return { activeTaskId, activeSessionId, mutationsSinceNote: count };
+    return {
+        activeTaskId,
+        activeSessionId,
+        mutationsSinceNote: worktree === undefined
+            ? mutationsSinceNote
+            : getMutationsSinceNote(activeSessionId, activeTaskId, worktree)
+    };
 }
 // ──────────────────────────────────────────────────────────────────────
 // Daemon memory advisory (#140)
@@ -6767,10 +6803,9 @@ const NEUROSTRATA_NATIVE_TOOLS = new Set([
  * Read this session's active task_id from `.NeuroStrata/active_session.json`
  * so the plugin can forward it as parent_task_id on candidate submission,
  * reaching the server-side auto-commit gate (task_id.is_some()) from the live
- * hook. When the file carries the daemon's per-session `sessions` map, only
- * this session's own entry counts: crediting a candidate to the top-level
- * task would credit another session's work. A file without the map (an older
- * daemon) keeps the top-level task.
+ * hook. The session's own entry counts first; without one, a file carrying the
+ * per-session map yields nothing (#517), and a file an older daemon wrote
+ * without the map keeps the top-level task.
  */
 export function readActiveTaskId(projectRoot, sessionId) {
     const sessionPath = join(projectRoot, '.NeuroStrata', 'active_session.json');
@@ -6778,11 +6813,14 @@ export function readActiveTaskId(projectRoot, sessionId) {
         return null;
     try {
         const active = asRecord(JSON.parse(readFileSync(sessionPath, 'utf8')));
-        const sessions = active.sessions;
-        if (typeof sessions === 'object' &&
-            sessions !== null &&
-            !Array.isArray(sessions))
-            return sessionOwnClaim(active, sessionId ?? undefined)?.taskId ?? null;
+        const own = sessionOwnClaim(active, sessionId ?? undefined)?.taskId;
+        if (own)
+            return own;
+        // The daemon's per-session map is authoritative: with no own entry the
+        // top-level task may belong to another session, so it is not surfaced
+        // (#517). A file without the map (an older daemon) keeps it.
+        if (hasSessionsMap(active))
+            return null;
         return asString(active?.task_id ?? active?.active_task_id) || null;
     }
     catch {
@@ -7058,6 +7096,11 @@ const executeBeforeHandler = async (input) => {
             resetMutationsSinceNote(inspection.sessionId ?? hostSessionId ?? activeSessionId, inspection.id ?? activeTaskId, asString(args.worktree) ??
                 asString(args.cwd) ??
                 asString(args.workdir) ??
+                asString(input?.args?.worktree) ??
+                asString(input?.args?.cwd) ??
+                asString(input?.args?.workdir) ??
+                asString(input?.worktree) ??
+                asString(input?.cwd) ??
                 effectiveProjectRoot(config));
         }
         if (inspection.taskCompleted) {
@@ -7191,7 +7234,12 @@ const executeBeforeHandler = async (input) => {
         const guardPayload = rawStringInput ?? payload;
         const shellExempt = isZeroActionExemptShellPayload(toolName, payload);
         const projectRoot = effectiveProjectRoot(config);
-        const cwd = asString(args.cwd) ?? asString(args.workdir) ?? projectRoot;
+        // The host event's cwd/directory/worktree names where the tool actually
+        // runs; the configured project root is only the last resort (#572).
+        const hostCwd = asString(input?.cwd) ??
+            asString(input?.directory) ??
+            asString(input?.worktree);
+        const cwd = asString(args.cwd) ?? asString(args.workdir) ?? hostCwd ?? projectRoot;
         const session_id = asString(input?.session_id) ??
             asString(input?.sessionID) ??
             activeSessionId ??
@@ -7399,6 +7447,7 @@ export async function handleHookEvent(event) {
                     asString(event.sessionID) ??
                     activeSessionId, inspection.id ?? activeTaskId, asString(toolInput.worktree) ??
                     asString(toolInput.cwd) ??
+                    asString(toolInput.workdir) ??
                     asString(event.cwd) ??
                     effectiveProjectRoot(config));
             }
@@ -7504,6 +7553,8 @@ export async function handleHookEvent(event) {
             const cwd = asString(callArgs.cwd) ??
                 asString(callArgs.workdir) ??
                 asString(event.cwd) ??
+                asString(event.directory) ??
+                asString(event.worktree) ??
                 projectRoot;
             const session_id = asString(callArgs.session_id) ??
                 asString(event.session_id) ??
@@ -7743,7 +7794,10 @@ function createHermesShim() {
         const canonical = canonicalRoot(root);
         if (!canonical)
             return null;
-        const stableSession = asString(sessionId) ?? parentSessionId(canonical) ?? activeSessionId;
+        // Never borrow the top-level file session_id: it may belong to another
+        // session that last claimed in this folder. Without a host session id we
+        // fail closed (no session-scoped match) rather than spoofing identity.
+        const stableSession = asString(sessionId) ?? activeSessionId ?? undefined;
         const ns = usableNamespace(namespace) ?? discoverProjectNamespace(canonical);
         if (!stableSession || !ns)
             return null;
@@ -7974,16 +8028,17 @@ function createHermesShim() {
             'neurostrata_task_update',
             'neurostrata_task_complete'
         ].includes(name)) {
-            const sessionId = asString(args.session_id) ??
-                asString(input?.session_id) ??
-                asString(input?.sessionID);
-            if (sessionId)
-                activeSessionId = sessionId;
+            // Only a host-provided event id names this session: a tool's
+            // caller-supplied session_id argument must never repoint the
+            // working-set scope (#517).
+            const hostSession = asString(input?.session_id) ?? asString(input?.sessionID);
+            if (hostSession)
+                activeSessionId = hostSession;
             const taskId = asString(args.id);
             if (name === 'neurostrata_task_claim' ||
                 name === 'neurostrata_task_complete' ||
                 args.note !== undefined) {
-                resetMutationsSinceNote(sessionId ?? activeSessionId, taskId ?? activeTaskId, asString(args.worktree) ?? sessionProjectDir ?? process.cwd());
+                resetMutationsSinceNote(hostSession ?? activeSessionId, taskId ?? activeTaskId, asString(args.worktree) ?? sessionProjectDir ?? process.cwd());
             }
             if (name === 'neurostrata_task_complete')
                 activeTaskId = null;

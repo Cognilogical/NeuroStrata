@@ -188,13 +188,11 @@ export declare function isSessionScopedTool(toolName: string): boolean;
  */
 export declare function addSessionWorktree(toolName: string, args: Record<string, unknown>, projectDir: string | undefined): boolean;
 /**
- * A claim records the harness's own session id. The agent cannot see that id
- * and often passes a label, so the daemon's per-session entry in
- * `.NeuroStrata/active_session.json` (keyed by the claim's session_id) would
- * not be found by the session that reads it. task_claim always gets the id;
- * task_update only when it carries a session_id, since adding one to a
- * holderless update turns it into a claim. Changes `args` in place; true when
- * it did.
+ * Stamp the harness's own session id on every task-scoped call and graph-first
+ * lookup (#433 point 2). A claim records the id, an update carries it even when
+ * the agent passed none (a holderless update becomes the caller's claim), a
+ * completion attributes its receipt, and a lookup credits the caller's task.
+ * Changes `args` in place; true when it did.
  */
 export declare function stampHarnessSessionId(toolName: string, args: Record<string, unknown>, sessionId: string | undefined): boolean;
 /**
@@ -607,9 +605,9 @@ export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boo
  * fields name the latest claim there, whichever session made it. The daemon
  * also keeps each session's own claim under `sessions` (keyed by the claim's
  * session id). A session with its own entry sees that task; a session without
- * one sees the top-level fields, as before the map existed, because claims
- * made before the harness's id was stamped, from OpenCode Code Mode, or by
- * OpenCode subagents carry other ids and must not lose their task.
+ * one fails closed when the file carries the per-session map, because the
+ * top-level task may belong to another session (#517). A file without the map
+ * (an older daemon) keeps the top-level task, as before the map existed.
  */
 export declare function sessionOwnParent(parent: Record<string, unknown>, sessionId: string | undefined): Record<string, unknown>;
 export declare function wsSyncBridges(state: WorkingSetState, parent: Record<string, unknown>): void;
@@ -865,10 +863,9 @@ export declare function extractToolName(event: any): string;
  * Read this session's active task_id from `.NeuroStrata/active_session.json`
  * so the plugin can forward it as parent_task_id on candidate submission,
  * reaching the server-side auto-commit gate (task_id.is_some()) from the live
- * hook. When the file carries the daemon's per-session `sessions` map, only
- * this session's own entry counts: crediting a candidate to the top-level
- * task would credit another session's work. A file without the map (an older
- * daemon) keeps the top-level task.
+ * hook. The session's own entry counts first; without one, a file carrying the
+ * per-session map yields nothing (#517), and a file an older daemon wrote
+ * without the map keeps the top-level task.
  */
 export declare function readActiveTaskId(projectRoot: string, sessionId?: string | null): string | null;
 export declare function initialize(ctx: any): Promise<void>;

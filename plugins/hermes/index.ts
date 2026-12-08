@@ -220,8 +220,10 @@ function createHermesShim() {
   ): WorkingSetScope | null {
     const canonical = canonicalRoot(root)
     if (!canonical) return null
-    const stableSession =
-      asString(sessionId) ?? parentSessionId(canonical) ?? activeSessionId
+    // Never borrow the top-level file session_id: it may belong to another
+    // session that last claimed in this folder. Without a host session id we
+    // fail closed (no session-scoped match) rather than spoofing identity.
+    const stableSession = asString(sessionId) ?? activeSessionId ?? undefined
     const ns = usableNamespace(namespace) ?? discoverProjectNamespace(canonical)
     if (!stableSession || !ns) return null
     return {
@@ -506,11 +508,12 @@ function createHermesShim() {
         'neurostrata_task_complete'
       ].includes(name)
     ) {
-      const sessionId =
-        asString(args.session_id) ??
-        asString(input?.session_id) ??
-        asString(input?.sessionID)
-      if (sessionId) activeSessionId = sessionId
+      // Only a host-provided event id names this session: a tool's
+      // caller-supplied session_id argument must never repoint the
+      // working-set scope (#517).
+      const hostSession =
+        asString(input?.session_id) ?? asString(input?.sessionID)
+      if (hostSession) activeSessionId = hostSession
       const taskId = asString(args.id)
       if (
         name === 'neurostrata_task_claim' ||
@@ -518,7 +521,7 @@ function createHermesShim() {
         args.note !== undefined
       ) {
         resetMutationsSinceNote(
-          sessionId ?? activeSessionId,
+          hostSession ?? activeSessionId,
           taskId ?? activeTaskId,
           asString(args.worktree) ?? sessionProjectDir ?? process.cwd()
         )

@@ -190,6 +190,7 @@ import {
   daemonTokenPath,
   addSessionWorktree,
   isSessionScopedTool,
+  stampHarnessSessionId,
   WORKING_SET_MAX_FRAME_BYTES,
   WORKING_SET_MAX_IDLE_TURNS,
   WORKING_SET_STUB_MAX_BYTES,
@@ -4366,6 +4367,39 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
         0,
         'task_update(note) resets the scoped counter back to 0'
       )
+
+      // #572: omitted worktree and cwd derive from the edited path's checkout
+      // or the host event's cwd, never from the plugin's configured root.
+      const repo = mkdtempSync(join(tmpdir(), 'ns-wt-derive-'))
+      try {
+        mkdirSync(join(repo, '.git'))
+        mkdirSync(join(repo, 'src'))
+        writeFileSync(join(repo, 'src', 'e.rs'), '')
+        writeFileSync(join(repo, 'src', 'f.rs'), '')
+        await beforeHook({
+          tool: 'edit',
+          cwd: repo,
+          args: { path: 'src/e.rs' },
+          session_id: 'ses-1'
+        })
+        await beforeHook({
+          tool: 'edit',
+          cwd: repo,
+          args: { path: 'src/f.rs' },
+          session_id: 'ses-1'
+        })
+        const derived = realpathSync.native(repo)
+        assert.equal(counters.guardArgs[4].worktree, derived)
+        assert.equal(counters.guardArgs[4].mutations_since_note, 0)
+        assert.equal(counters.guardArgs[5].worktree, derived)
+        assert.equal(
+          counters.guardArgs[5].mutations_since_note,
+          1,
+          'the derived worktree keeps its own Breath counter'
+        )
+      } finally {
+        rmSync(repo, { recursive: true, force: true })
+      }
     } finally {
       server.close()
       resetClientForTesting()
@@ -11307,12 +11341,31 @@ describe("two sessions in one project folder: each frame shows its session's own
     }
   })
 
-  it('a session with no entry of its own sees the top-level task, as before', async () => {
+  it("a session with no entry of its own does not surface another session's task", async () => {
     const root = canonicalTempDir('ns-core-own-task-none-')
     try {
       claimedByAThenB(root)
-      // A claim made under a label (before stamping, OpenCode Code Mode, a
-      // subagent) has no entry under the harness's session id.
+      // With the per-session map present, a session that has no entry of its
+      // own fails closed: the top-level task may belong to another session
+      // and is not surfaced (#517).
+      const c = wsScope(root, { sessionId: 'session-c' })
+      const frameC = (await runWorkingSetContextCycle(c)).frame
+      assert.ok(frameC.includes('Active Task: - [-]'), `got: ${frameC}`)
+      assert.ok(!frameC.includes('task-b'), `got: ${frameC}`)
+      assert.ok(!frameC.includes('task-a'), `got: ${frameC}`)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a file without the map (older daemon) keeps the top-level task for any session', async () => {
+    const root = canonicalTempDir('ns-core-own-task-legacy-')
+    try {
+      // Older daemon wrote no `sessions` map: the top-level task is the shared
+      // project task, so an unrelated session still sees it.
+      wsParent(root, wsState(wsScope(root, { sessionId: 'session-b' })), {
+        task_id: 'task-b'
+      })
       const c = wsScope(root, { sessionId: 'session-c' })
       const frameC = (await runWorkingSetContextCycle(c)).frame
       assert.ok(
@@ -11371,13 +11424,31 @@ describe("two sessions in one project folder: each frame shows its session's own
     assert.equal(view.subagent_prompt_injection, undefined)
   })
 
+  it("a session with no own entry does not surface another session's task or block", () => {
+    const view = sessionOwnParent(
+      {
+        task_id: 'task-b',
+        session_id: 'session-b',
+        status: 'in_progress',
+        subagent_prompt_injection: "B's block",
+        sessions: { 'session-a': { task_id: 'task-a', status: 'blocked' } }
+      },
+      'session-c'
+    )
+    assert.equal(view.task_id, undefined)
+    assert.equal(view.session_id, undefined)
+    assert.equal(view.status, undefined)
+    assert.equal(view.subagent_prompt_injection, undefined)
+  })
+
   it("intake candidates are credited only to this session's own task", () => {
     const root = canonicalTempDir('ns-core-own-task-intake-')
     try {
       claimedByAThenB(root)
       assert.equal(readActiveTaskId(root, 'session-a'), 'task-a')
       assert.equal(readActiveTaskId(root, 'session-b'), 'task-b')
-      // The map is there and names no claim of session C: B's task is not C's.
+      // The map names no claim of session C: the top-level claim may be
+      // another session's, so nothing is surfaced (#517).
       assert.equal(readActiveTaskId(root, 'session-c'), null)
       assert.equal(readActiveTaskId(root, undefined), null)
       // A file an older daemon wrote, without the map, keeps the top-level task.
@@ -11430,7 +11501,7 @@ describe("task claims carry the harness's own session id", () => {
     }
   })
 
-  it('task_update gets the id only when it names a holder; other tools and id-less events are left alone', async () => {
+  it('every task-scoped call and lookup gets the harness id; unrelated tools are left alone', async () => {
     try {
       const tool = 'mcp__neurostrata__neurostrata_task_update'
       const named = await preToolUse(
@@ -11449,8 +11520,26 @@ describe("task claims carry the harness's own session id", () => {
       )
       assert.equal(
         holderless.hookSpecificOutput.updatedInput.session_id,
-        undefined
+        'claude-ses-1',
+        'a holderless update carries the id too'
       )
+      for (const stamped of [
+        'mcp__neurostrata__neurostrata_task_complete',
+        'mcp__neurostrata__neurostrata_memories_for_file',
+        'mcp__neurostrata__neurostrata_search_memory',
+        'mcp__neurostrata__neurostrata_sparql_query'
+      ]) {
+        const out = await preToolUse(
+          stamped,
+          { id: 'task-sid', path: 'src/lib.rs' },
+          'claude-ses-1'
+        )
+        assert.equal(
+          out.hookSpecificOutput.updatedInput.session_id,
+          'claude-ses-1',
+          stamped
+        )
+      }
       const create = await preToolUse(
         'mcp__neurostrata__neurostrata_task_create',
         { namespace: 'NeuroStrata', title: 't' },

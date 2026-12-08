@@ -215,8 +215,10 @@ function createOpenClawShim() {
   ): WorkingSetScope | null {
     const canonical = canonicalRoot(root)
     if (!canonical) return null
-    const stableSession =
-      asString(sessionId) ?? parentSessionId(canonical) ?? activeSessionId
+    // Never borrow the top-level file session_id: it may belong to another
+    // session that last claimed in this folder. Without a host session id we
+    // fail closed (no session-scoped match) rather than spoofing identity.
+    const stableSession = asString(sessionId) ?? activeSessionId ?? undefined
     const ns = usableNamespace(namespace) ?? discoverProjectNamespace(canonical)
     if (!stableSession || !ns) return null
     return {
@@ -477,10 +479,11 @@ function createOpenClawShim() {
       toolName.includes('neurostrata_task_update') ||
       toolName.includes('neurostrata_task_complete')
     ) {
-      activeSessionId =
-        asString(toolInput.session_id) ??
-        asString(event.session_id) ??
-        activeSessionId
+      // Only the host event's session id names this session: the tool's
+      // caller-supplied session_id argument must never repoint the
+      // working-set scope (#517).
+      const hostSession = asString(event.session_id)
+      if (hostSession) activeSessionId = hostSession
       const taskId = asString(toolInput.id) ?? activeTaskId
       if (
         toolName.includes('neurostrata_task_claim') ||
@@ -594,18 +597,15 @@ function createOpenClawShim() {
     const taskId = /(?<![\w-])id["'\s]*[:=]\s*["']([^"']+)[""']/.exec(
       turn.content
     )?.[1]
-    const sessionId =
-      /session[_\s-]?id["'\s]*[:=]\s*["']([^"']+)[""']/i.exec(
-        turn.content
-      )?.[1] ?? undefined
-    if (sessionId) activeSessionId = sessionId
+    // Turn content is caller-controlled text: it never names this session
+    // (#517). Only the host-provided turn.sessionId may scope the working set.
     if (
       lower.includes('neurostrata_task_claim') ||
       lower.includes('neurostrata_task_complete') ||
       (lower.includes('neurostrata_task_update') && lower.includes('note'))
     ) {
       resetMutationsSinceNote(
-        sessionId ?? activeSessionId,
+        turn.sessionId ?? activeSessionId,
         taskId ?? activeTaskId,
         sessionProjectDir ?? process.cwd()
       )

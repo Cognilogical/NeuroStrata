@@ -9428,12 +9428,18 @@ async fn run() -> anyhow::Result<()> {
             // Spawn the daemon as a detached process
             let exe = std::env::current_exe()
                 .unwrap_or_else(|_| std::path::PathBuf::from("neurostrata-mcp"));
-            std::process::Command::new(exe)
+            let mut daemon = std::process::Command::new(exe);
+            daemon
                 .arg("daemon")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()?;
+                .stderr(std::process::Stdio::null());
+            // The daemon is shared by every session: it must never inherit the
+            // starting session's identity from the environment, or every other
+            // session's claim is refused (or any id passes). Identity travels
+            // per call instead (#433 point 1, #517).
+            crate::task::strip_host_session_env(&mut daemon);
+            daemon.spawn()?;
 
             eprintln!(
                 "Waiting for daemon to become ready (this may take a moment while models load)..."

@@ -15,6 +15,7 @@ pub mod machine;
 pub mod precheck;
 pub mod push_namespaces;
 pub mod receipt;
+pub mod resolve;
 pub mod routing;
 pub mod snapshot_readiness;
 pub mod tool_receipts;
@@ -1270,16 +1271,29 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     out
 }
 
-/// The in_progress task claimed in the worktree at `root`. A task claimed in
-/// another worktree, or with no worktree stamped, is never named, or its
-/// Breath note would land in this session.
+/// The in_progress task claimed in the worktree at `root`, for a call that
+/// names no session: the latest claim there. A task claimed in another
+/// worktree, or with no worktree stamped, is never named, or its Breath note
+/// would land in this session. A call with a session asks
+/// [`resolve::active_task_for`] instead.
 pub fn active_task_for_root<'a>(
     rows: &'a [SearchResult],
     root: &str,
     is_active: impl Fn(&SearchResult) -> bool,
 ) -> Option<&'a SearchResult> {
     rows.iter()
-        .find(|r| is_active(r) && gate::task_in_worktree(r, root))
+        .filter(|r| is_active(r) && gate::task_in_worktree(r, root))
+        .max_by_key(|r| task_meta_str(r, "updated_at").unwrap_or(""))
+}
+
+fn task_meta_str<'a>(r: &'a SearchResult, key: &str) -> Option<&'a str> {
+    r.payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get(key))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// The line that opens the memory entries in a rendered task block.
@@ -1581,6 +1595,7 @@ fn persist_active_session_file_with_home(
         golden_rules,
         active_task,
         &[],
+        None,
         homes,
     );
 }
@@ -1589,8 +1604,8 @@ fn persist_active_session_file_with_home(
 /// `{ "<session_id>": { "task_id": "...", "status": "..." } }`. The
 /// top-level task fields name the latest claim written to this folder,
 /// whichever session made it; with two sessions in one folder a plugin shows
-/// each session its own entry here, and the top-level task only to a session
-/// that has none. Entries are added by a claim that carries a session id and
+/// each session its own entry here, and a session with no entry is shown no
+/// top-level task while this map exists (#517). Entries are added by a claim that carries a session id and
 /// removed when that task leaves `in_progress` (complete, release, block) or a
 /// snapshot finds it no longer held (archived, taken over).
 const SESSION_CLAIMS_KEY: &str = "sessions";
@@ -1620,15 +1635,38 @@ fn session_claim_task<'a>(claims: &'a Map<String, Value>, session: &str) -> Opti
         .map(|entry| entry.get("task_id").and_then(Value::as_str).unwrap_or(""))
 }
 
+/// The task ids a session entry names: its `task_ids` array when present, or
+/// its single legacy `task_id` when only that field is written.
+fn session_entry_task_ids(entry: &Value) -> Vec<String> {
+    if let Some(ids) = entry.get("task_ids").and_then(Value::as_array) {
+        let ids: Vec<String> = ids
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
+    entry
+        .get("task_id")
+        .and_then(Value::as_str)
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default()
+}
+
 /// The session-file write. `stale_session_claims` are `(session, task)`
 /// entries a snapshot found no longer held; each is dropped while it still
-/// names that task.
+/// names that task. `stale_observed_at` is the wall-millis moment the
+/// snapshot's scan started: an entry re-stamped at or after it is a claim
+/// that landed between the scan and this write and survives the drop, so
+/// no second store read is needed under the lock (#517).
 fn persist_session_file_dropping_stale(
     project_root: &std::path::Path,
     namespace: &str,
     golden_rules: &[SearchResult],
     active_task: Option<(&str, &MemoryPayload)>,
     stale_session_claims: &[(String, String)],
+    stale_observed_at: Option<i64>,
     homes: &[std::path::PathBuf],
 ) {
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
@@ -1683,10 +1721,47 @@ fn persist_session_file_dropping_stale(
     let mut claims = take_session_claims(&mut active);
     // Only an entry that still names the task found stale is dropped: a
     // claim written since then keeps its entry.
-    for (session, task_id) in stale_session_claims {
-        if session_claim_task(&claims, session) == Some(task_id.as_str()) {
-            claims.remove(session);
+    for (session, stale_task) in stale_session_claims {
+        let Some(entry) = claims.get(session).cloned() else {
+            continue;
+        };
+        // A claim that re-stamped this entry at or after the scan's
+        // observation landed between the read and this write: keep it
+        // without a second store read (#517). Only a claim of this very
+        // task re-stamps an entry that still names it, so the guard never
+        // shelters a genuinely stale one.
+        if let Some(observed) = stale_observed_at {
+            let entry_updated = session_updated_at(entry.get("updated_at"));
+            if entry_updated.is_some_and(|ts| ts >= observed) {
+                continue;
+            }
         }
+        // Only the stale task goes: a sibling claim of the same session stays.
+        let mut task_ids: Vec<String> = entry
+            .get("task_ids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                entry
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default()
+            });
+        task_ids.retain(|id| id != stale_task.as_str());
+        if task_ids.is_empty() {
+            claims.remove(session);
+            continue;
+        }
+        let mut next = entry.as_object().cloned().unwrap_or_default();
+        next.insert("task_id".to_string(), json!(task_ids[0].clone()));
+        next.insert("task_ids".to_string(), json!(task_ids));
+        next.entry("status").or_insert_with(|| json!("in_progress"));
+        claims.insert(session.clone(), Value::Object(next));
     }
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
@@ -1701,54 +1776,184 @@ fn persist_session_file_dropping_stale(
                 .and_then(|t| t.get("status"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("in_progress");
-            // One task has one holder: an entry of a session that held it
-            // before goes.
+            // The entry's own clock is wall-time milliseconds: the cleanup
+            // guards compare it against their observation, and a reclaim
+            // inside the same second must still read as newer (#517). The
+            // task row's stamp is kept separately for claim ordering.
+            let updated_at = chrono::Utc::now().timestamp_millis();
+            let task_updated_at = task_obj
+                .and_then(|t| t.get("updated_at"))
+                .and_then(|v| session_updated_at(Some(v)));
+            // One task has one holder: a session that held it before must stop
+            // naming it, but only the transferred task is removed. Its other
+            // in-progress claims survive a takeover (#517).
+            let mut displaced: Vec<(String, Value)> = Vec::new();
             claims.retain(|session, entry| {
-                session == holder || entry.get("task_id").and_then(Value::as_str) != Some(tid)
+                if session == holder {
+                    return true;
+                }
+                let names_tid = entry.get("task_id").and_then(Value::as_str) == Some(tid)
+                    || entry
+                        .get("task_ids")
+                        .and_then(Value::as_array)
+                        .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(tid)));
+                if names_tid {
+                    displaced.push((session.clone(), entry.clone()));
+                    return false;
+                }
+                true
             });
-            claims.insert(
-                holder.to_string(),
-                json!({ "task_id": tid, "status": status }),
-            );
+            for (session, entry) in displaced {
+                let mut task_ids: Vec<String> = entry
+                    .get("task_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_else(|| {
+                        entry
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .map(|s| vec![s.to_string()])
+                            .unwrap_or_default()
+                    });
+                task_ids.retain(|id| id != tid);
+                if task_ids.is_empty() {
+                    continue;
+                }
+                let mut next = entry.as_object().cloned().unwrap_or_default();
+                next.insert("task_id".to_string(), json!(task_ids[0].clone()));
+                next.insert("task_ids".to_string(), json!(task_ids));
+                next.entry("status").or_insert_with(|| json!("in_progress"));
+                claims.insert(session, Value::Object(next));
+            }
+            let mut task_ids: Vec<String> = claims
+                .get(holder)
+                .and_then(|e| e.get("task_ids"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    claims
+                        .get(holder)
+                        .and_then(|e| e.get("task_id"))
+                        .and_then(Value::as_str)
+                        .map(|s| vec![s.to_string()])
+                        .unwrap_or_default()
+                });
+            task_ids.retain(|id| id != tid);
+            // Promotion is ordered by the task row's own stamp: an earlier
+            // claim that arrives after a newer one is recorded, not made the
+            // session's primary (#517).
+            let existing = claims.get(holder);
+            let existing_ts = existing
+                .and_then(|e| e.get("task_updated_at"))
+                .and_then(|v| v.as_i64());
+            let promote = match (task_updated_at, existing_ts) {
+                (Some(incoming), Some(existing)) => incoming >= existing,
+                // No comparable stamps (legacy entries): today's behavior
+                // stands and the claim takes the primary slot.
+                _ => true,
+            };
+            let mut next = existing
+                .and_then(|e| e.as_object().cloned())
+                .unwrap_or_default();
+            if promote {
+                task_ids.insert(0, tid.to_string());
+                if let Some(ts) = task_updated_at {
+                    next.insert("task_updated_at".to_string(), json!(ts));
+                }
+                next.insert("task_id".to_string(), json!(tid));
+            } else {
+                if !task_ids.iter().any(|id| id == tid) {
+                    task_ids.push(tid.to_string());
+                }
+                let primary = next
+                    .get("task_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| tid.to_string());
+                next.insert("task_id".to_string(), json!(primary));
+            }
+            // Keep the session's other in-progress claims (preserve/merge) but
+            // cap growth; the primary task_id is the latest claim.
+            task_ids.truncate(16);
+            next.insert("status".to_string(), json!(status));
+            next.insert("updated_at".to_string(), json!(updated_at));
+            next.insert("task_ids".to_string(), json!(task_ids));
+            claims.insert(holder.to_string(), Value::Object(next));
         }
     }
     put_session_claims(&mut active, claims);
 
     if let Some((tid, payload)) = active_task {
-        active.insert("task_id".to_string(), json!(tid));
         let task_obj = payload.metadata.get("task");
-        let status = task_obj
-            .and_then(|t| t.get("status"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("in_progress");
-        active.insert("status".to_string(), json!(status));
-        // A new task must not inherit a previous task's claim fields: the
-        // legacy key goes, and the session fields are overwritten or removed
-        // when this task payload does not carry them.
-        active.remove("active_task_id");
-        match task_obj
-            .and_then(|t| t.get("session_id"))
-            .and_then(|v| v.as_str())
-        {
-            Some(sid) => {
-                active.insert("session_id".to_string(), json!(sid));
+        let incoming_ts = task_obj
+            .and_then(|t| t.get("updated_at"))
+            .and_then(|v| session_updated_at(Some(v)));
+        // An earlier claim arriving late must not demote the folder's newer
+        // top-level claim (#517): compare the row's stamp against the one the
+        // file carries -- the top-level's own, or its session entry's. A file
+        // with neither stamp predates the hardening and keeps today's
+        // behavior: the claim writes the top level.
+        let existing_ts = active
+            .get("task_updated_at")
+            .and_then(|v| v.as_i64())
+            .or_else(|| {
+                let sid = active.get("session_id")?.as_str()?;
+                active
+                    .get("sessions")?
+                    .get(sid)?
+                    .get("task_updated_at")?
+                    .as_i64()
+            });
+        let demotes_newer = matches!(
+            (incoming_ts, existing_ts),
+            (Some(incoming), Some(existing)) if incoming < existing
+        );
+        if !demotes_newer {
+            active.insert("task_id".to_string(), json!(tid));
+            let status = task_obj
+                .and_then(|t| t.get("status"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("in_progress");
+            active.insert("status".to_string(), json!(status));
+            // A new task must not inherit a previous task's claim fields: the
+            // legacy key goes, and the session fields are overwritten or removed
+            // when this task payload does not carry them.
+            active.remove("active_task_id");
+            match task_obj
+                .and_then(|t| t.get("session_id"))
+                .and_then(|v| v.as_str())
+            {
+                Some(sid) => {
+                    active.insert("session_id".to_string(), json!(sid));
+                }
+                None => {
+                    active.remove("session_id");
+                }
             }
-            None => {
-                active.remove("session_id");
+            match task_obj
+                .and_then(|t| t.get("subagent_prompt_injection"))
+                .and_then(|v| v.as_str())
+            {
+                Some(inj) => {
+                    active.insert("subagent_prompt_injection".to_string(), json!(inj));
+                }
+                None => {
+                    active.remove("subagent_prompt_injection");
+                }
             }
+            if let Some(ts) = incoming_ts {
+                active.insert("task_updated_at".to_string(), json!(ts));
+            }
+            active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
         }
-        match task_obj
-            .and_then(|t| t.get("subagent_prompt_injection"))
-            .and_then(|v| v.as_str())
-        {
-            Some(inj) => {
-                active.insert("subagent_prompt_injection".to_string(), json!(inj));
-            }
-            None => {
-                active.remove("subagent_prompt_injection");
-            }
-        }
-        active.insert("updated_at".to_string(), json!(machine::timestamp()));
     } else {
         // No task is in progress: drop the fields a finished (completed or
         // released) task left behind, or the session-start hook keeps
@@ -1762,7 +1967,7 @@ fn persist_session_file_dropping_stale(
         ] {
             active.remove(key);
         }
-        active.insert("updated_at".to_string(), json!(machine::timestamp()));
+        active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
     }
 
     if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
@@ -3047,6 +3252,8 @@ async fn revalidated_refresh_write(
     active_is_current: impl Fn(&Task) -> bool,
     inactive: RefreshWrite,
 ) -> RefreshWrite {
+    #[cfg(test)]
+    run_stale_read_hook("revalidated");
     let mut observed = match in_progress_task(store, namespace, id).await {
         Ok(Some(task)) if active_is_current(&task) => task,
         Ok(_) => return inactive,
@@ -3056,6 +3263,8 @@ async fn revalidated_refresh_write(
         let base_injection = task_injection(&observed.payload);
         let filtered =
             task_payload_without_retired_entries(store, namespace, &observed.payload).await;
+        #[cfg(test)]
+        run_stale_read_hook("revalidated");
         match in_progress_task(store, namespace, id).await {
             Ok(Some(latest)) if active_is_current(&latest) => {
                 if let Some(payload) =
@@ -3090,6 +3299,7 @@ async fn persist_active_session_file_async(
     golden_rules: &[SearchResult],
     active_task: Option<(String, MemoryPayload)>,
     stale_session_claims: Vec<(String, String)>,
+    stale_observed_at: Option<i64>,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
@@ -3103,6 +3313,7 @@ async fn persist_active_session_file_async(
                 .as_ref()
                 .map(|(id, payload)| (id.as_str(), payload)),
             &stale_session_claims,
+            stale_observed_at,
             &session_home_dirs(),
         );
     })
@@ -3136,11 +3347,17 @@ pub(crate) async fn refresh_active_session_file(
     // not extend the lock's hold, and the root is needed for the cross-checkout
     // guard below.
     let registry_root = registry_project_root(store, namespace).await;
-    // The per-session entries are checked before the lock for the same reason:
-    // one row read per entry. Only the few found stale are read again under
-    // the lock (`still_stale`), so a claim that lands in between keeps its
-    // entry.
+    // The per-session entries are checked before the lock for the same
+    // reason: one row read per entry, none under it (#517). An entry whose
+    // task is re-claimed between the scan and the write is re-added by the
+    // claim's own persist, which splices onto this write's result.
+    // The wall-millis moment the scan starts: a claim that re-stamps an
+    // entry at or after it lands between the scan and the write, and the
+    // persist's drop guard keeps that entry without another store read
+    // (#517).
+    let mut stale_observed_at = None;
     let stale = if claimed.is_none() {
+        stale_observed_at = Some(chrono::Utc::now().timestamp_millis());
         stale_session_claims(store, namespace, project_root).await
     } else {
         Vec::new()
@@ -3187,6 +3404,7 @@ pub(crate) async fn refresh_active_session_file(
                 golden_rules,
                 Some((claimed_id.to_string(), payload)),
                 Vec::new(),
+                None,
             )
             .await;
         }
@@ -3217,6 +3435,8 @@ pub(crate) async fn refresh_active_session_file(
         .into_iter()
         .chain(candidate.map(|id| (id.to_string(), SnapshotOwnership::Worktree)));
     for (id, ownership) in candidates {
+        #[cfg(test)]
+        run_stale_read_hook("candidates");
         let still_owned = |task: &Task| match &ownership {
             SnapshotOwnership::File(session) => file_names_current_claim(session.as_deref(), task),
             SnapshotOwnership::Worktree => claimed_here(task),
@@ -3261,8 +3481,15 @@ pub(crate) async fn refresh_active_session_file(
         (RefreshWrite::Clear, _) => None,
         (RefreshWrite::Leave, _) => return,
     };
-    let stale = still_stale(store, namespace, stale).await;
-    persist_active_session_file_async(project_root, namespace, golden_rules, fresh, stale).await;
+    persist_active_session_file_async(
+        project_root,
+        namespace,
+        golden_rules,
+        fresh,
+        stale,
+        stale_observed_at,
+    )
+    .await;
 }
 
 /// The per-session entries of the session file at `project_root` whose task
@@ -3303,7 +3530,7 @@ async fn still_stale(
     let mut stale = Vec::new();
     for (session, task_id) in entries {
         #[cfg(test)]
-        run_stale_read_hook();
+        run_stale_read_hook("scan");
         let held = if task_id.is_empty() {
             Ok(false)
         } else {
@@ -3320,19 +3547,21 @@ async fn still_stale(
     stale
 }
 
-/// Test seam: runs before each row read of the stale-entry check.
+/// Test seam: runs before each task-store read of the session-file
+/// machinery, labeled by call site so a test can tell the pre-lock
+/// stale-claim scan from the guarded revalidations apart.
 #[cfg(test)]
-static STALE_READ_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
+static STALE_READ_HOOK: std::sync::Mutex<Option<Box<dyn Fn(&'static str) + Send + Sync>>> =
     std::sync::Mutex::new(None);
 
 #[cfg(test)]
-fn run_stale_read_hook() {
+fn run_stale_read_hook(site: &'static str) {
     if let Some(hook) = STALE_READ_HOOK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
     {
-        hook();
+        hook(site);
     }
 }
 
@@ -3358,6 +3587,30 @@ fn run_clear_phase_hook(session_path: &std::path::Path) {
     {
         hook(session_path);
     }
+}
+
+/// Parse a session-file `updated_at` that may be an ISO-8601 string (the
+/// top-level field's shape, via [`machine::timestamp`] or
+/// [`machine::timestamp_millis`]) or an integer -- epoch seconds in legacy
+/// entries, epoch milliseconds since the #517 hardening. Returns epoch
+/// milliseconds so every shape compares against one clock, fine enough that
+/// a reclaim inside the same second still reads as newer (#517).
+fn session_updated_at(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    if let Some(ts) = value.as_i64() {
+        // Past 2001-09-09 the value can only be milliseconds: a seconds
+        // reading that large is year 33658. Anything smaller is legacy
+        // epoch seconds.
+        return Some(if ts > 1_000_000_000_000 {
+            ts
+        } else {
+            ts * 1_000
+        });
+    }
+    let s = value.as_str()?;
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.timestamp_millis())
+        .ok()
 }
 
 /// When task `task_id` stops being in progress (completed, released, blocked),
@@ -3397,8 +3650,35 @@ pub(crate) async fn clear_finished_task_from_session_file(
         .chain(registry_root.as_ref())
         .filter(|root| seen.insert(root.join(".NeuroStrata")))
         .collect();
-    let _session_guard = SESSION_FILE_LOCK.lock().await;
-    let mut row: Option<Result<Option<Task>, ()>> = None;
+    // Phase 1, outside the lock: the row lookup and every per-root read (the
+    // named claim and each sibling's row) run before the session-file lock,
+    // so a slow store never holds it up (#517). The write phase re-validates
+    // each root's freshness under the lock, so a claim that lands between
+    // the phases keeps its fields.
+    #[cfg(test)]
+    run_stale_read_hook("cleanup-row");
+    let row = match in_progress_task(store, namespace, task_id).await {
+        Ok(Some(task)) => Some(Ok(Some(task))),
+        Ok(None) => Some(Ok(None)),
+        Err(_) => Some(Err(())),
+    };
+    // A row the store could not be read from is never written through: the
+    // per-root bail, hoisted before any work.
+    if matches!(row.as_ref(), Some(Err(()))) {
+        return;
+    }
+    /// One root's decision, made before the lock: the top-level claim to
+    /// clear (as the session it names), each session entry's surviving task
+    /// ids, and the moment the decision was observed.
+    struct CleanupPlan {
+        session_path: std::path::PathBuf,
+        ns_dir: std::path::PathBuf,
+        clear_top: Option<Option<String>>,
+        drop_plans: Vec<(String, Vec<String>)>,
+        observed_at: i64,
+    }
+    let mut plans: Vec<CleanupPlan> = Vec::new();
+
     for root in roots {
         let ns_dir = root.join(".NeuroStrata");
         let session_path = ns_dir.join("active_session.json");
@@ -3412,8 +3692,9 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let read_path = session_path.clone();
         let read_task = task_id.to_string();
         // The top-level claim (`Some` with the session id it names, when it
-        // names this task) and the sessions whose own entry names this task.
-        type Named = (Option<Option<String>>, Vec<String>);
+        // names this task) and the sessions whose own entry names this task,
+        // each with the task ids that entry currently holds.
+        type Named = (Option<Option<String>>, Vec<(String, Vec<String>)>);
         let named = match tokio::task::spawn_blocking(move || -> std::io::Result<Option<Named>> {
             // A root with no session file has nothing to clear: do not
             // create the `.NeuroStrata` folder or its lock file just to
@@ -3435,10 +3716,14 @@ pub(crate) async fn clear_finished_task_from_session_file(
                         .map(String::from)
                 });
             let claims = take_session_claims(&mut active);
-            let sessions: Vec<String> = claims
-                .keys()
-                .filter(|session| session_claim_task(&claims, session) == Some(read_task.as_str()))
-                .cloned()
+            let sessions: Vec<(String, Vec<String>)> = claims
+                .iter()
+                .filter_map(|(session, entry)| {
+                    let ids = session_entry_task_ids(entry);
+                    ids.iter()
+                        .any(|id| id == read_task.as_str())
+                        .then(|| (session.clone(), ids))
+                })
                 .collect();
             if top.is_none() && sessions.is_empty() {
                 return Ok(None);
@@ -3479,15 +3764,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
         let Some((named_top, named_sessions)) = named else {
             continue;
         };
-        // Read the row once: the same session may have claimed this task
-        // again meanwhile, or the read may fail. A file whose claim another
-        // session has since taken over is cleared.
-        if row.is_none() {
-            row = Some(in_progress_task(store, namespace, task_id).await);
-        }
-        if matches!(row.as_ref(), Some(Err(()))) {
-            return;
-        }
+        let observed_at = chrono::Utc::now().timestamp_millis();
         let still_held = |session: Option<&str>| match row.as_ref() {
             Some(Ok(Some(task))) => file_names_current_claim(session, task),
             _ => false,
@@ -3496,11 +3773,55 @@ pub(crate) async fn clear_finished_task_from_session_file(
         // leaves them.
         let clear_top = named_top.filter(|session| !still_held(session.as_deref()));
         // Each session's own entry goes unless that session holds the task
-        // again.
-        let drop_sessions: Vec<String> = named_sessions
-            .into_iter()
-            .filter(|session| !still_held(Some(session.as_str())))
-            .collect();
+        // again. When the finished task is removed, a sibling is promoted only
+        // if it is still in progress: a finished task must never be
+        // resurrected as the session's active claim (#517).
+        let mut drop_plans: Vec<(String, Vec<String>)> = Vec::new();
+        for (session, held_ids) in named_sessions {
+            if still_held(Some(session.as_str())) {
+                continue;
+            }
+            let remaining: Vec<String> = held_ids.into_iter().filter(|id| id != task_id).collect();
+            if remaining.is_empty() {
+                drop_plans.push((session, Vec::new()));
+                continue;
+            }
+            let mut kept = Vec::with_capacity(remaining.len());
+            for sibling in remaining {
+                #[cfg(test)]
+                run_stale_read_hook("siblings");
+                match in_progress_task(store, namespace, &sibling).await {
+                    // Confirmed in progress: promotable.
+                    Ok(Some(_)) => kept.push(sibling),
+                    // Store read failed: keep the claim rather than lose a
+                    // sibling to a transient error.
+                    Err(()) => kept.push(sibling),
+                    // Finished or gone: drop it.
+                    Ok(None) => {}
+                }
+            }
+            drop_plans.push((session, kept));
+        }
+        plans.push(CleanupPlan {
+            session_path,
+            ns_dir,
+            clear_top,
+            drop_plans,
+            observed_at,
+        });
+    }
+    // Phase 2, under the lock: only file re-reads and writes. The guards
+    // re-read the file and re-validate each plan's observation, so a claim
+    // that landed between the phases keeps its fields.
+    let _session_guard = SESSION_FILE_LOCK.lock().await;
+    for CleanupPlan {
+        session_path,
+        ns_dir,
+        clear_top,
+        drop_plans,
+        observed_at,
+    } in plans
+    {
         // Tests swap the state between the two phases here; production builds
         // have no seam.
         #[cfg(test)]
@@ -3537,8 +3858,16 @@ pub(crate) async fn clear_finished_task_from_session_file(
             };
             let mut changed = false;
             // Only the claim that was recorded at the read may be cleared.
+            // A newer reclaim (entry updated after our row read) must not be removed.
             if let Some(named) = clear_top {
-                if active.get("task_id").and_then(|v| v.as_str()) == Some(write_task.as_str())
+                let top_updated = session_updated_at(active.get("updated_at"));
+                // `>` not `>=`: both sides are millisecond-precise (#517), so
+                // a reclaim even inside the completion's own second reads as
+                // newer; `>=` would instead treat the observed claim itself
+                // as a reclaim and leave a finished task announced.
+                let reclaimed_after_read = top_updated.is_some_and(|ts| ts > observed_at);
+                if !reclaimed_after_read
+                    && active.get("task_id").and_then(|v| v.as_str()) == Some(write_task.as_str())
                     && active
                         .get("session_id")
                         .and_then(|v| v.as_str())
@@ -3558,17 +3887,40 @@ pub(crate) async fn clear_finished_task_from_session_file(
                 }
             }
             let mut claims = take_session_claims(&mut active);
-            for session in &drop_sessions {
-                if session_claim_task(&claims, session) == Some(write_task.as_str()) {
-                    claims.remove(session);
-                    changed = true;
+            for (session, kept) in drop_plans {
+                let Some(entry) = claims.get(session.as_str()).cloned() else {
+                    continue;
+                };
+                if !session_entry_task_ids(&entry)
+                    .iter()
+                    .any(|id| id == write_task.as_str())
+                {
+                    continue;
                 }
+                // A newer claim (reclaim after our row read) must not be removed.
+                let entry_updated = session_updated_at(entry.get("updated_at"));
+                if entry_updated.is_some_and(|ts| ts > observed_at) {
+                    continue;
+                }
+                // `kept` was validated in the async phase: only the finished
+                // task is removed, and a sibling is promoted only if it is
+                // still in progress.
+                if kept.is_empty() {
+                    claims.remove(session.as_str());
+                } else {
+                    let mut next = entry.as_object().cloned().unwrap_or_default();
+                    next.insert("task_id".to_string(), json!(kept[0].clone()));
+                    next.insert("task_ids".to_string(), json!(kept));
+                    next.insert("status".to_string(), json!("in_progress"));
+                    claims.insert(session, Value::Object(next));
+                }
+                changed = true;
             }
             put_session_claims(&mut active, claims);
             if !changed {
                 return Ok(());
             }
-            active.insert("updated_at".to_string(), json!(machine::timestamp()));
+            active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
             if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
                 if let Err(err) = harness_plugins::write_atomically(&write_path, &serialized) {
                     tracing::warn!(
@@ -4751,16 +5103,13 @@ async fn record_graph_query_inner(
     }
 }
 
-/// Session identifier stamped onto receipts. Prefer the harness-provided id;
-/// fall back to a process-local id so local runs still attribute an event.
+/// Session identifier stamped onto a receipt whose call carried no session:
+/// a process-local id, so local runs still attribute an event. The daemon's
+/// environment is not read, because one daemon serves every session.
 pub(crate) fn current_session_id() -> String {
     static SESSION_ID: OnceLock<String> = OnceLock::new();
     SESSION_ID
-        .get_or_init(|| {
-            std::env::var("OPENCODE_SESSION_ID")
-                .or_else(|_| std::env::var("NEUROSTRATA_SESSION_ID"))
-                .unwrap_or_else(|_| format!("local-{}", uuid::Uuid::new_v4()))
-        })
+        .get_or_init(|| format!("local-{}", uuid::Uuid::new_v4()))
         .clone()
 }
 
@@ -4789,11 +5138,11 @@ pub async fn record_tool_receipt(
     // Panel C15: a non-empty `fields.task_id` is the caller's real task context
     // and always wins. The generic MCP dispatch forwards no task id, but it does
     // carry a session id and a caller root. When no id is supplied, attribute the
-    // receipt to the task that actually made the call, mirroring the specificity
-    // order of `handle_guard_validate` in src/server.rs:
-    // session+worktree > session > worktree > lowest-id. Within each tier the
-    // lowest id wins, so attribution stays deterministic regardless of the order
-    // `store.list` returned. Receipt attribution is telemetry only (never a
+    // receipt to the task that actually made the call: with a session, the one
+    // resolver `handle_guard_validate` and the snapshot also ask; without one,
+    // worktree > lowest-id, the lowest id
+    // winning within a tier, so attribution stays deterministic regardless of
+    // the order `store.list` returned. Receipt attribution is telemetry only (never a
     // gate/quota), so this sharpens accuracy without opening any work.
     if fields.task_id.is_empty() {
         let now = chrono::Utc::now().timestamp();
@@ -4803,33 +5152,32 @@ pub async fn record_tool_receipt(
                     && !gate::is_retired(&r.payload.metadata, now)
                     && gate::task_status(r) == Status::InProgress
             };
-            fn task_meta<'a>(r: &'a SearchResult, key: &str) -> Option<&'a str> {
-                r.payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get(key))
-                    .and_then(|v| v.as_str())
-            }
             let pick = |matches: &dyn Fn(&SearchResult) -> bool| {
                 rows.iter()
                     .filter(|r| is_active(r) && matches(r))
                     .min_by(|a, b| a.id.cmp(&b.id))
                     .map(|r| r.id.clone())
             };
+            // The process-local id stands in for a call that named no session.
             let session = fields.session_id.trim();
-            let session = (!session.is_empty()).then_some(session);
+            let session =
+                (!session.is_empty() && session != current_session_id()).then_some(session);
             let worktree = caller_root.map(str::trim).filter(|w| !w.is_empty());
-            let attributed = match (session, worktree) {
-                (Some(s), Some(w)) => {
-                    pick(&|r| task_meta(r, "session_id") == Some(s) && gate::task_in_worktree(r, w))
-                        .or_else(|| pick(&|r| task_meta(r, "session_id") == Some(s)))
-                        .or_else(|| pick(&|r| gate::task_in_worktree(r, w)))
+            let attributed = match session {
+                // A call that names its session asks the one resolver.
+                Some(session_id) => {
+                    let caller = resolve::Caller {
+                        session_id,
+                        folder: worktree,
+                    };
+                    resolve::active_task_for(&rows, &caller, now, is_active)
+                        .map(|resolved| resolved.row)
+                        .map(|r| r.id.clone())
                 }
-                (Some(s), None) => pick(&|r| task_meta(r, "session_id") == Some(s)),
-                (None, Some(w)) => pick(&|r| gate::task_in_worktree(r, w)),
-                (None, None) => None,
-            }
-            .or_else(|| pick(&|_| true));
+                None => worktree
+                    .and_then(|w| pick(&|r| gate::task_in_worktree(r, w)))
+                    .or_else(|| pick(&|_| true)),
+            };
             if let Some(id) = attributed {
                 fields.task_id = id;
             }
@@ -5419,6 +5767,39 @@ fn scan_raw_task_args(args: &Value, surface: &str) -> Option<String> {
     None
 }
 
+/// Harness environment variables that name the session a process belongs to.
+/// A shared daemon serves every session, so it must never inherit these from
+/// the session that happened to start it: the daemon spawn strips them all
+/// ([`strip_host_session_env`]) and identity travels per call instead.
+pub(crate) const HOST_SESSION_ENV_VARS: [&str; 7] = [
+    "OPENCODE_SESSION_ID",
+    "NEUROSTRATA_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEX_SESSION_ID",
+    "HERMES_SESSION_ID",
+    "OPENCLAW_SESSION_ID",
+    "GH_CLI_SESSION_ID",
+];
+
+/// Strip every host session variable from a child command's environment.
+/// Used for the detached daemon, which is shared by all sessions and must not
+/// answer as the one that spawned it (#433, #517).
+pub(crate) fn strip_host_session_env(cmd: &mut std::process::Command) {
+    for var in HOST_SESSION_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+/// The session a call names: its own `session_id`, trimmed, or none. The
+/// daemon's environment is never consulted: one daemon serves every session,
+/// and the harness plugin stamps the caller's real id on the call.
+pub(crate) fn caller_session_id(supplied: Option<&str>) -> Option<String> {
+    supplied
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> String {
     let id = match required_str(&args, "id") {
         Ok(v) => v.to_string(),
@@ -5438,9 +5819,11 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     }
     // A claim without a session has no holder identity to exclude others
     // with: refuse before any state is read or written, and never persist
-    // an empty session_id.
+    // an empty session_id. The id is the caller's own: one daemon serves every
+    // session, so its environment cannot name the caller, and the harness
+    // plugin stamps the real id between the agent and the daemon.
     let session = match required_str(&args, "session_id") {
-        Ok(v) => v.to_string(),
+        Ok(v) => v.trim().to_string(),
         Err(e) => return e,
     };
     // Judge the raw namespace (and the whole claim payload) before resolution:
@@ -5581,6 +5964,41 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                 .await
                 {
                     return e;
+                }
+            }
+            // Refresh the session map even when the claim is idempotent: a
+            // missing/stale session-map entry (e.g. after cleanup race) must be
+            // restored so this session's context lookup resolves to its own task.
+            let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+            let registry_root = registry_project_root(&store, &namespace).await;
+            let session_root = if let Some(ref exp) = explicit_root {
+                scope
+                    .worktree
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| Some(resolve_session_root_dir(exp)))
+            } else {
+                registry_root.clone()
+            };
+            if let Some(root) = session_root {
+                if session_root_denied(
+                    &root,
+                    &namespace,
+                    registry_root.as_deref(),
+                    &session_home_dirs(),
+                )
+                .is_none()
+                {
+                    let golden = collect_golden_rules(&store, &namespace, None).await;
+                    refresh_active_session_file(
+                        &store,
+                        &root,
+                        &namespace,
+                        &golden,
+                        Some((&id, &task.payload)),
+                        None,
+                    )
+                    .await;
                 }
             }
             let mut body = json!({
@@ -6033,9 +6451,7 @@ pub async fn handle_task_update(
                 // claim while it moves.
                 else if from == Status::Open && to == Status::InProgress {
                     let mut moved = moved;
-                    let caller_session = arg_str(&args, "session_id")
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.to_string());
+                    let caller_session = caller_session_id(arg_str(&args, "session_id"));
                     let obj = task_obj_mut(&mut moved.payload);
                     let unclaimed = obj
                         .get("session_id")
@@ -6702,6 +7118,15 @@ pub async fn handle_task_complete(
         return Err(rejection.to_string());
     }
 
+    // The caller's own session id, as claim and update take it: it names the
+    // session in the completion's history entry and receipt.
+    let caller_session = caller_session_id(arg_str(&args, "session_id"));
+
+    // Resolve the effective row id before taking the claim lock, exactly
+    // as claim and update do: two spellings of one task must contend on the
+    // same lock, or a case-variant completion can run its whole
+    // load -> extract -> save sequence concurrently with a claim or update
+    // holding the canonical spelling's lock.
     let effective_id = match resolve_task_effective_id(&store, &namespace, &id).await {
         Ok(effective) => effective,
         Err(e) => return Err(e),
@@ -7465,19 +7890,34 @@ pub async fn handle_task_complete(
         return Err(blocked_message(&id));
     }
 
+    // Emit site 3. "The task gave way to the lesson" -- the same `Superseded`
+    // a correction uses, because both are a row being replaced by a row that
+    // carries forward what it established. Only this path emits: Path 1 and
+    // Path 2 add an edge to a memory that already existed, and there is no
+    // move to announce.
+    //
+    // After the gate, not before it: the pulse claims the transition landed,
+    // so a Lock 2 refusal above must leave the bus silent rather than send
+    // every subscriber down a chain that does not exist. The ordering is the
+    // invariant -- nothing re-derives it from the adjacent check. The emit
+    // itself sits below, after the parent save: a follow-up failure or a
+    // failed save must not announce a supersede that never landed.
+
+    // The completing session travels into the "done" history entry: without
+    // it the claim/exclusivity trail stops at the finish line.
+    let caller_session = caller_session.clone().or_else(|| {
+        task.task_field("session_id")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    });
+
+    // With the edge in place the ExtractionRequired guard is satisfied.
     let from_status = task.status();
     let actor = task
         .task_field("assignee")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown")
         .to_string();
-    let caller_session = arg_str(&args, "session_id")
-        .map(|s| s.to_string())
-        .or_else(|| {
-            task.task_field("session_id")
-                .and_then(|v| v.as_str())
-                .map(String::from)
-        });
     let ctx = Ctx {
         reason: reason.clone(),
         extraction_edge_exists: true,
@@ -7745,15 +8185,13 @@ pub async fn handle_task_complete(
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("complete-{}", id))
         .to_string();
-    let session_for_receipt = arg_str(&args, "session_id")
-        .map(String::from)
-        .unwrap_or_else(|| {
-            completed
-                .task_field("session_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        });
+    let session_for_receipt = caller_session.clone().unwrap_or_else(|| {
+        completed
+            .task_field("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    });
     {
         let mut r = TASK_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
         let binding =
@@ -10522,6 +10960,26 @@ mod tests {
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::store::LadybugStore;
 
+    /// The shared daemon is spawned detached by a session: every harness
+    /// session variable is stripped from the child command so it cannot
+    /// inherit the starter's identity (#433 point 1, #517).
+    #[test]
+    fn daemon_spawn_strips_every_host_session_var() {
+        let mut cmd = std::process::Command::new("true");
+        strip_host_session_env(&mut cmd);
+        let removed: std::collections::HashMap<std::ffi::OsString, Option<std::ffi::OsString>> =
+            cmd.get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+                .collect();
+        for var in HOST_SESSION_ENV_VARS {
+            assert_eq!(
+                removed.get(std::ffi::OsStr::new(var)),
+                Some(&None),
+                "{var} must be removed from the daemon environment"
+            );
+        }
+    }
+
     /// R5: an "installed" hook must carry the executable bit, so fixtures
     /// asserting `hook_installed: true` install it the way the installer does.
     fn write_exec_hook(path: &std::path::Path, content: &str) {
@@ -12501,6 +12959,9 @@ exit 0
                             "title": "active task",
                             "task_type": "task",
                             "priority": 1,
+                            // The dispatch's session: the resolver's own-claim
+                            // tier, so the receipt still attributes here (#603).
+                            "session_id": "ses",
                         }
                     }),
                 },
@@ -12716,11 +13177,12 @@ exit 0
         assert!(recent[1].as_str().unwrap().ends_with(":parser"));
     }
 
-    /// Panel C15: when no caller task context reaches the generic dispatch,
-    /// the first-match fallback must be stable (lowest task id), not whichever
-    /// row `store.list` happened to return first.
+    /// Panel C15, #603: when no caller task context reaches the generic
+    /// dispatch and no task sits in the caller's folder, the receipt is
+    /// unattributed rather than borrowing a namespace task the resolver, the
+    /// snapshot, and the guard would never give this caller.
     #[tokio::test]
-    async fn receipt_fallback_uses_stable_first_in_progress_task() {
+    async fn receipt_credits_no_task_when_no_caller_context_matches() {
         use crate::guard::testkit::MockStore;
         use crate::task::tool_receipts::build_dispatch_receipt;
 
@@ -12772,8 +13234,8 @@ exit 0
         .expect("valid ledger");
         assert_eq!(
             ledger["events"][0]["task_id"].as_str(),
-            Some("a-task"),
-            "fallback must be deterministic (lowest task id), not first insertion"
+            Some(""),
+            "no task is credited when the caller holds none in its folder"
         );
     }
 
@@ -12955,6 +13417,50 @@ exit 0
             receipt_attributed_task(&tmp).as_deref(),
             Some("b-task"),
             "worktree-only match must beat the lowest-id fallback"
+        );
+    }
+
+    /// A task outside the caller's folder is not the caller's task: when the
+    /// caller holds none and no task is in its folder, the receipt stays
+    /// unattributed rather than crediting another session's work elsewhere.
+    /// Lookup credit follows the same resolver rules as the snapshot and the
+    /// guard; there is no namespace-wide last tier (#603).
+    #[tokio::test]
+    async fn receipt_does_not_credit_a_task_outside_the_callers_folder() {
+        use crate::guard::testkit::MockStore;
+        use crate::task::tool_receipts::build_dispatch_receipt;
+
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        let ns = "C15ForeignFolderAttribution";
+        seed_attributed_task(
+            &store,
+            ns,
+            "a-task",
+            Some("session-alpha"),
+            Some("other-root"),
+        )
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let caller_root = tmp.path().to_str().unwrap().to_string();
+        let fields = build_dispatch_receipt(
+            "evt-c15-foreign".to_string(),
+            1,
+            "session-beta".to_string(),
+            ns.to_string(),
+            "neurostrata_locate".to_string(),
+            "q",
+            &json!({"memories": [{"id": "m1"}]}).to_string(),
+            false,
+            1,
+        );
+        record_tool_receipt(&store, fields, Some(&caller_root)).await;
+
+        assert_ne!(
+            receipt_attributed_task(&tmp).as_deref(),
+            Some("a-task"),
+            "a task held by another session in another folder must not be credited"
         );
     }
 
@@ -15599,6 +16105,50 @@ exit 0
         );
     }
 
+    /// One daemon serves every session, so its own environment names at most
+    /// the session that started it. A claim from any other session must still
+    /// succeed and record that session as the holder.
+    #[tokio::test]
+    async fn a_shared_daemon_accepts_every_sessions_claim() {
+        struct RestoreEnv(Option<String>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("NEUROSTRATA_SESSION_ID", v),
+                    None => std::env::remove_var("NEUROSTRATA_SESSION_ID"),
+                }
+            }
+        }
+        let store = store_with_namespace("MyProj").await;
+        // A first claim runs any one-time process setup before the variable
+        // below is set, so the second claim sees it.
+        let warm = create_task(&store, "MyProj", "warm-up", 2).await;
+        let _ = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": warm, "assignee": "agent-w", "session_id": "ses_w" }),
+            store.clone(),
+        )
+        .await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let _restore = RestoreEnv(std::env::var("NEUROSTRATA_SESSION_ID").ok());
+        std::env::set_var("NEUROSTRATA_SESSION_ID", "ses_a");
+        let reply = handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
+            store.clone(),
+        )
+        .await;
+        drop(_restore);
+
+        assert!(reply.contains("\"status\": \"in_progress\""), "{}", reply);
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(
+            payload.metadata["task"]["session_id"].as_str(),
+            Some("ses_b"),
+            "the caller's session holds the claim: {:?}",
+            payload.metadata["task"]
+        );
+    }
+
     #[tokio::test]
     async fn same_session_reclaim_is_idempotent() {
         let store = store_with_namespace("MyProj").await;
@@ -16374,8 +16924,8 @@ exit 0
         // The per-session map moves with the claim: the new holder has the
         // entry, the old worktree has none.
         assert_eq!(
-            session(&new)["sessions"],
-            json!({ "ses_b": { "task_id": id, "status": "in_progress" } }),
+            sessions_shape(&session(&new)),
+            json!({ "ses_b": { "task_id": id, "status": "in_progress", "task_ids": [id] } }),
             "{}",
             session(&new)
         );
@@ -16435,10 +16985,10 @@ exit 0
 
         let file = stored_session(root.path());
         assert_eq!(
-            file["sessions"],
+            sessions_shape(&file),
             json!({
-                "s1": { "task_id": t1, "status": "in_progress" },
-                "s2": { "task_id": t2, "status": "in_progress" }
+                "s1": { "task_id": t1, "status": "in_progress", "task_ids": [t1] },
+                "s2": { "task_id": t2, "status": "in_progress", "task_ids": [t2] }
             }),
             "{file}"
         );
@@ -16463,8 +17013,8 @@ exit 0
         assert!(completed.is_ok(), "{completed:?}");
         let file = stored_session(root.path());
         assert_eq!(
-            file["sessions"],
-            json!({ "s2": { "task_id": t2, "status": "in_progress" } }),
+            sessions_shape(&file),
+            json!({ "s2": { "task_id": t2, "status": "in_progress", "task_ids": [t2] } }),
             "{file}"
         );
         assert_eq!(file["task_id"], json!(t2), "{file}");
@@ -16508,8 +17058,8 @@ exit 0
         assert!(blocked.contains("\"blocked\""), "{blocked}");
         let file = stored_session(root.path());
         assert_eq!(
-            file["sessions"],
-            json!({ "s2": { "task_id": t2, "status": "in_progress" } }),
+            sessions_shape(&file),
+            json!({ "s2": { "task_id": t2, "status": "in_progress", "task_ids": [t2] } }),
             "{file}"
         );
     }
@@ -16578,15 +17128,17 @@ exit 0
         refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
         let file = stored_session(root.path());
         assert_eq!(
-            file["sessions"],
-            json!({ "s1": { "task_id": t1, "status": "in_progress" } }),
+            sessions_shape(&file),
+            json!({ "s1": { "task_id": t1, "status": "in_progress", "task_ids": [t1] } }),
             "{file}"
         );
     }
 
-    /// A snapshot checks the sessions' entries without holding the session-file
-    /// lock: one row read per entry must not hold up other session-file
-    /// writes. Only an entry already found stale is read again under the lock.
+    /// A snapshot's stale-claim scan reads rows without holding the
+    /// session-file lock (#517); the guarded reads that pick and revalidate
+    /// the active claim stay under it, because completions take the same
+    /// lock and only an under-lock re-read can keep a completion that lands
+    /// between the phases from being overwritten by a stale snapshot.
     #[tokio::test]
     async fn the_stale_entry_check_reads_rows_outside_the_session_file_lock() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
@@ -16613,34 +17165,406 @@ exit 0
         let seen = lock_free.clone();
         let this_test = std::thread::current().id();
         let _clear = ClearHook;
-        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(move || {
-            if std::thread::current().id() != this_test {
-                return;
-            }
-            let free = (0..200).any(|_| {
-                SESSION_FILE_LOCK.try_lock().is_ok() || {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    false
+        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |site: &'static str| {
+                if std::thread::current().id() != this_test {
+                    return;
                 }
-            });
-            seen.lock().unwrap().push(free);
-        }));
+                let free = (0..200).any(|_| {
+                    SESSION_FILE_LOCK.try_lock().is_ok() || {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        false
+                    }
+                });
+                seen.lock().unwrap().push((site, free));
+            }));
         refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
         drop(_clear);
 
         let reads = lock_free.lock().unwrap().clone();
-        // Three entries read before the lock, then the one stale entry again.
-        assert_eq!(
-            reads,
-            vec![true, true, true, false],
-            "lock free per row read"
+        // The stale-claim scan runs before the lock. The guarded reads
+        // (candidates, revalidated) stay under it on purpose: completions
+        // take the same lock, so re-reading under it is what keeps a
+        // completion that lands between the phases from being overwritten
+        // by a stale snapshot (#517).
+        assert!(
+            !reads.is_empty(),
+            "expected the scan's row reads, got {reads:?}"
+        );
+        assert!(
+            reads
+                .iter()
+                .filter(|(site, _)| site != &"candidates" && site != &"revalidated")
+                .all(|&(_, free)| free),
+            "every stale-claim read runs lock-free: {reads:?}"
+        );
+        assert!(
+            reads.iter().any(|(site, _)| *site == "scan"),
+            "the pre-lock scan must fire: {reads:?}"
         );
         assert_eq!(
-            stored_session(root.path())["sessions"],
+            sessions_shape(&stored_session(root.path())),
             json!({
-                "s1": { "task_id": t1, "status": "in_progress" },
-                "s2": { "task_id": t2, "status": "in_progress" }
+                "s1": { "task_id": t1, "status": "in_progress", "task_ids": [t1] },
+                "s2": { "task_id": t2, "status": "in_progress", "task_ids": [t2] }
             })
+        );
+    }
+
+    /// `session_updated_at` must speak one clock -- epoch milliseconds -- for
+    /// every shape the session file has ever stored: legacy integer seconds,
+    /// millisecond integers, ISO strings at second precision, and ISO
+    /// strings with fractional seconds (#517).
+    #[test]
+    fn session_updated_at_normalizes_every_shape_to_epoch_millis() {
+        let seconds = 1_767_225_600_i64;
+        let millis = seconds * 1_000;
+        assert_eq!(
+            session_updated_at(Some(&json!(seconds))),
+            Some(millis),
+            "legacy integer entries are epoch seconds"
+        );
+        assert_eq!(
+            session_updated_at(Some(&json!(millis + 500))),
+            Some(millis + 500),
+            "millisecond integers stay millisecond-true"
+        );
+        assert_eq!(
+            session_updated_at(Some(&json!("2026-01-01T00:00:00Z"))),
+            Some(millis),
+            "ISO strings parse to milliseconds"
+        );
+        assert_eq!(
+            session_updated_at(Some(&json!("2026-01-01T00:00:00.500Z"))),
+            Some(millis + 500),
+            "fractional seconds keep their milliseconds"
+        );
+        assert_eq!(session_updated_at(None), None);
+    }
+
+    /// A call's session is the id it supplied; a blank or absent id names
+    /// no session.
+    #[test]
+    fn a_calls_session_is_the_id_it_supplied() {
+        assert_eq!(
+            caller_session_id(Some(" ses-b ")),
+            Some("ses-b".to_string())
+        );
+        assert_eq!(caller_session_id(Some("   ")), None);
+        assert_eq!(caller_session_id(None), None);
+    }
+
+    /// An earlier claim's delayed refresh must not replace the session's
+    /// newer primary: the entry's recorded claim time orders promotion
+    /// (#517).
+    #[test]
+    fn a_delayed_earlier_claim_does_not_replace_the_newer_primary() {
+        let root = git_checkout();
+        let path = test_session_path(root.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "namespace": "MyProj",
+                "task_id": "MyProj-tnew",
+                "session_id": "ses_1",
+                "sessions": {
+                    "ses_1": {
+                        "task_id": "MyProj-tnew",
+                        "status": "in_progress",
+                        "updated_at": 1_767_225_600_500_i64,
+                        "task_updated_at": 1_780_000_000_000_i64,
+                        "task_ids": ["MyProj-tnew"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // A refresh of the OLDER claim (January) lands after the newer
+        // claim's entry (June) was written.
+        let older = MemoryPayload {
+            content: "older work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses_1",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }
+            }),
+        };
+        persist_session_file_dropping_stale(
+            root.path(),
+            "MyProj",
+            &[],
+            Some(("MyProj-told", &older)),
+            &[],
+            None,
+            &session_home_dirs(),
+        );
+        let entry = stored_session(root.path())["sessions"]["ses_1"].clone();
+        assert_eq!(
+            entry["task_id"],
+            json!("MyProj-tnew"),
+            "the newer claim stays primary"
+        );
+        assert_eq!(
+            entry["task_ids"],
+            json!(["MyProj-tnew", "MyProj-told"]),
+            "the older claim is recorded without taking the primary slot"
+        );
+    }
+
+    /// A same-session reclaim that lands between the cleanup's row read and
+    /// its write keeps its claim: the stamps carry millisecond resolution,
+    /// so a reclaim inside the same second still reads as newer than the
+    /// observation (#517).
+    #[tokio::test]
+    async fn a_same_second_reclaim_survives_cleanup() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let root = git_checkout();
+        let session_path = test_session_path(root.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &session_path,
+            json!({
+                "namespace": "MyProj",
+                "task_id": id,
+                "session_id": "ses_1",
+                "updated_at": "2026-01-01T00:00:00Z",
+                "sessions": {
+                    "ses_1": {
+                        "task_id": id,
+                        "status": "in_progress",
+                        "updated_at": 1_767_225_600_i64,
+                        "task_ids": [id]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Between the phases the same session reclaims the task: a real
+        // persist of the live claim, exactly as a reclaiming snapshot would.
+        let reclaim_root = root.path().to_path_buf();
+        let reclaim_id = id.clone();
+        set_clear_phase_hook(Some(Box::new(move |_path: &std::path::Path| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let payload = MemoryPayload {
+                content: "the work".to_string(),
+                user_id: "kenton".to_string(),
+                memory_type: "task".to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata: json!({
+                    "task": {
+                        "status": "in_progress",
+                        "session_id": "ses_1",
+                        "updated_at": machine::timestamp()
+                    }
+                }),
+            };
+            persist_session_file_dropping_stale(
+                &reclaim_root,
+                "MyProj",
+                &[],
+                Some((reclaim_id.as_str(), &payload)),
+                &[],
+                None,
+                &session_home_dirs(),
+            );
+        })));
+        let _guard = ClearPhaseHookGuard;
+
+        // The row is not in progress (open), so cleanup wants to clear it.
+        clear_finished_task_from_session_file(&store, "MyProj", &id, &[root.path().to_path_buf()])
+            .await;
+
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["task_id"],
+            json!(id),
+            "the same-second reclaim keeps the top-level claim"
+        );
+        assert_eq!(
+            file["sessions"]["ses_1"]["task_id"],
+            json!(id),
+            "the same-second reclaim keeps its session entry"
+        );
+    }
+
+    /// A claim that lands between the stale scan and the session-file write
+    /// keeps its entry: the drop is guarded by the scan's observation time
+    /// instead of a second store read under the lock (#517).
+    #[tokio::test]
+    async fn a_reclaim_between_scan_and_write_survives_the_stale_drop() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        // The file names the task as ses_1's claim, but the row is open, so
+        // the scan lists the entry as stale.
+        let session_path = test_session_path(root.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &session_path,
+            json!({
+                "namespace": "MyProj",
+                "task_id": id,
+                "session_id": "ses_1",
+                "sessions": {
+                    "ses_1": {
+                        "task_id": id,
+                        "status": "in_progress",
+                        "updated_at": 1_767_225_600_i64,
+                        "task_ids": [id]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // The first scan read fires the hook: the session re-claims the task
+        // exactly as a live claim would, re-stamping its entry after the
+        // scan's observation.
+        let hook_root = root.path().to_path_buf();
+        let hook_id = id.clone();
+        let fired = Arc::new(std::sync::Mutex::new(false));
+        let seen_fired = fired.clone();
+        let this_test = std::thread::current().id();
+        // The hook is process-wide: clear it when this test ends.
+        struct ScanHook;
+        impl Drop for ScanHook {
+            fn drop(&mut self) {
+                *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _clear = ScanHook;
+        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |site: &'static str| {
+                if site != "scan" || std::thread::current().id() != this_test {
+                    return;
+                }
+                {
+                    let mut fired = seen_fired.lock().unwrap();
+                    if *fired {
+                        return;
+                    }
+                    *fired = true;
+                }
+                let payload = MemoryPayload {
+                    content: "the work".to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "task".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({
+                        "task": {
+                            "status": "in_progress",
+                            "session_id": "ses_1",
+                            "updated_at": machine::timestamp()
+                        }
+                    }),
+                };
+                persist_session_file_dropping_stale(
+                    &hook_root,
+                    "MyProj",
+                    &[],
+                    Some((hook_id.as_str(), &payload)),
+                    &[],
+                    None,
+                    &session_home_dirs(),
+                );
+            }));
+        refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
+
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["sessions"]["ses_1"]["task_id"],
+            json!(id),
+            "the reclaim that landed mid-scan keeps its entry: {file}"
+        );
+    }
+
+    /// The cleanup's row and sibling reads run outside the session-file
+    /// lock: a slow store must not hold up other session-file writes
+    /// (#517).
+    #[tokio::test]
+    async fn cleanup_reads_rows_outside_the_session_file_lock() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let sibling = create_task(&store, "MyProj", "held sibling", 2).await;
+        let root = git_checkout();
+        let session_path = test_session_path(root.path());
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &session_path,
+            json!({
+                "namespace": "MyProj",
+                "task_id": id,
+                "session_id": "ses_1",
+                "sessions": {
+                    "ses_1": {
+                        "task_id": id,
+                        "status": "in_progress",
+                        "updated_at": 1_767_225_600_i64,
+                        "task_ids": [id, sibling]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // The hook is process-wide: count only this test's thread, and retry
+        // the lock briefly so another test holding it is not read as ours.
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let lock_free = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lock_free.clone();
+        let this_test = std::thread::current().id();
+        let _clear = ClearHook;
+        *STALE_READ_HOOK.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Box::new(move |site: &'static str| {
+                if std::thread::current().id() != this_test {
+                    return;
+                }
+                let free = (0..200).any(|_| {
+                    SESSION_FILE_LOCK.try_lock().is_ok() || {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        false
+                    }
+                });
+                seen.lock().unwrap().push((site, free));
+            }));
+
+        clear_finished_task_from_session_file(&store, "MyProj", &id, &[root.path().to_path_buf()])
+            .await;
+        drop(_clear);
+
+        let reads = lock_free.lock().unwrap().clone();
+        // The row read plus the sibling validation: every store read ran
+        // with the session-file lock free.
+        assert!(
+            reads.len() >= 2,
+            "expected the row and sibling reads, got {reads:?}"
+        );
+        assert!(
+            reads.iter().all(|&(_, free)| free),
+            "every store read ran outside the session-file lock: {reads:?}"
         );
     }
 
@@ -16658,13 +17582,13 @@ exit 0
         claim_from(&store, &t1, "s1", root.path()).await;
         claim_from(&store, &t2, "s2", root.path()).await;
         let both = json!({
-            "s1": { "task_id": t1, "status": "in_progress" },
-            "s2": { "task_id": t2, "status": "in_progress" }
+            "s1": { "task_id": t1, "status": "in_progress", "task_ids": [t1] },
+            "s2": { "task_id": t2, "status": "in_progress", "task_ids": [t2] }
         });
         refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
-        assert_eq!(stored_session(root.path())["sessions"], both);
+        assert_eq!(sessions_shape(&stored_session(root.path())), both);
         refresh_active_session_file(&store, root.path(), "MyProj", &[], None, Some(&t1)).await;
-        assert_eq!(stored_session(root.path())["sessions"], both);
+        assert_eq!(sessions_shape(&stored_session(root.path())), both);
 
         // A third session claims and finishes its task elsewhere in the
         // folder's history: its cleanup leaves s1 and s2 alone.
@@ -16682,10 +17606,10 @@ exit 0
         )
         .await;
         assert!(completed.is_ok(), "{completed:?}");
-        assert_eq!(stored_session(root.path())["sessions"], both);
+        assert_eq!(sessions_shape(&stored_session(root.path())), both);
         clear_finished_task_from_session_file(&store, "MyProj", &t3, &[root.path().to_path_buf()])
             .await;
-        assert_eq!(stored_session(root.path())["sessions"], both);
+        assert_eq!(sessions_shape(&stored_session(root.path())), both);
     }
 
     /// Claims from two sessions landing at once both keep their entry: every
@@ -16712,10 +17636,10 @@ exit 0
             .expect("no claim deadlocked");
             let file = stored_session(root.path());
             assert_eq!(
-                file["sessions"],
+                sessions_shape(&file),
                 json!({
-                    "s1": { "task_id": t1, "status": "in_progress" },
-                    "s2": { "task_id": t2, "status": "in_progress" }
+                    "s1": { "task_id": t1, "status": "in_progress", "task_ids": [t1] },
+                    "s2": { "task_id": t2, "status": "in_progress", "task_ids": [t2] }
                 }),
                 "iteration {iteration}: {file}"
             );
@@ -16766,6 +17690,22 @@ exit 0
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_else(|| json!({}))
+    }
+
+    /// The `sessions` map with each entry's non-deterministic `updated_at`
+    /// field removed, so assertions compare only the deterministic claim
+    /// fields (`task_id`, `status`, `task_ids`).
+    fn sessions_shape(file: &Value) -> Value {
+        let mut out = Map::new();
+        if let Some(sessions) = file.get("sessions").and_then(Value::as_object) {
+            for (session, entry) in sessions {
+                let mut entry = entry.as_object().cloned().unwrap_or_default();
+                entry.remove("updated_at");
+                entry.remove("task_updated_at");
+                out.insert(session.clone(), Value::Object(entry));
+            }
+        }
+        Value::Object(out)
     }
 
     async fn seed_filterable_injection(

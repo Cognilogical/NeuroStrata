@@ -470,6 +470,14 @@ test('working-set GC keeps host registration and marks file/tool touches', async
     const { mod, hooks } = await registerOpenClawGc(root)
     assert.equal(typeof hooks.beforeFileOp, 'function')
     assert.equal(typeof hooks.onTurnEnd, 'function')
+    // The host names this conversation's session on the hook event: only a
+    // host-provided id may scope the working set (#517).
+    await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'neurostrata_task_claim',
+      tool_input: { id: 'task-openclaw-gc' },
+      session_id: 'ses-openclaw-gc'
+    })
     assert.deepEqual(
       await hooks.beforeFileOp({
         type: 'write',
@@ -496,7 +504,8 @@ test('working-set GC onTurnEnd upserts mutable content', async () => {
     const turn = {
       role: 'assistant',
       content: 'host text',
-      turnId: 'turn-openclaw-1'
+      turnId: 'turn-openclaw-1',
+      sessionId: 'ses-openclaw-gc'
     }
     await hooks.onTurnEnd(turn)
     assert.match(turn.content, /\[NeuroStrata Active Context\]/)
@@ -507,6 +516,55 @@ test('working-set GC onTurnEnd upserts mutable content', async () => {
     assert.equal(
       turn.content.split('[NeuroStrata Active Context]').length - 1,
       1
+    )
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
+test("a task tool's caller-supplied session id never scopes the working set", async () => {
+  const root = markerTempDir('ns-openclaw-foreign-ses-')
+  try {
+    writeOpenClawWorkingSetParent(root)
+    const { mod, hooks } = await registerOpenClawGc(root)
+    // The host event omits its session id; only the tool's caller-controlled
+    // input names one, and those must not become this session's identity.
+    await mod.default.handleHookEvent({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'neurostrata_task_claim',
+      tool_input: { id: 'task-x', session_id: 'ses-foreign' }
+    })
+    await hooks.beforeFileOp({ type: 'write', path: 'src/a.ts', content: 'x' })
+    const state = JSON.parse(
+      readFileSync(gcJoin(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    )
+    assert.equal(
+      state.working_set,
+      undefined,
+      'no foreign-scoped working set is created'
+    )
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
+test('turn content never names the working-set session', async () => {
+  const root = markerTempDir('ns-openclaw-turn-ses-')
+  try {
+    writeOpenClawWorkingSetParent(root)
+    const { mod, hooks } = await registerOpenClawGc(root)
+    const turn = {
+      role: 'assistant',
+      content: 'ran neurostrata_task_claim with session_id: "ses-foreign"',
+      turnId: 'turn-openclaw-turn-ses'
+    }
+    await hooks.onTurnEnd(turn)
+    assert.equal(
+      turn.content,
+      'ran neurostrata_task_claim with session_id: "ses-foreign"',
+      'no foreign-scoped frame is injected from turn content'
     )
     mod.resetState()
   } finally {
