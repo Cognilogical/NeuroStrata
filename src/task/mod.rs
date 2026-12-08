@@ -8467,9 +8467,7 @@ pub(crate) fn hook_is_newer_version(content: &str) -> bool {
 /// Real scaffold hashes are always 64 hex chars; an all-zero, wrong-length, or
 /// malformed value marks a stale/legacy hook, not a newer binary version.
 fn is_placeholder_sha(sha: &str) -> bool {
-    sha.len() != 64
-        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-        || sha.bytes().all(|b| b == b'0')
+    sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) || sha.bytes().all(|b| b == b'0')
 }
 
 /// True when `content` is a NeuroStrata hook whose embedded hash matches the
@@ -8994,7 +8992,11 @@ fn hook_hygiene_reading_env(
 /// content is preserved and the scaffold is NOT written. Also skips the rewrite
 /// if the hook carries a marker from a newer/different binary version
 /// (MEDIUM 4822961583).
-fn replace_stale_hook(target: &std::path::Path, backup_path: &std::path::Path, scaffold: &str) -> bool {
+fn replace_stale_hook(
+    target: &std::path::Path,
+    backup_path: &std::path::Path,
+    scaffold: &str,
+) -> bool {
     // Step 1: backup the current content
     if std::fs::copy(target, backup_path).is_err() {
         tracing::warn!("failed to back up stale hook at {}", target.display());
@@ -9013,12 +9015,16 @@ fn replace_stale_hook(target: &std::path::Path, backup_path: &std::path::Path, s
     // where a newer binary's hook is present (MEDIUM 4822961583).
     // We compare against the scaffold because we only call this when the
     // original content was known-stale (is_current_hook returned false).
-    if current.contains("NeuroStrata pre-commit hook") || current.contains("NeuroStrata task gate") {
+    if current.contains("NeuroStrata pre-commit hook") || current.contains("NeuroStrata task gate")
+    {
         // The re-read found a NeuroStrata marker — if it's our scaffold marker,
         // the file hasn't been externally updated to a new version; if it's a
         // different marker, we must not downgrade it.
         if hook_is_newer_version(&current) {
-            tracing::warn!("stale hook at {} carries a newer-version marker; preserving it", target.display());
+            tracing::warn!(
+                "stale hook at {} carries a newer-version marker; preserving it",
+                target.display()
+            );
             // restore the backup? Or just leave. We'll leave the target as-is
             // and let the next invocation try again.
             return false;
@@ -9121,7 +9127,9 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
         if replace_stale_hook(&target, &bak, &SCAFFOLDED_PRE_PUSH_HOOK) {
             statuses.push(format!("HOOKS: updated pre-push (stale -> v{})", version));
         } else {
-            statuses.push(format!("HOOKS: skipped pre-push rewrite (concurrent update)",));
+            statuses.push(format!(
+                "HOOKS: skipped pre-push rewrite (concurrent update)",
+            ));
         }
         return statuses.join("\n");
     }
