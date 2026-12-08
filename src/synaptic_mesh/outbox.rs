@@ -183,6 +183,19 @@ pub struct OutboxEntry {
     pub bus_key: Option<String>,
 }
 
+impl OutboxEntry {
+    /// The outbox generation that produced this entry, parsed from the
+    /// per-effect dedup key (`generation:seq:leg`). Two entries are only
+    /// sequence-comparable when they share this origin; `None` for entries
+    /// written before the key existed.
+    pub fn bus_generation(&self) -> Option<u64> {
+        self.bus_key
+            .as_deref()
+            .and_then(|key| key.split(':').next())
+            .and_then(|generation| generation.parse().ok())
+    }
+}
+
 /// Serialises `append` and `mark_committed` so a compaction can never lose an
 /// entry an append landed mid-flight (see module docs' "Concurrency").
 static OUTBOX_LOCK: Mutex<()> = Mutex::new(());

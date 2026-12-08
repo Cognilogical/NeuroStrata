@@ -576,6 +576,7 @@ mod tests {
             relationships: vec![],
             update_id: Uuid::new_v4(),
             bus_seq: None,
+            bus_generation: None,
             origin_mesh_epoch: 2,
             trust: Trust::Trusted,
             signature: None,

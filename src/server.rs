@@ -8748,6 +8748,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 relationships: rels_converted,
                 update_id: Uuid::parse_str(&update_id).unwrap_or(id),
                 bus_seq: None,
+                bus_generation: None,
                 origin_mesh_epoch,
                 trust: trust_enum,
                 signer_did: None,

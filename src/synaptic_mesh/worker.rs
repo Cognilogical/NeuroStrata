@@ -353,8 +353,21 @@ fn apply_one(
         //   and leave the first author's file untouched.
         let is_taxonomy = matches!(entry.memory_type.as_str(), "thesis" | "concept");
         let foreign_author = existing.lifecycle.created_by != node_id;
+        // Sequences are per-outbox counters, not a global clock: two nodes'
+        // outboxes, and a recreated outbox on one node, each number their own
+        // events from 1. Compare sequences only when both sides name the same
+        // origin; a record written before the origin was recorded keeps the
+        // previous global comparison.
+        let same_origin = match (existing.bus_generation, record.bus_generation) {
+            (Some(committed), Some(incoming)) => committed == incoming,
+            _ => true,
+        };
         let independent_collision = (foreign_author && (entry.op == OP_CREATED || is_taxonomy))
-            || (is_taxonomy && entry.op == OP_CREATED && existing.content != record.content);
+            || (is_taxonomy && entry.op == OP_CREATED && existing.content != record.content)
+            // A different origin re-defining the same deterministic id is a
+            // concurrent definition even when `created_by` matches: a recreated
+            // outbox keeps the node id but restarts its sequence.
+            || (!same_origin && entry.op == OP_CREATED);
 
         // Durable revision ids are UUIDv5 derived from a bus key: they carry
         // NO chronological ordering. Order by the durable event's sequence;
@@ -363,12 +376,19 @@ fn apply_one(
         // instead of rolling a newer lifecycle back. Do not let an unrelated
         // outbox history suppress an independent collision before conflict
         // handling can preserve it.
-        let stale = match (existing.bus_seq, record.bus_seq) {
-            (Some(committed), Some(incoming)) => incoming <= committed,
-            (None, None) => existing.update_id > record.update_id,
-            // One side has no durable identity: the durable/live operation is
-            // the later mutation, never a stale replay of a durable one.
-            (Some(_), None) | (None, Some(_)) => false,
+        let stale = if !same_origin {
+            // Two independent counters: neither is "later", so a lower number
+            // is not a stale replay. Applying it is the only correct reading;
+            // suppression here is how a foreign archive used to vanish.
+            false
+        } else {
+            match (existing.bus_seq, record.bus_seq) {
+                (Some(committed), Some(incoming)) => incoming <= committed,
+                (None, None) => existing.update_id > record.update_id,
+                // One side has no durable identity: the durable/live operation
+                // is the later mutation, never a stale replay of a durable one.
+                (Some(_), None) | (None, Some(_)) => false,
+            }
         };
         if stale && !independent_collision {
             return Ok((ApplyOutcome::AlreadyApplied, None));
@@ -633,6 +653,7 @@ fn build_record(
         // re-applying an entry produces byte-identical output.
         update_id: entry.stable_op_id,
         bus_seq: entry.bus_seq,
+        bus_generation: entry.bus_generation(),
         origin_mesh_epoch: epoch,
         trust: trust_from(&entry.metadata),
         signature: None,
@@ -2479,6 +2500,7 @@ mod tests {
             relationships: vec![],
             update_id: Uuid::now_v7(),
             bus_seq: None,
+            bus_generation: None,
             origin_mesh_epoch: 1,
             trust: Trust::Untrusted,
             signature: None,
@@ -2797,5 +2819,71 @@ mod tests {
             variant.content,
             json!("Node B competing concept definition")
         );
+    }
+
+    /// Two outboxes are independent counters. A lower sequence from a different
+    /// origin is not a stale replay: before origin scoping, a foreign archive
+    /// numbered 1 against a record numbered 100 was consumed as AlreadyApplied
+    /// and the record stayed Active.
+    #[test]
+    fn a_lower_sequence_from_another_outbox_applies_instead_of_being_dropped() {
+        let (mesh, outbox) = fixture("cross-origin-lifecycle", None);
+        let id = Uuid::now_v7();
+
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.bus_seq = Some(100);
+        create.bus_key = Some("1:100:create".to_string());
+        outbox.append(&create).unwrap();
+        let first = drain_once(&outbox, &mesh, "node-a").unwrap();
+        assert_eq!(first.applied, 1, "{first:?}");
+
+        // Node B's own outbox restarts at 1; its archive is still the later
+        // mutation even though the number is smaller.
+        let mut archive = created(&id.to_string(), shareable_metadata());
+        archive.op = OP_ARCHIVED.to_string();
+        archive.bus_seq = Some(1);
+        archive.bus_key = Some("2:1:retire".to_string());
+        archive.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:1:retire");
+        outbox.append(&archive).unwrap();
+        let second = drain_once(&outbox, &mesh, "node-b").unwrap();
+
+        assert_eq!(
+            second.applied, 1,
+            "a foreign archive must apply, not be read as stale: {second:?}"
+        );
+        assert_eq!(second.conflicted, 0, "{second:?}");
+        let record = stored_record(&mesh, &id);
+        assert_eq!(record.lifecycle.state, LifecycleState::Archived);
+    }
+
+    /// A recreated outbox keeps the node id but restarts its sequence, so the
+    /// same author can present a different generation. A new definition must
+    /// reach collision handling instead of being dropped as stale.
+    #[test]
+    fn a_recreated_outbox_cannot_overwrite_an_existing_definition() {
+        let (mesh, outbox) = fixture("recreated-outbox-definition", None);
+        let id = Uuid::now_v7();
+
+        let mut first = created(&id.to_string(), shareable_metadata());
+        first.bus_seq = Some(100);
+        first.bus_key = Some("1:100:create".to_string());
+        outbox.append(&first).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        let mut second = created(&id.to_string(), shareable_metadata());
+        second.content = "a different definition from a recreated outbox".to_string();
+        second.bus_seq = Some(1);
+        second.bus_key = Some("2:1:create".to_string());
+        second.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:1:create");
+        outbox.append(&second).unwrap();
+        let report = drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        assert_eq!(report.applied, 0, "must not overwrite: {report:?}");
+        assert_eq!(
+            report.conflicted, 1,
+            "must preserve the second definition: {report:?}"
+        );
+        let record = stored_record(&mesh, &id);
+        assert_eq!(record.content, json!("the memory text"));
     }
 }
