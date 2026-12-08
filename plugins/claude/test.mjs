@@ -1180,3 +1180,147 @@ test('cli hook ignores an invalid NEUROSTRATA_NAMESPACE (#400)', () => {
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+// ── Session lifecycle reports (session ownership plan 4) ────────────────
+import { spawn as spawnAsync } from 'node:child_process'
+
+/** Runs the hook runner without blocking this process's event loop, so a
+ *  daemon stand-in in this process can answer it. */
+function runHookAsync(event, cwd, env) {
+  return new Promise((done) => {
+    const started = Date.now()
+    const child = spawnAsync(process.execPath, [RUNNER], { cwd, env })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', (c) => (stdout += c))
+    child.stderr.on('data', (c) => (stderr += c))
+    child.on('close', (status) =>
+      done({ status, stdout, stderr, ms: Date.now() - started })
+    )
+    child.stdin.end(JSON.stringify(event))
+  })
+}
+
+/** mode: 'down' (nothing listens), a status code, 'hang', or a JSON reply. */
+function lifecycleStandIn(mode) {
+  if (mode === 'down')
+    return Promise.resolve({ endpoint: 'http://127.0.0.1:1/mcp', close() {} })
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      if (req.url === '/session/event') {
+        if (mode === 'hang') return
+        if (typeof mode === 'number') {
+          res.writeHead(mode)
+          res.end()
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(mode))
+        return
+      }
+      res.writeHead(503)
+      res.end()
+    })
+  })
+  return new Promise((done) =>
+    server.listen(0, '127.0.0.1', () =>
+      done({
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        close() {
+          server.closeAllConnections?.()
+          server.close()
+        }
+      })
+    )
+  )
+}
+
+function lifecycleRepo(endpoint) {
+  const base = canonicalTempDir('ns-claude-lifecycle-')
+  buildLayout(base, ['repo neurostrata-dir'])
+  const repo = under(base, 'repo')
+  writeFileSync(
+    join(repo, '.NeuroStrata', 'neurostrata-plugin.json'),
+    JSON.stringify({ endpoint, namespace: 'LifecycleNs' })
+  )
+  return { base, repo }
+}
+
+test('lifecycle report never blocks the hook', async () => {
+  for (const mode of ['down', 404, 'hang']) {
+    const daemon = await lifecycleStandIn(mode)
+    const { base, repo } = lifecycleRepo(daemon.endpoint)
+    try {
+      const env = runnerEnv({ CLAUDE_PROJECT_DIR: repo, CLAUDE_PID: '4242' })
+      for (const [name, extra] of [
+        ['SessionEnd', { reason: 'clear' }],
+        ['PreCompact', { trigger: 'manual' }]
+      ]) {
+        const run = await runHookAsync(
+          { hook_event_name: name, session_id: 'ses-a', cwd: repo, ...extra },
+          repo,
+          env
+        )
+        assert.equal(run.status, 0, `${mode} ${name}: ${run.stderr}`)
+        assert.deepEqual(JSON.parse(run.stdout), {}, `${mode} ${name}`)
+        assert.ok(run.ms < 3000, `${mode} ${name} took ${run.ms} ms`)
+      }
+      const start = await runHookAsync(
+        {
+          hook_event_name: 'SessionStart',
+          session_id: 'ses-b',
+          source: 'clear',
+          cwd: repo
+        },
+        repo,
+        env
+      )
+      assert.equal(start.status, 0, `${mode} SessionStart: ${start.stderr}`)
+      assert.equal(
+        JSON.parse(start.stdout).hookSpecificOutput.hookEventName,
+        'SessionStart'
+      )
+    } finally {
+      daemon.close()
+      rmSync(base, { recursive: true, force: true })
+    }
+  }
+})
+
+test('the working-set session start frame lists them too', async () => {
+  const daemon = await lifecycleStandIn({
+    ok: true,
+    did: [],
+    skipped: null,
+    handoffs: [
+      {
+        task_id: 'neurostrata-t1',
+        title: 'Parser',
+        reason: 'clear',
+        note: 'handoff (clear, 2026-12-08T10:00:00Z): status in_progress.'
+      }
+    ]
+  })
+  const { base, repo } = lifecycleRepo(daemon.endpoint)
+  try {
+    const run = await runHookAsync(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-b',
+        source: 'startup',
+        cwd: repo
+      },
+      repo,
+      runnerEnv({ CLAUDE_PROJECT_DIR: repo })
+    )
+    assert.equal(run.status, 0, run.stderr)
+    const context = JSON.parse(run.stdout).hookSpecificOutput.additionalContext
+    assert.match(context, /\[NeuroStrata Handoffs\]/)
+    assert.match(context, /neurostrata-t1 \(Parser\): handoff \(clear, /)
+  } finally {
+    daemon.close()
+    rmSync(base, { recursive: true, force: true })
+  }
+})

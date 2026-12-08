@@ -192,6 +192,12 @@ async function main() {
     await writeStdout(JSON.stringify({ continue: true }));
     return;
   }
+  // Session start, end and compaction are reported to the daemon (claims
+  // follow `/clear`, handoffs are written); a failed report never changes
+  // the reply.
+  if (["SessionStart", "SessionEnd", "PreCompact"].includes(name) && typeof mod.lifecycleHookStep === "function") {
+    await mod.lifecycleHookStep(name, event, process.env).catch(() => "");
+  }
   await writeStdout(JSON.stringify(noOpReply(name)));
 }
 main().catch(async (err) => {
@@ -5618,6 +5624,26 @@ mod tests {
 
     /// PR #388: the OpenCode runner must pass the same effective config the
     /// loader and `namespace resolve` use, not the stale registration alone.
+    #[test]
+    fn the_embedded_runner_routes_session_lifecycle_events() {
+        // Every runner reports the three lifecycle events through the one
+        // core step, so the rule lives in core only.
+        for (harness, runner) in [
+            ("embedded", CLI_HOOK_RUNNER_MJS),
+            ("claude", CLAUDE_CLI_HOOK_RUNNER_MJS),
+            ("codex", CODEX_CLI_HOOK_RUNNER_MJS),
+            ("github-cli", GITHUB_CLI_CLI_HOOK_RUNNER_MJS),
+        ] {
+            assert!(
+                runner.contains("mod.lifecycleHookStep(name, event,"),
+                "{harness} runner does not report session lifecycle events"
+            );
+        }
+        assert!(CLI_HOOK_RUNNER_MJS
+            .contains(r#"["SessionStart", "SessionEnd", "PreCompact"].includes(name)"#));
+        assert!(CORE_INDEX_JS.contains("export async function lifecycleHookStep("));
+    }
+
     #[test]
     fn installed_runner_reads_opencodes_effective_config_first() {
         assert!(CLI_HOOK_RUNNER_MJS.contains("HARNESS === \"opencode\""));
