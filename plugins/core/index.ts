@@ -9763,16 +9763,17 @@ export async function reportSessionStart(
  * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
  * or undefined. `session.created` in the folder reports a start that
  * replaces nothing (`/new` opens a new session beside the old one); a
- * subagent's child session (`parentID`) is not tracked, its calls count as
+ * subagent's child session (`parentID`) is not reported, its calls count as
  * the parent's. `session.compaction.ended` reports `compact`;
- * `session.deleted` reports `end`. Both carry only the session id, so they
- * count only for sessions this folder saw start (`known`). Plain exit sends
- * no event, so those claims age out.
+ * `session.deleted` reports `end`. Both count for any session but one seen
+ * starting in another folder or as a child (`notOurs`), or whose event
+ * names another folder: a session resumed after the plugin subscribed sends
+ * no `session.created`. Plain exit sends no event, so those claims age out.
  */
 export function openCodeSessionReport(
   event: unknown,
   folder: string,
-  known: Set<string>
+  notOurs: Set<string>
 ): SessionEventBody | undefined {
   const e = asRecord(event)
   const data = asRecord(e.data)
@@ -9781,22 +9782,25 @@ export function openCodeSessionReport(
   const where =
     asString(asRecord(data.location).directory) ??
     asString(asRecord(e.location).directory)
+  const elsewhere = where !== undefined && !sameFolder(where, folder)
   const base = { namespace: config.namespace, session_id: session, folder }
   switch (asString(e.type)) {
     case 'session.created':
-      if (!where || !sameFolder(where, folder) || asString(data.parentID))
+      if (!where || elsewhere || asString(data.parentID)) {
+        notOurs.add(session)
         return undefined
-      known.add(session)
+      }
+      notOurs.delete(session)
       return { ...base, kind: 'start' }
     case 'session.compaction.ended': {
-      if (!known.has(session)) return undefined
+      if (elsewhere || notOurs.has(session)) return undefined
       const reason = asString(data.reason)
       return reason
         ? { ...base, kind: 'compact', reason }
         : { ...base, kind: 'compact' }
     }
     case 'session.deleted':
-      if (!known.delete(session)) return undefined
+      if (elsewhere || notOurs.delete(session)) return undefined
       return { ...base, kind: 'end', reason: 'deleted' }
     default:
       return undefined
@@ -9814,10 +9818,10 @@ export async function watchOpenCodeSessions(
 ): Promise<void> {
   const events = stream as AsyncIterable<unknown> | undefined
   if (!events || typeof events[Symbol.asyncIterator] !== 'function') return
-  const known = new Set<string>()
+  const notOurs = new Set<string>()
   try {
     for await (const event of events) {
-      const body = openCodeSessionReport(event, folder, known)
+      const body = openCodeSessionReport(event, folder, notOurs)
       if (body && mcpClient) await mcpClient.sendSessionEvent(body, folder)
     }
   } catch {

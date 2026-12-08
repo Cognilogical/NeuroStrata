@@ -1302,3 +1302,49 @@ test('opencode /new reports a start that replaces nothing', async () => {
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('opencode reports compaction and deletion of a session it did not see start', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-resumed-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        // A session resumed after the plugin subscribed: no session.created.
+        subscribe: () =>
+          stream([
+            {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_r', reason: 'auto', location: here }
+            },
+            // Another folder's session is still not ours.
+            {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_x', location: { directory: tmpdir() } }
+            },
+            { type: 'session.deleted', data: { sessionID: 'ses_r' } }
+          ])
+      }
+    })
+    await settle(daemon.reports, 2)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.reason]),
+      [
+        ['compact', 'ses_r', 'auto'],
+        ['end', 'ses_r', 'deleted']
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
