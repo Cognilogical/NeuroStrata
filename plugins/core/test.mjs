@@ -8329,6 +8329,7 @@ const wsState = (scope, overrides = {}) => ({
   session_id: scope.sessionId,
   epoch: scope.epoch,
   turn_seq: 0,
+  rule_window_seq: 0,
   active_turn_id: null,
   recent_event_ids: [],
   max_frame_bytes: 4096,
@@ -9191,6 +9192,50 @@ describe('working-set GC cycles, sweep, and rendering', () => {
         `rule ${i} arrives on call ${i}`
       )
     assert.notEqual(frames[0].fingerprint, frames[1].fingerprint)
+  })
+
+  it('rotates the deferred Golden Rules window on consecutive tool calls that do not advance the turn', async () => {
+    const root = canonicalTempDir('ns-core-ws-deferred-rotate-')
+    try {
+      const scope = wsScope(root)
+      const rules = Array.from({ length: 5 }, (_, i) =>
+        wsNode(`rule:deferred-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+          label: `r${i}`,
+          summary: 's'.repeat(512)
+        })
+      )
+      wsParent(root, wsState(scope, { roots: rules }))
+      const cycle = (eventId) =>
+        runWorkingSetToolCycle({
+          scope,
+          eventId,
+          toolName: 'Bash',
+          toolInput: { command: 'true' },
+          rawText: 'ok\n',
+          outputIsText: true,
+          isError: false,
+          advanceTurn: false
+        })
+      const first = await cycle('rotate-1')
+      const second = await cycle('rotate-2')
+      assert.ok(first.frame.includes('[NeuroStrata Golden Rule Manifest]'))
+      assert.ok(second.frame.includes('[NeuroStrata Golden Rule Manifest]'))
+      const firstDeferred = (frame) =>
+        frame.split('\n').find((line) => line.startsWith('  - rule:'))
+      assert.notEqual(
+        firstDeferred(first.frame),
+        firstDeferred(second.frame),
+        'consecutive tool calls must show the next deferred rule'
+      )
+      assert.equal((await loadWorkingSet(scope)).rule_window_seq, 2)
+      assert.equal(
+        (await loadWorkingSet(scope)).turn_seq,
+        0,
+        'tool cycles must not advance the TTL turn'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   it('renders the handoff note before the Golden Rules', () => {

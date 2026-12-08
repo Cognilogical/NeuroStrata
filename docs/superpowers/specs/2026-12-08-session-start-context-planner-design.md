@@ -98,8 +98,9 @@ intentional: it replaces, it does not duplicate.
 
 When even the shortened Golden Rules cannot fit, the frame renders the
 manifest (`count`, `ids_sha256`, expand hint) and then a window of the rules
-themselves. The window starts at `turn_seq % count`; `turn_seq` is persisted
-and advances on every tool cycle, so each later tool call starts where the
+themselves. The window starts at `(turn_seq + rule_window_seq) % count`:
+`turn_seq` advances with turns, and `rule_window_seq` advances on every tool
+cycle that does not advance a turn, so each later tool call starts where the
 previous one stopped and every rule is delivered within `count` calls. The
 manifest keeps the set identifiable while the window drains it.
 

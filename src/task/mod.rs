@@ -315,12 +315,16 @@ pub fn pack_golden_rules(
     for rule in golden_rules {
         let content = rule.payload.content.replace('\n', " ");
         let room = max_bytes.saturating_sub(used);
+        // Charge the joining newline up front: every consumer renders one
+        // line per entry, so a line that exactly fills the raw room would
+        // still overrun the budget by its separator.
+        let fits = |line: &str| line.len() + 1 <= room;
         let whole = render(rule, &content);
-        let line = if whole.len() <= room {
+        let line = if fits(&whole) {
             Some(whole)
         } else {
             let shortened = render(rule, &first_sentence(&content));
-            (shortened.len() <= room).then_some(shortened)
+            fits(&shortened).then_some(shortened)
         };
         match line {
             Some(line) => {
@@ -417,13 +421,40 @@ mod session_start_section_tests {
     fn pack_falls_back_to_the_first_sentence_not_a_mid_sentence_cut() {
         let long_tail = "Second sentence that would be sliced in the middle. ".repeat(20);
         let rules = [rule("a", &format!("First sentence. {long_tail}"))];
-        // Room for the first sentence only.
-        let budget = "a: First sentence.".len();
+        // Room for the first sentence only, plus the newline that joins it.
+        let budget = "a: First sentence.".len() + 1;
         let (lines, dropped) = pack_golden_rules(&rules, budget, |r, snippet| {
             format!("{}: {}", r.id, snippet)
         });
         assert_eq!(dropped, 0);
         assert_eq!(lines, vec!["a: First sentence.".to_string()]);
+    }
+
+    #[test]
+    fn pack_never_exceeds_the_budget_on_an_exact_fill_boundary() {
+        let rules = [rule("a", "first rule"), rule("b", "second rule")];
+        let first = "a: first rule";
+        let second = "b: second rule";
+        // The second line exactly fills the remaining raw room, but the
+        // newline joining it to the block does not fit: it must be dropped
+        // rather than charged after it was already accepted.
+        let budget = first.len() + 1 + second.len();
+        let (lines, dropped) = pack_golden_rules(&rules, budget, |r, snippet| {
+            format!("{}: {}", r.id, snippet)
+        });
+        assert_eq!(lines, vec![first.to_string()]);
+        assert_eq!(dropped, 1);
+        let packed: usize = lines.iter().map(|line| line.len() + 1).sum();
+        assert!(packed <= budget, "packed {packed} exceeds budget {budget}");
+
+        // One byte more and the same line fits exactly, with no overrun.
+        let (lines, dropped) = pack_golden_rules(&rules, budget + 1, |r, snippet| {
+            format!("{}: {}", r.id, snippet)
+        });
+        assert_eq!(lines.len(), 2);
+        assert_eq!(dropped, 0);
+        let packed: usize = lines.iter().map(|line| line.len() + 1).sum();
+        assert_eq!(packed, budget + 1);
     }
 
     #[test]

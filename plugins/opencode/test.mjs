@@ -997,6 +997,109 @@ test('hook runner injects the working-set context at SessionStart', async () => 
   }
 })
 
+test('hook runner rotates the deferred Golden Rules window on PostToolUse', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const { createHash } = await import('node:crypto')
+  const { fileURLToPath } = await import('node:url')
+  const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
+  const root = canonicalTempDir('ns-oc-cli-tool-')
+  try {
+    writeMarker(root, 'gc-opencode')
+    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    const projectId = createHash('sha256').update(root, 'utf8').digest('hex')
+    const mkRule = (i) => {
+      const id = `rule:deferred-${i}-${'x'.repeat(900)}`
+      const summary = 's'.repeat(512)
+      const expand = 'neurostrata_get_snapshot'
+      const node = {
+        id,
+        kind: 'golden_rule',
+        label: `r${i}`,
+        summary,
+        governing_ids: [],
+        byte_cost: 0,
+        last_touched_turn: 0,
+        expand_tool: expand
+      }
+      node.byte_cost = Buffer.byteLength(
+        `[Root] ${id} | ${summary} | expand:${expand}\n`
+      )
+      return node
+    }
+    writeFileSync(
+      join(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({
+        namespace: 'gc-opencode',
+        session_id: 'ses-oc-cli',
+        task_id: 'task-oc-cli',
+        status: 'in_progress',
+        working_set: {
+          version: 1,
+          project_id: projectId,
+          namespace: 'gc-opencode',
+          session_id: 'ses-oc-cli',
+          epoch: 0,
+          turn_seq: 0,
+          rule_window_seq: 0,
+          active_turn_id: null,
+          recent_event_ids: [],
+          max_frame_bytes: 4096,
+          max_idle_turns: 3,
+          used_frame_bytes: 0,
+          frame_fingerprint: '0'.repeat(64),
+          last_injected_fingerprint: '0'.repeat(64),
+          roots: Array.from({ length: 5 }, (_, i) => mkRule(i)),
+          young_gen: [],
+          evicted_stubs: [],
+          edges: [],
+          tool_output_stubs: [],
+          tool_output_digests: []
+        }
+      })
+    )
+    const env = { ...process.env }
+    delete env.NEUROSTRATA_NAMESPACE
+    delete env.NEUROSTRATA_HOOK_EVENT
+    const run = (toolUseId) => {
+      const call = spawnSync(process.execPath, [runner], {
+        input: JSON.stringify({
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-oc-cli',
+          cwd: root,
+          tool_name: 'Bash',
+          tool_input: { command: 'true' },
+          tool_response: 'ok\n',
+          tool_use_id: toolUseId
+        }),
+        cwd: root,
+        env,
+        encoding: 'utf8',
+        timeout: 30000
+      })
+      assert.equal(call.status, 0, call.stderr)
+      return JSON.parse(call.stdout).hookSpecificOutput.additionalContext
+    }
+    const first = run('call-1')
+    const second = run('call-2')
+    assert.match(first, /\[NeuroStrata Golden Rule Manifest\]/)
+    assert.match(second, /\[NeuroStrata Golden Rule Manifest\]/)
+    const deferred = (frame) =>
+      frame.split('\n').find((line) => line.startsWith('  - rule:'))
+    assert.notEqual(
+      deferred(first),
+      deferred(second),
+      'consecutive tool calls must show the next deferred rule'
+    )
+    const saved = JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    )
+    assert.equal(saved.working_set.rule_window_seq, 2)
+    assert.equal(saved.working_set.turn_seq, 0)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // ── Task 5: OpenCode V2 3-tier projection, prompt activation, compaction ──
 test('OpenCode V2 context projects tier 0 into system and tier 2 into message tail', async () => {
   const root = canonicalTempDir('ns-opencode-v2-tier-')

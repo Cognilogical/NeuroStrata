@@ -2827,6 +2827,9 @@ export interface WorkingSetState {
   session_id: string
   epoch: number
   turn_seq: number
+  /** Rotation cursor for the deferred Golden Rule window. It is separate from
+   *  the turn clock so tool calls rotate rules without aging the working set. */
+  rule_window_seq: number
   active_turn_id: string | null
   recent_event_ids: string[]
   max_frame_bytes: 4096
@@ -2894,6 +2897,7 @@ const STATE_KEYS = [
   'session_id',
   'epoch',
   'turn_seq',
+  'rule_window_seq',
   'active_turn_id',
   'recent_event_ids',
   'max_frame_bytes',
@@ -3095,6 +3099,7 @@ function wsBlankState(scope: WorkingSetScope): WorkingSetState {
     session_id: scope.sessionId,
     epoch: scope.epoch,
     turn_seq: 0,
+    rule_window_seq: 0,
     active_turn_id: null,
     recent_event_ids: [],
     max_frame_bytes: WORKING_SET_MAX_FRAME_BYTES,
@@ -3409,8 +3414,10 @@ function wsValidateState(
     !rec ||
     !wsExactKeys(
       rec,
-      STATE_KEYS.filter((key) => key !== 'edges'),
-      ['edges']
+      STATE_KEYS.filter(
+        (key) => key !== 'edges' && key !== 'rule_window_seq'
+      ),
+      ['edges', 'rule_window_seq']
     )
   )
     return null
@@ -3424,6 +3431,7 @@ function wsValidateState(
     return null
   if (
     !wsU32(rec.turn_seq) ||
+    (Object.hasOwn(rec, 'rule_window_seq') && !wsU32(rec.rule_window_seq)) ||
     !wsU32(rec.used_frame_bytes) ||
     rec.used_frame_bytes > WORKING_SET_MAX_FRAME_BYTES
   )
@@ -3562,6 +3570,8 @@ function wsValidateState(
     session_id: scope.sessionId,
     epoch: scope.epoch,
     turn_seq: rec.turn_seq,
+    // Additive rotation cursor: absent in caches written before it existed.
+    rule_window_seq: (rec.rule_window_seq as number | undefined) ?? 0,
     active_turn_id: rec.active_turn_id,
     recent_event_ids: [...rec.recent_event_ids],
     max_frame_bytes: WORKING_SET_MAX_FRAME_BYTES,
@@ -4902,11 +4912,15 @@ export function renderWorkingSetFrame(
       const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
       goldenLines.push(manifest)
       // Rules the frame could not hold still arrive: each call renders the
-      // window after the last one, chosen by the persisted turn, so later
+      // window after the last one. The rotation cursor advances on every tool
+      // cycle (turn_seq alone stalls when tool cycles are not turns), so later
       // tool calls show the rules this one left out.
       const availableBytes =
         WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest)
-      const start = golden.length > 0 ? state.turn_seq % golden.length : 0
+      const start =
+        golden.length > 0
+          ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
+          : 0
       const rotated = [...golden.slice(start), ...golden.slice(0, start)]
       let deferredUsed = 0
       for (const node of rotated) {
@@ -5927,6 +5941,11 @@ export async function runWorkingSetToolCycle(input: {
   }
   const state = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
+  // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
+  // the deferred-rule window still advances on every call.
+  if (!input.advanceTurn)
+    state.rule_window_seq =
+      state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1
   const final = wsFinalize(state, scope, parent)
   const changed =
     final.fingerprint !== beforeFingerprint &&
