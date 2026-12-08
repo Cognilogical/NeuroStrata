@@ -475,8 +475,9 @@ state (live, stale, ended). It lives in `src/formal_kernel.rs`
 (`evaluate_claim_decision`), with Lean theorems in
 `proofs/NeuroStrata/TaskClaim.lean` and one parity row per branch in
 `tests/lean_parity_test.rs`. The holder's own session revives a claim its own
-`end` closed (`ReviveOwnEnded`), unless another session has claimed the task
-since. Another session's live claim is refused until it goes stale or the
+session end closed (`ReviveOwnEnded`), unless another session has claimed the
+task since. Nothing records a session end yet, so this branch is inert until
+the /clear handover does (session ownership plan 4). Another session's live claim is refused until it goes stale or the
 holder releases it. An explicit takeover is not part of this change.
 
 **How a claim ends.** Release ends it `released`. Completion ends it

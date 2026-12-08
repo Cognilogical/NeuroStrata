@@ -281,6 +281,12 @@ pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Optio
 
 /// Liveness of the claim. A legacy claim follows the task `updated_at` rule;
 /// any other claim follows its own `seen_at`.
+///
+/// `EndedByHolderSession` (the holder's own session revives its claim,
+/// `ReviveOwnEnded`) needs an end with reason `SessionEnded`, which nothing
+/// writes yet: the branch is inert until session end is recorded with the
+/// /clear handover (session ownership plan 4). Every end written today
+/// (released, completed, stale, taken over) reads as `EndedOther`.
 pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     if claim.legacy {
         return by_task_update(task_updated_at, now);
