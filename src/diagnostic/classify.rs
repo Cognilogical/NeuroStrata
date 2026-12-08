@@ -44,13 +44,15 @@ pub fn classify_namespace_targets(
         for edge in edge_specs(&m.payload.metadata) {
             match classify_target(&known, &edge.target_id) {
                 TargetClass::Materialized => summary.materialized += 1,
-                // Post-ingest normalization stores own-namespace targets in
-                // this plain form on purpose; it resolves to the active
-                // generation's node and has nothing left to normalize.
-                TargetClass::Declared(_)
-                    if crate::parser::ingest::is_unpinned_own_target(
+                // Post-ingest normalization stores own-namespace targets as
+                // plain `ns::path`. Such a target counts as stored only when
+                // it resolves to a node of that same path (generation aside);
+                // one reached through a different path still needs fixing.
+                TargetClass::Declared(ref resolved)
+                    if crate::parser::ingest::is_stored_plain_target(
                         namespace,
                         &edge.target_id,
+                        resolved,
                     ) =>
                 {
                     summary.materialized += 1
@@ -268,5 +270,23 @@ mod tests {
         ];
         let s = classify_namespace_targets("other", &memories);
         assert_eq!(s.declared, 1);
+    }
+
+    #[test]
+    fn classify_namespace_targets_counts_a_plain_target_resolved_to_another_path_as_declared() {
+        // Resolution reaches `ns::3::src/x.rs` through the suffix `src/x.rs`,
+        // but no node is stored as `ns::missing/src/x.rs`.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::missing/src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories);
+        assert_eq!(s.materialized, 0);
+        assert_eq!(s.declared, 1);
+        assert_eq!(s.declared_targets, vec!["ns::3::src/x.rs".to_string()]);
     }
 }

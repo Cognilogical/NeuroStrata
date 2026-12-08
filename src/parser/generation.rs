@@ -156,6 +156,18 @@ pub fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
     split_scoped_id(declared).is_none() && own_namespace_path(namespace, declared).is_some()
 }
 
+/// Whether `declared` is already the stored form of the node it `resolved`
+/// to: a plain own-namespace target whose resolution, with its generation
+/// segment removed, gives back `declared` itself. This is exactly when
+/// post-ingest normalization leaves the target unchanged. A plain target that
+/// resolution reaches through a different path (a suffix match) is not stored.
+pub fn is_stored_plain_target(namespace: &str, declared: &str, resolved: &str) -> bool {
+    if resolved.is_empty() || !is_unpinned_own_target(namespace, declared) {
+        return false;
+    }
+    unpinned_target(resolved).as_deref().unwrap_or(resolved) == declared
+}
+
 /// Spellings an exact-mode target may bind, in order: the declared id first,
 /// then its own-namespace-stripped alias. Verbatim must win because an exported
 /// note's own id can itself begin with the namespace (`ns::7::path`); stripping
@@ -336,6 +348,26 @@ mod tests {
         assert!(!is_unpinned_own_target("ns", "ns::3::src/lib.rs"));
         assert!(!is_unpinned_own_target("ns", "other::src/lib.rs"));
         assert!(!is_unpinned_own_target("ns", "src/lib.rs"));
+    }
+
+    #[test]
+    fn a_plain_target_is_stored_only_when_it_resolves_to_its_own_path() {
+        assert!(is_stored_plain_target(
+            "ns",
+            "ns::src/x.rs",
+            "ns::3::src/x.rs"
+        ));
+        assert!(!is_stored_plain_target(
+            "ns",
+            "ns::missing/src/x.rs",
+            "ns::3::src/x.rs"
+        ));
+        assert!(!is_stored_plain_target("ns", "ns::src/x.rs", ""));
+        assert!(!is_stored_plain_target(
+            "ns",
+            "ns::3::src/x.rs",
+            "ns::3::src/x.rs"
+        ));
     }
 
     #[test]

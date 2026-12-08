@@ -33,8 +33,8 @@ use tree_sitter::{Parser, Query, StreamingIterator};
 // functions through the path they already use.
 pub use crate::parser::generation::{
     exact_target_match, exact_target_match_fallible, exact_target_spellings, generation_key,
-    generation_scoped_id, ingest_version, is_unpinned_own_target, logical_path_of,
-    own_namespace_path, sha256_hex, split_scoped_id, symbol_id, unpinned_target,
+    generation_scoped_id, ingest_version, is_stored_plain_target, is_unpinned_own_target,
+    logical_path_of, own_namespace_path, sha256_hex, split_scoped_id, symbol_id, unpinned_target,
     NAMESPACE_SEPARATOR,
 };
 
