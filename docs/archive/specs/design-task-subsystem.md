@@ -436,6 +436,55 @@ a claim. The release is an explicit act: `neurostrata_task_update` with
 Open` unclaim edge), and the supersede reply names the successor id and that
 call, so the claim is released deliberately rather than by accident.
 
+### 5.3.1 The claim object
+
+A claim is one structured object at `metadata.task.claim`, written by
+`task_claim` and kept by `task_update` and `task_complete`
+(`src/task/claim.rs`). Its fields:
+
+| Field        | Meaning                                                                                                                                                              |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `holder`     | `session_id`, plus `agent_id` when a subagent holds it                                                                                                               |
+| `worktree`   | worktree the claim was taken in                                                                                                                                      |
+| `branch`     | branch the claim was taken on                                                                                                                                        |
+| `claimed_at` | when this holder took the task                                                                                                                                       |
+| `seen_at`    | the holder's own last call                                                                                                                                           |
+| `ended`      | absent while held; else `reason` (`released`, `completed`, `handed_over`, `session_ended`, `stale`, `taken_over`), `at`, and `by`/`note` for a takeover or hand-over |
+| `history`    | earlier holders, oldest first, each with `holder`, `claimed_at` and how it `ended`                                                                                   |
+
+**Liveness.** A claim is live when its holder's own `seen_at` is younger than
+`gate::STALE_AFTER_SECS` (3600 s). The holder's own `task_claim`,
+`task_update` and `task_complete` renew `seen_at`, at most once per 300 s
+(`SEEN_AT_REFRESH_SECS`). A note from another session never renews it.
+
+**Legacy rows.** A row with only the old fields reads as a claim with unknown
+`claimed_at` and `seen_at`. Its liveness keeps the earlier rule, the task's
+`updated_at`, and holder checks do not apply to it until it is claimed again.
+
+**Callers with no session id** (absent, empty or `"unknown"`) keep the earlier
+code path for that call and write no claim object.
+
+**Decisions.** Whether a claim call takes, renews, revives, hands over or
+refuses, and whether a caller may change the status, is one pure function of
+the caller's relation to the holder (holder, other, none; a caller is the
+holder when the session ids match, whatever the agent id) and the claim's
+state (live, stale, ended). It lives in `src/formal_kernel.rs`
+(`evaluate_claim_decision`), with Lean theorems in
+`proofs/NeuroStrata/TaskClaim.lean` and one parity row per branch in
+`tests/lean_parity_test.rs`. The holder's own session revives a claim its own
+`end` closed (`ReviveOwnEnded`), unless another session has claimed the task
+since. Another session's live claim is taken over at once only with
+`takeover: true` and a `reason`, which the history records.
+
+**How a claim ends.** Release ends it `released`. Completion ends it
+`completed`; a done row keeps the old fields as before. A takeover of a stale
+holder archives that holder in `history` as `stale`.
+
+**Compatibility copy.** `assignee`, `session_id`, `branch` and `worktree` on
+`metadata.task` remain only for the push gate and older readers. They are a
+copy of the claim, read and written only in `src/task/claim.rs`; the test
+`the_compatibility_fields_are_touched_only_in_claim_rs` enforces it.
+
 The counts describe the namespace's task rows, retired ones included and
 counted apart in `counts.retired`; the violations describe the live ones.
 
