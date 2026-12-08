@@ -34,10 +34,11 @@ use serde_json::json;
 /// memory, so a reader can find the trail without guessing from the content.
 const GUARD_EVENT_TYPE: &str = "guard_event";
 
-/// The id suffix every audit row carries. The trailing part is a fresh v4 per
-/// call, which is what makes the no-dedup guarantee structural rather than a
-/// promise: `upsert` MERGEs on id, so a unique id is the only thing stopping a
-/// second guard call on one trace from overwriting the first.
+/// The id suffix every audit row carries. A live call's trailing part is a
+/// fresh v4, which is what makes the no-dedup guarantee structural rather
+/// than a promise: a unique id is the only thing stopping a second guard call
+/// on one trace from landing on the first. A durable delivery's trailing part
+/// is its outbox identity instead (see `audit_id`).
 const GUARD_EVENT_ID_PREFIX: &str = "guard_event";
 
 /// The `user_id` a machine-written row carries. `system` is the same value the
@@ -94,14 +95,17 @@ impl MemorySubscriber for GuardEventLog {
         // from this same pulse -- so the row lands where the call was made, not
         // where the subscriber was constructed.
         let namespace = ctx.namespace;
+        let delivery = crate::events::current_delivery();
+        let id = audit_id(namespace, delivery);
         // `append_record`, not `upsert`: the row is new and declares nothing
         // to resolve, and the bus abandons this write at 250 ms. Measured on
         // a large store, `upsert`'s pre-write reads ran it to 170-373 ms
         // (median), and a write cancelled before its statement starts is lost.
-        ctx.store
+        let written = ctx
+            .store
             .append_record(
                 namespace,
-                &audit_id(namespace, crate::events::current_delivery()),
+                &id,
                 vec![0.0; self.dimensions],
                 audit_payload(
                     namespace,
@@ -113,8 +117,51 @@ impl MemorySubscriber for GuardEventLog {
                     ctx.ts,
                 ),
             )
-            .await
+            .await;
+        let Err(error) = written else {
+            return Ok(());
+        };
+        // A durable retry can find its own row: the bus abandoned an earlier
+        // attempt at 250 ms, but that write still committed. The fixed id
+        // names one outbox entry, so a row there recording this call means
+        // the delivery already happened. Failing it would keep the entry
+        // pending and the dispatcher retrying it forever.
+        if is_durable_audit(delivery) {
+            if let Ok(Some((_, row))) = ctx.store.get(namespace, &id).await {
+                if records_this_call(&row, trace_id, action_type, *payload_hash, verdict) {
+                    return Ok(());
+                }
+            }
+        }
+        Err(error)
     }
+}
+
+fn is_durable_audit(delivery: Option<DurableDelivery>) -> bool {
+    matches!(
+        delivery,
+        Some(DurableDelivery {
+            class: EventClass::Audit,
+            ..
+        })
+    )
+}
+
+/// Whether a committed audit row records the same call as this pulse. The
+/// timestamp is left out on purpose: the bus stamps each attempt afresh, and
+/// the committed row keeps the first attempt's.
+fn records_this_call(
+    row: &MemoryPayload,
+    trace_id: &str,
+    action_type: &str,
+    payload_hash: u32,
+    verdict: &str,
+) -> bool {
+    row.memory_type == GUARD_EVENT_TYPE
+        && row.metadata["trace_id"] == json!(trace_id)
+        && row.metadata["action_type"] == json!(action_type)
+        && row.metadata["payload_hash"] == json!(payload_hash)
+        && row.metadata["verdict"] == json!(verdict)
 }
 
 /// One row's id, owned by the namespace the call was made in.
@@ -125,8 +172,9 @@ impl MemorySubscriber for GuardEventLog {
 ///
 /// A durable delivery gets a deterministic, namespace-qualified id derived from
 /// its generation and sequence (`<namespace>::guard_event::<generation>::<seq>`),
-/// so a replay after the upsert but before the offset advance MERGEs into the
-/// same row instead of creating a second one. The lossy path keeps a fresh v4
+/// so a replay after the write but before the offset advance cannot create a
+/// second row: `append_record` refuses the id, and `handle` acks the replay
+/// when the row it finds records the same call. The lossy path keeps a fresh v4
 /// per call (`<namespace>::guard_event::<uuid>`): two calls sharing a
 /// `trace_id` are still two rows, because the id is the only thing standing
 /// between a retry and a silently overwritten audit trail.
@@ -532,5 +580,102 @@ mod tests {
 
         assert_eq!(store.writes(), (1, 0, 0), "one append, no put, no upsert");
         assert_eq!(bus.metrics().subscriber_failures, 0);
+    }
+
+    /// One durable audit delivery, run the way the dispatcher runs it: with
+    /// the outbox identity in scope, against the real store.
+    async fn deliver(
+        store: &LadybugStore,
+        namespace: &str,
+        delivery: DurableDelivery,
+        pulse: &ThalamicPulse,
+    ) -> Result<(), SubscriberError> {
+        let subscriber = GuardEventLog::new(TEST_DIMENSIONS);
+        let ctx = SubscriberContext::new(store, namespace, chrono::Utc::now().timestamp());
+        crate::events::with_delivery(
+            Some(delivery),
+            subscriber.handle(pulse, &RecursionToken::root(), &ctx),
+        )
+        .await
+    }
+
+    fn audit_delivery(generation: u64, seq: u64) -> DurableDelivery {
+        DurableDelivery {
+            class: EventClass::Audit,
+            seq,
+            generation,
+            capture: None,
+        }
+    }
+
+    /// The bus abandons a subscriber at 250 ms, but the write it started
+    /// still commits, so the durable retry finds the row already there. The
+    /// replay is the same event, so it must count as delivered: an error here
+    /// keeps the outbox entry pending and the dispatcher retrying forever.
+    #[tokio::test]
+    async fn a_replayed_durable_delivery_is_acked_and_leaves_one_row() {
+        let (_dir, store) = scratch("replay");
+        store
+            .init("replayed")
+            .await
+            .expect("the namespace's table exists");
+        let pulse = guarded("replayed", "guard-validate-5-5");
+        let delivery = audit_delivery(77, 12);
+
+        deliver(&store, "replayed", delivery, &pulse)
+            .await
+            .expect("the first delivery writes the row");
+        let first = audit_rows(&store, "replayed").await;
+        deliver(&store, "replayed", delivery, &pulse)
+            .await
+            .expect("a replay of a committed delivery is acked, not retried");
+
+        let rows = audit_rows(&store, "replayed").await;
+        assert_eq!(rows.len(), 1, "the replay adds no second row");
+        assert_eq!(
+            rows[0].metadata, first[0].metadata,
+            "the replay leaves the committed row as it was"
+        );
+    }
+
+    /// The ack above rests on "same id, same event". A row under the id that
+    /// records a different call must not be acked over: the delivery fails,
+    /// and the row that was there stays untouched.
+    #[tokio::test]
+    async fn a_durable_id_holding_a_different_call_is_not_acked() {
+        let (_dir, store) = scratch("mismatch");
+        store
+            .init("clashing")
+            .await
+            .expect("the namespace's table exists");
+        let delivery = audit_delivery(77, 13);
+
+        deliver(
+            &store,
+            "clashing",
+            delivery,
+            &guarded("clashing", "guard-validate-6-6"),
+        )
+        .await
+        .expect("the first delivery writes the row");
+        let refused = deliver(
+            &store,
+            "clashing",
+            delivery,
+            &guarded("clashing", "guard-validate-8-8"),
+        )
+        .await;
+
+        assert!(
+            refused.is_err(),
+            "a different call under the id is not acked"
+        );
+        let rows = audit_rows(&store, "clashing").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].metadata["trace_id"],
+            serde_json::json!("guard-validate-6-6"),
+            "the committed row is never overwritten"
+        );
     }
 }
