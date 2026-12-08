@@ -862,7 +862,7 @@ mod tests {
         assert_eq!(st, KernelClaimState::Live);
         let rel = relation_of(Some(&read), Some("B"));
         assert_eq!(
-            evaluate_claim_decision(KernelTaskStatus::InProgress, rel, st),
+            evaluate_claim_decision(KernelTaskStatus::InProgress, rel, st, false, false),
             KernelClaimDecision::RefuseLiveHolder
         );
 
@@ -916,7 +916,10 @@ mod tests {
             evaluate_claim_decision(
                 KernelTaskStatus::InProgress,
                 relation_of(Some(&read), Some("B")),
-                st
+                st,
+                false,
+                false,
+                false
             ),
             KernelClaimDecision::RefuseLiveHolder
         );
@@ -1026,7 +1029,9 @@ mod tests {
             evaluate_claim_decision(
                 KernelTaskStatus::InProgress,
                 relation_of(Some(&read), Some("B")),
-                st
+                st,
+                false,
+                false
             ),
             KernelClaimDecision::TakeoverStaleHolder
         );

@@ -5847,7 +5847,13 @@ pub(crate) async fn claim_into(
     } else {
         KernelHolderRelation::Other
     };
-    let decision = evaluate_claim_decision(task.status().to_kernel(), relation, claim_state);
+    let decision = evaluate_claim_decision(
+        task.status().to_kernel(),
+        relation,
+        claim_state,
+        false,
+        false,
+    );
     let mut ctx = ctx.clone();
     let mut took_over_worktree = None;
     match decision {
@@ -5903,7 +5909,10 @@ pub(crate) async fn claim_into(
             claim::write_claim(obj, &held, None);
             return Ok(ClaimOutcome::Held { wrote: true, scope });
         }
-        KernelClaimDecision::RefuseLiveHolder => {
+        // No caller asks for a takeover yet, so the kernel never grants one.
+        KernelClaimDecision::RefuseLiveHolder
+        | KernelClaimDecision::ExplicitTakeover
+        | KernelClaimDecision::RefuseTakeoverWithoutReason => {
             let age = match &read {
                 Some(c) if !c.legacy => c
                     .seen_at
