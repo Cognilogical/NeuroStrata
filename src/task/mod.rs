@@ -5789,7 +5789,9 @@ pub(crate) enum ClaimOutcome {
 /// The only place a claim is decided (task_claim, and task_update's
 /// open -> in_progress): the kernel judges the caller's relation to the holder
 /// and the claim's liveness, and this writes the result. `ctx` is the history
-/// entry of the claiming move. A caller without a session (absent, empty or
+/// entry of the claiming move. `takeover` is the reason given for taking
+/// another session's live claim (`Some("")` when none was given): the old
+/// holder ends `taken_over`, by the caller, with the reason as its note. A caller without a session (absent, empty or
 /// `"unknown"`) is judged by the same liveness as any caller and writes
 /// main's fields; a claim object stays only as the record of earlier
 /// holders.
@@ -5802,9 +5804,13 @@ pub(crate) async fn claim_into(
     assignee: Option<&str>,
     ctx: &Ctx,
     now: i64,
+    takeover: Option<&str>,
 ) -> Result<ClaimOutcome, String> {
     let session = holder.session_id.clone();
     let real = claim::is_session(Some(&session));
+    // A caller without a session keeps main's path, which has no takeover.
+    let takeover = takeover.filter(|_| real);
+    let has_reason = takeover.is_some_and(|r| !r.trim().is_empty());
     let at = chrono::DateTime::from_timestamp(now, 0)
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(machine::timestamp);
@@ -5851,8 +5857,8 @@ pub(crate) async fn claim_into(
         task.status().to_kernel(),
         relation,
         claim_state,
-        false,
-        false,
+        takeover.is_some(),
+        has_reason,
     );
     let mut ctx = ctx.clone();
     let mut took_over_worktree = None;
@@ -5909,10 +5915,7 @@ pub(crate) async fn claim_into(
             claim::write_claim(obj, &held, None);
             return Ok(ClaimOutcome::Held { wrote: true, scope });
         }
-        // No caller asks for a takeover yet, so the kernel never grants one.
-        KernelClaimDecision::RefuseLiveHolder
-        | KernelClaimDecision::ExplicitTakeover
-        | KernelClaimDecision::RefuseTakeoverWithoutReason => {
+        KernelClaimDecision::RefuseLiveHolder => {
             let age = match &read {
                 Some(c) if !c.legacy => c
                     .seen_at
@@ -5922,7 +5925,7 @@ pub(crate) async fn claim_into(
             };
             let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by {} (session '{}') and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old.",
+                "ERROR: task {} is claimed by {} (session '{}') and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true and a reason.",
                 task.id,
                 holder_assignee,
                 row_holder,
@@ -5932,7 +5935,15 @@ pub(crate) async fn claim_into(
                 gate::STALE_AFTER_SECS / 60
             )));
         }
-        KernelClaimDecision::TakeoverStaleHolder => {
+        KernelClaimDecision::RefuseTakeoverWithoutReason => {
+            return Ok(ClaimOutcome::Refused(format!(
+                "ERROR: task {} is claimed by {} (session '{}') and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session.",
+                task.id, holder_assignee, row_holder
+            )));
+        }
+        KernelClaimDecision::TakeoverStaleHolder | KernelClaimDecision::ExplicitTakeover => {
+            let explicit = decision == KernelClaimDecision::ExplicitTakeover;
+            let why = takeover.unwrap_or_default();
             let stale = match (&read, row_holder.is_empty()) {
                 (_, false) => row_holder.clone(),
                 (Some(c), true) => c.holder.session_id.clone(),
@@ -5944,7 +5955,12 @@ pub(crate) async fn claim_into(
                 claim_state,
                 KernelClaimState::EndedOther | KernelClaimState::EndedByHolderSession
             );
-            let release_reason = if stale.is_empty() {
+            let release_reason = if explicit {
+                format!(
+                    "release: session '{}' was taken over by session '{}': {}",
+                    stale, session, why
+                )
+            } else if stale.is_empty() {
                 "release: the holder never recorded a session".to_string()
             } else if ended {
                 format!("release: the claim by session '{}' had ended", stale)
@@ -5959,12 +5975,16 @@ pub(crate) async fn claim_into(
                 .as_deref()
                 .filter(|w| !w.trim().is_empty())
                 .map(std::path::PathBuf::from);
-            // The stale holder's claim ends as stale, naming the caller who
-            // took it, before the release edge, which would otherwise record
-            // it as released.
+            // The old holder's claim ends as stale (or taken over), naming
+            // the caller who took it, before the release edge, which would
+            // otherwise record it as released.
             claim::clear_holder(
                 task_obj_mut(&mut task.payload),
-                claim::EndReason::Stale,
+                if explicit {
+                    claim::EndReason::TakenOver
+                } else {
+                    claim::EndReason::Stale
+                },
                 &at,
                 Some(holder.clone()),
                 false,
@@ -5976,10 +5996,17 @@ pub(crate) async fn claim_into(
                 ..ctx.clone()
             };
             *task = apply(task, Status::Open, &release).map_err(|e| format!("ERROR: {}", e))?;
-            ctx.reason = format!(
-                "{} (took over a stale claim by {})",
-                ctx.reason, holder_assignee
-            );
+            ctx.reason = if explicit {
+                format!(
+                    "{} (took over a live claim by {}: {})",
+                    ctx.reason, holder_assignee, why
+                )
+            } else {
+                format!(
+                    "{} (took over a stale claim by {})",
+                    ctx.reason, holder_assignee
+                )
+            };
         }
         // From open the machine moves the task; from blocked or done it
         // refuses with the legal set, which teaches the machine.
@@ -6033,6 +6060,16 @@ pub(crate) async fn claim_into(
             } else {
                 claim::EndReason::TakenOver
             };
+            // The history records who took the claim and why.
+            if decision == KernelClaimDecision::ExplicitTakeover {
+                claim::end_claim(
+                    &mut c,
+                    claim::EndReason::TakenOver,
+                    &at,
+                    Some(holder.clone()),
+                    takeover.map(str::to_string),
+                );
+            }
             claim::replace_holder(&mut c, holder, &at, reason);
             c.legacy = false;
             c
@@ -6243,6 +6280,21 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     }
 
     let assignee = arg_str(&args, "assignee").unwrap_or("unknown").to_string();
+    // A subagent names itself beside its session; it is the holder only of a
+    // task it claims that no one holds.
+    let agent_id = arg_str(&args, "agent_id")
+        .filter(|a| !a.trim().is_empty())
+        .map(String::from);
+    let takeover = match args.get("takeover") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return "ERROR: 'takeover' must be true or false.".to_string(),
+    };
+    // The reason is stored in the claim's history like a note: each secret
+    // in it is replaced, never stored. Without a takeover it is not used.
+    let mut redactions = Vec::new();
+    let takeover_reason =
+        takeover.then(|| redact_into(arg_str(&args, "reason").unwrap_or(""), &mut redactions));
 
     // Resolve the effective row id before taking the claim lock: two spellings
     // of one task must contend on the same lock, or both can observe it
@@ -6259,7 +6311,14 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     let mut claim_scan = Map::new();
     claim_scan.insert("assignee".to_string(), json!(&assignee));
     claim_scan.insert("session_id".to_string(), json!(&session));
-    for key in ["branch", "worktree", "project_root", "cwd", "event_id"] {
+    for key in [
+        "branch",
+        "worktree",
+        "project_root",
+        "cwd",
+        "event_id",
+        "agent_id",
+    ] {
         if let Some(value) = arg_str(&args, key) {
             claim_scan.insert(key.to_string(), json!(value));
         }
@@ -6301,14 +6360,24 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     };
     let holder = claim::Holder {
         session_id: session.clone(),
-        agent_id: None,
+        agent_id,
     };
     let now = chrono::Utc::now().timestamp();
     // The worktree a stale holder claimed in; its session file still names
     // the task under the old session until it is cleared after this claim.
     let scope = judged_scope(&args, &store, &namespace, "task_claim");
     let (taken_over_worktree, scope_root, scope) =
-        match claim_into(&mut task, holder, scope, Some(&assignee), &ctx, now).await {
+        match claim_into(
+            &mut task,
+            holder,
+            scope,
+            Some(&assignee),
+            &ctx,
+            now,
+            takeover_reason.as_deref(),
+        )
+        .await
+        {
             Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
             Ok(ClaimOutcome::Held { wrote, scope }) => {
                 if wrote {
@@ -6742,7 +6811,16 @@ pub async fn handle_task_update(
                     agent_id: None,
                 };
                 let now = chrono::Utc::now().timestamp();
-                match claim_into(&mut task, holder, scope, new_assignee.as_deref(), &ctx, now).await
+                match claim_into(
+                    &mut task,
+                    holder,
+                    scope,
+                    new_assignee.as_deref(),
+                    &ctx,
+                    now,
+                    None,
+                )
+                .await
                 {
                     Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
                     Ok(ClaimOutcome::Held { .. } | ClaimOutcome::Claimed { .. }) => {}
@@ -17035,6 +17113,138 @@ exit 0
             store.clone(),
         )
         .await
+    }
+
+    /// A claim by `session` with `extra` arguments (agent_id, takeover, reason).
+    async fn claim_with(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        session: &str,
+        extra: Value,
+    ) -> String {
+        let mut args = json!({ "namespace": "MyProj", "id": id,
+                               "assignee": format!("agent-{session}"), "session_id": session });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        handle_task_claim(args, store.clone()).await
+    }
+
+    #[tokio::test]
+    async fn a_subagent_of_the_holder_reclaims_idempotently() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let before = stored_task(&store, &id).await;
+        let reply: Value = serde_json::from_str(
+            &claim_with(&store, &id, "ses_a", json!({ "agent_id": "agent_x" })).await,
+        )
+        .unwrap();
+        assert_eq!(reply["note"], "already claimed by this session", "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(
+            task["claim"]["holder"],
+            json!({ "session_id": "ses_a" }),
+            "{task}"
+        );
+        assert_eq!(task["claim"]["claimed_at"], before["claim"]["claimed_at"]);
+    }
+
+    #[tokio::test]
+    async fn a_subagent_claims_another_task_as_its_own_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the subagent's own work", 2).await;
+        let reply = claim_with(&store, &id, "ses_a", json!({ "agent_id": "agent_x" })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(
+            task["claim"]["holder"],
+            json!({ "session_id": "ses_a", "agent_id": "agent_x" }),
+            "{task}"
+        );
+        assert_eq!(task["session_id"], "ses_a", "the copy names the session");
+    }
+
+    #[tokio::test]
+    async fn explicit_takeover_needs_a_reason_and_is_recorded() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+
+        let plain = claim_as(&store, &id, "ses_b").await;
+        assert!(plain.starts_with("ERROR"), "{plain}");
+        assert!(
+            plain.contains("takeover"),
+            "the refusal names the way out: {plain}"
+        );
+        for reason in [json!(null), json!(""), json!("   ")] {
+            let mut extra = json!({ "takeover": true });
+            if !reason.is_null() {
+                extra["reason"] = reason.clone();
+            }
+            let refused = claim_with(&store, &id, "ses_b", extra).await;
+            assert!(refused.starts_with("ERROR"), "{reason}: {refused}");
+            assert!(refused.contains("reason"), "{refused}");
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+        }
+
+        let reason = "owner: session A's process was killed";
+        let took = claim_with(
+            &store,
+            &id,
+            "ses_b",
+            json!({ "takeover": true, "reason": reason }),
+        )
+        .await;
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+        assert_eq!(task["session_id"], "ses_b");
+        let past = task["claim"]["history"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(past["holder"]["session_id"], "ses_a", "{task}");
+        assert_eq!(past["ended"]["reason"], "taken_over", "{task}");
+        assert_eq!(past["ended"]["by"]["session_id"], "ses_b", "{task}");
+        assert_eq!(past["ended"]["note"], reason, "{task}");
+        // The task's own history says who took it and why.
+        let notes: Vec<String> = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str().map(String::from))
+            .collect();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(reason) && n.contains("ses_a")),
+            "{notes:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_takeover_reason_is_redacted() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let took = claim_with(
+            &store,
+            &id,
+            "ses_b",
+            json!({ "takeover": true, "reason": format!("owner said so, token {secret}") }),
+        )
+        .await;
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        assert!(!task.to_string().contains(secret), "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
     }
 
     #[tokio::test]

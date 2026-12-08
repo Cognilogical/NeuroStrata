@@ -36,7 +36,8 @@ pub enum EndReason {
 }
 
 /// How a claim ended. `by` names who ended it: set for `TakenOver`, `HandedOver`
-/// and a `Stale` takeover; `note` only for `HandedOver`.
+/// and a `Stale` takeover; `note` for `HandedOver` and the reason of an
+/// explicit `TakenOver`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ended {
     pub reason: EndReason,
