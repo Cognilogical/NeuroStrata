@@ -10150,6 +10150,10 @@ impl<'a> KnownIds<'a> {
                     return found.map(str::to_string);
                 }
             }
+            // Ids became qualified in the same change that made them
+            // repository-relative, so a qualified declaration is never a
+            // legacy absolute path. A suffix of it names a different file.
+            return None;
         }
 
         // The other direction: a declaration longer than the id it means, which
@@ -34442,6 +34446,22 @@ eurostrata\src\daemon.rs",
         assert_eq!(two_ns.resolve("b::x.rs").as_deref(), Some("b::1::x.rs"));
         let two_gens = KnownIds::new(["a::1::x.rs", "a::2::x.rs", "b::1::x.rs"]);
         assert_eq!(two_gens.resolve("a::x.rs"), None);
+    }
+
+    /// A qualified declaration names one path in one namespace. When that
+    /// file was moved or deleted, a different file whose path ends the same
+    /// way is not what the rule meant, so the declaration stays unresolved.
+    #[test]
+    fn known_ids_never_resolve_a_qualified_declaration_by_suffix() {
+        let known = KnownIds::new(["ns::3::src/x.rs"]);
+        assert_eq!(known.resolve("ns::missing/src/x.rs"), None);
+        assert_eq!(known.resolve("ns::2::missing/src/x.rs"), None);
+        assert_eq!(known.resolve("other::missing/src/x.rs"), None);
+        // A legacy absolute declaration still finds the file it meant.
+        assert_eq!(
+            known.resolve("C:/proj/src/x.rs").as_deref(),
+            Some("ns::3::src/x.rs")
+        );
     }
 
     /// The fallback's counts are the oracle's counts.

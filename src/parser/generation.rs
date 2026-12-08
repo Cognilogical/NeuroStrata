@@ -160,7 +160,7 @@ pub fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
 /// to: a plain own-namespace target whose resolution, with its generation
 /// segment removed, gives back `declared` itself. This is exactly when
 /// post-ingest normalization leaves the target unchanged. A plain target that
-/// resolution reaches through a different path (a suffix match) is not stored.
+/// resolves to a node of a different path is not stored.
 /// A row with exact edge targets never binds the resolved generation node, so
 /// its plain target is never stored in this sense.
 pub fn is_stored_plain_target(

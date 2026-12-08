@@ -88,4 +88,49 @@ mod tests {
             .unwrap();
         assert_eq!(normalize_and_precheck_namespace(store, "ns").await, Ok(()));
     }
+
+    /// A rule naming a moved or deleted file keeps its target: normalization
+    /// must not relink it to another file whose path ends the same way.
+    #[tokio::test]
+    async fn precheck_keeps_a_plain_target_whose_file_is_gone() {
+        let mock = crate::guard::testkit::MockStore::new();
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let payload = |user_id: &str, metadata: serde_json::Value| crate::traits::MemoryPayload {
+            content: "test row".into(),
+            user_id: user_id.into(),
+            memory_type: "rule".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        store
+            .upsert(
+                "ns",
+                "ns::3::src/x.rs",
+                vec![0.0; 4],
+                payload("auto-ingestor", serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "ns",
+                "rule-1",
+                vec![0.0; 4],
+                payload(
+                    "agent",
+                    serde_json::json!({ "governs": ["ns::missing/src/x.rs"] }),
+                ),
+            )
+            .await
+            .unwrap();
+        // An orphaned target warns and passes.
+        assert_eq!(normalize_and_precheck_namespace(store, "ns").await, Ok(()));
+        let (_, rule) = store.get("ns", "rule-1").await.unwrap().unwrap();
+        assert_eq!(
+            rule.metadata["governs"],
+            serde_json::json!(["ns::missing/src/x.rs"])
+        );
+    }
 }

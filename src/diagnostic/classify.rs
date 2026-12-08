@@ -296,9 +296,9 @@ mod tests {
     }
 
     #[test]
-    fn classify_namespace_targets_counts_a_plain_target_resolved_to_another_path_as_declared() {
-        // Resolution reaches `ns::3::src/x.rs` through the suffix `src/x.rs`,
-        // but no node is stored as `ns::missing/src/x.rs`.
+    fn classify_namespace_targets_counts_a_plain_target_to_a_missing_path_as_orphaned() {
+        // `src/x.rs` ends the declared path, but no node is stored as
+        // `ns::missing/src/x.rs`: the target is gone, not fixable.
         let memories = [
             row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
             row(
@@ -309,7 +309,7 @@ mod tests {
         ];
         let s = classify_namespace_targets("ns", &memories);
         assert_eq!(s.materialized, 0);
-        assert_eq!(s.declared, 1);
-        assert_eq!(s.declared_targets, vec!["ns::3::src/x.rs".to_string()]);
+        assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
+        assert_eq!(s.orphaned_targets, vec!["ns::missing/src/x.rs".to_string()]);
     }
 }
