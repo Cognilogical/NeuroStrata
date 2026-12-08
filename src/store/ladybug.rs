@@ -53594,7 +53594,11 @@ impl LadybugStore {
         let mut stub_writes: Vec<StagedMemoryWrite> = Vec::new();
         let mut stub_edges: Vec<EdgeDelta> = Vec::new();
         for key in EDGE_KEYS {
-            let Some(arr) = payload.metadata.get(key).and_then(|v| v.as_array()).cloned()
+            let Some(arr) = payload
+                .metadata
+                .get(key)
+                .and_then(|v| v.as_array())
+                .cloned()
             else {
                 continue;
             };

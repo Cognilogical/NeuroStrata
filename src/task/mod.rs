@@ -450,7 +450,6 @@ async fn follow_up_may_proceed(
     follow_up_committed(store, namespace, id, &parent).await
 }
 
-
 /// `ready` (section 3.2): open AND every blocker done. A blocker that is
 /// missing cannot be done, so the task stays unready -- conservative by
 /// default rather than optimistically actionable. A retired blocker counts
@@ -6273,10 +6272,18 @@ async fn build_registry_write(
     emb: &Arc<dyn Embedder>,
     namespace: &str,
     domains: &[String],
-) -> Result<Option<(String, Vec<f32>, MemoryPayload)>, String> {
+) -> Result<
+    Option<(
+        String,
+        Vec<f32>,
+        MemoryPayload,
+        crate::rdf::action::ExpectedHead,
+    )>,
+    String,
+> {
     let rid = crate::registry::registry_row_id(namespace);
-    let (existing_vec, mut payload) = match store.get(namespace, &rid).await {
-        Ok(Some((v, p))) => (Some(v), p),
+    let (existing_vec, mut payload, original_payload) = match store.get(namespace, &rid).await {
+        Ok(Some((v, p))) => (Some(v), p.clone(), Some(p)),
         Ok(None) => (
             None,
             MemoryPayload {
@@ -6288,6 +6295,7 @@ async fn build_registry_write(
                 location_lines: String::new(),
                 metadata: json!({"domain_registry": {"domains": []}}),
             },
+            None,
         ),
         Err(e) => return Err(format!("ERROR: could not read the domain registry: {}", e)),
     };
@@ -6346,7 +6354,17 @@ async fn build_registry_write(
             .await
             .map_err(|_| "Failed to generate embedding.".to_string())?
     };
-    Ok(Some((rid, vector, payload)))
+    let expected_head = if let Some(original) = original_payload {
+        crate::rdf::action::ExpectedHead::RowFingerprint {
+            row_id: rid.clone(),
+            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(Some(&original), 0),
+        }
+    } else {
+        crate::rdf::action::ExpectedHead::AbsentOrInactive {
+            row_id: rid.clone(),
+        }
+    };
+    Ok(Some((rid, vector, payload, expected_head)))
 }
 
 pub async fn handle_task_complete(
@@ -6639,6 +6657,9 @@ pub async fn handle_task_complete(
                     ))
                 }
             };
+            // Capture the original payload before mutation so RowFingerprint CAS
+            // can detect any concurrent modification when no timestamp is available.
+            let original_linked_payload = payload.clone();
             if !arr.iter().any(|v| v.as_str() == Some(id.as_str())) {
                 arr.push(json!(id.as_str()));
             }
@@ -6666,13 +6687,25 @@ pub async fn handle_task_complete(
                         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                         .map(|d| d.timestamp())
                 });
-            expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-                row_id: effective_link_id.clone(),
-                twin_id: None,
-                expected_twin_version: None,
-                expected_task_status: None,
-                expected_updated_at: expected_updated,
-            });
+            if let Some(expected_updated) = expected_updated {
+                expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                    row_id: effective_link_id.clone(),
+                    twin_id: None,
+                    expected_twin_version: None,
+                    expected_task_status: None,
+                    expected_updated_at: Some(expected_updated),
+                });
+            } else {
+                // No usable timestamp: fall back to content/metadata fingerprint
+                // so any concurrent modification is caught by CAS.
+                expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                    row_id: effective_link_id.clone(),
+                    expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                        Some(&original_linked_payload),
+                        0,
+                    ),
+                });
+            }
             batch_writes.push(crate::rdf::action::StagedMemoryWrite {
                 id: effective_link_id.clone(),
                 vector: existing_vector,
@@ -6828,7 +6861,7 @@ pub async fn handle_task_complete(
             let mut blocked_candidate: Option<String> = None;
             let mut linked_existing: Option<String> = None;
             if let Ok(exact_candidates) = store
-                .find_active_exact_content(&namespace, &payload.content, scope)
+                .find_active_exact_content(&namespace, &payload.content, scope.clone())
                 .await
             {
                 for ec in exact_candidates {
@@ -6877,18 +6910,33 @@ pub async fn handle_task_complete(
                             existing_id, namespace
                         )
                     })?;
-                let arr = existing_payload.metadata.as_object_mut().and_then(|m| {
-                    m.entry("extracted_from".to_string())
-                        .or_insert_with(|| json!([]))
-                        .as_array_mut()
-                });
-                if let Some(a) = arr {
-                    for tid in &incoming_ids {
-                        if !a.iter().any(|x| x.as_str() == Some(tid.as_str())) {
-                            a.push(json!(tid));
-                        }
+                // Normalize metadata to an object and extracted_from to an array so
+                // extraction lineage is ALWAYS recorded on the reused row (thread 10).
+                if !existing_payload.metadata.is_object() {
+                    existing_payload.metadata = json!({});
+                }
+                let meta_obj = existing_payload
+                    .metadata
+                    .as_object_mut()
+                    .expect("metadata normalized to object");
+                let current = meta_obj.remove("extracted_from");
+                let mut arr: Vec<Value> = match current {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(Value::Array(a)) => a,
+                    Some(Value::String(s)) => vec![Value::String(s)],
+                    Some(other) => vec![other],
+                };
+                for tid in &incoming_ids {
+                    if !arr.iter().any(|x| x.as_str() == Some(tid.as_str())) {
+                        arr.push(json!(tid));
                     }
                 }
+                // Also ensure the completing task id is present even if incoming_ids
+                // was empty/missing for any reason.
+                if !arr.iter().any(|x| x.as_str() == Some(id.as_str())) {
+                    arr.push(json!(id.as_str()));
+                }
+                meta_obj.insert("extracted_from".to_string(), Value::Array(arr));
                 // The store CAS compares against `metadata.task.updated_at`,
                 // which a non-task memory row does not carry; fall back to the
                 // root-level RFC3339 `updated_at` so the concurrency check is
@@ -6929,53 +6977,183 @@ pub async fn handle_task_complete(
                 inline_lesson = Some(existing_id);
                 edge = true;
             } else {
-                let new_id = uuid::Uuid::new_v4().to_string();
-                // Upsert-parity enrichment (issue #532): concept_iri/facets,
-                // then edge-target rewriting with stub file nodes, then
-                // mentions — the same order an upsert enriches a payload.
-                if let Some(lbs) = crate::traits::AsAny::as_any(store.as_ref())
-                    .downcast_ref::<crate::store::ladybug::LadybugStore>()
-                {
-                    lbs.enrich_payload_for_batch(&namespace, &new_id, &mut payload)
-                        .await;
-                    if let Ok((stub_writes, stub_edges)) = lbs
-                        .rewrite_targets_and_stub_nodes_for_batch(
+                // Semantic dedup (thread 12): run configured checker before
+                // creating a new row. Preserve completion-specific policy by
+                // linking to the existing match (allowing extracted lessons)
+                // rather than blocking.
+                let mut semantic_existing: Option<String> = None;
+                if let Some(checker) = dedup.as_ref() {
+                    let limit = checker.config.max_candidates.max(1);
+                    let incoming_is_attempt = crate::attempt::is_failed_attempt(&payload.metadata);
+                    if let Ok(raw_candidates) = store
+                        .nearest_by_raw_distance(
                             &namespace,
-                            &new_id,
-                            &mut payload,
+                            vector.clone(),
+                            crate::traits::RawDistanceQuery {
+                                limit,
+                                scope: scope.clone(),
+                            },
                         )
                         .await
                     {
-                        for w in stub_writes {
-                            batch_writes.push(w);
-                        }
-                        for e in stub_edges {
-                            batch_edges.push(e);
+                        let filtered: Vec<_> = raw_candidates
+                            .into_iter()
+                            .filter(|c| {
+                                crate::attempt::is_failed_attempt(&c.payload.metadata)
+                                    == incoming_is_attempt
+                            })
+                            .collect();
+                        if !filtered.is_empty() {
+                            let search_results: Vec<crate::traits::SearchResult> = filtered
+                                .iter()
+                                .map(|c| crate::traits::SearchResult {
+                                    id: c.id.clone(),
+                                    score: c.raw_distance,
+                                    payload: c.payload.clone(),
+                                    evidence: None,
+                                })
+                                .collect();
+                            if let Some(duplicates) =
+                                checker.check_duplicates(&payload, &search_results).await
+                            {
+                                if let Some(dup) = duplicates.first() {
+                                    semantic_existing = Some(dup.existing_memory_id.clone());
+                                }
+                            }
                         }
                     }
-                    if let Ok(mention_edges) = lbs
-                        .mention_edge_deltas_for_batch(&namespace, &new_id, &mut payload)
+                }
+                if let Some(existing_id) = semantic_existing {
+                    let (existing_vector, mut existing_payload) = store
+                        .get(&namespace, &existing_id)
                         .await
+                        .map_err(|e| {
+                            format!("ERROR: could not read memory '{}': {}", existing_id, e)
+                        })?
+                        .ok_or_else(|| {
+                            format!(
+                                "ERROR: no memory with id '{}' in namespace '{}'",
+                                existing_id, namespace
+                            )
+                        })?;
+                    let original_existing_payload = existing_payload.clone();
+                    if !existing_payload.metadata.is_object() {
+                        existing_payload.metadata = json!({});
+                    }
+                    let meta_obj = existing_payload
+                        .metadata
+                        .as_object_mut()
+                        .expect("metadata normalized to object");
+                    let current = meta_obj.remove("extracted_from");
+                    let mut arr: Vec<Value> = match current {
+                        None | Some(Value::Null) => Vec::new(),
+                        Some(Value::Array(a)) => a,
+                        Some(Value::String(s)) => vec![Value::String(s)],
+                        Some(other) => vec![other],
+                    };
+                    for tid in &incoming_ids {
+                        if !arr.iter().any(|x| x.as_str() == Some(tid.as_str())) {
+                            arr.push(json!(tid));
+                        }
+                    }
+                    if !arr.iter().any(|x| x.as_str() == Some(id.as_str())) {
+                        arr.push(json!(id.as_str()));
+                    }
+                    meta_obj.insert("extracted_from".to_string(), Value::Array(arr));
+                    let expected_updated = existing_payload
+                        .metadata
+                        .get("task")
+                        .and_then(|t| t.get("updated_at"))
+                        .and_then(Value::as_i64)
+                        .or_else(|| {
+                            existing_payload
+                                .metadata
+                                .get("updated_at")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                                .map(|d| d.timestamp())
+                        });
+                    if let Some(expected_updated) = expected_updated {
+                        expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                            row_id: existing_id.clone(),
+                            twin_id: None,
+                            expected_twin_version: None,
+                            expected_task_status: None,
+                            expected_updated_at: Some(expected_updated),
+                        });
+                    } else {
+                        expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                            row_id: existing_id.clone(),
+                            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                                Some(&original_existing_payload),
+                                0,
+                            ),
+                        });
+                    }
+                    batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                        id: existing_id.clone(),
+                        vector: existing_vector,
+                        payload: existing_payload,
+                    });
+                    batch_edges.push(crate::rdf::action::EdgeDelta {
+                        source: existing_id.clone(),
+                        relation: "EXTRACTED_FROM".to_string(),
+                        target: id.clone(),
+                        existed_before: false,
+                        op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+                    });
+                    inline_lesson = Some(existing_id);
+                    edge = true;
+                } else {
+                    let new_id = uuid::Uuid::new_v4().to_string();
+                    // Upsert-parity enrichment (issue #532): concept_iri/facets,
+                    // then edge-target rewriting with stub file nodes, then
+                    // mentions — the same order an upsert enriches a payload.
+                    if let Some(lbs) = crate::traits::AsAny::as_any(store.as_ref())
+                        .downcast_ref::<crate::store::ladybug::LadybugStore>()
                     {
+                        lbs.enrich_payload_for_batch(&namespace, &new_id, &mut payload)
+                            .await;
+                        if let Ok((stub_writes, stub_edges)) = lbs
+                            .rewrite_targets_and_stub_nodes_for_batch(
+                                &namespace,
+                                &new_id,
+                                &mut payload,
+                            )
+                            .await
+                        {
+                            for w in stub_writes {
+                                batch_writes.push(w);
+                            }
+                            for e in stub_edges {
+                                batch_edges.push(e);
+                            }
+                        }
+                        let mention_edges = lbs
+                            .mention_edge_deltas_for_batch(&namespace, &new_id, &mut payload)
+                            .await
+                            .map_err(|e| {
+                                format!("ERROR: could not compute mention edges: {}", e)
+                            })?;
                         for e in mention_edges {
                             batch_edges.push(e);
                         }
                     }
+                    batch_writes.push(crate::rdf::action::StagedMemoryWrite {
+                        id: new_id.clone(),
+                        vector,
+                        payload,
+                    });
+                    batch_edges.push(crate::rdf::action::EdgeDelta {
+                        source: new_id.clone(),
+                        relation: "EXTRACTED_FROM".to_string(),
+                        target: id.clone(),
+                        existed_before: false,
+                        op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+                    });
+                    inline_lesson = Some(new_id.clone());
+                    edge = true;
                 }
-                batch_writes.push(crate::rdf::action::StagedMemoryWrite {
-                    id: new_id.clone(),
-                    vector,
-                    payload,
-                });
-                batch_edges.push(crate::rdf::action::EdgeDelta {
-                    source: new_id.clone(),
-                    relation: "EXTRACTED_FROM".to_string(),
-                    target: id.clone(),
-                    existed_before: false,
-                    op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
-                });
-                inline_lesson = Some(new_id.clone());
-                edge = true;
             }
         }
     }
@@ -7102,11 +7280,15 @@ pub async fn handle_task_complete(
         }
     }
 
-    // Registry row (best-effort data, but we stage it in the same atomic batch).
+    // Registry row (staged in the same atomic batch). Propagate read/build
+    // errors so a store failure cannot silently drop the domain registry update,
+    // and CAS the registry row so concurrent completions cannot overwrite each
+    // other's domain additions.
     if let Some(domains) = pending_registry.take() {
-        if let Ok(Some((reg_id, reg_vector, reg_payload))) =
-            build_registry_write(&store, &emb, &namespace, &domains).await
+        if let Some((reg_id, reg_vector, reg_payload, reg_expected_head)) =
+            build_registry_write(&store, &emb, &namespace, &domains).await?
         {
+            expected_heads.push(reg_expected_head);
             batch_writes.push(crate::rdf::action::StagedMemoryWrite {
                 id: reg_id,
                 vector: reg_vector,
@@ -7146,13 +7328,51 @@ pub async fn handle_task_complete(
     }
 
     // Parent task CAS: status + updated_at must match what we read.
-    expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-        row_id: id.clone(),
-        twin_id: None,
-        expected_twin_version: None,
-        expected_task_status: Some(from_status.as_str().to_string()),
-        expected_updated_at: task.task_field("updated_at").and_then(|v| v.as_i64()),
-    });
+    // Parse updated_at as integer-or-RFC3339 (checking task field then top-level)
+    // so concurrent edits always trigger CAS conflict instead of being silently
+    // overwritten when updated_at is stored as an RFC3339 string.
+    let task_updated_at_i64 = task
+        .task_field("updated_at")
+        .and_then(|v| v.as_i64())
+        .or_else(|| {
+            task.payload
+                .metadata
+                .get("updated_at")
+                .and_then(|v| v.as_i64())
+        });
+    let task_updated_at_rfc3339_present = task_updated_at_i64.is_none()
+        && (task
+            .task_field("updated_at")
+            .and_then(|v| v.as_str())
+            .is_some()
+            || task
+                .payload
+                .metadata
+                .get("updated_at")
+                .and_then(|v| v.as_str())
+                .is_some());
+    if let Some(expected_updated) = task_updated_at_i64 {
+        expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+            row_id: id.clone(),
+            twin_id: None,
+            expected_twin_version: None,
+            expected_task_status: Some(from_status.as_str().to_string()),
+            expected_updated_at: Some(expected_updated),
+        });
+    } else {
+        // Store ActiveRow CAS compares metadata.task.updated_at as i64 only; when
+        // the stored value is RFC3339-string or missing we cannot express it as an
+        // i64 expectation. Use a full row fingerprint over the original payload so
+        // concurrent edits still conflict (thread 2).
+        let _ = task_updated_at_rfc3339_present; // presence informs the comment; fingerprint is the safe CAS.
+        expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+            row_id: id.clone(),
+            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                Some(&task.payload),
+                0,
+            ),
+        });
+    }
     batch_writes.push(crate::rdf::action::StagedMemoryWrite {
         id: id.clone(),
         vector,
@@ -7196,7 +7416,10 @@ pub async fn handle_task_complete(
 
     let session_roots = session_file_roots_for(&args, &task);
     clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
-    // Emit after commit; clear outbox row only on confirmed delivery.
+    // Emit after commit. Retain the outbox row until confirmed delivery:
+    // bus.emit() has no delivery confirmation, so clearing here would drop the
+    // durable row on a refused/dropped/queued dispatch. Replay emits+clears.
+    // When no pulse was emitted, preserve any existing pending outbox row.
     if let Some(lesson_id) = inline_lesson.clone() {
         bus.emit(
             crate::events::ThalamicPulse::Superseded {
@@ -7206,9 +7429,6 @@ pub async fn handle_task_complete(
             },
             &crate::events::RecursionToken::root(),
         );
-        clear_completion_event(&store, &namespace, &id).await;
-    } else {
-        clear_completion_event(&store, &namespace, &id).await;
     }
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("complete-{}", id))
@@ -22779,7 +22999,6 @@ exit 0
             .is_none());
     }
 
-
     /// A store wrapper with switchable faults for the recovery/rollback
     /// regression tests: `list` starts failing once the row named by
     /// `arm_list_failure_on_upsert` is upserted, `get` always fails for
@@ -23152,8 +23371,8 @@ exit 0
         .await
         .unwrap_err();
         assert!(
-            err.contains("Injected action batch failure") || err.contains("atomic"),
-            "{err}"
+            err.to_lowercase().contains("injected action batch"),
+            "expected injected batch failure, got: {err}"
         );
 
         let (task, _) = load_task(&inner, "MyProj", &id).await.unwrap();
@@ -23271,10 +23490,7 @@ exit 0
             .find(|r| r.id == "MyProj::src/gone/module.rs")
             .expect("stub file row");
         assert_eq!(stub.payload.memory_type, "file");
-        assert_eq!(
-            stub.payload.agent_name.as_deref(),
-            Some("neurostrata-stub")
-        );
+        assert_eq!(stub.payload.agent_name.as_deref(), Some("neurostrata-stub"));
         assert_eq!(
             stub.payload.metadata.get("stub").and_then(|v| v.as_bool()),
             Some(true)
@@ -23361,25 +23577,29 @@ exit 0
             let fid = fid.as_str().unwrap();
             let (task, _) = load_task(&inner, "MyProj", fid).await.unwrap();
             assert_eq!(task.status(), Status::Open, "follow-up must be OPEN");
-            let mut claimed = task.clone();
-            claimed = crate::task::machine::apply(
-                &claimed,
-                Status::InProgress,
-                &Ctx {
-                    reason: String::new(),
-                    extraction_edge_exists: false,
-                    actor: "tester".into(),
-                    session: "s2".into(),
-                },
+            let claim_out = handle_task_claim(
+                json!({
+                    "id": fid,
+                    "namespace": "MyProj",
+                    "session_id": "s2",
+                    "assignee": "tester"
+                }),
+                inner.clone(),
             )
-            .unwrap();
+            .await;
+            assert!(
+                !claim_out.contains("ERROR"),
+                "follow-up must be claimable via handle_task_claim: {claim_out}"
+            );
+            let (claimed, _) = load_task(&inner, "MyProj", fid).await.unwrap();
             assert_eq!(claimed.status(), Status::InProgress);
         }
     }
 
     #[tokio::test]
     async fn completion_conflict_cas_rejects_stale_head() {
-        // Direct CAS conflict: complete once, then force a stale-head batch expectation via commit_action_batch.
+        // Direct CAS conflict: complete once, then force a stale-head batch
+        // expectation with matching status but stale updated_at (thread 16).
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "racy work", 2).await;
         claim(&store, &id).await;
@@ -23394,7 +23614,9 @@ exit 0
         )
         .await
         .unwrap();
-        // Now a stale batch expecting in_progress must conflict (zero writes).
+        let (before, _) = load_task(&store, "MyProj", &id).await.unwrap();
+        let rows_before = store.list("MyProj", None, None).await.unwrap();
+        // Stale write attempt: status matches current "done" but updated_at is stale.
         let mut stale_payload = task.payload.clone();
         if let Some(t) = stale_payload
             .metadata
@@ -23412,13 +23634,22 @@ exit 0
                 ),
             );
         }
+        let stale_updated_at = task
+            .task_field("updated_at")
+            .and_then(|v| v.as_i64())
+            .or_else(|| {
+                task.task_field("updated_at")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.timestamp())
+            });
         let batch = crate::rdf::action::ActionWriteSet {
             expected_heads: vec![crate::rdf::action::ExpectedHead::ActiveRow {
                 row_id: id.clone(),
                 twin_id: None,
                 expected_twin_version: None,
-                expected_task_status: Some("in_progress".to_string()),
-                expected_updated_at: task.task_field("updated_at").and_then(|v| v.as_i64()),
+                expected_task_status: Some("done".to_string()),
+                expected_updated_at: stale_updated_at,
             }],
             writes: vec![crate::rdf::action::StagedMemoryWrite {
                 id: id.clone(),
@@ -23437,5 +23668,15 @@ exit 0
         }
         let (after, _) = load_task(&store, "MyProj", &id).await.unwrap();
         assert_eq!(after.status(), Status::Done, "winner remains done");
+        assert_eq!(
+            after.payload.metadata, before.payload.metadata,
+            "conflicting batch must not overwrite the task row (thread 19)"
+        );
+        let rows_after = store.list("MyProj", None, None).await.unwrap();
+        assert_eq!(
+            rows_after.len(),
+            rows_before.len(),
+            "conflicting batch must not write follow-ups or extracted memories"
+        );
     }
 }
