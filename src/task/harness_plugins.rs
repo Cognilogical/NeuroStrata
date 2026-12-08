@@ -568,7 +568,9 @@ const LEGACY_SESSION_SCOPE_MATCHERS: [&str; 2] = [
 /// [`LEGACY_SESSION_SCOPE_MATCHERS`] to [`SESSION_SCOPE_MATCHER`], so an
 /// upgrade widens that entry instead of adding a second one that would run
 /// the runner twice. `owned` says whether a hook command runs the
-/// installer's runner; a user's own entry is left as it is.
+/// installer's runner; a user's own hook is left as it is. In an entry that
+/// also holds a user's hook, the user's hook keeps the old matcher and the
+/// runner moves to a widened entry (unless one already runs it).
 fn widen_legacy_session_scope(
     hooks: &mut serde_json::Map<String, Value>,
     owned: impl Fn(&str) -> bool,
@@ -576,7 +578,13 @@ fn widen_legacy_session_scope(
     let Some(entries) = hooks.get_mut("PreToolUse").and_then(Value::as_array_mut) else {
         return;
     };
-    for entry in entries {
+    let runs_owned = |hook: &Value| {
+        ["command", "commandWindows"]
+            .iter()
+            .any(|key| hook.get(key).and_then(Value::as_str).is_some_and(&owned))
+    };
+    let mut moved: Vec<Value> = Vec::new();
+    for entry in entries.iter_mut() {
         let older = entry
             .get("matcher")
             .and_then(Value::as_str)
@@ -584,37 +592,32 @@ fn widen_legacy_session_scope(
         if !older {
             continue;
         }
-        let hooks_arr = entry.get("hooks").and_then(Value::as_array);
-        let Some(hooks_arr) = hooks_arr else {
+        let Some(list) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
             continue;
         };
-        let mut has_owned = false;
-        let mut has_non_owned = false;
-        for hook in hooks_arr {
-            let mut hook_owned = false;
-            let mut hook_has_cmd = false;
-            for key in ["command", "commandWindows"] {
-                if let Some(cmd) = hook.get(key).and_then(Value::as_str) {
-                    hook_has_cmd = true;
-                    if owned(cmd) {
-                        hook_owned = true;
-                    } else {
-                        has_non_owned = true;
-                    }
-                }
-            }
-            if hook_owned {
-                has_owned = true;
-            } else if hook_has_cmd {
-                has_non_owned = true;
-            }
+        if !list.iter().any(runs_owned) {
+            continue;
         }
-        // Only widen when the entry's commands are installer-owned; a mixed
-        // hand-edited entry keeps its original matcher so user commands do not
-        // run on the widened scope.
-        if has_owned && !has_non_owned {
+        if list.iter().all(runs_owned) {
             entry["matcher"] = json!(SESSION_SCOPE_MATCHER);
+            continue;
         }
+        let (ours, theirs): (Vec<Value>, Vec<Value>) = list.drain(..).partition(runs_owned);
+        *list = theirs;
+        moved.extend(ours);
+    }
+    if moved.is_empty() {
+        return;
+    }
+    let already = entries.iter().any(|entry| {
+        entry.get("matcher").and_then(Value::as_str) == Some(SESSION_SCOPE_MATCHER)
+            && entry
+                .get("hooks")
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.iter().any(runs_owned))
+    });
+    if !already {
+        entries.push(json!({ "matcher": SESSION_SCOPE_MATCHER, "hooks": moved }));
     }
 }
 
@@ -7016,6 +7019,87 @@ export default {};
                 .find(|e| e["matcher"] == json!(SESSION_SCOPE_MATCHER))
                 .unwrap();
             assert_eq!(widened["hooks"], ours["hooks"], "{harness}: {doc}");
+        }
+    }
+
+    /// An older session-scope entry that also holds a user's own command:
+    /// the runner moves to the widened entry and the user's command keeps
+    /// the old matcher, so the runner is registered once and the user's hook
+    /// is not widened.
+    #[test]
+    fn a_mixed_older_session_scope_entry_registers_the_runner_once() {
+        for legacy in LEGACY_SESSION_SCOPE_MATCHERS {
+            mixed_older_session_scope_entry_is_split(legacy);
+        }
+    }
+
+    fn mixed_older_session_scope_entry_is_split(legacy: &str) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        for harness in ["claude", "codex"] {
+            let _ = auto_install_detected_plugins(
+                tmp.path(),
+                ConfigNamespace::Set("TestProj"),
+                Some(harness),
+            );
+        }
+        let rel = |harness: &str| match harness {
+            "claude" => ".claude/settings.local.json",
+            _ => ".codex/hooks.json",
+        };
+        let user_hook = json!({ "type": "command", "command": "echo user-hook" });
+        for harness in ["claude", "codex"] {
+            let path = tmp.path().join(rel(harness));
+            let read = || -> Value {
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+            };
+            let mut doc = read();
+            let pre = doc["hooks"]["PreToolUse"].as_array_mut().unwrap();
+            let ours = pre
+                .iter()
+                .find(|e| e["matcher"] == json!(SESSION_SCOPE_MATCHER))
+                .expect("a session-scope entry")
+                .clone();
+            pre.retain(|e| e["matcher"] != json!(SESSION_SCOPE_MATCHER));
+            let mut mixed = ours.clone();
+            mixed["matcher"] = json!(legacy);
+            mixed["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(user_hook.clone());
+            pre.push(mixed);
+            std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+            for _ in 0..2 {
+                let _ = auto_install_detected_plugins(
+                    tmp.path(),
+                    ConfigNamespace::Set("TestProj"),
+                    Some(harness),
+                );
+            }
+            let doc = read();
+            let scoped: Vec<&Value> = doc["hooks"]["PreToolUse"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["matcher"].as_str().is_some_and(|m| m.contains("mcp__")))
+                .collect();
+            assert_eq!(scoped.len(), 2, "{harness}: {doc}");
+            let widened: Vec<&&Value> = scoped
+                .iter()
+                .filter(|e| e["matcher"] == json!(SESSION_SCOPE_MATCHER))
+                .collect();
+            assert_eq!(widened.len(), 1, "{harness}: {doc}");
+            assert_eq!(widened[0]["hooks"], ours["hooks"], "{harness}: {doc}");
+            let older = scoped
+                .iter()
+                .find(|e| e["matcher"] == json!(legacy))
+                .expect("the user's entry keeps the old matcher");
+            assert_eq!(
+                older["hooks"],
+                json!([user_hook.clone()]),
+                "{harness}: {doc}"
+            );
         }
     }
 
