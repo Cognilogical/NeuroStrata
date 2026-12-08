@@ -4479,6 +4479,121 @@ mod tests {
     }
 
     #[test]
+    fn copy_snapshot_into_place_refuses_a_preexisting_stage_directory() {
+        // #212a review finding (Codex P1): a directory already sitting at
+        // the predictable staging path `.{name}.restore-<pid>` is not
+        // ours by construction — a crashed restore's leftover is
+        // indistinguishable from a foreign directory — so the restore
+        // must refuse it and leave its contents exactly as found
+        // instead of recursively deleting them.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stage-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        let stage_dir = root.join(format!(".restored.restore-{}", std::process::id()));
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let foreign = stage_dir.join("foreign.txt");
+        std::fs::write(&foreign, b"not yours").unwrap();
+
+        let err = copy_snapshot_into_place(&snapshot, &target)
+            .expect_err("a pre-existing staging directory is refused");
+        assert!(
+            err.to_string().contains("already exists"),
+            "the refusal names the pre-existing path: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            b"not yours",
+            "the foreign file inside the staging directory survives the refusal"
+        );
+        assert!(
+            !target.exists(),
+            "no store is installed when the staging directory is refused"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_snapshot_into_place_refuses_a_symlinked_stage_path() {
+        // #212a review finding (Codex P1): a symlink at the staging
+        // path is a pre-existing entry too. `Path::exists` follows the
+        // link, so the old code passed the path to `remove_dir_all`;
+        // the refusal must key on `symlink_metadata` and leave both
+        // the link and its target alone.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stage-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("precious.txt"), b"untouched").unwrap();
+        let stage_link = root.join(format!(".restored.restore-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &stage_link).unwrap();
+
+        let err = copy_snapshot_into_place(&snapshot, &target)
+            .expect_err("a symlinked staging path is refused");
+        assert!(
+            err.to_string().contains("already exists"),
+            "the refusal names the pre-existing path: {err}"
+        );
+        assert_eq!(
+            std::fs::read(victim.join("precious.txt")).unwrap(),
+            b"untouched",
+            "nothing is deleted through the refused link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&stage_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the refused link is left in place, not unlinked"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_snapshot_into_place_refuses_a_file_at_the_stage_path() {
+        // #212a review finding (Codex P1): a regular file at the
+        // staging path is refused with the same message, not passed
+        // to a deletion attempt that fails with a misleading error.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stage-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        let stage_file = root.join(format!(".restored.restore-{}", std::process::id()));
+        std::fs::write(&stage_file, b"someone else's file").unwrap();
+
+        let err = copy_snapshot_into_place(&snapshot, &target)
+            .expect_err("a file at the staging path is refused");
+        assert!(
+            err.to_string().contains("already exists"),
+            "the refusal names the pre-existing path: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&stage_file).unwrap(),
+            b"someone else's file",
+            "the file at the staging path is left byte-identical"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_mistyped_subcommand_is_an_error_not_an_execution() {
         let parsed = Cli::try_parse_from(["neurostrata-mcp", "lsit"]);
         assert!(
