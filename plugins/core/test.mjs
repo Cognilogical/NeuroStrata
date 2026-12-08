@@ -19,14 +19,7 @@ import {
   realpathSync
 } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
-import {
-  join,
-  isAbsolute,
-  relative,
-  resolve,
-  dirname,
-  sep
-} from 'node:path'
+import { join, isAbsolute, relative, resolve, dirname, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { execFileSync as execFileSyncTop, spawn } from 'node:child_process'
 
@@ -149,6 +142,8 @@ import {
   discoverProjectNamespace,
   inspectCodeModeExecution,
   prefetchMemoriesForFile,
+  confirmPrefetchDelivery,
+  restorePrefetchDelivery,
   formatFileTouchRecallBlock,
   getTrackingState,
   resetClientForTesting,
@@ -1700,7 +1695,9 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
             JSON.stringify({
               jsonrpc: '2.0',
               id: payload.id ?? 0,
-              result: { content: [{ type: 'text', text: JSON.stringify(body) }] }
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(body) }]
+              }
             })
           )
           return
@@ -1762,7 +1759,9 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
   it('renders not_shown as a pointer, never marks it delivered, and sends it whole later', async () => {
     const { server } = await fileRecallDaemon({
       'src/a.ts': {
-        memories: [{ id: 'mem-short', memory_type: 'rule', content: 'Short rule.' }],
+        memories: [
+          { id: 'mem-short', memory_type: 'rule', content: 'Short rule.' }
+        ],
         not_shown: [pointer]
       },
       'src/b.ts': {
@@ -1796,7 +1795,11 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     ]
     const { server } = await fileRecallDaemon({
       'src/server.rs': {
-        memories: lines.map(([id, content]) => ({ id, memory_type: 'rule', content })),
+        memories: lines.map(([id, content]) => ({
+          id,
+          memory_type: 'rule',
+          content
+        })),
         not_shown: [{ ...pointer, path: 'src/server.rs' }]
       }
     })
@@ -1806,7 +1809,10 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
       let afterHandler = null
       resetClientForTesting()
       await initialize({
-        location: { directory: tmpDir, project: { root: tmpDir, canonical: tmpDir } },
+        location: {
+          directory: tmpDir,
+          project: { root: tmpDir, canonical: tmpDir }
+        },
         session: { hook: () => {} },
         tool: {
           hook: (name, cb) => {
@@ -1855,7 +1861,125 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     })
     try {
       await prefetchMemoriesForFile('whole-ns', 'src/b.ts')
-      assert.deepEqual(await prefetchMemoriesForFile('whole-ns', 'src/a.ts'), [])
+      assert.deepEqual(
+        await prefetchMemoriesForFile('whole-ns', 'src/a.ts'),
+        []
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+})
+
+describe('prefetch shared-ID ownership (#569)', () => {
+  async function fileRecallDaemon(bodies) {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => {
+        raw += c
+      })
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const params = payload.params ?? {}
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        if (params.name === 'neurostrata_memories_for_file') {
+          calls.push(params.arguments)
+          const sent = String(params.arguments.path).replace(/\\/g, '/')
+          const key =
+            sent in bodies
+              ? sent
+              : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
+          const body = key
+            ? { resolved_path: key, ...bodies[key] }
+            : { memories: [] }
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(body) }]
+              }
+            })
+          )
+          return
+        }
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            error: { code: -32601, message: 'Unknown tool' }
+          })
+        )
+      })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${server.address().port}/mcp`
+    resetClientForTesting()
+    await initialize({
+      config: {
+        namespace: 'shared-ns',
+        endpoint: url,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    return { server, calls }
+  }
+
+  const xBody = {
+    'src/a.ts': {
+      memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
+    },
+    'src/b.ts': {
+      memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
+    }
+  }
+
+  it('releases a shared id that was never actually delivered (deny original, confirm overlap)', async () => {
+    const { server } = await fileRecallDaemon(xBody)
+    try {
+      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts')
+      assert.equal(a.length, 1)
+      assert.ok(injectedMemoryIds.has('mem-x:'))
+
+      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts')
+      assert.deepEqual(
+        b,
+        [],
+        'overlapping prefetch does not re-send the shared snippet'
+      )
+
+      restorePrefetchDelivery('shared-ns', 'src/a.ts') // original denied
+      confirmPrefetchDelivery('shared-ns', 'src/b.ts') // overlap confirmed (no snippet)
+
+      assert.ok(
+        !injectedMemoryIds.has('mem-x:'),
+        'an id never delivered to any caller must be released from session dedup'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('keeps a shared id that the original actually delivered (confirm original, deny overlap)', async () => {
+    const { server } = await fileRecallDaemon(xBody)
+    try {
+      await prefetchMemoriesForFile('shared-ns', 'src/a.ts')
+      await prefetchMemoriesForFile('shared-ns', 'src/b.ts')
+
+      confirmPrefetchDelivery('shared-ns', 'src/a.ts') // original delivered X
+      restorePrefetchDelivery('shared-ns', 'src/b.ts') // overlap denied
+
+      assert.ok(
+        injectedMemoryIds.has('mem-x:'),
+        'an id delivered by the original must stay pinned after an overlap is denied'
+      )
     } finally {
       server.close()
       resetModuleState()
@@ -1979,7 +2103,11 @@ describe('execute.before / execute.after recall delivery', () => {
 describe('OpenCode handlers join a relative tool path onto the ctx folder', () => {
   // An OpenCode-shaped ctx: the agent works in <root>/sub, the project root
   // is <root>. `v2` puts both in `location`; otherwise only `directory`.
-  const startOpenCode = async (url, root, { v2 = false, strict = false } = {}) => {
+  const startOpenCode = async (
+    url,
+    root,
+    { v2 = false, strict = false } = {}
+  ) => {
     mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
     mkdirSync(join(root, 'sub'), { recursive: true })
     const handlers = {}
@@ -3226,81 +3354,113 @@ describe('session file lock protocol', () => {
   // waited out, a lasting denial ends in the timeout, and neither is read as
   // an absent lock.
   const windowsOnly = {
-    skip: process.platform === 'win32' ? false : 'Windows reports these opens as EPERM'
+    skip:
+      process.platform === 'win32'
+        ? false
+        : 'Windows reports these opens as EPERM'
   }
   const eperm = (path) =>
     Object.assign(new Error(`EPERM: operation not permitted, open '${path}'`), {
       code: 'EPERM'
     })
 
-  it('waits out a lock that is being deleted instead of skipping the update', windowsOnly, () => {
-    const f = fixture()
-    try {
-      writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
-      writeLock(f.lockPath, {
-        pid: process.pid,
-        token: 'releasing-holder',
-        created_ms: Date.now()
-      })
-      let fired = false
-      __sessionFileLockTest.setHooks({
-        beforeLockOpen: ({ path }) => {
-          if (path === f.lockPath && !fired) {
-            fired = true
-            rmSync(f.lockPath, { force: true })
-            throw eperm(path)
+  it(
+    'waits out a lock that is being deleted instead of skipping the update',
+    windowsOnly,
+    () => {
+      const f = fixture()
+      try {
+        writeFileSync(f.sessionPath, JSON.stringify({ namespace: 'MyProj' }))
+        writeLock(f.lockPath, {
+          pid: process.pid,
+          token: 'releasing-holder',
+          created_ms: Date.now()
+        })
+        let fired = false
+        __sessionFileLockTest.setHooks({
+          beforeLockOpen: ({ path }) => {
+            if (path === f.lockPath && !fired) {
+              fired = true
+              rmSync(f.lockPath, { force: true })
+              throw eperm(path)
+            }
           }
-        }
-      })
+        })
 
-      const updated = mutateSessionFileLocked(f.root, f.sessionPath, (current) => ({
-        ...(current ?? {}),
-        task_id: 'task-2'
-      }))
-      assert.ok(fired, 'the delete-pending open was exercised')
-      assert.equal(updated, true, 'the update is applied, not skipped')
-      const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
-      assert.equal(active.task_id, 'task-2')
-      assert.ok(!existsSync(f.lockPath))
-      assert.deepEqual(lockLeftovers(f.nsDir), [])
-    } finally {
-      rmSync(f.base, { recursive: true, force: true })
+        const updated = mutateSessionFileLocked(
+          f.root,
+          f.sessionPath,
+          (current) => ({
+            ...(current ?? {}),
+            task_id: 'task-2'
+          })
+        )
+        assert.ok(fired, 'the delete-pending open was exercised')
+        assert.equal(updated, true, 'the update is applied, not skipped')
+        const active = JSON.parse(readFileSync(f.sessionPath, 'utf8'))
+        assert.equal(active.task_id, 'task-2')
+        assert.ok(!existsSync(f.lockPath))
+        assert.deepEqual(lockLeftovers(f.nsDir), [])
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
     }
-  })
+  )
 
-  it('times out on a lock whose open stays denied, without touching it', windowsOnly, () => {
-    const f = fixture()
-    try {
-      const holder = { pid: process.pid, token: 'denied-holder', created_ms: Date.now() }
-      writeLock(f.lockPath, holder)
-      let denied = 0
-      __sessionFileLockTest.setHooks({
-        beforeLockOpen: ({ path }) => {
-          if (path === f.lockPath) {
-            denied++
-            throw eperm(path)
+  it(
+    'times out on a lock whose open stays denied, without touching it',
+    windowsOnly,
+    () => {
+      const f = fixture()
+      try {
+        const holder = {
+          pid: process.pid,
+          token: 'denied-holder',
+          created_ms: Date.now()
+        }
+        writeLock(f.lockPath, holder)
+        let denied = 0
+        __sessionFileLockTest.setHooks({
+          beforeLockOpen: ({ path }) => {
+            if (path === f.lockPath) {
+              denied++
+              throw eperm(path)
+            }
           }
-        }
-      })
+        })
 
-      const started = Date.now()
-      const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
-      const elapsed = Date.now() - started
-      assert.equal(handle, null, 'a lasting denial never yields the lock')
-      // Busy backs off between attempts. Reading the denial as an absent lock
-      // would retry the create at once and spin through many more opens.
-      assert.ok(denied > 1 && denied < 40, `backed off between attempts: ${denied} opens`)
-      assert.ok(elapsed >= 250 && elapsed < 2000, `bounded by the deadline: ${elapsed}ms`)
-      assert.equal(JSON.parse(readFileSync(f.lockPath, 'utf8')).token, 'denied-holder')
-    } finally {
-      rmSync(f.base, { recursive: true, force: true })
+        const started = Date.now()
+        const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
+        const elapsed = Date.now() - started
+        assert.equal(handle, null, 'a lasting denial never yields the lock')
+        // Busy backs off between attempts. Reading the denial as an absent lock
+        // would retry the create at once and spin through many more opens.
+        assert.ok(
+          denied > 1 && denied < 40,
+          `backed off between attempts: ${denied} opens`
+        )
+        assert.ok(
+          elapsed >= 250 && elapsed < 2000,
+          `bounded by the deadline: ${elapsed}ms`
+        )
+        assert.equal(
+          JSON.parse(readFileSync(f.lockPath, 'utf8')).token,
+          'denied-holder'
+        )
+      } finally {
+        rmSync(f.base, { recursive: true, force: true })
+      }
     }
-  })
+  )
 
   it('does not pass a break marker whose open is denied', windowsOnly, () => {
     const f = fixture()
     try {
-      writeLock(f.breakPath, { pid: process.pid, token: 'live-breaker', created_ms: Date.now() })
+      writeLock(f.breakPath, {
+        pid: process.pid,
+        token: 'live-breaker',
+        created_ms: Date.now()
+      })
       __sessionFileLockTest.setHooks({
         beforeLockOpen: ({ path }) => {
           if (path === f.breakPath) throw eperm(path)
@@ -3310,8 +3470,15 @@ describe('session file lock protocol', () => {
       const started = Date.now()
       const handle = __sessionFileLockTest.acquire(f.sessionPath, 300)
       const elapsed = Date.now() - started
-      assert.equal(handle, null, 'a denied break marker is waited on, not read as absent')
-      assert.ok(elapsed >= 250, `waited until the deadline, not refused at once: ${elapsed}ms`)
+      assert.equal(
+        handle,
+        null,
+        'a denied break marker is waited on, not read as absent'
+      )
+      assert.ok(
+        elapsed >= 250,
+        `waited until the deadline, not refused at once: ${elapsed}ms`
+      )
       assert.ok(!existsSync(f.lockPath), 'no lock was taken past the breaker')
       assert.ok(existsSync(f.breakPath), 'the break marker is untouched')
     } finally {
@@ -4765,7 +4932,9 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
         'memories_for_file must run for the patched file'
       )
       assert.ok(
-        counters.memoriesForFilePaths.includes(`${process.cwd()}${sep}src/codex.rs`),
+        counters.memoriesForFilePaths.includes(
+          `${process.cwd()}${sep}src/codex.rs`
+        ),
         `patched path must be queried, got ${JSON.stringify(counters.memoriesForFilePaths)}`
       )
       const blob = JSON.stringify(result ?? {})
@@ -4803,7 +4972,9 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
         'memories_for_file must run for the added file'
       )
       assert.ok(
-        counters.memoriesForFilePaths.includes(`${process.cwd()}${sep}src/new.rs`),
+        counters.memoriesForFilePaths.includes(
+          `${process.cwd()}${sep}src/new.rs`
+        ),
         `added path must be queried, got ${JSON.stringify(counters.memoriesForFilePaths)}`
       )
       const blob = JSON.stringify(result ?? {})
@@ -4948,7 +5119,9 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
         tool_input: { command: patch }
       })
       assert.ok(
-        counters.memoriesForFilePaths.includes(`${process.cwd()}${sep}src/run.rs`),
+        counters.memoriesForFilePaths.includes(
+          `${process.cwd()}${sep}src/run.rs`
+        ),
         `the patched path must be recalled, got ${JSON.stringify(counters.memoriesForFilePaths)}`
       )
       assert.equal(counters.guardValidate, 1)
@@ -5010,7 +5183,9 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
           tool_name: 'read',
           tool_input: { file_path: 'lib.rs' }
         })
-        assert.deepEqual(counters.memoriesForFilePaths, [resolve(process.cwd(), 'lib.rs')])
+        assert.deepEqual(counters.memoriesForFilePaths, [
+          resolve(process.cwd(), 'lib.rs')
+        ])
       } finally {
         server.close()
         resetModuleState()
@@ -5972,7 +6147,9 @@ describe('Task 1.1: execute.after V2 result mutation (via hook registration)', (
     const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-exec-'))
     const nsDir = join(tmpDir, '.NeuroStrata')
     mkdirSync(nsDir, { recursive: true })
-    const { server, url, counters } = await createMockDaemonServer({ root: tmpDir })
+    const { server, url, counters } = await createMockDaemonServer({
+      root: tmpDir
+    })
     let afterHandler = null
     try {
       const ctx = {
@@ -6035,7 +6212,9 @@ describe('Task 1.1: execute.after V2 result mutation (via hook registration)', (
     const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-dedup-'))
     const nsDir = join(tmpDir, '.NeuroStrata')
     mkdirSync(nsDir, { recursive: true })
-    const { server, url, counters } = await createMockDaemonServer({ root: tmpDir })
+    const { server, url, counters } = await createMockDaemonServer({
+      root: tmpDir
+    })
     let afterHandler = null
     try {
       const ctx = {
@@ -8965,7 +9144,8 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     for (const message of messages) {
       assert.ok(message instanceof OpenCodeMessage)
       assert.ok(Array.isArray(message.content))
-      for (const part of message.content) assert.equal(typeof part.text, 'string')
+      for (const part of message.content)
+        assert.equal(typeof part.text, 'string')
     }
   }
 
@@ -8998,7 +9178,10 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         first.messages[1].content[0].text.includes(WORKING_SET_FRAME_OPEN)
       )
       // The host's prompt stays first and unchanged.
-      assert.equal(first.messages[0].content[0].text, 'read src/context/model.rs')
+      assert.equal(
+        first.messages[0].content[0].text,
+        'read src/context/model.rs'
+      )
 
       // A changed frame replaces the earlier one in place, in the same shape.
       const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
@@ -10599,7 +10782,7 @@ describe("two sessions in one project folder: each frame shows its session's own
     }
   })
 
-  it("the OpenCode context hook shows each session its own task", async () => {
+  it('the OpenCode context hook shows each session its own task', async () => {
     const root = canonicalTempDir('ns-core-own-task-ctx-')
     try {
       claimedByAThenB(root)

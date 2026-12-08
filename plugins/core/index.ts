@@ -40,14 +40,7 @@ import {
 } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
-import {
-  basename,
-  dirname,
-  join,
-  relative,
-  resolve,
-  sep
-} from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 
 // ──────────────────────────────────────────────────────────────────────
 // Configuration
@@ -6330,7 +6323,10 @@ export const injectedMemoryIds = new Set<string>()
  * given back -- otherwise the allowed retry finds the path and the memories
  * already marked as delivered and returns no snippets at all.
  */
-const pendingPrefetchDeliveries = new Map<string, string[]>()
+const pendingPrefetchDeliveries = new Map<
+  string,
+  { claimed: string[]; delivered: string[] }
+>()
 // #534: shared ownership so a denied overlapping prefetch does not strip
 // another file's already-delivered recall. pendingIdOwners counts pending
 // prefetches that claimed an id; confirmedInjectedIds pins ids that were
@@ -6408,7 +6404,9 @@ function formatFileMemorySnippet(hit: FileMemoryHit): string {
  * The pointers the daemon sends for memories it left out to stay within
  * max_chars. A pointer carries no text of the memory.
  */
-function parseNotShownEntries(body: Record<string, unknown>): RawFileRecallEntry[] {
+function parseNotShownEntries(
+  body: Record<string, unknown>
+): RawFileRecallEntry[] {
   if (!Array.isArray(body.not_shown)) return []
   const out: RawFileRecallEntry[] = []
   for (const item of body.not_shown) {
@@ -6679,30 +6677,40 @@ export async function prefetchMemoriesForFile(
     const entries = parseRawFileRecallEntries(text, normalized)
     cacheSubagentFileRecall(key, entries)
     const out: string[] = []
-    const added: string[] = []
+    // `claimed` are ids this prefetch took ownership of (decremented on
+    // confirm/restore). `delivered` are the subset of claimed ids whose
+    // snippet actually reached `out` -- only those may be pinned as delivered.
+    const claimed: string[] = []
+    const delivered: string[] = []
     for (const entry of entries) {
       if (entry.dedupKey) {
         if (injectedMemoryIds.has(entry.dedupKey)) {
           // #534: already injected this session. Share ownership only while
           // another prefetch still holds a pending (unconfirmed) claim, so a
-          // denial of that prefetch cannot strip this file's recall.
+          // denial of that prefetch cannot strip this file's recall. The id is
+          // claimed for ownership bookkeeping but its snippet is NOT re-sent,
+          // so it must not be pinned as delivered on confirm (#569).
           const owners = pendingIdOwners.get(entry.dedupKey) ?? 0
           if (owners > 0 && !entry.pointer) {
             pendingIdOwners.set(entry.dedupKey, owners + 1)
-            added.push(entry.dedupKey)
+            claimed.push(entry.dedupKey)
           }
           continue
         }
         // A pointer is not the memory: a later touch may still send it whole.
         if (!entry.pointer) {
           injectedMemoryIds.add(entry.dedupKey)
-          pendingIdOwners.set(entry.dedupKey, (pendingIdOwners.get(entry.dedupKey) ?? 0) + 1)
-          added.push(entry.dedupKey)
+          pendingIdOwners.set(
+            entry.dedupKey,
+            (pendingIdOwners.get(entry.dedupKey) ?? 0) + 1
+          )
+          claimed.push(entry.dedupKey)
+          delivered.push(entry.dedupKey)
         }
       }
       out.push(entry.snippet)
     }
-    pendingPrefetchDeliveries.set(key, added)
+    pendingPrefetchDeliveries.set(key, { claimed, delivered })
     return out
   } catch {
     return []
@@ -6721,13 +6729,25 @@ export function confirmPrefetchDelivery(
   const normalized = filePath.trim()
   if (!normalized) return
   const key = `${namespace}:${normalized}`
-  const added = pendingPrefetchDeliveries.get(key)
-  if (added !== undefined) {
-    for (const id of added) {
+  const rec = pendingPrefetchDeliveries.get(key)
+  if (rec !== undefined) {
+    for (const id of rec.claimed) {
       const n = (pendingIdOwners.get(id) ?? 1) - 1
       if (n <= 0) pendingIdOwners.delete(id)
       else pendingIdOwners.set(id, n)
+    }
+    // Pin only ids whose snippet this prefetch actually returned (#569).
+    for (const id of rec.delivered) {
       confirmedInjectedIds.add(id)
+    }
+    // A claimed-but-not-delivered id whose last owner just finished and was
+    // never delivered must not stay pinned in the session dedup.
+    const deliveredSet = new Set(rec.delivered)
+    for (const id of rec.claimed) {
+      if (deliveredSet.has(id)) continue
+      if (!pendingIdOwners.has(id) && !confirmedInjectedIds.has(id)) {
+        injectedMemoryIds.delete(id)
+      }
     }
   }
   pendingPrefetchDeliveries.delete(key)
@@ -6746,11 +6766,11 @@ export function restorePrefetchDelivery(
   const normalized = filePath.trim()
   if (!normalized) return
   const key = `${namespace}:${normalized}`
-  const added = pendingPrefetchDeliveries.get(key)
+  const rec = pendingPrefetchDeliveries.get(key)
   // Only a prefetch that is still pending was consumed but not delivered.
   // A path whose recall was already delivered keeps its dedup state.
-  if (added === undefined) return
-  for (const id of added) {
+  if (rec === undefined) return
+  for (const id of rec.claimed) {
     const n = (pendingIdOwners.get(id) ?? 1) - 1
     if (n <= 0) {
       pendingIdOwners.delete(id)
