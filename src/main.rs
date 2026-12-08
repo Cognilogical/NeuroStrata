@@ -4256,6 +4256,39 @@ mod tests {
         outcome
     }
 
+    /// `#212a`: the staged copy is created exclusively and never opened
+    /// through a symlink, so a link planted at the stage path cannot redirect
+    /// a restore's bytes onto another file.
+    #[cfg(unix)]
+    #[test]
+    fn restore_copy_refuses_a_symlinked_stage_path() {
+        let root = std::env::temp_dir().join(format!("mcp-restore-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let stage = root.join(format!("restored.restore-tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &stage).unwrap();
+
+        let err = copy_snapshot_into_place(&snapshot, &target)
+            .expect_err("a symlinked stage path is refused");
+        assert!(
+            err.to_string().contains("symlink"),
+            "the refusal names the symlink: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"untouched",
+            "nothing is written through the planted symlink"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn copy_snapshot_into_place_is_failure_atomic_and_cleans_up_on_error() {
         // Issue #87: a companion copy that fails midway must not leave the
@@ -8361,6 +8394,28 @@ fn ensure_snapshot_verified(dir: &std::path::Path) -> anyhow::Result<()> {
     }
 }
 
+/// Stage one snapshot member beside its target under the same hardened rules
+/// as WAL preservation (`#212a`): the staged file is created exclusively
+/// (`create_new`), mode 0600, and is never opened through a symlink.
+///
+/// A leftover regular stage file from a crashed restore is removed first, so
+/// one interrupted run cannot wedge every later restore; a symlinked stage path
+/// is refused instead of unlinked or written through.
+fn stage_snapshot_member(from: &std::path::Path, stage: &std::path::Path) -> std::io::Result<u64> {
+    match std::fs::symlink_metadata(stage) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to stage through symlink path {stage:?}"),
+            ));
+        }
+        Ok(_) => std::fs::remove_file(stage)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    crate::store::ladybug::copy_regular_file_create_new_0600(from, stage)
+}
+
 /// Copy a snapshot's files into place for a restore: the store file, its
 /// WAL under the role the snapshot recorded, the checkpoint shadow and its
 /// pinned marker, and the store-state sidecar. Extracted from the Restore arm
@@ -8506,7 +8561,7 @@ fn copy_snapshot_into_place(
             continue;
         }
         let stage = appended(to, &format!(".restore-tmp-{pid}"));
-        if let Err(e) = std::fs::copy(from, &stage) {
+        if let Err(e) = stage_snapshot_member(from, &stage) {
             for (_, staged_path) in &staged {
                 let _ = std::fs::remove_file(staged_path);
             }
