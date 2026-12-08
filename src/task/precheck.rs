@@ -89,6 +89,48 @@ mod tests {
         assert_eq!(normalize_and_precheck_namespace(store, "ns").await, Ok(()));
     }
 
+    /// Normalization never rewrites an exact-target row, so a target such a
+    /// row does not bind must not block completion: nothing could clear it.
+    #[tokio::test]
+    async fn precheck_passes_an_exact_rows_target_that_normalization_cannot_fix() {
+        let mock = crate::guard::testkit::MockStore::new();
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let payload = |user_id: &str, metadata: serde_json::Value| crate::traits::MemoryPayload {
+            content: "test row".into(),
+            user_id: user_id.into(),
+            memory_type: "rule".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata,
+        };
+        store
+            .upsert(
+                "ns",
+                "ns::3::src/hello.rs",
+                vec![0.0; 4],
+                payload("auto-ingestor", serde_json::json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "ns",
+                "note-1",
+                vec![0.0; 4],
+                payload(
+                    "agent",
+                    serde_json::json!({
+                        "governs": ["ns::src/hello.rs"],
+                        "exact_edge_targets": true,
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(normalize_and_precheck_namespace(store, "ns").await, Ok(()));
+    }
+
     /// A rule naming a moved or deleted file keeps its target: normalization
     /// must not relink it to another file whose path ends the same way.
     #[tokio::test]

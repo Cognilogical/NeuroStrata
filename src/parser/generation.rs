@@ -162,14 +162,9 @@ pub fn is_unpinned_own_target(namespace: &str, declared: &str) -> bool {
 /// post-ingest normalization leaves the target unchanged. A plain target that
 /// resolves to a node of a different path is not stored.
 /// A row with exact edge targets never binds the resolved generation node, so
-/// its plain target is never stored in this sense.
-pub fn is_stored_plain_target(
-    namespace: &str,
-    exact_row: bool,
-    declared: &str,
-    resolved: &str,
-) -> bool {
-    if exact_row || resolved.is_empty() || !is_unpinned_own_target(namespace, declared) {
+/// this rule does not apply to it.
+pub fn is_stored_plain_target(namespace: &str, declared: &str, resolved: &str) -> bool {
+    if resolved.is_empty() || !is_unpinned_own_target(namespace, declared) {
         return false;
     }
     unpinned_target(resolved).as_deref().unwrap_or(resolved) == declared
@@ -361,27 +356,18 @@ mod tests {
     fn a_plain_target_is_stored_only_when_it_resolves_to_its_own_path() {
         assert!(is_stored_plain_target(
             "ns",
-            false,
             "ns::src/x.rs",
             "ns::3::src/x.rs"
         ));
         assert!(!is_stored_plain_target(
             "ns",
-            false,
             "ns::missing/src/x.rs",
             "ns::3::src/x.rs"
         ));
-        assert!(!is_stored_plain_target("ns", false, "ns::src/x.rs", ""));
+        assert!(!is_stored_plain_target("ns", "ns::src/x.rs", ""));
         assert!(!is_stored_plain_target(
             "ns",
-            false,
             "ns::3::src/x.rs",
-            "ns::3::src/x.rs"
-        ));
-        assert!(!is_stored_plain_target(
-            "ns",
-            true,
-            "ns::src/x.rs",
             "ns::3::src/x.rs"
         ));
     }

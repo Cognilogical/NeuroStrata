@@ -4001,32 +4001,20 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             }
             let exact_row = crate::store::ladybug::has_exact_edge_targets(&memory.payload.metadata);
             for edge in crate::store::ladybug::edge_specs(&memory.payload.metadata) {
-                if exact_row {
-                    if crate::parser::ingest::exact_target_match(ns, &edge.target_id, |candidate| {
-                        known.contains(candidate)
-                    })
-                    .is_none()
-                    {
-                        missing.push(edge.target_id.clone());
+                // The completion check's rule, so doctor reports what blocks it.
+                match crate::diagnostic::classify::classify_target(
+                    &known,
+                    ns,
+                    exact_row,
+                    &edge.target_id,
+                ) {
+                    crate::diagnostic::classify::TargetClass::Materialized => {}
+                    crate::diagnostic::classify::TargetClass::Declared(_) => {
+                        resolvable.push(edge.target_id.clone())
                     }
-                    continue;
-                }
-                if known.contains(&edge.target_id) {
-                    continue;
-                }
-                match known.resolve(&edge.target_id) {
-                    // A plain `ns::path` target that resolves to that same
-                    // path is the stored form, not a declaration that still
-                    // needs resolving -- unless the row is exact-target.
-                    Some(ref resolved)
-                        if crate::parser::ingest::is_stored_plain_target(
-                            ns,
-                            exact_row,
-                            &edge.target_id,
-                            resolved,
-                        ) => {}
-                    Some(_) => resolvable.push(edge.target_id.clone()),
-                    None => missing.push(edge.target_id.clone()),
+                    crate::diagnostic::classify::TargetClass::Orphaned => {
+                        missing.push(edge.target_id.clone())
+                    }
                 }
             }
         }

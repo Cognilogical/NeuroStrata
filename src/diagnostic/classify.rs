@@ -3,7 +3,8 @@
 //! - Declared: the target does not name a node exactly, but `KnownIds::resolve`
 //!   maps it to one (legacy suffix / qualified-id normalization). A resolvable
 //!   declared target is *fixable* and therefore blocking for AC4.
-//! - Orphaned: resolvable by nothing — warning only, non-blocking.
+//! - Orphaned: resolvable by nothing, or not bound by an exact-target row
+//!   (normalization never rewrites one) — warning only, non-blocking.
 
 use crate::store::ladybug::{edge_specs, has_exact_edge_targets, KnownIds};
 
@@ -14,13 +15,40 @@ pub enum TargetClass {
     Orphaned,
 }
 
-pub fn classify_target(known: &KnownIds<'_>, target: &str) -> TargetClass {
+/// Classifies one target a row in `namespace` declares. `exact_row` is the
+/// row's `exact_edge_targets` flag.
+pub fn classify_target(
+    known: &KnownIds<'_>,
+    namespace: &str,
+    exact_row: bool,
+    target: &str,
+) -> TargetClass {
     if known.contains(target) {
-        TargetClass::Materialized
-    } else if let Some(resolved) = known.resolve(target) {
-        TargetClass::Declared(resolved)
-    } else {
-        TargetClass::Orphaned
+        return TargetClass::Materialized;
+    }
+    // An exact-target row binds only the spellings `exact_target_match` tries,
+    // and normalization never rewrites it. A target it does not bind cannot be
+    // fixed, so it is orphaned, never declared.
+    if exact_row {
+        return match crate::parser::ingest::exact_target_match(namespace, target, |id| {
+            known.contains(id)
+        }) {
+            Some(_) => TargetClass::Materialized,
+            None => TargetClass::Orphaned,
+        };
+    }
+    match known.resolve(target) {
+        // Post-ingest normalization stores own-namespace targets as plain
+        // `ns::path`. Such a target is stored when it resolves to a node of
+        // that same path (generation aside); one reached through a different
+        // path still needs fixing.
+        Some(resolved)
+            if crate::parser::ingest::is_stored_plain_target(namespace, target, &resolved) =>
+        {
+            TargetClass::Materialized
+        }
+        Some(resolved) => TargetClass::Declared(resolved),
+        None => TargetClass::Orphaned,
     }
 }
 
@@ -43,44 +71,8 @@ pub fn classify_namespace_targets(
     for m in memories {
         let exact_row = has_exact_edge_targets(&m.payload.metadata);
         for edge in edge_specs(&m.payload.metadata) {
-            if exact_row {
-                // An exact-target row binds only the literal id or its
-                // own-namespace-stripped alias (`exact_target_match`), never a
-                // generation node or suffix match, and post-ingest
-                // normalization skips exact-target rows. Any target not bound
-                // under exact-target semantics is orphaned (deferred until its
-                // exact peer is imported), not a fixable declared target.
-                if crate::parser::ingest::exact_target_match(
-                    namespace,
-                    &edge.target_id,
-                    |candidate| known.contains(candidate),
-                )
-                .is_some()
-                {
-                    summary.materialized += 1;
-                } else {
-                    summary.orphaned += 1;
-                    summary.orphaned_targets.push(edge.target_id);
-                }
-                continue;
-            }
-            match classify_target(&known, &edge.target_id) {
+            match classify_target(&known, namespace, exact_row, &edge.target_id) {
                 TargetClass::Materialized => summary.materialized += 1,
-                // Post-ingest normalization stores own-namespace targets as
-                // plain `ns::path`. Such a target counts as stored only when
-                // it resolves to a node of that same path (generation aside)
-                // and the row is not exact-target; one reached through a
-                // different path still needs fixing.
-                TargetClass::Declared(ref resolved)
-                    if crate::parser::ingest::is_stored_plain_target(
-                        namespace,
-                        exact_row,
-                        &edge.target_id,
-                        resolved,
-                    ) =>
-                {
-                    summary.materialized += 1
-                }
                 TargetClass::Declared(resolved_id) => {
                     summary.declared += 1;
                     if !resolved_id.is_empty() && resolved_id != edge.target_id {
@@ -166,7 +158,7 @@ mod tests {
     fn classify_target_materialized_when_exact() {
         let known = KnownIds::new(["NeuroStrata::src/lib.rs"]);
         assert_eq!(
-            classify_target(&known, "NeuroStrata::src/lib.rs"),
+            classify_target(&known, "NeuroStrata", false, "NeuroStrata::src/lib.rs"),
             TargetClass::Materialized
         );
     }
@@ -175,7 +167,7 @@ mod tests {
     fn classify_target_declared_when_resolvable() {
         // Bare logical path resolves to the qualified id the store holds.
         let known = KnownIds::new(["NeuroStrata::src/lib.rs"]);
-        match classify_target(&known, "src/lib.rs") {
+        match classify_target(&known, "NeuroStrata", false, "src/lib.rs") {
             TargetClass::Declared(resolved) => assert_eq!(resolved, "NeuroStrata::src/lib.rs"),
             other => panic!("expected Declared, got {:?}", other),
         }
@@ -185,7 +177,7 @@ mod tests {
     fn classify_target_orphaned_when_unresolvable() {
         let known = KnownIds::new(["NeuroStrata::src/lib.rs"]);
         assert_eq!(
-            classify_target(&known, "docs/absent.md"),
+            classify_target(&known, "NeuroStrata", false, "docs/absent.md"),
             TargetClass::Orphaned
         );
     }
@@ -267,27 +259,40 @@ mod tests {
         assert_eq!(s.materialized, 1);
     }
 
+    fn exact_note(targets: serde_json::Value) -> crate::traits::SearchResult {
+        row(
+            "note-1",
+            "agent",
+            serde_json::json!({ "governs": targets, "exact_edge_targets": true }),
+        )
+    }
+
     #[test]
-    fn classify_namespace_targets_counts_an_exact_rows_plain_target_as_orphaned() {
+    fn classify_namespace_targets_counts_an_exact_rows_unbound_targets_as_orphaned() {
         // An exact-target row binds only the literal id or its stripped
-        // alias, never the generation node, and normalization skips exact-target
-        // rows, so a target that only matches a generation node is orphaned
-        // rather than a fixable declared target that blocks AC4.
+        // alias, never the generation node, and normalization never rewrites
+        // it. A target it does not bind cannot be fixed, so it warns instead
+        // of blocking every completion in the namespace.
         let memories = [
             row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
-            row(
-                "note-1",
-                "agent",
-                serde_json::json!({
-                    "governs": ["ns::src/x.rs"],
-                    "exact_edge_targets": true,
-                }),
-            ),
+            exact_note(serde_json::json!(["ns::src/x.rs", "src/x.rs"])),
         ];
         let s = classify_namespace_targets("ns", &memories);
         assert_eq!(s.materialized, 0);
-        assert_eq!(s.declared, 0);
-        assert_eq!(s.orphaned, 1);
+        assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
+        assert_eq!(s.orphaned, 2);
+    }
+
+    #[test]
+    fn classify_namespace_targets_counts_an_exact_rows_stripped_alias_as_materialized() {
+        // The store binds `ns::notes/a.md` to the note stored as `notes/a.md`.
+        let memories = [
+            row("notes/a.md", "agent", serde_json::json!({})),
+            exact_note(serde_json::json!(["ns::notes/a.md"])),
+        ];
+        let s = classify_namespace_targets("ns", &memories);
+        assert_eq!(s.materialized, 1);
+        assert_eq!(s.orphaned, 0, "{:?}", s.orphaned_targets);
     }
 
     #[test]
