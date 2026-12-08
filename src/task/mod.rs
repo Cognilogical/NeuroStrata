@@ -5745,7 +5745,8 @@ pub(crate) enum ClaimOutcome {
 /// open -> in_progress): the kernel judges the caller's relation to the holder
 /// and the claim's liveness, and this writes the result. `ctx` is the history
 /// entry of the claiming move. A caller without a session (absent, empty or
-/// `"unknown"`) keeps main's inputs and main's fields, with no claim object.
+/// `"unknown"`) is judged by the same liveness as any caller and writes
+/// main's fields, with no claim object.
 /// `scope` resolves and judges the caller's scope; it runs only on the paths
 /// that write, after the machine accepted the move, as on main.
 pub(crate) async fn claim_into(
@@ -5763,11 +5764,11 @@ pub(crate) async fn claim_into(
         .unwrap_or_else(machine::timestamp);
     let row = task.payload.metadata.get("task");
     let updated = claim::updated_at_of(row, now);
-    let current = if real {
-        row.and_then(claim::read_claim)
-    } else {
-        None
-    };
+    // Liveness is judged from the row's claim whoever calls; only a caller
+    // with a session writes and relates through the claim object.
+    let read = row.and_then(claim::read_claim);
+    let claim_state = claim::liveness(read.as_ref(), updated, now);
+    let current = if real { read.clone() } else { None };
     let fields = task.claim_fields();
     let row_holder = fields.session_id.unwrap_or("").to_string();
     let holder_assignee = fields.assignee.unwrap_or("unknown").to_string();
@@ -5799,14 +5800,6 @@ pub(crate) async fn claim_into(
         KernelHolderRelation::Unheld
     } else {
         KernelHolderRelation::Other
-    };
-    let claim_state = match &current {
-        Some(c) => claim::state(c, updated, now),
-        // Main's rule: the task's last update, and a missing one is stale.
-        None => match updated {
-            Some(u) if now.saturating_sub(u) <= gate::STALE_AFTER_SECS => KernelClaimState::Live,
-            _ => KernelClaimState::Stale,
-        },
     };
     let decision = evaluate_claim_decision(task.status().to_kernel(), relation, claim_state);
     let mut ctx = ctx.clone();
@@ -5864,7 +5857,7 @@ pub(crate) async fn claim_into(
             return Ok(ClaimOutcome::Held { wrote: true, scope });
         }
         KernelClaimDecision::RefuseLiveHolder => {
-            let age = match &current {
+            let age = match &read {
                 Some(c) if !c.legacy => c
                     .seen_at
                     .as_deref()
@@ -5881,7 +5874,7 @@ pub(crate) async fn claim_into(
             )));
         }
         KernelClaimDecision::TakeoverStaleHolder => {
-            let stale = match (&current, row_holder.is_empty()) {
+            let stale = match (&read, row_holder.is_empty()) {
                 (_, false) => row_holder.clone(),
                 (Some(c), true) => c.holder.session_id.clone(),
                 (None, true) => String::new(),
@@ -17334,6 +17327,38 @@ exit 0
         assert_eq!(task["session_id"], "unknown", "{task}");
         assert_eq!(task["assignee"], "agent-a");
         assert!(task.get("claim").is_none(), "{task}");
+    }
+
+    /// A caller without a session is judged by the same clock as any other:
+    /// the claim object's `seen_at`, not the task's last update.
+    #[tokio::test]
+    async fn a_sessionless_claim_follows_the_holders_seen_at() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        // The holder renewed its lease; the task row is two hours old.
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = stamp_secs_ago(100);
+            t["updated_at"] = stamp_secs_ago(2 * 3600);
+        })
+        .await;
+        let before = stored_task(&store, &id).await;
+        let refused = claim_as(&store, &id, "unknown").await;
+        assert!(refused.starts_with("ERROR:"), "{refused}");
+        assert!(refused.contains("claimed by agent-ses_a"), "{refused}");
+        assert_eq!(stored_task(&store, &id).await, before);
+
+        // Another session's note keeps the row fresh, but the lease expired.
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = stamp_secs_ago(2 * 3600);
+            t["updated_at"] = stamp_secs_ago(60);
+        })
+        .await;
+        let takeover = claim_as(&store, &id, "unknown").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{takeover} {task}");
+        assert_eq!(task["session_id"], "unknown", "{takeover} {task}");
+        assert_eq!(task["assignee"], "agent-unknown", "{task}");
     }
 
     /// Claims are exclusive per session, so the session holding a task wrote

@@ -273,10 +273,7 @@ pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Optio
 /// any other claim follows its own `seen_at`.
 pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     if claim.legacy {
-        return match task_updated_at {
-            Some(u) if now.saturating_sub(u) <= STALE_AFTER_SECS => KernelClaimState::Live,
-            _ => KernelClaimState::Stale,
-        };
+        return by_task_update(task_updated_at, now);
     }
     if let Some(e) = &claim.ended {
         let own = e.reason == EndReason::SessionEnded
@@ -295,6 +292,23 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
         .and_then(|t| age_of_timestamp(t, now))
     {
         Some(a) if a <= STALE_AFTER_SECS => KernelClaimState::Live,
+        _ => KernelClaimState::Stale,
+    }
+}
+
+/// Liveness of whatever the row holds: [`state`] of its claim, else main's
+/// rule (the task's last update; a missing one is stale). Every caller,
+/// with or without a session, is judged by this one clock.
+pub fn liveness(claim: Option<&Claim>, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
+    match claim {
+        Some(c) => state(c, task_updated_at, now),
+        None => by_task_update(task_updated_at, now),
+    }
+}
+
+fn by_task_update(task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
+    match task_updated_at {
+        Some(u) if now.saturating_sub(u) <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
 }
