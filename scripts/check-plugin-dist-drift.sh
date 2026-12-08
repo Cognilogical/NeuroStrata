@@ -27,12 +27,11 @@ for d in plugins/claude plugins/codex plugins/github-cli plugins/hermes plugins/
   fi
 done
 
-# Fail if tracked dist output drifted. Sourcemap `*.map` files are excluded:
-# their bytes embed platform-specific source paths, so a Windows rebuild
-# legitimately differs from a POSIX-built committed copy. The `.js` bundle and
-# `.d.ts` declarations are the deterministic artifacts the guard protects.
+# Fail if tracked dist output drifted. The comparison covers every tracked
+# dist artifact -- `.js`, `.d.ts`, and `.map` alike: #535's acceptance is a
+# byte-identical regenerated dist, with no artifact class exempted.
 status=0
-drift=$(git diff --name-only -- 'plugins/*/dist' 'plugins/*/dist/**' | grep -v '\.map$' || true)
+drift=$(git diff --name-only -- 'plugins/*/dist' 'plugins/*/dist/**' || true)
 if [ -n "$drift" ]; then
   echo "::error::Plugin dist drift detected. Rebuild plugins and commit the updated dist/ output." >&2
   printf '%s\n' "$drift"
@@ -40,7 +39,7 @@ if [ -n "$drift" ]; then
 fi
 
 # Also catch newly generated untracked files inside tracked dist dirs.
-untracked=$(git ls-files --others --exclude-standard -- 'plugins/*/dist' 'plugins/*/dist/**' | grep -v '\.map$' || true)
+untracked=$(git ls-files --others --exclude-standard -- 'plugins/*/dist' 'plugins/*/dist/**' || true)
 if [ -n "$untracked" ]; then
   echo "::error::Untracked plugin dist files detected:" >&2
   printf '%s\n' "$untracked"

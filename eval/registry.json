@@ -32,12 +32,12 @@
         "cargo test --locked --bin neurostrata-mcp task::tests::task_complete_rolls_back_partial_follow_ups -- --test-threads=1"
       ],
       "tests": [
-        "task::tests::secret_in_task_create_is_refused",
-        "task::tests::secret_in_task_update_is_refused",
-        "task::tests::secret_in_follow_up_task_is_refused",
-        "task::tests::secret_in_bootstrap_description_is_refused",
+        "task::tests::secret_in_task_create_description_is_redacted",
+        "task::tests::secret_in_task_update_note_is_redacted",
+        "task::tests::secret_in_follow_up_task_is_redacted",
+        "task::tests::secret_in_bootstrap_description_is_redacted",
         "task::tests::secret_in_blocked_by_is_refused",
-        "task::tests::secret_in_task_completion_reason_is_refused",
+        "task::tests::secret_in_task_completion_reason_is_redacted",
         "task::tests::secret_in_task_claim_assignee_is_refused",
         "task::tests::secret_in_task_create_identity_is_refused",
         "task::tests::secret_in_task_claim_scope_is_refused",
