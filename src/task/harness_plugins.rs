@@ -195,10 +195,16 @@ async function main() {
   // Session start, end and compaction are reported to the daemon (claims
   // follow `/clear`, handoffs are written); a failed report never changes
   // the reply.
+  let lifecycleText = "";
   if (["SessionStart", "SessionEnd", "PreCompact"].includes(name) && typeof mod.lifecycleHookStep === "function") {
-    await mod.lifecycleHookStep(name, event, process.env).catch(() => "");
+    lifecycleText = await mod.lifecycleHookStep(name, event, process.env).catch(() => "");
   }
-  await writeStdout(JSON.stringify(noOpReply(name)));
+  const reply = noOpReply(name);
+  // The start frame shows where earlier work stopped, as on every runner.
+  if (name === "SessionStart" && typeof lifecycleText === "string" && lifecycleText) {
+    reply.hookSpecificOutput.additionalContext = lifecycleText;
+  }
+  await writeStdout(JSON.stringify(reply));
 }
 main().catch(async (err) => {
   const reason = String(err);
@@ -6123,6 +6129,12 @@ const marker = on("HANDLERS") ? async () => ({}) : undefined;
 export const handleSessionStartEvent = marker;
 export const writeSessionHandoff = marker;
 export const handlePostToolUseEvent = marker;
+// LIFECYCLE stands in for a working-set bundle whose SessionStart step
+// returns handoff text.
+export const WORKING_SET_FRAME_OPEN = on("LIFECYCLE") ? "[frame]" : undefined;
+export const lifecycleHookStep = on("LIFECYCLE")
+  ? async (name) => (name === "SessionStart" ? "[NeuroStrata Handoffs] t-1: note" : "")
+  : undefined;
 export const resolveHookProjectDir = on("THROW_EARLY")
   ? () => { throw new Error("early"); }
   : undefined;
@@ -6146,7 +6158,7 @@ export default {};
         if let Some(event) = copilot {
             command.env("NEUROSTRATA_HOOK_EVENT", event);
         }
-        for name in ["HANDLERS", "THROW", "THROW_EARLY"] {
+        for name in ["HANDLERS", "THROW", "THROW_EARLY", "LIFECYCLE"] {
             command.env_remove(name);
         }
         for flag in flags {
@@ -6184,6 +6196,33 @@ export default {};
             )
         });
         Some((reply, out.status.code().unwrap_or(-1)))
+    }
+
+    /// The installed runner shows the SessionStart handoffs in its reply, as
+    /// every harness runner does, and keeps the plain reply for the other
+    /// lifecycle events.
+    #[test]
+    fn installed_runner_shows_the_start_handoffs() {
+        let Some((reply, code)) = run_installed_runner(Some("SessionStart"), None, &["LIFECYCLE"])
+        else {
+            return;
+        };
+        assert_eq!(code, 0);
+        assert_eq!(
+            reply,
+            json!({ "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": "[NeuroStrata Handoffs] t-1: note"
+            } })
+        );
+        let Some((reply, _)) = run_installed_runner(Some("SessionEnd"), None, &["LIFECYCLE"])
+        else {
+            return;
+        };
+        assert_eq!(
+            reply,
+            json!({ "hookSpecificOutput": { "hookEventName": "SessionEnd" } })
+        );
     }
 
     /// Merged before the plugin handles postToolUse, the runner answers `{}`
