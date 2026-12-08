@@ -8725,15 +8725,24 @@ fn copy_snapshot_into_place(
             ))
         }
     };
-    if stage_dir.exists() {
-        // A crashed restore left its private directory behind; it is ours by
-        // construction, so clearing it cannot delete anyone else's state.
-        std::fs::remove_dir_all(&stage_dir).map_err(|e| {
-            anyhow::anyhow!(
-                "could not clear the stale staging directory {}: {e}",
-                stage_dir.display()
-            )
-        })?;
+    // Refuse a pre-existing stage path (#212a review, Codex P1): the
+    // directory name is predictable (the pid is public), and nothing
+    // distinguishes a crashed restore's leftover from a foreign
+    // directory, so the previous behaviour — recursively deleting
+    // whatever already sat there on an "ours by construction"
+    // assumption — could destroy unrelated contents. `symlink_metadata`
+    // is the probe: it reports a directory, a plain file, and a symlink
+    // (including a dangling one, which `exists()` follows past) alike,
+    // and any of them refuses the restore with the entry left exactly
+    // as found. A leftover from a crashed restore of this same build is
+    // refused too; the operator removes it by hand, which is the
+    // deliberate price of never deleting a directory this restore did
+    // not create.
+    if std::fs::symlink_metadata(&stage_dir).is_ok() {
+        return Err(anyhow::anyhow!(
+            "the restore staging directory {} already exists; this restore did not create it and will not remove it — if it is the leftover of a crashed restore, remove it manually and retry",
+            stage_dir.display()
+        ));
     }
     #[cfg(unix)]
     {
