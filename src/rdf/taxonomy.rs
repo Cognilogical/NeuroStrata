@@ -4258,9 +4258,13 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                 // Evidence refs only become edge targets when they actually name an
                 // existing row; a URL or free-text ref would otherwise abort the whole
                 // batch because `commit_action_batch` rejects invalid endpoints.
-                if let Some(concept_refs) = concept_meta.get("evidence_refs").and_then(|v| v.as_array()) {
+                if let Some(concept_refs) =
+                    concept_meta.get("evidence_refs").and_then(|v| v.as_array())
+                {
                     for target in concept_refs {
-                        if let Some(target) = target.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if let Some(target) =
+                            target.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        {
                             if known_row_ids.contains(target) {
                                 edge_deltas.push(EdgeDelta {
                                     source: canonical_id.clone(),
