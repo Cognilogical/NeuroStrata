@@ -2330,10 +2330,13 @@ fn acquire_cap_lock_exclusive(
         .open(lock_path)?;
     // MEDIUM 4822961571: extreme budget values (e.g. huge
     // NEUROSTRATA_WRITE_TIMEOUT_SECS) make `Instant::now() + budget` overflow
-    // and panic. Use checked_add; on overflow treat the deadline as unbounded.
+    // and panic. Use checked_add; on overflow treat the deadline as effectively
+    // unbounded (1 year) rather than already-expired.
     let deadline = std::time::Instant::now()
         .checked_add(budget)
-        .unwrap_or_else(std::time::Instant::now);
+        .unwrap_or_else(|| {
+            std::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)
+        });
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
@@ -8061,7 +8064,9 @@ impl LadybugStore {
         // budget, so the worker can't outlive the outer deadline.
         let outer_deadline = std::time::Instant::now()
             .checked_add(budget)
-            .unwrap_or(std::time::Instant::now());
+            .unwrap_or_else(|| {
+                std::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)
+            });
 
         // One deadline covers both the wait for the writer's turn and the
         // statement itself. A caller that cannot get the turn hears that the
@@ -26707,9 +26712,9 @@ fn write_timeout() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|s| *s > 0)
         .unwrap_or(30);
-    // MEDIUM 4822961571: cap at u32::MAX seconds so `Instant::checked_add` in
+    // MEDIUM 4822961571: cap at 1 year so `Instant::checked_add` in
     // acquire_cap_lock_exclusive can never overflow when adding this budget.
-    std::time::Duration::from_secs(secs.min(u32::MAX as u64))
+    std::time::Duration::from_secs(secs.min(86_400 * 365))
 }
 
 /// How long a full-store migration may wait. A migration runs the whole store
