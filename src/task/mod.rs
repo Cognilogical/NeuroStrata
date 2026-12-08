@@ -19771,10 +19771,13 @@ exit 0
                 let store = store.clone();
                 let root = root.path().to_path_buf();
                 let id = id.clone();
+                // No session: whichever session wins the claim, a third one's
+                // completion would be refused by the holder check. Without one
+                // the completion runs as on main, as the winning holder.
                 tokio::spawn(async move {
                     handle_task_complete(
                         json!({
-                            "namespace": "MyProj", "id": id, "session_id": "ses_complete",
+                            "namespace": "MyProj", "id": id,
                             "reason": "the lesson was extracted",
                             "cwd": root.to_string_lossy()
                         }),
