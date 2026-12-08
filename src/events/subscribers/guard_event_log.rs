@@ -128,7 +128,14 @@ impl MemorySubscriber for GuardEventLog {
         // pending and the dispatcher retrying it forever.
         if is_durable_audit(delivery) {
             if let Ok(Some((_, row))) = ctx.store.get(namespace, &id).await {
-                if records_this_call(&row, trace_id, action_type, *payload_hash, verdict) {
+                if records_this_call(
+                    &row,
+                    trace_id,
+                    action_type,
+                    *payload_hash,
+                    verdict,
+                    rule_ids_triggered,
+                ) {
                     return Ok(());
                 }
             }
@@ -156,12 +163,14 @@ fn records_this_call(
     action_type: &str,
     payload_hash: u32,
     verdict: &str,
+    rule_ids_triggered: &[String],
 ) -> bool {
     row.memory_type == GUARD_EVENT_TYPE
         && row.metadata["trace_id"] == json!(trace_id)
         && row.metadata["action_type"] == json!(action_type)
         && row.metadata["payload_hash"] == json!(payload_hash)
         && row.metadata["verdict"] == json!(verdict)
+        && row.metadata["rule_ids_triggered"] == json!(rule_ids_triggered)
 }
 
 /// One row's id, owned by the namespace the call was made in.
@@ -589,9 +598,10 @@ mod tests {
         namespace: &str,
         delivery: DurableDelivery,
         pulse: &ThalamicPulse,
+        ts: i64,
     ) -> Result<(), SubscriberError> {
         let subscriber = GuardEventLog::new(TEST_DIMENSIONS);
-        let ctx = SubscriberContext::new(store, namespace, chrono::Utc::now().timestamp());
+        let ctx = SubscriberContext::new(store, namespace, ts);
         crate::events::with_delivery(
             Some(delivery),
             subscriber.handle(pulse, &RecursionToken::root(), &ctx),
@@ -622,11 +632,14 @@ mod tests {
         let pulse = guarded("replayed", "guard-validate-5-5");
         let delivery = audit_delivery(77, 12);
 
-        deliver(&store, "replayed", delivery, &pulse)
+        let first_ts = chrono::Utc::now().timestamp();
+        deliver(&store, "replayed", delivery, &pulse, first_ts)
             .await
             .expect("the first delivery writes the row");
         let first = audit_rows(&store, "replayed").await;
-        deliver(&store, "replayed", delivery, &pulse)
+        // The bus stamps each attempt afresh; a later stamp makes a rewrite
+        // of the committed row visible in its `ts`.
+        deliver(&store, "replayed", delivery, &pulse, first_ts + 60)
             .await
             .expect("a replay of a committed delivery is acked, not retried");
 
@@ -655,6 +668,7 @@ mod tests {
             "clashing",
             delivery,
             &guarded("clashing", "guard-validate-6-6"),
+            chrono::Utc::now().timestamp(),
         )
         .await
         .expect("the first delivery writes the row");
@@ -663,6 +677,7 @@ mod tests {
             "clashing",
             delivery,
             &guarded("clashing", "guard-validate-8-8"),
+            chrono::Utc::now().timestamp(),
         )
         .await;
 
@@ -675,6 +690,65 @@ mod tests {
         assert_eq!(
             rows[0].metadata["trace_id"],
             serde_json::json!("guard-validate-6-6"),
+            "the committed row is never overwritten"
+        );
+    }
+
+    /// The rule list is part of the call: a row with the same trace, action,
+    /// hash and verdict but other rules is a different record, not a replay.
+    #[tokio::test]
+    async fn a_durable_id_holding_other_rules_is_not_acked() {
+        let (_dir, store) = scratch("rules");
+        store
+            .init("ruled")
+            .await
+            .expect("the namespace's table exists");
+        let delivery = audit_delivery(77, 14);
+        let first = guarded("ruled", "guard-validate-7-7");
+        let ThalamicPulse::GuardedActionFired {
+            trace_id,
+            action_type,
+            payload_hash,
+            verdict,
+            namespace,
+            ..
+        } = first.clone()
+        else {
+            unreachable!("guarded builds a guarded-action pulse")
+        };
+        let other_rules = ThalamicPulse::GuardedActionFired {
+            trace_id,
+            action_type,
+            payload_hash,
+            verdict,
+            rule_ids_triggered: vec!["rule.no-force-push".to_string()],
+            namespace,
+        };
+
+        deliver(
+            &store,
+            "ruled",
+            delivery,
+            &first,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .expect("the first delivery writes the row");
+        let refused = deliver(
+            &store,
+            "ruled",
+            delivery,
+            &other_rules,
+            chrono::Utc::now().timestamp(),
+        )
+        .await;
+
+        assert!(refused.is_err(), "other rules under the id are not acked");
+        let rows = audit_rows(&store, "ruled").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].metadata["rule_ids_triggered"],
+            serde_json::json!(["rule.no-rm-rf"]),
             "the committed row is never overwritten"
         );
     }
