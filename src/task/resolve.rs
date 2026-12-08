@@ -15,13 +15,13 @@ pub struct Caller<'a> {
     pub folder: Option<&'a str>,
 }
 
-/// The task a caller resolved to. `fallback` is true when the caller holds no
-/// in-progress task of its own and the answer is the folder's latest task,
-/// which another session may hold.
+/// The task a caller resolved to. `held_by_another` is true when the caller
+/// holds no in-progress task of its own and the answer is the folder's latest
+/// task, held by another session. A task nobody holds is not labelled.
 #[derive(Debug, Clone, Copy)]
 pub struct Resolved<'a> {
     pub row: &'a SearchResult,
-    pub fallback: bool,
+    pub held_by_another: bool,
 }
 
 fn holder_session(row: &SearchResult) -> Option<&str> {
@@ -86,7 +86,8 @@ pub(crate) fn fallback_allowed(_row: &SearchResult, _caller: &Caller<'_>, _now: 
 /// 1. the caller's own claim in its folder;
 /// 2. the caller's own claim anywhere;
 /// 3. when the caller holds none, the folder's latest claim that
-///    [`fallback_allowed`] lets it see (`fallback: true`);
+///    [`fallback_allowed`] lets it see (`held_by_another` when another
+///    session holds it);
 ///
 /// else none. Within a tier the latest update wins.
 pub fn active_task_for<'a>(
@@ -107,13 +108,13 @@ pub fn active_task_for<'a>(
     if let Some(row) = own {
         return Some(Resolved {
             row,
-            fallback: false,
+            held_by_another: false,
         });
     }
     latest(active().filter(|r| in_folder(r) && fallback_allowed(r, caller, now))).map(|row| {
         Resolved {
             row,
-            fallback: true,
+            held_by_another: holder_session(row).is_some_and(|h| h != caller.session_id),
         }
     })
 }
@@ -185,9 +186,9 @@ mod tests {
             task("task-b", Some("ses-b"), FOLDER, "2026-01-02T00:00:00Z"),
         ];
         let a = resolve(&rows, "ses-a").unwrap();
-        assert_eq!((a.row.id.as_str(), a.fallback), ("task-a", false));
+        assert_eq!((a.row.id.as_str(), a.held_by_another), ("task-a", false));
         let b = resolve(&rows, "ses-b").unwrap();
-        assert_eq!((b.row.id.as_str(), b.fallback), ("task-b", false));
+        assert_eq!((b.row.id.as_str(), b.held_by_another), ("task-b", false));
     }
 
     #[test]
@@ -197,7 +198,7 @@ mod tests {
             task("task-b", Some("ses-b"), FOLDER, "2026-01-02T00:00:00Z"),
         ];
         let a = resolve(&rows, "ses-a").unwrap();
-        assert_eq!((a.row.id.as_str(), a.fallback), ("task-a", false));
+        assert_eq!((a.row.id.as_str(), a.held_by_another), ("task-a", false));
     }
 
     /// #511's contract, as #598 ships it: a session that holds nothing is
@@ -210,7 +211,16 @@ mod tests {
             task("task-c", Some("ses-c"), "/repo/two", "2026-01-03T00:00:00Z"),
         ];
         let c = resolve(&rows, "ses-new").unwrap();
-        assert_eq!((c.row.id.as_str(), c.fallback), ("task-b", true));
+        assert_eq!((c.row.id.as_str(), c.held_by_another), ("task-b", true));
+    }
+
+    /// A task nobody holds (a legacy row, or one moved to in_progress without
+    /// a session) is still shown, but not as held by another session.
+    #[test]
+    fn a_task_nobody_holds_is_not_labelled_as_held_by_another_session() {
+        let rows = vec![task("task-a", None, FOLDER, "2026-01-01T00:00:00Z")];
+        let a = resolve(&rows, "ses-new").unwrap();
+        assert_eq!((a.row.id.as_str(), a.held_by_another), ("task-a", false));
     }
 
     /// Our assurance (design note 1): restored by changing

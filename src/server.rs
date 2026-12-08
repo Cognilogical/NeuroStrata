@@ -7108,7 +7108,7 @@ async fn get_snapshot_reading(
                 };
                 crate::task::resolve::active_task_for(&all_memories, &caller, now, here).map(
                     |resolved| {
-                        if resolved.fallback {
+                        if resolved.held_by_another {
                             fallback_task_line = fallback_task_notice(&resolved.row.id);
                         }
                         resolved.row.id.clone()
