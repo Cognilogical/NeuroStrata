@@ -286,6 +286,13 @@ if [ -n "$out" ]; then
     lock_owned=1
   fi
 
+  # #491: remove a pre-existing output now that the lock is held, so a
+  # failed rerun cannot leave stale PASS evidence behind. The guard above
+  # has already accepted this path (an own receipt, or a path outside the
+  # checkout); publication replaces it atomically on success.
+  if [ -e "$out_abs" ]; then
+    rm -f -- "$out_abs"
+  fi
   printf 'run_id=%s\n' "$run_id"
 fi
 

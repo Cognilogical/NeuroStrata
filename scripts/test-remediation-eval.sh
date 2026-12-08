@@ -65,7 +65,7 @@ if EVAL_REGISTRY="$tmp/registry.json" EVAL_ALLOW_DIRTY=1 \
   bash "$root/scripts/remediation-eval.sh" self-wrong-name --json "$tmp/stale.json" >/dev/null 2>&1; then
   fail "a renamed expectation passed with an output path"
 fi
-jq -e '.verdict == "PASS"' "$tmp/stale.json" >/dev/null || fail "a failed rerun did not preserve the prior receipt"
+[ ! -e "$tmp/stale.json" ] || fail "a failed rerun left stale PASS evidence"
 
 # Lightweight registry for path/lock regressions (no cargo work).
 cat > "$tmp/path-registry.json" <<'JSON'
@@ -358,9 +358,10 @@ jq -e '.schema == "remediation-eval-receipt"' "$r1_out" >/dev/null \
   && fail "R1: file was overwritten despite missing schema marker"
 rm -rf "$r1_dir"
 
-# R2: prior valid receipt preserved when a rerun fails (no rm-after-mv).
-# Write a valid receipt with schema marker inside the repo root, then fail
-# a rerun targeting it. The prior receipt must survive the failed rerun.
+# R2: a failed rerun removes the prior receipt (#491: the post-lock removal
+# means no stale PASS evidence survives a run that failed). Write a valid
+# receipt with schema marker inside the repo root, then fail a rerun
+# targeting it. The prior receipt must be gone afterwards.
 r2_dir=$(mktemp -d "$root/.r2-test.XXXXXX")
 r2_out="$r2_dir/r2-valid.json"
 printf '{"run_id":"r2-orig","suite":"x","verdict":"PASS","commit":"abc","expected":[],"passed":1,"failed":0,"ignored":0,"thresholds":{},"schema":"remediation-eval-receipt"}\n' > "$r2_out"
@@ -368,8 +369,7 @@ if EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
   bash "$root/scripts/remediation-eval.sh" quick-fail --json "$r2_out" >/dev/null 2>&1; then
   fail "R2: failing rerun unexpectedly passed"
 fi
-jq -e '.run_id == "r2-orig" and .schema == "remediation-eval-receipt"' "$r2_out" >/dev/null \
-  || fail "R2: prior receipt was not preserved (content: $(cat "$r2_out"))"
+[ ! -e "$r2_out" ] || fail "R2: prior receipt survived a failed rerun (stale PASS evidence)"
 rm -rf "$r2_dir"
 
 # R3: overlapping prefetch dedup - shared ownership tracked separately from
