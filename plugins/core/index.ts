@@ -4738,13 +4738,22 @@ function wsGoldenProjection(node: WorkingSetNode, summary: string): string {
   return `  - ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(summary)}\n`
 }
 
+/**
+ * The frame header's note for a task this session sees only as the folder's
+ * fallback (see [sessionOwnParent]): another session holds it.
+ */
+function wsHeldByAnotherNote(parent: Record<string, unknown>): string {
+  return parent.held_by_another_session === true
+    ? ' (held by another session; claim or create your own before editing)'
+    : ''
+}
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(
   state: WorkingSetState,
   activeSession: Record<string, unknown>
 ): { text: string; usedBytes: number; fingerprint: string } {
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
-  const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
+  const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}]${wsHeldByAnotherNote(activeSession)} | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
   const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
   const workingHeading = '[NeuroStrata Working Set]\n'
   const roots = [...state.roots].sort((a, b) =>
@@ -4984,7 +4993,7 @@ export function renderWorkingSetDeltaFrame(
 ): { text: string; usedBytes: number; fingerprint: string } {
   const parent = wsRecord(activeSession) ?? {}
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
-  const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
+  const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}]${wsHeldByAnotherNote(parent)} | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
   const tier0Bytes = renderWorkingSetTier0Prefix(state, activeSession).usedBytes
   const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes)
   const budget = Math.min(
@@ -5394,7 +5403,11 @@ export function sessionOwnParent(
     return view
   }
   // No own entry: the folder's latest top-level claim is the fallback
-  // (#511 reply), not a mismatch to hide.
+  // (#511 reply), not a mismatch to hide. When another session holds it, the
+  // frame says so, so this session never reads it as its own claim.
+  const holder = asString(parent.session_id)
+  if (sessionId && holder && holder !== sessionId)
+    return { ...parent, held_by_another_session: true }
   return parent
 }
 /** This session's own entry in the session file's `sessions` map, if any. */

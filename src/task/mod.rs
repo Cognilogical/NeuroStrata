@@ -15,6 +15,7 @@ pub mod machine;
 pub mod precheck;
 pub mod push_namespaces;
 pub mod receipt;
+pub mod resolve;
 pub mod routing;
 pub mod snapshot_readiness;
 pub mod tool_receipts;
@@ -1399,53 +1400,19 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     out
 }
 
-/// The in_progress task claimed in the worktree at `root`. A task claimed in
-/// another worktree, or with no worktree stamped, is never named, or its
-/// Breath note would land in this session.
+/// The in_progress task claimed in the worktree at `root`, for a call that
+/// names no session: the latest claim there. A task claimed in another
+/// worktree, or with no worktree stamped, is never named, or its Breath note
+/// would land in this session. A call with a session asks
+/// [`resolve::active_task_for`] instead.
 pub fn active_task_for_root<'a>(
     rows: &'a [SearchResult],
     root: &str,
-    session_id: Option<&str>,
     is_active: impl Fn(&SearchResult) -> bool,
 ) -> Option<&'a SearchResult> {
-    let session = session_id.map(str::trim).filter(|s| !s.is_empty());
-
-    // Filter to rows that are active and in this worktree.
-    let candidates: Vec<&'a SearchResult> = rows
-        .iter()
+    rows.iter()
         .filter(|r| is_active(r) && gate::task_in_worktree(r, root))
-        .collect();
-
-    if candidates.is_empty() {
-        return None;
-    }
-
-    if let Some(sid) = session {
-        // Prefer rows matching this session's ID, selecting the latest claim.
-        let session_claims: Vec<&'a SearchResult> = candidates
-            .iter()
-            .filter(|r| task_meta_str(r, "session_id") == Some(sid))
-            .copied()
-            .collect();
-
-        if !session_claims.is_empty() {
-            // Select this session's latest claim: ISO timestamps sort
-            // lexicographically, so max_by_key on updated_at gives the most
-            // recent claim among the session's own rows (never another
-            // session's more-recent claim in the same worktree).
-            return session_claims
-                .iter()
-                .max_by_key(|r| task_meta_str(r, "updated_at").unwrap_or(""))
-                .copied();
-        }
-    }
-
-    // No session_id or no matching session claims: select the latest among all
-    // candidates (or the first if none have updated_at recorded).
-    candidates
-        .iter()
         .max_by_key(|r| task_meta_str(r, "updated_at").unwrap_or(""))
-        .copied()
 }
 
 fn task_meta_str<'a>(r: &'a SearchResult, key: &str) -> Option<&'a str> {
@@ -5300,11 +5267,11 @@ pub async fn record_tool_receipt(
     // Panel C15: a non-empty `fields.task_id` is the caller's real task context
     // and always wins. The generic MCP dispatch forwards no task id, but it does
     // carry a session id and a caller root. When no id is supplied, attribute the
-    // receipt to the task that actually made the call, mirroring the specificity
-    // order of `handle_guard_validate` in src/server.rs:
-    // session+worktree > session > worktree > lowest-id. Within each tier the
-    // lowest id wins, so attribution stays deterministic regardless of the order
-    // `store.list` returned. Receipt attribution is telemetry only (never a
+    // receipt to the task that actually made the call: with a session, the one
+    // resolver `handle_guard_validate` and the snapshot also ask, then #598's
+    // namespace fallback; without one, worktree > lowest-id, the lowest id
+    // winning within a tier, so attribution stays deterministic regardless of
+    // the order `store.list` returned. Receipt attribution is telemetry only (never a
     // gate/quota), so this sharpens accuracy without opening any work.
     if fields.task_id.is_empty() {
         let now = chrono::Utc::now().timestamp();
@@ -5314,33 +5281,33 @@ pub async fn record_tool_receipt(
                     && !gate::is_retired(&r.payload.metadata, now)
                     && gate::task_status(r) == Status::InProgress
             };
-            fn task_meta<'a>(r: &'a SearchResult, key: &str) -> Option<&'a str> {
-                r.payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get(key))
-                    .and_then(|v| v.as_str())
-            }
             let pick = |matches: &dyn Fn(&SearchResult) -> bool| {
                 rows.iter()
                     .filter(|r| is_active(r) && matches(r))
                     .min_by(|a, b| a.id.cmp(&b.id))
                     .map(|r| r.id.clone())
             };
+            // The process-local id stands in for a call that named no session.
             let session = fields.session_id.trim();
-            let session = (!session.is_empty()).then_some(session);
+            let session =
+                (!session.is_empty() && session != current_session_id()).then_some(session);
             let worktree = caller_root.map(str::trim).filter(|w| !w.is_empty());
-            let attributed = match (session, worktree) {
-                (Some(s), Some(w)) => {
-                    pick(&|r| task_meta(r, "session_id") == Some(s) && gate::task_in_worktree(r, w))
-                        .or_else(|| pick(&|r| task_meta(r, "session_id") == Some(s)))
-                        .or_else(|| pick(&|r| gate::task_in_worktree(r, w)))
+            let attributed = match session {
+                // A call that names its session asks the one resolver.
+                Some(session_id) => {
+                    let caller = resolve::Caller {
+                        session_id,
+                        folder: worktree,
+                    };
+                    resolve::active_task_for(&rows, &caller, now, is_active)
+                        .map(|resolved| resolved.row)
+                        .or_else(|| resolve::namespace_fallback(&rows, &caller, now, is_active))
+                        .map(|r| r.id.clone())
                 }
-                (Some(s), None) => pick(&|r| task_meta(r, "session_id") == Some(s)),
-                (None, Some(w)) => pick(&|r| gate::task_in_worktree(r, w)),
-                (None, None) => None,
-            }
-            .or_else(|| pick(&|_| true));
+                None => worktree
+                    .and_then(|w| pick(&|r| gate::task_in_worktree(r, w)))
+                    .or_else(|| pick(&|_| true)),
+            };
             if let Some(id) = attributed {
                 fields.task_id = id;
             }
@@ -22342,7 +22309,7 @@ exit 0
             json!({ "status": "open", "worktree": r"C:\repo\mine" }),
         );
         let pick = |rows: &[SearchResult], root: &str| {
-            active_task_for_root(rows, root, None, in_progress).map(|r| r.id.clone())
+            active_task_for_root(rows, root, in_progress).map(|r| r.id.clone())
         };
 
         // The verbatim spelling a claim stores matches the caller's plain root,

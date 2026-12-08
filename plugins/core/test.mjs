@@ -10602,6 +10602,31 @@ describe("two sessions in one project folder: each frame shows its session's own
     }
   })
 
+  it('the frame labels the fallback task as held by another session', async () => {
+    const root = canonicalTempDir('ns-core-own-task-label-')
+    try {
+      claimedByAThenB(root)
+      const label = 'held by another session; claim or create your own'
+      const frameC = (
+        await runWorkingSetContextCycle(
+          wsScope(root, { sessionId: 'session-c' })
+        )
+      ).frame
+      assert.ok(
+        frameC.includes(`Active Task: task-b [in_progress] (${label}`),
+        `got: ${frameC}`
+      )
+      for (const own of ['session-a', 'session-b']) {
+        const frame = (
+          await runWorkingSetContextCycle(wsScope(root, { sessionId: own }))
+        ).frame
+        assert.ok(!frame.includes(label), `${own} got: ${frame}`)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a file without the map (older daemon) keeps the top-level task for any session', async () => {
     const root = canonicalTempDir('ns-core-own-task-legacy-')
     try {

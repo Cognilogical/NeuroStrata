@@ -4109,6 +4109,16 @@ fn receipt_session(args: Option<&Value>) -> String {
     .unwrap_or_else(crate::task::current_session_id)
 }
 
+/// The snapshot's line for a task the caller does not hold: the folder's
+/// latest in-progress task, shown because the caller holds none
+/// (`resolve::fallback_allowed`).
+fn fallback_task_notice(task_id: &str) -> String {
+    format!(
+        "Active task: {task_id} is the folder's latest task, held by another session; \
+         claim or create your own before editing."
+    )
+}
+
 /// Stamp one graph-first lookup on the caller's own in-progress task.
 ///
 /// The shared recorder attributes a lookup to the lowest-id in-progress row in
@@ -4146,47 +4156,34 @@ async fn record_graph_query_for_caller_root(
             && !crate::task::gate::is_retired(&r.payload.metadata, now)
             && crate::task::gate::task_status(r) == crate::task::machine::Status::InProgress
     };
-    fn task_meta<'a>(r: &'a SearchResult, key: &str) -> Option<&'a str> {
-        r.payload
-            .metadata
-            .get("task")
-            .and_then(|t| t.get(key))
-            .and_then(|v| v.as_str())
-    }
     let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
-    // The caller's own id: a lookup is credited to the session that made it,
-    // never to another session's task.
+    // A lookup that names its session is credited to that session's task
+    // (the one resolver); without a session: root > lowest-id fallback. The
+    // last tier keeps the one-task (no worktree stamped) case working.
     let session = crate::task::caller_session_id(caller_session);
-
-    // Specificity: root+session > root > session > lowest-id fallback. The last
-    // tier keeps the one-task (no worktree stamped) case working.
-    let chosen = root
-        .and_then(|w| {
-            session.as_deref().and_then(|s| {
-                rows.iter().find(|r| {
-                    is_active(r)
-                        && task_meta(r, "session_id") == Some(s)
-                        && crate::task::gate::task_in_worktree(r, w)
+    let chosen = match session.as_deref() {
+        Some(session_id) => {
+            let caller = crate::task::resolve::Caller {
+                session_id,
+                folder: root,
+            };
+            crate::task::resolve::active_task_for(&rows, &caller, now, &is_active)
+                .map(|resolved| resolved.row)
+                .or_else(|| {
+                    crate::task::resolve::namespace_fallback(&rows, &caller, now, &is_active)
                 })
-            })
-        })
-        .or_else(|| {
-            root.and_then(|w| {
+        }
+        None => root
+            .and_then(|w| {
                 rows.iter()
                     .find(|r| is_active(r) && crate::task::gate::task_in_worktree(r, w))
             })
-        })
-        .or_else(|| {
-            session.as_deref().and_then(|s| {
+            .or_else(|| {
                 rows.iter()
-                    .find(|r| is_active(r) && task_meta(r, "session_id") == Some(s))
-            })
-        })
-        .or_else(|| {
-            rows.iter()
-                .filter(|r| is_active(r))
-                .min_by(|a, b| a.id.cmp(&b.id))
-        });
+                    .filter(|r| is_active(r))
+                    .min_by(|a, b| a.id.cmp(&b.id))
+            }),
+    };
     let Some(chosen) = chosen else {
         return;
     };
@@ -7085,6 +7082,9 @@ async fn get_snapshot_reading(
     let golden_rules =
         crate::task::collect_golden_rules(&store, namespace, Some(&all_memories)).await;
     let golden_section = crate::task::format_golden_rules_section(&golden_rules);
+    // Set when the caller holds no task and is shown the folder's latest one:
+    // the reply says so, so the session never reads it as its own claim.
+    let mut fallback_task_line = String::new();
     if let Some(root_str) = &inferred_root {
         let is_active = |m: &SearchResult| {
             m.payload.memory_type == "task"
@@ -7095,13 +7095,29 @@ async fn get_snapshot_reading(
                     .and_then(|v| v.as_str())
                     == Some("in_progress")
         };
-        let active_task = crate::task::active_task_for_root(
-            &all_memories,
-            root_str,
-            session_id.as_deref(),
-            is_active,
-        )
-        .map(|m| m.id.clone());
+        let active_task = match session_id.as_deref() {
+            Some(session) => {
+                let caller = crate::task::resolve::Caller {
+                    session_id: session,
+                    folder: Some(root_str),
+                };
+                // The session file is this folder's: it names only a task
+                // claimed here, even when the caller holds one elsewhere.
+                let here = |m: &SearchResult| {
+                    is_active(m) && crate::task::gate::task_in_worktree(m, root_str)
+                };
+                crate::task::resolve::active_task_for(&all_memories, &caller, now, here).map(
+                    |resolved| {
+                        if resolved.fallback {
+                            fallback_task_line = fallback_task_notice(&resolved.row.id);
+                        }
+                        resolved.row.id.clone()
+                    },
+                )
+            }
+            None => crate::task::active_task_for_root(&all_memories, root_str, is_active)
+                .map(|m| m.id.clone()),
+        };
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
         crate::task::refresh_active_session_file(
@@ -7703,6 +7719,9 @@ async fn get_snapshot_reading(
         crate::task::snapshot_readiness::render_readiness_section(&readiness_input);
 
     let mut parts: Vec<String> = vec![task_head.to_string()];
+    if !fallback_task_line.is_empty() {
+        parts.push(fallback_task_line);
+    }
     if !hooks_line.is_empty() {
         parts.push(hooks_line.clone());
     }
@@ -14384,11 +14403,10 @@ async fn handle_guard_validate(
                 );
             }
             // AC2: a claimed task exists, so the mutating action must pass the
-            // session/worktree preflight before rule validation runs. Resolve
-            // the active InProgress task in strict specificity order, so one
-            // session's task cannot hijack another worktree's Breath gate:
-            // named id > session+worktree > session > worktree; no match means
-            // unbound, never another worktree's first in_progress row.
+            // session/worktree preflight before rule validation runs. With a
+            // session, the one resolver picks the task (`task::resolve`);
+            // without one: named id > worktree. No match means unbound, never
+            // another worktree's first in_progress row.
             let caller_session = arguments
                 .get("session_id")
                 .and_then(|v| v.as_str())
@@ -14404,40 +14422,43 @@ async fn handle_guard_validate(
                 crate::task::gate::is_task(m)
                     && crate::task::gate::task_status(m) == crate::task::machine::Status::InProgress
             };
-            let task_matches = |m: &SearchResult, key: &str, expected: &str| {
-                m.payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get(key))
-                    .and_then(|v| v.as_str())
-                    == Some(expected)
-            };
-            let active_task_row: Option<&SearchResult> = arguments
+            let named_row = arguments
                 .get("active_task_id")
                 .and_then(|v| v.as_str())
-                .and_then(|tid| memories.iter().find(|m| m.id == tid && in_progress(m)))
-                .or_else(|| match (caller_session, caller_worktree) {
-                    (Some(s), Some(w)) => memories.iter().find(|m| {
-                        in_progress(m)
-                            && task_matches(m, "session_id", s)
-                            && crate::task::gate::task_in_worktree(m, w)
-                    }),
-                    _ => None,
-                })
-                .or_else(|| {
-                    caller_session.and_then(|s| {
-                        memories
-                            .iter()
-                            .find(|m| in_progress(m) && task_matches(m, "session_id", s))
-                    })
-                })
-                .or_else(|| {
+                .and_then(|tid| memories.iter().find(|m| m.id == tid && in_progress(m)));
+            let now = chrono::Utc::now().timestamp();
+            let active_task_row: Option<&SearchResult> = match caller_session {
+                // A call that names its session asks the one resolver. A named
+                // task counts when the caller holds it or may see it as the
+                // folder's fallback; else the resolver answers.
+                Some(session_id) => {
+                    let caller = crate::task::resolve::Caller {
+                        session_id,
+                        folder: caller_worktree,
+                    };
+                    named_row
+                        .filter(|m| {
+                            crate::task::resolve::held_by(m, &caller)
+                                || crate::task::resolve::fallback_allowed(m, &caller, now)
+                        })
+                        .or_else(|| {
+                            crate::task::resolve::active_task_for(
+                                &memories,
+                                &caller,
+                                now,
+                                in_progress,
+                            )
+                            .map(|resolved| resolved.row)
+                        })
+                }
+                None => named_row.or_else(|| {
                     caller_worktree.and_then(|w| {
                         memories
                             .iter()
                             .find(|m| in_progress(m) && crate::task::gate::task_in_worktree(m, w))
                     })
-                });
+                }),
+            };
             let active_task_id = active_task_row.map(|m| m.id.as_str());
             let session_id = arguments
                 .get("session_id")
@@ -31838,6 +31859,64 @@ mod context_plan_tests {
             "active_session.json golden_rules must include global NO PYTHON rule: {golden_arr:?}"
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// A session that holds no task is shown the folder's latest one (#511),
+    /// and the snapshot says another session holds it, never that the caller
+    /// does. The holder's own snapshot and a call with no session carry no
+    /// such line.
+    #[tokio::test]
+    async fn snapshot_labels_a_fallback_task_as_held_by_another_session() {
+        use crate::traits::MemoryPayload;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(tmp.path().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("init namespace");
+        store
+            .upsert(
+                "probe",
+                "task-a",
+                vec![0.1f32; 4],
+                MemoryPayload {
+                    content: "session A's work".to_string(),
+                    user_id: "tester".to_string(),
+                    memory_type: "task".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: serde_json::json!({ "task": {
+                        "status": "in_progress",
+                        "title": "session A's work",
+                        "session_id": "ses-a",
+                        "worktree": root.to_string_lossy(),
+                        "updated_at": crate::task::machine::timestamp(),
+                    }}),
+                },
+            )
+            .await
+            .expect("seed task");
+
+        let snapshot = |session: Option<&str>| {
+            let mut args = serde_json::json!({
+                "namespace": "probe",
+                "project_root": root.to_string_lossy(),
+            });
+            if let Some(s) = session {
+                args["session_id"] = serde_json::json!(s);
+            }
+            handle_get_snapshot(args, store.clone())
+        };
+        let label = "task-a is the folder's latest task, held by another session";
+        let other = snapshot(Some("ses-new")).await.expect("snapshot");
+        assert!(other.contains(label), "{other}");
+        let holder = snapshot(Some("ses-a")).await.expect("snapshot");
+        assert!(!holder.contains("held by another session"), "{holder}");
+        let unnamed = snapshot(None).await.expect("snapshot");
+        assert!(!unnamed.contains("held by another session"), "{unnamed}");
     }
 
     /// A snapshot refreshes a detected harness using the namespace the caller
