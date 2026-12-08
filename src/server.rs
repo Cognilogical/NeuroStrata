@@ -11659,11 +11659,8 @@ async fn handle_supersede_memory(
             .and_then(|t| t.get("status"))
             .and_then(|s| s.as_str())
             == Some("in_progress");
-    let claim_assignee = old_payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("assignee"))
-        .and_then(|a| a.as_str())
+    let claim_assignee = crate::task::claim::legacy_view_of(old_payload.metadata.get("task"))
+        .assignee
         .unwrap_or("unknown")
         .to_string();
 
@@ -14495,9 +14492,10 @@ async fn handle_guard_validate(
             // preflight passes when an InProgress task exists in the namespace.
             let effective_session_id: String = if session_id.is_empty() || session_id == "unknown" {
                 active_task_row
-                    .and_then(|m| m.payload.metadata.get("task"))
-                    .and_then(|t| t.get("session_id"))
-                    .and_then(|v| v.as_str())
+                    .and_then(|m| {
+                        crate::task::claim::legacy_view_of(m.payload.metadata.get("task"))
+                            .session_id
+                    })
                     .filter(|s| !s.trim().is_empty())
                     .map(String::from)
                     .unwrap_or_default()

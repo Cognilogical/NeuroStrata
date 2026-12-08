@@ -17,6 +17,9 @@ pub struct Holder {
     pub agent_id: Option<String>,
 }
 
+// Completed, HandedOver and SessionEnded are written once completion, hand
+// over and session end record their reason.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
@@ -112,6 +115,52 @@ pub fn legacy_view(task: &Value) -> LegacyView<'_> {
     }
 }
 
+/// [`legacy_view`] of an optional task object; a missing one reads as empty.
+pub fn legacy_view_of(task: Option<&Value>) -> LegacyView<'_> {
+    match task {
+        Some(t) => legacy_view(t),
+        None => LegacyView {
+            assignee: None,
+            session_id: None,
+            branch: None,
+            worktree: None,
+        },
+    }
+}
+
+/// Sets `assignee` alone: an assignment that does not change who holds the
+/// claim (a compatibility copy, not part of `claim`).
+pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {
+    task.insert("assignee".into(), json!(assignee));
+}
+
+/// Takes the holder off the row: a live `claim` object is ended with
+/// `reason`, and `assignee` and `session_id` go. `branch` and `worktree` go
+/// too when `drop_scope`; the machine's InProgress -> Open edge keeps them,
+/// as on main, and the release handlers drop them. A row without a `claim`
+/// object only loses the fields.
+pub fn clear_holder(task: &mut Map<String, Value>, reason: EndReason, at: &str, drop_scope: bool) {
+    let object = task
+        .get("claim")
+        .filter(|c| !c.is_null())
+        .and_then(|c| serde_json::from_value::<Claim>(c.clone()).ok());
+    if let Some(mut claim) = object {
+        if claim.ended.is_none() {
+            end_claim(&mut claim, reason, at, None, None);
+        }
+        task.insert(
+            "claim".into(),
+            serde_json::to_value(&claim).expect("claim serializes"),
+        );
+    }
+    task.remove("assignee");
+    task.remove("session_id");
+    if drop_scope {
+        task.remove("branch");
+        task.remove("worktree");
+    }
+}
+
 /// The only writer: stores `claim` and keeps the four old fields (compatibility
 /// copies of `claim`) in step. An ended claim removes `session_id`, `branch`
 /// and `worktree`. `assignee: None` leaves any existing assignee untouched.
@@ -140,6 +189,8 @@ pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Optio
     }
 }
 
+// Read once claiming decides through the kernel on the claim's own liveness.
+#[allow(dead_code)]
 /// Liveness of the claim. A legacy claim follows the task `updated_at` rule;
 /// any other claim follows its own `seen_at`.
 pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
@@ -160,12 +211,17 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
             KernelClaimState::EndedOther
         };
     }
-    match claim.seen_at.as_deref().and_then(|t| age_of_timestamp(t, now)) {
+    match claim
+        .seen_at
+        .as_deref()
+        .and_then(|t| age_of_timestamp(t, now))
+    {
         Some(a) if a <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
 }
 
+#[allow(dead_code)]
 /// Relation of the caller's session to the holder; the agent id is ignored so
 /// a subagent of the holder session counts as the holder.
 pub fn relation_of(claim: Option<&Claim>, caller_session: Option<&str>) -> KernelHolderRelation {
@@ -204,6 +260,7 @@ fn archive(claim: &mut Claim, ended: Ended) {
     });
 }
 
+#[allow(dead_code)]
 /// Moves the claim to `to`, recording the previous holder as handed over.
 pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
     let ended = Ended {
@@ -242,6 +299,7 @@ pub fn revive(claim: &mut Claim, at: &str) {
     claim.seen_at = Some(at.into());
 }
 
+#[allow(dead_code)]
 /// `{holder, live, claimed_at, seen_at, ended, history}` for `task_get`.
 pub fn claim_view(claim: Option<&Claim>, state: KernelClaimState) -> Value {
     match claim {
@@ -306,7 +364,10 @@ mod tests {
         let c = claim(2 * 3600);
         // task updated 1 minute ago by someone else's note
         assert_eq!(state(&c, Some(NOW - 60), NOW), KernelClaimState::Stale);
-        assert_eq!(state(&claim(60), Some(NOW - 7200), NOW), KernelClaimState::Live);
+        assert_eq!(
+            state(&claim(60), Some(NOW - 7200), NOW),
+            KernelClaimState::Live
+        );
     }
 
     #[test]
@@ -322,7 +383,13 @@ mod tests {
         let mut c = claim(10);
         end_claim(&mut c, EndReason::SessionEnded, &ts(5), None, None);
         assert_eq!(state(&c, None, NOW), KernelClaimState::EndedByHolderSession);
-        end_claim(&mut c, EndReason::SessionEnded, &ts(5), Some(holder("B")), None);
+        end_claim(
+            &mut c,
+            EndReason::SessionEnded,
+            &ts(5),
+            Some(holder("B")),
+            None,
+        );
         assert_eq!(state(&c, None, NOW), KernelClaimState::EndedOther);
         end_claim(&mut c, EndReason::Released, &ts(5), None, None);
         assert_eq!(state(&c, None, NOW), KernelClaimState::EndedOther);
@@ -331,8 +398,14 @@ mod tests {
     #[test]
     fn a_subagent_of_the_holder_is_the_holder() {
         let c = claim(10);
-        assert_eq!(relation_of(Some(&c), Some("A")), KernelHolderRelation::Caller);
-        assert_eq!(relation_of(Some(&c), Some("B")), KernelHolderRelation::Other);
+        assert_eq!(
+            relation_of(Some(&c), Some("A")),
+            KernelHolderRelation::Caller
+        );
+        assert_eq!(
+            relation_of(Some(&c), Some("B")),
+            KernelHolderRelation::Other
+        );
         assert_eq!(relation_of(Some(&c), None), KernelHolderRelation::Other);
         assert_eq!(
             relation_of(Some(&c), Some("unknown")),
@@ -383,7 +456,13 @@ mod tests {
     #[test]
     fn an_end_by_the_holders_own_session_is_ended_by_holder_session() {
         let mut c = claim(10);
-        end_claim(&mut c, EndReason::SessionEnded, &ts(5), Some(holder("A")), None);
+        end_claim(
+            &mut c,
+            EndReason::SessionEnded,
+            &ts(5),
+            Some(holder("A")),
+            None,
+        );
         assert_eq!(state(&c, None, NOW), KernelClaimState::EndedByHolderSession);
     }
 
@@ -429,6 +508,316 @@ mod tests {
         assert_eq!(v.session_id, None);
         assert_eq!(v.branch, None);
         assert_eq!(v.assignee, Some("me"));
+    }
+
+    /// Blanks comments and, in `skeleton`, the contents of string and char
+    /// literals, keeping every char position; returns `(text, skeleton)`.
+    fn lex(src: &str) -> (Vec<char>, Vec<char>) {
+        let c: Vec<char> = src.chars().collect();
+        let mut text = c.clone();
+        let mut skel = c.clone();
+        let blank = |v: &mut Vec<char>, from: usize, to: usize| {
+            for ch in &mut v[from..to] {
+                if *ch != '\n' {
+                    *ch = ' ';
+                }
+            }
+        };
+        let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut i = 0;
+        while i < c.len() {
+            if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+                let end = c[i..]
+                    .iter()
+                    .position(|&x| x == '\n')
+                    .map_or(c.len(), |p| i + p);
+                blank(&mut text, i, end);
+                blank(&mut skel, i, end);
+                i = end;
+            } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                let (mut depth, mut j) = (1, i + 2);
+                while j < c.len() && depth > 0 {
+                    if c[j] == '/' && c.get(j + 1) == Some(&'*') {
+                        depth += 1;
+                        j += 1;
+                    } else if c[j] == '*' && c.get(j + 1) == Some(&'/') {
+                        depth -= 1;
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                let j = j.min(c.len());
+                blank(&mut text, i, j);
+                blank(&mut skel, i, j);
+                i = j;
+            } else if c[i] == 'r'
+                && (i == 0 || !ident(c[i - 1]) || (c[i - 1] == 'b' && (i < 2 || !ident(c[i - 2]))))
+                && matches!(c.get(i + 1), Some('#') | Some('"'))
+            {
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while c.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if c.get(j) != Some(&'"') {
+                    i += 1;
+                    continue;
+                }
+                let start = j + 1;
+                let mut k = start;
+                while k < c.len() {
+                    if c[k] == '"' && (0..hashes).all(|h| c.get(k + 1 + h) == Some(&'#')) {
+                        break;
+                    }
+                    k += 1;
+                }
+                blank(&mut skel, start, k.min(c.len()));
+                i = k + 1 + hashes;
+            } else if c[i] == '"' {
+                let mut k = i + 1;
+                while k < c.len() && c[k] != '"' {
+                    if c[k] == '\\' {
+                        k += 1;
+                    }
+                    k += 1;
+                }
+                blank(&mut skel, i + 1, k.min(c.len()));
+                i = k + 1;
+            } else if c[i] == '\'' {
+                let close = if c.get(i + 1) == Some(&'\\') {
+                    c[(i + 2).min(c.len())..]
+                        .iter()
+                        .position(|&x| x == '\'')
+                        .map(|p| i + 2 + p)
+                } else if c.get(i + 2) == Some(&'\'') {
+                    Some(i + 2)
+                } else {
+                    None // a lifetime
+                };
+                match close {
+                    Some(end) => {
+                        blank(&mut skel, i + 1, end);
+                        i = end + 1;
+                    }
+                    None => i += 1,
+                }
+            } else {
+                i += 1;
+            }
+        }
+        (text, skel)
+    }
+
+    /// Source text with comments and `#[cfg(test)]` items blanked: tests may
+    /// build and inspect rows in the old shape to prove compatibility.
+    fn production_code(src: &str) -> String {
+        let (mut text, skel) = lex(src);
+        let marker: Vec<char> = "#[cfg(test)]".chars().collect();
+        let mut i = 0;
+        while i + marker.len() <= skel.len() {
+            if skel[i..i + marker.len()] != marker[..] {
+                i += 1;
+                continue;
+            }
+            let mut j = i + marker.len();
+            let mut depth = 0usize;
+            while j < skel.len() {
+                match skel[j] {
+                    ';' if depth == 0 => break,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let end = (j + 1).min(text.len());
+            for ch in &mut text[i..end] {
+                if *ch != '\n' {
+                    *ch = ' ';
+                }
+            }
+            i = end;
+        }
+        text.into_iter().collect()
+    }
+
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Map accesses with one of the four keys on maps that are not task rows,
+    /// by file, as `receiver.method("key")` with whitespace removed.
+    const NOT_TASK_ROWS: &[(&str, &str, &str)] = &[
+        (
+            "src/server.rs",
+            r#"arguments.get("session_id")"#,
+            "tool arguments",
+        ),
+        (
+            "src/server.rs",
+            r#"arguments.get("worktree")"#,
+            "tool arguments",
+        ),
+        (
+            "src/server.rs",
+            r#"a.get("worktree")"#,
+            "tool arguments (args_ref), the caller root",
+        ),
+        (
+            "src/synaptic_mesh/attention.rs",
+            r#"arguments.get("session_id")"#,
+            "tool arguments of a recorded MCP call",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"value.get("session_id")"#,
+            "session file (active_session.json)",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"active.get("session_id")"#,
+            "session file (active_session.json)",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"active.insert("session_id")"#,
+            "session file (active_session.json)",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"active.remove("session_id")"#,
+            "session file (active_session.json)",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"claim_scan.insert("assignee")"#,
+            "secret scan of task_claim's arguments",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"claim_scan.insert("session_id")"#,
+            "secret scan of task_claim's arguments",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"payload.insert("assignee")"#,
+            "secret scan of task_update's arguments",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"payload.insert("session_id")"#,
+            "secret scan of task_update's arguments",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"payload.insert("branch")"#,
+            "secret scan of task_update's arguments and of the resolved scope",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"payload.insert("worktree")"#,
+            "secret scan of task_update's arguments and of the resolved scope",
+        ),
+    ];
+
+    #[test]
+    fn the_compatibility_fields_are_touched_only_in_claim_rs() {
+        const KEYS: &str = "assignee|session_id|branch|worktree";
+        // A map access with a literal key (`t.get("session_id")`, also split
+        // over lines), the task accessor, the summary's field reader, and the
+        // per-row helpers that take the key as their second argument.
+        let method = regex::Regex::new(&format!(
+            r#"(\w+|\))\s*\.\s*(get|get_mut|remove|insert|contains_key|entry)\(\s*"({KEYS})""#
+        ))
+        .unwrap();
+        let helper = regex::Regex::new(&format!(
+            r#"\b(task_field|field)\(\s*"({KEYS})"|\b(task_meta|task_matches)\(\s*[^,()]+,\s*"({KEYS})""#
+        ))
+        .unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        let mut sites = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "src/task/claim.rs" {
+                continue;
+            }
+            let code = production_code(&std::fs::read_to_string(&path).unwrap());
+            let line_of = |at: usize| code[..at].matches('\n').count() + 1;
+            for m in method.find_iter(&code) {
+                let access: String = m.as_str().split_whitespace().collect();
+                let access = format!("{access})");
+                if NOT_TASK_ROWS
+                    .iter()
+                    .any(|(file, allowed, _)| *file == rel && *allowed == access)
+                {
+                    continue;
+                }
+                sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
+            }
+            for m in helper.find_iter(&code) {
+                let access: String = m.as_str().split_whitespace().collect();
+                sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
+            }
+        }
+        assert!(
+            sites.is_empty(),
+            "task-row access to the compatibility fields outside claim.rs; use \
+             read_claim/legacy_view/write_claim:\n{}",
+            sites.join("\n")
+        );
+    }
+
+    #[test]
+    fn the_source_scan_skips_tests_comments_and_strings() {
+        let src = "fn a(t: &V) { t.get(\"x\"); } // t.get(\"session_id\")\n\
+                   #[cfg(test)]\nmod tests { fn b() { let c = '{'; t.get(\"session_id\"); } }\n\
+                   /* t.get(\"session_id\") */ fn c<'a>() { let s = \"}\"; t.get(\"session_id\"); }";
+        let code = production_code(src);
+        assert_eq!(code.matches("session_id").count(), 1);
+        assert!(code.contains("t.get(\"session_id\"); }"));
+    }
+
+    #[test]
+    fn clear_holder_ends_the_claim_and_keeps_the_scope_unless_asked() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        clear_holder(&mut task, EndReason::Released, &ts(0), false);
+        assert!(task.get("assignee").is_none());
+        assert!(task.get("session_id").is_none());
+        assert_eq!(task["branch"], "b");
+        assert_eq!(task["worktree"], "/w");
+        assert_eq!(task["claim"]["ended"]["reason"], "released");
+        // An ended claim keeps its first reason.
+        clear_holder(&mut task, EndReason::Stale, &ts(0), true);
+        assert_eq!(task["claim"]["ended"]["reason"], "released");
+        assert!(task.get("branch").is_none());
+        assert!(task.get("worktree").is_none());
+
+        let mut legacy = json!({"assignee": "me", "session_id": "S", "branch": "b"})
+            .as_object()
+            .unwrap()
+            .clone();
+        clear_holder(&mut legacy, EndReason::Released, &ts(0), false);
+        assert_eq!(Value::Object(legacy), json!({"branch": "b"}));
     }
 
     #[test]

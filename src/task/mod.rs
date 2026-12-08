@@ -6,8 +6,6 @@
 //! is guarded by an extraction (Lock 2). See docs/design-task-subsystem.md
 //! sections 1 through 3 and 6 through 8.
 
-// Callers of `claim` arrive in the next commits (readers and writers move in).
-#[allow(dead_code)]
 pub mod claim;
 pub mod gate;
 pub mod graph_advisories;
@@ -814,16 +812,17 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         .and_then(|s| s.as_str())
         .and_then(Status::parse)
         .unwrap_or(Status::Open);
+    let holder = claim::legacy_view_of(task);
     let mut summary = json!({
         "id": id,
         "title": payload.content,
         "status": status.as_str(),
         "priority": field("priority"),
         "task_type": field("task_type"),
-        "assignee": field("assignee"),
-        "session_id": field("session_id"),
-        "branch": field("branch"),
-        "worktree": field("worktree"),
+        "assignee": holder.assignee,
+        "session_id": holder.session_id,
+        "branch": holder.branch,
+        "worktree": holder.worktree,
         "labels": field("labels"),
         "blocked_by": field("blocked_by"),
         "description": field("description"),
@@ -1827,9 +1826,8 @@ fn persist_session_file_dropping_stale(
     }
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
-        let holder = task_obj
-            .and_then(|t| t.get("session_id"))
-            .and_then(|v| v.as_str())
+        let holder = claim::legacy_view_of(task_obj)
+            .session_id
             .map(str::trim)
             .filter(|s| !s.is_empty());
         // A claim without a session id leaves the map as it is.
@@ -1989,10 +1987,7 @@ fn persist_session_file_dropping_stale(
             // legacy key goes, and the session fields are overwritten or removed
             // when this task payload does not carry them.
             active.remove("active_task_id");
-            match task_obj
-                .and_then(|t| t.get("session_id"))
-                .and_then(|v| v.as_str())
-            {
+            match claim::legacy_view_of(task_obj).session_id {
                 Some(sid) => {
                     active.insert("session_id".to_string(), json!(sid));
                 }
@@ -3068,7 +3063,7 @@ fn file_names_current_claim(file_session: Option<&str>, task: &Task) -> bool {
     }
     match (
         present(file_session),
-        present(task.task_field("session_id").and_then(|v| v.as_str())),
+        present(task.claim_fields().session_id),
     ) {
         (Some(file), Some(row)) => file == row,
         _ => false,
@@ -3446,11 +3441,8 @@ pub(crate) async fn refresh_active_session_file(
         // A completion may land between the claim's save and this lock. Re-read
         // under the lock and persist only while the row is still the in-progress
         // claim this session just wrote.
-        let claimed_session = claimed_payload
-            .metadata
-            .get("task")
-            .and_then(|t| t.get("session_id"))
-            .and_then(|v| v.as_str());
+        let claimed_session =
+            claim::legacy_view_of(claimed_payload.metadata.get("task")).session_id;
         let write = revalidated_refresh_write(
             store,
             namespace,
@@ -3485,8 +3477,8 @@ pub(crate) async fn refresh_active_session_file(
     // between the snapshot's listing and this lock.
     let root = project_root.to_string_lossy();
     let claimed_here = |task: &Task| {
-        task.task_field("worktree")
-            .and_then(|v| v.as_str())
+        task.claim_fields()
+            .worktree
             .is_some_and(|w| !w.is_empty() && crate::paths::same_location(w, &root))
     };
     let named = session_file_task_id(project_root);
@@ -4022,8 +4014,8 @@ pub(crate) async fn clear_finished_task_from_session_file(
 /// the worktree its claim recorded, and the root the caller names.
 fn session_file_roots_for(args: &Value, task: &Task) -> Vec<std::path::PathBuf> {
     let recorded = task
-        .task_field("worktree")
-        .and_then(|v| v.as_str())
+        .claim_fields()
+        .worktree
         .filter(|s| !s.trim().is_empty())
         .map(std::path::PathBuf::from);
     recorded
@@ -5731,6 +5723,40 @@ async fn resolve_task_scope(
     (chosen_root, scope)
 }
 
+/// A live claim for `session` in `scope`, stamped now. The row's earlier
+/// claim object moves into its history, so who held the task stays readable;
+/// the same session's live claim is renewed instead.
+fn claim_for_session(task: Option<&Value>, session: &str, scope: &gate::GateScope) -> claim::Claim {
+    let now = machine::timestamp();
+    let holder = claim::Holder {
+        session_id: session.to_string(),
+        agent_id: None,
+    };
+    let mut held = match task.and_then(claim::read_claim) {
+        Some(mut c) if !c.legacy => {
+            if c.ended.is_none() && c.holder.session_id == session {
+                claim::revive(&mut c, &now);
+            } else {
+                claim::replace_holder(&mut c, holder, &now, claim::EndReason::TakenOver);
+            }
+            c
+        }
+        _ => claim::Claim {
+            holder,
+            worktree: None,
+            branch: None,
+            claimed_at: Some(now.clone()),
+            seen_at: Some(now),
+            ended: None,
+            history: Vec::new(),
+            legacy: false,
+        },
+    };
+    held.branch = scope.branch.clone();
+    held.worktree = scope.worktree.clone();
+    held
+}
+
 /// A resolved scope is persisted exactly like an explicit one, so the
 /// derived branch/worktree (from the registry root or the daemon's git
 /// state) is judged before it is stamped: an explicit-args-only scan
@@ -5952,14 +5978,10 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         );
     }
     let from = task.status();
-    let holder = task
-        .task_field("session_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let holder = task.claim_fields().session_id.unwrap_or("").to_string();
     let holder_assignee = task
-        .task_field("assignee")
-        .and_then(|v| v.as_str())
+        .claim_fields()
+        .assignee
         .unwrap_or("unknown")
         .to_string();
 
@@ -6010,27 +6032,33 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
             if let Some(rejection) = scan_resolved_scope(&scope, "task_claim") {
                 return rejection;
             }
-            let obj = task_obj_mut(&mut task.payload);
-            let branch_missing = obj
-                .get("branch")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true);
-            let worktree_missing = obj
-                .get("worktree")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true);
+            let blank = |v: Option<&str>| v.map(|s| s.trim().is_empty()).unwrap_or(true);
+            let fields = task.claim_fields();
+            let branch_missing = blank(fields.branch);
+            let worktree_missing = blank(fields.worktree);
+            // Same session, so the row has a holder and a claim to read.
+            let mut held = task
+                .payload
+                .metadata
+                .get("task")
+                .and_then(claim::read_claim)
+                .unwrap_or_else(|| claim_for_session(None, &session, &scope));
             let mut backfilled = false;
             if branch_missing && scope.branch.is_some() {
-                obj.insert("branch".to_string(), json!(scope.branch));
+                held.branch = scope.branch.clone();
                 backfilled = true;
             }
             if worktree_missing && scope.worktree.is_some() {
-                obj.insert("worktree".to_string(), json!(scope.worktree));
+                held.worktree = scope.worktree.clone();
                 backfilled = true;
             }
             if backfilled {
+                // A legacy row becomes a claim object here; its holder is
+                // the caller, seen now.
+                if held.legacy {
+                    held.seen_at = Some(machine::timestamp());
+                }
+                claim::write_claim(task_obj_mut(&mut task.payload), &held, None);
                 if let Err(e) = save_task(
                     &store,
                     &namespace,
@@ -6120,6 +6148,14 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                 actor: assignee.clone(),
                 session: session.clone(),
             };
+            // The stale holder's claim ends as stale before the release
+            // edge, which would otherwise record it as released.
+            claim::clear_holder(
+                task_obj_mut(&mut task.payload),
+                claim::EndReason::Stale,
+                &machine::timestamp(),
+                false,
+            );
             // InProgress -> Open is a legal edge; taking over releases first
             // rather than stealing the state, so both hops stay in history.
             match apply(&task, Status::Open, &ctx) {
@@ -6127,15 +6163,10 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                 Err(e) => return format!("ERROR: {}", e),
             }
             taken_over_worktree = task
-                .task_field("worktree")
-                .and_then(|v| v.as_str())
+                .claim_fields()
+                .worktree
                 .filter(|w| !w.trim().is_empty())
                 .map(std::path::PathBuf::from);
-            {
-                let obj = task_obj_mut(&mut task.payload);
-                obj.remove("assignee");
-                obj.remove("session_id");
-            }
             note = format!("claim (took over a stale claim by {})", holder_assignee);
         }
         KernelClaimDecision::ClaimFromOpen => {}
@@ -6161,11 +6192,8 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         return rejection;
     }
     {
-        let obj = task_obj_mut(&mut task.payload);
-        obj.insert("assignee".to_string(), json!(assignee));
-        obj.insert("session_id".to_string(), json!(session));
-        obj.insert("branch".to_string(), json!(scope.branch));
-        obj.insert("worktree".to_string(), json!(scope.worktree));
+        let held = claim_for_session(task.payload.metadata.get("task"), &session, &scope);
+        claim::write_claim(task_obj_mut(&mut task.payload), &held, Some(&assignee));
     }
 
     // No re-read guard here: the per-task claim lock above is held across
@@ -6494,17 +6522,9 @@ pub async fn handle_task_update(
         extraction_edge_exists: false,
         actor: assignee
             .clone()
-            .or_else(|| {
-                task.task_field("assignee")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-            })
+            .or_else(|| task.claim_fields().assignee.map(String::from))
             .unwrap_or_else(|| "unknown".to_string()),
-        session: task
-            .task_field("session_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        session: task.claim_fields().session_id.unwrap_or("").to_string(),
     };
 
     let mut transition: Option<Value> = None;
@@ -6514,11 +6534,12 @@ pub async fn handle_task_update(
                 // Unclaim releases the holder's marks with it (section 2).
                 if from == Status::InProgress && to == Status::Open {
                     let mut moved = moved;
-                    let obj = task_obj_mut(&mut moved.payload);
-                    obj.remove("assignee");
-                    obj.remove("session_id");
-                    obj.remove("branch");
-                    obj.remove("worktree");
+                    claim::clear_holder(
+                        task_obj_mut(&mut moved.payload),
+                        claim::EndReason::Released,
+                        &machine::timestamp(),
+                        true,
+                    );
                     task = moved;
                 }
                 // Claiming through task_update must not hollow the machine:
@@ -6529,12 +6550,9 @@ pub async fn handle_task_update(
                 else if from == Status::Open && to == Status::InProgress {
                     let mut moved = moved;
                     let caller_session = caller_session_id(arg_str(&args, "session_id"));
-                    let obj = task_obj_mut(&mut moved.payload);
-                    let unclaimed = obj
-                        .get("session_id")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().is_empty())
-                        .unwrap_or(true);
+                    let blank = |v: Option<&str>| v.map(|s| s.trim().is_empty()).unwrap_or(true);
+                    let unclaimed = blank(moved.claim_fields().session_id);
+                    let unassigned = blank(moved.claim_fields().assignee);
                     // A scope is attributable only to a real new session
                     // claim: an Open row with no holder and a caller-provided
                     // session. A holder-less transition stamps nothing, and a
@@ -6542,28 +6560,27 @@ pub async fn handle_task_update(
                     // attribution untouched.
                     let new_claim_local = unclaimed && caller_session.is_some();
                     new_claim = new_claim_local;
-                    if unclaimed {
-                        if let Some(session) = &caller_session {
-                            obj.insert("session_id".to_string(), json!(session));
-                        }
-                        if obj
-                            .get("assignee")
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().is_empty())
-                            .unwrap_or(true)
-                        {
-                            if let Some(a) = assignee.clone().or_else(|| caller_session.clone()) {
-                                obj.insert("assignee".to_string(), json!(a));
-                            }
-                        }
-                    }
-                    if new_claim_local {
+                    let new_assignee = if unclaimed && unassigned {
+                        assignee.clone().or_else(|| caller_session.clone())
+                    } else {
+                        None
+                    };
+                    if let (true, Some(session)) = (new_claim_local, &caller_session) {
                         let (_, scope) = resolve_task_scope(&args, &store, &namespace).await;
                         if let Some(rejection) = scan_resolved_scope(&scope, "task_update") {
                             return rejection;
                         }
-                        obj.insert("branch".to_string(), json!(scope.branch));
-                        obj.insert("worktree".to_string(), json!(scope.worktree));
+                        let held =
+                            claim_for_session(moved.payload.metadata.get("task"), session, &scope);
+                        claim::write_claim(
+                            task_obj_mut(&mut moved.payload),
+                            &held,
+                            new_assignee.as_deref(),
+                        );
+                    } else if let Some(a) = &new_assignee {
+                        // A transition without a session names an assignee
+                        // but claims nothing.
+                        claim::set_assignee(task_obj_mut(&mut moved.payload), a);
                     }
                     task = moved;
                 } else {
@@ -6618,8 +6635,8 @@ pub async fn handle_task_update(
         if let Some(p) = priority {
             obj.insert("priority".to_string(), json!(p));
         }
-        if let Some(a) = assignee {
-            obj.insert("assignee".to_string(), json!(a));
+        if let Some(a) = &assignee {
+            claim::set_assignee(obj, a);
         }
         if !add_labels.is_empty() {
             let mut labels: Vec<Value> = obj
@@ -6647,8 +6664,8 @@ pub async fn handle_task_update(
     // transition, or an Open row that retained another holder's attribution,
     // must not announce this caller's task.
     let effective_session = task
-        .task_field("session_id")
-        .and_then(Value::as_str)
+        .claim_fields()
+        .session_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let caller_session = arg_str(&args, "session_id")
@@ -6720,12 +6737,7 @@ pub async fn handle_task_update(
         .to_string();
     let session_for_receipt = arg_str(&args, "session_id")
         .map(String::from)
-        .unwrap_or_else(|| {
-            task.task_field("session_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        });
+        .unwrap_or_else(|| task.claim_fields().session_id.unwrap_or("").to_string());
     {
         let mut r = TASK_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
         let binding =
@@ -6928,12 +6940,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     }
     if let Some(who) = &assignee_filter {
         tasks.retain(|m| {
-            m.payload
-                .metadata
-                .get("task")
-                .and_then(|t| t.get("assignee"))
-                .and_then(|a| a.as_str())
-                == Some(who.as_str())
+            claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
         });
     }
     if !include_retired {
@@ -7982,17 +7989,15 @@ pub async fn handle_task_complete(
 
     // The completing session travels into the "done" history entry: without
     // it the claim/exclusivity trail stops at the finish line.
-    let caller_session = caller_session.clone().or_else(|| {
-        task.task_field("session_id")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-    });
+    let caller_session = caller_session
+        .clone()
+        .or_else(|| task.claim_fields().session_id.map(String::from));
 
     // With the edge in place the ExtractionRequired guard is satisfied.
     let from_status = task.status();
     let actor = task
-        .task_field("assignee")
-        .and_then(|v| v.as_str())
+        .claim_fields()
+        .assignee
         .unwrap_or("unknown")
         .to_string();
     let ctx = Ctx {
@@ -8269,8 +8274,8 @@ pub async fn handle_task_complete(
         .to_string();
     let session_for_receipt = caller_session.clone().unwrap_or_else(|| {
         completed
-            .task_field("session_id")
-            .and_then(|v| v.as_str())
+            .claim_fields()
+            .session_id
             .unwrap_or("")
             .to_string()
     });
@@ -8573,12 +8578,8 @@ pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
     if !claimed.is_empty() {
         out.push_str("Claimed (finish or release before pushing):\n");
         for m in claimed {
-            let assignee = m
-                .payload
-                .metadata
-                .get("task")
-                .and_then(|t| t.get("assignee"))
-                .and_then(|v| v.as_str())
+            let assignee = claim::legacy_view_of(m.payload.metadata.get("task"))
+                .assignee
                 .unwrap_or("unknown");
             out.push_str(&format!(
                 "  - {} {} ({})\n",

@@ -388,13 +388,9 @@ pub fn task_status(result: &SearchResult) -> Status {
 
 /// The worktree the task's claim stamped, if any.
 pub fn task_worktree(result: &SearchResult) -> Option<&str> {
-    non_empty(
-        result
-            .payload
-            .metadata
-            .get("task")
-            .and_then(|t| t.get("worktree")),
-    )
+    super::claim::legacy_view_of(result.payload.metadata.get("task"))
+        .worktree
+        .filter(|s| !s.is_empty())
 }
 
 /// Whether the task's claim was stamped in the worktree at `root`. The claim
@@ -438,10 +434,6 @@ pub(crate) fn age_of_timestamp(ts: &str, now: i64) -> Option<i64> {
     }
 }
 
-fn non_empty<'a>(value: Option<&'a Value>) -> Option<&'a str> {
-    value.and_then(Value::as_str).filter(|s| !s.is_empty())
-}
-
 fn claim_blocks_scope(meta: Option<&Value>, scope: Option<&GateScope>) -> bool {
     let scoped = scope.is_some();
     let caller_branch = scope
@@ -452,8 +444,9 @@ fn claim_blocks_scope(meta: Option<&Value>, scope: Option<&GateScope>) -> bool {
         .filter(|s| !s.is_empty());
     let caller_identifiable = caller_branch.is_some() || caller_worktree.is_some();
 
-    let claim_branch = non_empty(meta.and_then(|m| m.get("branch")));
-    let claim_worktree = non_empty(meta.and_then(|m| m.get("worktree")));
+    let fields = super::claim::legacy_view_of(meta);
+    let claim_branch = fields.branch.filter(|s| !s.is_empty());
+    let claim_worktree = fields.worktree.filter(|s| !s.is_empty());
     let claim_attributed = claim_branch.is_some() || claim_worktree.is_some();
 
     let branch_matches = claim_branch.is_some() && claim_branch == caller_branch;
@@ -530,9 +523,8 @@ pub fn evaluate_scoped(
                 if retired {
                     continue;
                 }
-                let assignee = meta
-                    .and_then(|t| t.get("assignee"))
-                    .and_then(|a| a.as_str())
+                let assignee = super::claim::legacy_view_of(meta)
+                    .assignee
                     .unwrap_or("unknown");
                 let archived = row
                     .payload
