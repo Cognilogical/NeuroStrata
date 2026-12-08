@@ -65,7 +65,7 @@ if EVAL_REGISTRY="$tmp/registry.json" EVAL_ALLOW_DIRTY=1 \
   bash "$root/scripts/remediation-eval.sh" self-wrong-name --json "$tmp/stale.json" >/dev/null 2>&1; then
   fail "a renamed expectation passed with an output path"
 fi
-[ ! -e "$tmp/stale.json" ] || fail "a failed rerun left stale PASS evidence"
+jq -e '.verdict == "PASS"' "$tmp/stale.json" >/dev/null || fail "a failed rerun did not preserve the prior receipt"
 
 # Lightweight registry for path/lock regressions (no cargo work).
 cat > "$tmp/path-registry.json" <<'JSON'
@@ -341,5 +341,44 @@ f3_b_id=$(sed -n 's/^run_id=//p' "$tmp/f3-b.out" | head -1)
 jq -e --arg a "$f3_a_id" --arg b "$f3_b_id" \
   '.verdict == "PASS" and (.run_id == $a or .run_id == $b)' "$f3_out" >/dev/null \
   || fail "F3: published verdict is not one coherent run"
+
+# R1: a file with the field types but missing the schema marker inside the
+# repository root is NOT recognized as a valid receipt, so reruns to that path
+# are rejected and the original file is preserved.
+r1_dir=$(mktemp -d "$root/.r1-test.XXXXXX")
+r1_out="$r1_dir/r1-fake.json"
+printf '{"run_id":"r1","suite":"x","verdict":"PASS","commit":"abc","expected":[],"passed":1,"failed":0,"ignored":0,"thresholds":{}}\n' > "$r1_out"
+if EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$r1_out" >/dev/null 2>&1; then
+  fail "R1: file without schema marker was accepted as own receipt"
+fi
+[ -f "$r1_out" ] || fail "R1: original file was deleted"
+# Content unchanged: still has no schema marker
+jq -e '.schema == "remediation-eval-receipt"' "$r1_out" >/dev/null \
+  && fail "R1: file was overwritten despite missing schema marker"
+rm -rf "$r1_dir"
+
+# R2: prior valid receipt preserved when a rerun fails (no rm-after-mv).
+# Write a valid receipt with schema marker inside the repo root, then fail
+# a rerun targeting it. The prior receipt must survive the failed rerun.
+r2_dir=$(mktemp -d "$root/.r2-test.XXXXXX")
+r2_out="$r2_dir/r2-valid.json"
+printf '{"run_id":"r2-orig","suite":"x","verdict":"PASS","commit":"abc","expected":[],"passed":1,"failed":0,"ignored":0,"thresholds":{},"schema":"remediation-eval-receipt"}\n' > "$r2_out"
+if EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-fail --json "$r2_out" >/dev/null 2>&1; then
+  fail "R2: failing rerun unexpectedly passed"
+fi
+jq -e '.run_id == "r2-orig" and .schema == "remediation-eval-receipt"' "$r2_out" >/dev/null \
+  || fail "R2: prior receipt was not preserved (content: $(cat "$r2_out"))"
+rm -rf "$r2_dir"
+
+# R3: overlapping prefetch dedup - shared ownership tracked separately from
+# delivered snippets. This is exercised via the TypeScript plugin; here we
+# verify the CLI emits the schema marker in its receipts.
+r3_out="$tmp/r3.json"
+EVAL_REGISTRY="$tmp/path-registry.json" EVAL_ALLOW_DIRTY=1 \
+  bash "$root/scripts/remediation-eval.sh" quick-pass --json "$r3_out" >/dev/null
+jq -e '.schema == "remediation-eval-receipt"' "$r3_out" >/dev/null \
+  || fail "R3: CLI receipt missing schema marker"
 
 echo "remediation-eval self-test: PASS"

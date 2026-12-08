@@ -13,7 +13,8 @@ for d in plugins/core plugins/claude plugins/codex plugins/github-cli plugins/he
   if [ -f "$d/package-lock.json" ]; then
     npm --prefix "$d" ci --ignore-scripts --no-audit --no-fund
   elif [ -f "$d/package.json" ]; then
-    npm --prefix "$d" install --ignore-scripts --no-audit --no-fund
+    echo "no package-lock.json in $d; pin build dependencies for deterministic output" >&2
+    exit 1
   fi
 done
 

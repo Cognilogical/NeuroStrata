@@ -184,7 +184,7 @@ if [ -n "$out" ]; then
         # holds a remediation-eval receipt this script wrote on a previous run.
         own_receipt=0
         if [ -f "$out_abs" ] && [ ! -L "$out_abs" ]; then
-          if jq -e '(.run_id|type=="string") and (.suite|type=="string") and (.verdict|type=="string") and (.commit|type=="string") and (.expected|type=="array")' "$out_abs" >/dev/null 2>&1; then
+          if jq -e '(.run_id|type=="string") and (.suite|type=="string") and (.verdict|type=="string") and (.commit|type=="string") and (.expected|type=="array") and (.passed|type=="number") and (.failed|type=="number") and (.ignored|type=="number") and (.thresholds|type=="object") and (.schema=="remediation-eval-receipt")' "$out_abs" >/dev/null 2>&1; then
             own_receipt=1
           fi
         fi
@@ -286,9 +286,6 @@ if [ -n "$out" ]; then
     lock_owned=1
   fi
 
-  if [ -e "$out_abs" ]; then
-    rm -f -- "$out_abs"
-  fi
   printf 'run_id=%s\n' "$run_id"
 fi
 
@@ -379,7 +376,7 @@ result=$(jq -n \
   --argjson ignored "$ignored" \
   --argjson expected "$(printf '%s\n' "${expected[@]}" | jq -R . | jq -s .)" \
   --argjson thresholds "$(jq -c --arg s "$suite" '.suites[$s].thresholds' "$reg_snapshot")" \
-  '{suite:$suite, commit:$commit, run_id:$run_id, passed:$passed, failed:$failed, ignored:$ignored, expected:$expected, thresholds:$thresholds, verdict:(if $failed==0 and $ignored==0 then "PASS" else "FAIL" end)}')
+  '{suite:$suite, commit:$commit, run_id:$run_id, passed:$passed, failed:$failed, ignored:$ignored, expected:$expected, thresholds:$thresholds, schema:"remediation-eval-receipt", verdict:(if $failed==0 and $ignored==0 then "PASS" else "FAIL" end)}')
 
 if [ -n "$out" ]; then
   mkdir -p "$(dirname "$out_abs")"
