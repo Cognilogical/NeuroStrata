@@ -8123,6 +8123,11 @@ pub async fn handle_task_complete(
         payload: completed.payload.clone(),
     });
 
+    // Re-normalize and revalidate namespace targets immediately before the
+    // atomic completion commit so any concurrent ingest or rule write that
+    // landed while building the completion batch cannot bypass AC4.
+    precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+
     let batch = crate::rdf::action::ActionWriteSet {
         expected_heads,
         writes: batch_writes,
