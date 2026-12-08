@@ -35349,6 +35349,139 @@ eurostrata\src\daemon.rs",
         );
     }
 
+    /// #587: write_machine_record (and thus append_record/put_record) rejects
+    /// an empty embedding vector at the entry point.
+    #[tokio::test]
+    async fn write_machine_record_rejects_empty_vector() {
+        let store = retired_test_store().await;
+        let payload = retired_test_payload("fact", "agent", json!({}));
+        let err = store
+            .write_machine_record("probe", "mem-1", vec![], payload, false)
+            .await
+            .expect_err("empty vector must be rejected");
+        assert!(
+            err.to_string().contains("empty embedding vector"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// #587: an all-zero vector of the correct length is treated as
+    /// metadata-only so the store does not prematurely mark itself data-bearing.
+    #[tokio::test]
+    async fn write_machine_record_all_zero_vector_is_metadata_only() {
+        let store = retired_test_store().await;
+        let payload = retired_test_payload("fact", "agent", json!({}));
+        store
+            .write_machine_record("probe", "mem-1", vec![0.0; 4], payload, false)
+            .await
+            .expect("all-zero vector is accepted");
+        let (_, fetched) = store.get("probe", "mem-1").await.unwrap().unwrap();
+        assert_eq!(fetched.content, "a fact row");
+        // An all-zero vector must not flip the sidecar to data-bearing.
+        assert!(
+            !matches!(
+                store.cached_store_state(),
+                CachedStoreState::Recorded(ref r) if r.has_data
+            ),
+            "an all-zero vector must leave the store metadata-only"
+        );
+    }
+
+    /// #579: the row-identity audit reports `concurrent_writes` conservatively —
+    /// a balanced insert+delete during the keyset walk cancels the count delta,
+    /// so an equal before/after count can still hide a mid-survey write.
+    #[tokio::test]
+    async fn row_identity_audit_reports_concurrent_writes_conservatively() {
+        let dir = std::env::temp_dir().join(format!("ns-audit-concurrent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let mut store = LadybugStore::for_testing(dir.join("db"), 4).expect("open temp database");
+        store.test_cleanup_dir = Some(TestCleanupDir(dir));
+        store.init("probe").await.expect("init runs the audit");
+        let audit = store.last_row_identity_audit().expect("audit recorded");
+        assert!(
+            audit.concurrent_writes,
+            "concurrent_writes must be conservatively true"
+        );
+    }
+
+    /// #587: relink_edges scopes the mention index to the requested source, so
+    /// a rule relinked under `src-a` resolves mentions only against `src-a`'s
+    /// published symbols — a symbol owned by another source stays out of scope.
+    #[tokio::test]
+    async fn relink_edges_scopes_mention_detection_to_the_requested_source() {
+        let store = retired_test_store().await;
+
+        // src-b publishes a symbol the rule names, at its own generation.
+        let sym_b = crate::parser::ingest::generation_scoped_id(
+            "probe",
+            1,
+            "src/b.rs#functions:src_b_symbol",
+        );
+        store
+            .upsert(
+                "probe",
+                &sym_b,
+                vec![0.0; 4],
+                retired_test_payload(
+                    "symbol",
+                    "auto-ingestor",
+                    json!({ "source_key": "src-b" }),
+                ),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-b", 1).await.unwrap();
+
+        // src-a publishes its own, differently-named symbol at generation 1.
+        let sym_a = crate::parser::ingest::generation_scoped_id(
+            "probe",
+            1,
+            "src/a.rs#functions:src_a_symbol",
+        );
+        store
+            .upsert(
+                "probe",
+                &sym_a,
+                vec![0.0; 4],
+                retired_test_payload(
+                    "symbol",
+                    "auto-ingestor",
+                    json!({ "source_key": "src-a" }),
+                ),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-a", 1).await.unwrap();
+
+        // A src-a rule names both symbols; only the in-scope one resolves.
+        let mut rule = retired_test_payload("rule", "agent", json!({ "source_key": "src-a" }));
+        rule.content = "see src_a_symbol and src_b_symbol".into();
+        store
+            .upsert("probe", "rule-a", vec![0.0; 4], rule)
+            .await
+            .unwrap();
+
+        store
+            .relink_edges("probe", "src-a")
+            .await
+            .expect("relink on src-a");
+
+        assert!(
+            store
+                .has_edge("probe", "rule-a", "RELATES_TO", &sym_a)
+                .await
+                .unwrap(),
+            "the in-scope src-a symbol resolves"
+        );
+        assert!(
+            !store
+                .has_edge("probe", "rule-a", "RELATES_TO", &sym_b)
+                .await
+                .unwrap(),
+            "the out-of-scope src-b symbol must not resolve"
+        );
+    }
+
     /// Relinking runs at the end of every ingest, so running it twice must not
     /// double the graph. The count is of edges actually created, not of
     /// statements that did not error -- the loop this replaced reported the
@@ -63801,109 +63934,4 @@ mod store_identity {
         assert_eq!(marker.adopted_from_model.as_deref(), Some("BGESmallENV15"));
     }
 
-    /// #587: write_machine_record (and thus append_record/put_record) rejects
-    /// an empty embedding vector at the entry point.
-    #[tokio::test]
-    async fn write_machine_record_rejects_empty_vector() {
-        let store = retired_test_store().await;
-        let payload = retired_test_payload("fact", "agent", json!({}));
-        let err = store
-            .write_machine_record("probe", "mem-1", vec![], payload, false)
-            .await
-            .expect_err("empty vector must be rejected");
-        assert!(
-            err.to_string().contains("empty embedding vector"),
-            "unexpected error: {err}"
-        );
-    }
-
-    /// #587: an all‑zero vector of the correct length is treated as
-    /// metadata‑only so the store does not prematurely mark itself data‑bearing.
-    #[tokio::test]
-    async fn write_machine_record_all_zero_vector_is_metadata_only() {
-        let store = retired_test_store().await;
-        let payload = retired_test_payload("fact", "agent", json!({}));
-        store
-            .write_machine_record("probe", "mem-1", vec![0.0; 4], payload, false)
-            .await
-            .expect("all-zero vector is accepted");
-        // The row was created; verify it is retrievable.
-        let (_, fetched) = store
-            .get("probe", "mem-1")
-            .await
-            .expect("row exists");
-        assert_eq!(fetched.content, "content-mem-1");
-    }
-
-    /// #587: relink_edges scopes candidate index and cleanup to the requested
-    /// source_key — rows from other sources (or legacy unscoped) do not affect
-    /// mention relinking.
-    #[tokio::test]
-    async fn relink_edges_scopes_mention_index_to_requested_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("source-scoped.lbug");
-        // Seed a store with two sources' rows: "src-a" (active) and "src-b" (legacy).
-        let mention_edge = "MATCH (a:Memory {id: 'doc-a'}), (b:Memory {id: 'symbol'}) \
-                            CREATE (a)-[:RELATES_TO {source: 'alpha', extractor: 'mention-detector'}]->(b)";
-        seed(
-            &db,
-            &memory_ddl("id"),
-            &[
-                rel_table_ddl(),
-                &insert_row("doc-a", Some("alpha"), r#"{"source_key": "src-a", "mentions": ["symbol"]}"#),
-                &insert_row("symbol", Some("alpha"), r#"{"source_key": "src-a"}"#),
-                &insert_row("doc-b", Some("alpha"), r#"{"source_key": "src-b", "mentions": ["symbol"]}"#),
-                &insert_row("symbol", Some("alpha"), r#"{"source_key": "src-b"}"#),
-                mention_edge,
-            ],
-        );
-
-        let store = open(&db);
-        store.init("alpha").await.expect("multi-source store opens");
-
-        // Relink only src-a; src-b rows must not influence the active paths index.
-        let created = store
-            .relink_edges("alpha", "src-a")
-            .await
-            .expect("relink on src-a succeeds");
-
-        // doc-b's mention edge must survive because src-b was not relinked.
-        let remaining: u64 = store
-            .with_conn(|conn| {
-                conn.query(
-                    "MATCH (a:Memory {id: 'doc-b'})-[r:RELATES_TO {extractor: 'mention-detector'}]->(b:Memory {id: 'symbol'}) RETURN count(r)",
-                )
-                .map(|mut rows| {
-                    rows.next()
-                        .map(|r| r.row_result().unwrap()[0].clone())
-                        .unwrap_or(lbug::Value::Int64(0))
-                })
-            })
-            .await
-            .unwrap();
-        assert_eq!(remaining, 1, "doc-b mention edge must survive untouched src-b");
-
-        // #579: audit_row_identity_at_init reports concurrent_writes = true when
-        // both start and end row counts are available (conservative: balanced
-        // insert+delete during the walk would cancel out the count delta).
-        let audit_store = retired_test_store().await;
-        let payload = retired_test_payload("fact", "agent", json!({}));
-        audit_store
-            .upsert("probe", "mem-1", vec![0.1, 0.2, 0.3, 0.4], payload.clone())
-            .await
-            .expect("seed row 1");
-        audit_store
-            .upsert("probe", "mem-2", vec![0.2, 0.3, 0.4, 0.5], payload.clone())
-            .await
-            .expect("seed row 2");
-
-        audit_store.init("probe").await.expect("init runs audit");
-
-        let audit = audit_store.last_row_identity_audit().expect("audit recorded");
-        assert!(
-            audit.concurrent_writes,
-            "concurrent_writes must be true when both counts are present (conservative)"
-        );
-    }
 }
-     
