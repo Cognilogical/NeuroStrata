@@ -4401,10 +4401,10 @@ function wsActiveParent(scope) {
  * active_session.json is one file per project folder, and its top-level task
  * fields name the latest claim there, whichever session made it. The daemon
  * also keeps each session's own claim under `sessions` (keyed by the claim's
- * session id). A session with its own entry sees that task; a session without
- * one fails closed when the file carries the per-session map, because the
- * top-level task may belong to another session. A file without the map (an
- * older daemon) keeps the top-level task, as before the map existed.
+ * session id). A session with its own entry sees that task; a session
+ * without one falls back to the folder's latest top-level claim even when
+ * its session id differs (#511 reply), as a file without the map (an older
+ * daemon) always has.
  */
 export function sessionOwnParent(parent, sessionId) {
     const own = sessionOwnClaim(parent, sessionId);
@@ -4421,21 +4421,8 @@ export function sessionOwnParent(parent, sessionId) {
             delete view.subagent_prompt_injection;
         return view;
     }
-    // No own entry. When the file carries the daemon's per-session `sessions`
-    // map, another session's top-level task must not surface (fail closed). A
-    // file without the map (an older daemon) keeps the top-level task.
-    const sessions = parent.sessions;
-    if (typeof sessions === 'object' &&
-        sessions !== null &&
-        !Array.isArray(sessions)) {
-        const view = { ...parent };
-        delete view.task_id;
-        delete view.active_task_id;
-        delete view.status;
-        delete view.subagent_prompt_injection;
-        delete view.session_id;
-        return view;
-    }
+    // No own entry: the folder's latest top-level claim is the fallback
+    // (#511 reply), not a mismatch to hide.
     return parent;
 }
 /** This session's own entry in the session file's `sessions` map, if any. */
@@ -6517,10 +6504,9 @@ const NEUROSTRATA_NATIVE_TOOLS = new Set([
  * Read this session's active task_id from `.NeuroStrata/active_session.json`
  * so the plugin can forward it as parent_task_id on candidate submission,
  * reaching the server-side auto-commit gate (task_id.is_some()) from the live
- * hook. When the file carries the daemon's per-session `sessions` map, only
- * this session's own entry counts: crediting a candidate to the top-level
- * task would credit another session's work. A file without the map (an older
- * daemon) keeps the top-level task.
+ * hook. The session's own entry counts first; without one the folder's
+ * latest top-level claim is the fallback (#511 reply), as it is for a file
+ * an older daemon wrote without the `sessions` map.
  */
 export function readActiveTaskId(projectRoot, sessionId) {
     const sessionPath = join(projectRoot, '.NeuroStrata', 'active_session.json');
@@ -6528,12 +6514,9 @@ export function readActiveTaskId(projectRoot, sessionId) {
         return null;
     try {
         const active = asRecord(JSON.parse(readFileSync(sessionPath, 'utf8')));
-        const sessions = active.sessions;
-        if (typeof sessions === 'object' &&
-            sessions !== null &&
-            !Array.isArray(sessions))
-            return sessionOwnClaim(active, sessionId ?? undefined)?.taskId ?? null;
-        return asString(active?.task_id ?? active?.active_task_id) || null;
+        return (sessionOwnClaim(active, sessionId ?? undefined)?.taskId ||
+            asString(active?.task_id ?? active?.active_task_id) ||
+            null);
     }
     catch {
         return null;

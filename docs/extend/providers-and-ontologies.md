@@ -22,6 +22,9 @@ The `VectorStore` trait is the pluggable interface for vector persistence and si
 - `fn insert(&mut self, id: &str, vector: &[f32]) -> Result<()>` — upsert a vector
 - `fn search(&self, query: &[f32], limit: usize) -> Result<Vec<(String, f32)>>` — nearest-neighbor search
 - `fn delete(&mut self, id: &str) -> Result<()>` — remove a vector
+- `async fn list(&self, namespace: &str, user_id: Option<&str>, memory_type: Option<&str>) -> Result<Vec<SearchResult>>` — list every row, optionally filtered by user and memory type, with the filters pushed into the store's query rather than applied in Rust, so a large namespace is not deserialised whole to answer a filtered listing (R15)
+
+`generation_nodes(namespace, generation)` returns the ids of every node in a staging generation, a storage-level primitive for generation-scoped filtering and tests. Its default returns nothing, so a backend without generation support answers empty rather than erroring.
 
 `get_many(namespaces, ids)` returns the payloads of the rows with those ids in those namespaces, without their vectors, and leaves out ids with no row. Its default reads them one by one with `get`; a backend that can answer in one query should override it, as `LadybugStore` does. `get_snapshot` uses it to leave retired rules out of the session file's task block, and lexical snapshot continuations use it to recheck current visibility and access controls before rendering each page.
 

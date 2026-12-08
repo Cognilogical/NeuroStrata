@@ -10582,19 +10582,20 @@ describe("two sessions in one project folder: each frame shows its session's own
     }
   })
 
-  it("a session with no entry of its own does not surface another session's task", async () => {
+  it("a session with no entry of its own falls back to the top-level claim", async () => {
     const root = canonicalTempDir('ns-core-own-task-none-')
     try {
       claimedByAThenB(root)
-      // A session with no own map entry fails closed: B's top-level task is
-      // not surfaced to an unrelated session (spoof/foreign-session guard).
+      // A session with no own map entry falls back to the folder's latest
+      // top-level claim (#511 reply) instead of being hidden on an ID
+      // mismatch.
       const c = wsScope(root, { sessionId: 'session-c' })
       const frameC = (await runWorkingSetContextCycle(c)).frame
       assert.ok(
-        frameC.includes('Active Task: - [-]'),
+        frameC.includes('Active Task: task-b [in_progress]'),
         `got: ${frameC}`
       )
-      assert.ok(!frameC.includes('task-b'), `got: ${frameC}`)
+      assert.ok(!frameC.includes('task-a'), `got: ${frameC}`)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -10666,15 +10667,33 @@ describe("two sessions in one project folder: each frame shows its session's own
     assert.equal(view.subagent_prompt_injection, undefined)
   })
 
+  it("a session with no own entry keeps the top-level claim and its saved block", () => {
+    const view = sessionOwnParent(
+      {
+        task_id: 'task-b',
+        session_id: 'session-b',
+        status: 'in_progress',
+        subagent_prompt_injection: "B's block",
+        sessions: { 'session-a': { task_id: 'task-a', status: 'blocked' } }
+      },
+      'session-c'
+    )
+    assert.equal(view.task_id, 'task-b')
+    assert.equal(view.session_id, 'session-b')
+    assert.equal(view.status, 'in_progress')
+    assert.equal(view.subagent_prompt_injection, "B's block")
+  })
+
   it("intake candidates are credited only to this session's own task", () => {
     const root = canonicalTempDir('ns-core-own-task-intake-')
     try {
       claimedByAThenB(root)
       assert.equal(readActiveTaskId(root, 'session-a'), 'task-a')
       assert.equal(readActiveTaskId(root, 'session-b'), 'task-b')
-      // The map is there and names no claim of session C: B's task is not C's.
-      assert.equal(readActiveTaskId(root, 'session-c'), null)
-      assert.equal(readActiveTaskId(root, undefined), null)
+      // The map names no claim of session C: the folder's latest top-level
+      // claim is the fallback (#511 reply), as it is for an older daemon.
+      assert.equal(readActiveTaskId(root, 'session-c'), 'task-b')
+      assert.equal(readActiveTaskId(root, undefined), 'task-b')
       // A file an older daemon wrote, without the map, keeps the top-level task.
       wsParent(root, wsState(wsScope(root, { sessionId: 'session-b' })), {
         task_id: 'task-b'

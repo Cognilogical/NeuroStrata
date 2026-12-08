@@ -378,10 +378,11 @@ function createOpenClawShim() {
       sessionProjectDir ?? asString(event.cwd) ?? process.cwd()
     )
     if (toolName.includes('neurostrata_task_claim')) {
-      activeSessionId =
-        asString(toolInput.session_id) ??
-        asString(event.session_id) ??
-        activeSessionId
+      // Only the host event's session id names this session: the tool's
+      // caller-supplied session_id argument must never repoint the
+      // working-set scope (#517).
+      const hostSession = asString(event.session_id)
+      if (hostSession) activeSessionId = hostSession
       activeTaskId = asString(toolInput.id) ?? activeTaskId
       mutationsSinceNote = 0
     }
@@ -469,11 +470,8 @@ function createOpenClawShim() {
     const taskId = /(?<![\w-])id["'\s]*[:=]\s*["']([^"']+)[""']/.exec(
       turn.content
     )?.[1]
-    const sessionId =
-      /session[_\s-]?id["'\s]*[:=]\s*["']([^"']+)[""']/i.exec(
-        turn.content
-      )?.[1] ?? undefined
-    if (sessionId) activeSessionId = sessionId
+    // Turn content is caller-controlled text: it never names this session
+    // (#517). Only the host-provided turn.sessionId may scope the working set.
     if (
       lower.includes('neurostrata_task_claim') ||
       lower.includes('neurostrata_task_complete') ||

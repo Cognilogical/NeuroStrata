@@ -427,11 +427,12 @@ function createHermesShim() {
         'neurostrata_task_complete'
       ].includes(name)
     ) {
-      const sessionId =
-        asString(args.session_id) ??
-        asString(input?.session_id) ??
-        asString(input?.sessionID)
-      if (sessionId) activeSessionId = sessionId
+      // Only a host-provided event id names this session: a tool's
+      // caller-supplied session_id argument must never repoint the
+      // working-set scope (#517).
+      const hostSession =
+        asString(input?.session_id) ?? asString(input?.sessionID)
+      if (hostSession) activeSessionId = hostSession
       const taskId = asString(args.id)
       if (
         name === 'neurostrata_task_claim' ||

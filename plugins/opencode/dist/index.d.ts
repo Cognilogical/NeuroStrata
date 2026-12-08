@@ -600,10 +600,10 @@ export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boo
  * active_session.json is one file per project folder, and its top-level task
  * fields name the latest claim there, whichever session made it. The daemon
  * also keeps each session's own claim under `sessions` (keyed by the claim's
- * session id). A session with its own entry sees that task; a session without
- * one fails closed when the file carries the per-session map, because the
- * top-level task may belong to another session. A file without the map (an
- * older daemon) keeps the top-level task, as before the map existed.
+ * session id). A session with its own entry sees that task; a session
+ * without one falls back to the folder's latest top-level claim even when
+ * its session id differs (#511 reply), as a file without the map (an older
+ * daemon) always has.
  */
 export declare function sessionOwnParent(parent: Record<string, unknown>, sessionId: string | undefined): Record<string, unknown>;
 export declare function wsSyncBridges(state: WorkingSetState, parent: Record<string, unknown>): void;
@@ -832,10 +832,9 @@ export declare function extractToolName(event: any): string;
  * Read this session's active task_id from `.NeuroStrata/active_session.json`
  * so the plugin can forward it as parent_task_id on candidate submission,
  * reaching the server-side auto-commit gate (task_id.is_some()) from the live
- * hook. When the file carries the daemon's per-session `sessions` map, only
- * this session's own entry counts: crediting a candidate to the top-level
- * task would credit another session's work. A file without the map (an older
- * daemon) keeps the top-level task.
+ * hook. The session's own entry counts first; without one the folder's
+ * latest top-level claim is the fallback (#511 reply), as it is for a file
+ * an older daemon wrote without the `sessions` map.
  */
 export declare function readActiveTaskId(projectRoot: string, sessionId?: string | null): string | null;
 export declare function initialize(ctx: any): Promise<void>;

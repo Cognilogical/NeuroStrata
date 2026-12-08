@@ -860,7 +860,11 @@ test('working-set GC keeps host registration and marks file/tool touches', async
     const { mod, hooks } = await registerHermesGc(root)
     assert.equal(typeof hooks.beforeToolCall, 'function')
     assert.equal(typeof hooks.onTurnEnd, 'function')
-    await hooks.beforeToolCall({ tool: 'read', input: { path: 'src/a.ts' } })
+    await hooks.beforeToolCall({
+      tool: 'read',
+      input: { path: 'src/a.ts' },
+      session_id: 'ses-hermes-gc'
+    })
     const state = JSON.parse(
       readFileSync(gcJoin(root, '.NeuroStrata', 'active_session.json'), 'utf8')
     ).working_set
@@ -879,7 +883,8 @@ test('working-set GC onTurnEnd upserts mutable content', async () => {
     const turn = {
       role: 'assistant',
       content: 'host text',
-      turnId: 'turn-hermes-1'
+      turnId: 'turn-hermes-1',
+      sessionId: 'ses-hermes-gc'
     }
     await hooks.onTurnEnd(turn)
     assert.match(turn.content, /\[NeuroStrata Active Context\]/)
@@ -890,6 +895,32 @@ test('working-set GC onTurnEnd upserts mutable content', async () => {
     assert.equal(
       turn.content.split('[NeuroStrata Active Context]').length - 1,
       1
+    )
+    mod.resetState()
+  } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
+test("a task tool's caller-supplied session id never scopes the working set", async () => {
+  const root = markerTempDir('ns-hermes-foreign-ses-')
+  try {
+    writeHermesWorkingSetParent(root)
+    const { mod, hooks } = await registerHermesGc(root)
+    // The host event omits its session id; only the tool's caller-controlled
+    // arguments name one, and those must not become this session's identity.
+    await hooks.beforeToolCall({
+      tool: 'neurostrata_task_claim',
+      input: { id: 'task-x', session_id: 'ses-foreign' }
+    })
+    await hooks.beforeToolCall({ tool: 'read', input: { path: 'src/a.ts' } })
+    const state = JSON.parse(
+      readFileSync(gcJoin(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    )
+    assert.equal(
+      state.working_set,
+      undefined,
+      'no foreign-scoped working set is created'
     )
     mod.resetState()
   } finally {

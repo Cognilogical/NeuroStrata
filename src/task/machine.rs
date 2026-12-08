@@ -295,6 +295,13 @@ pub fn timestamp() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+/// UTC timestamp with milliseconds, the shape the session file's freshness
+/// guards compare: `2026-10-08T10:12:00.123Z`. Two writes inside one second
+/// must not read as the same moment (#517).
+pub fn timestamp_millis() -> String {
+    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

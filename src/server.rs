@@ -6854,13 +6854,25 @@ async fn get_snapshot_reading(
     }
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
-    let session_id = arguments
+    let supplied_session = arguments
         .get("session_id")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(crate::task::host_session_id);
+        .filter(|s| !s.is_empty());
+    // A supplied id must match the host session exactly like a claim's
+    // (#517): a snapshot naming another session must not read its task or
+    // rewrite the session file as that session. On mismatch the host
+    // session is the only identity left standing.
+    let session_id = match crate::task::resolve_verified_session_id(
+        supplied_session,
+        crate::task::host_session_id().as_deref(),
+    ) {
+        Ok(resolved) => resolved,
+        Err(reason) => {
+            tracing::warn!(operation = "get_snapshot", "{reason}");
+            crate::task::host_session_id()
+        }
+    };
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments
