@@ -6,6 +6,9 @@
 //! is guarded by an extraction (Lock 2). See docs/design-task-subsystem.md
 //! sections 1 through 3 and 6 through 8.
 
+// Callers of `claim` arrive in the next commits (readers and writers move in).
+#[allow(dead_code)]
+pub mod claim;
 pub mod gate;
 pub mod graph_advisories;
 pub mod harness_plugins;
