@@ -460,6 +460,16 @@ fn is_ready(
     statuses: &HashMap<String, Status>,
     committed: &HashSet<String>,
 ) -> bool {
+    // Issue #436: an archived task is retired from active recall and must
+    // never report ready or appear in ready-only listings.
+    if payload
+        .metadata
+        .get("archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
     // A follow-up is ready only after its parent's completion committed.
     // The commit list (not the parent's current status) is the evidence: a
     // reopened parent must not make its already-committed children unready.
@@ -503,6 +513,7 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         "labels": field("labels"),
         "blocked_by": field("blocked_by"),
         "description": field("description"),
+        "resolution": field("resolution"),
         "close_reason": field("close_reason"),
         "created_at": field("created_at"),
         "updated_at": field("updated_at"),
@@ -4961,20 +4972,23 @@ pub async fn replay_pending_completion_events(
                 let _ = store.delete(&namespace, &row.id).await;
                 continue;
             }
-            bus.emit(
-                crate::events::ThalamicPulse::Superseded {
-                    old_id: task_id.to_string(),
-                    new_id: lesson_id.to_string(),
-                    namespace: namespace.clone(),
-                },
-                &crate::events::RecursionToken::root(),
-            );
-            emitted.push(task_id.to_string());
-            // #512: retain until dispatch is durably acknowledged is not
-            // representable with enqueue-only emit; we clear after emit so the
-            // row is not replayed forever. At-least-once delivery is
-            // intentional (mesh dedup by id).
-            let _ = store.delete(&namespace, &row.id).await;
+            if bus
+                .emit_confirmed(
+                    crate::events::ThalamicPulse::Superseded {
+                        old_id: task_id.to_string(),
+                        new_id: lesson_id.to_string(),
+                        namespace: namespace.clone(),
+                    },
+                    &crate::events::RecursionToken::root(),
+                )
+                .await
+                .is_ok()
+            {
+                emitted.push(task_id.to_string());
+                let _ = store.delete(&namespace, &row.id).await;
+            } else {
+                pending = true;
+            }
         }
     }
     ReplayPass { emitted, pending }
@@ -6390,6 +6404,21 @@ pub async fn handle_task_complete(
         .or_else(|| arg_str(&args, "close_reason"))
         .unwrap_or("")
         .to_string();
+    let resolution = match arg_str(&args, "resolution") {
+        None | Some("done") => "done",
+        Some("wont_do") => "wont_do",
+        Some(other) => {
+            return Err(format!(
+                "ERROR: invalid resolution '{}'. Valid values are 'done' and 'wont_do'.",
+                other
+            ));
+        }
+    };
+    if resolution == "wont_do" && reason.trim().is_empty() {
+        return Err(
+            "ERROR: resolution 'wont_do' requires a non-empty 'reason' (or 'close_reason') explaining why the task is being dropped.".to_string(),
+        );
+    }
     let link_memory_id = arg_str(&args, "link_memory_id").map(|s| s.to_string());
     let memory = args.get("memory").cloned();
 
@@ -7163,7 +7192,7 @@ pub async fn handle_task_complete(
         }
     }
 
-    if !edge {
+    if !edge && resolution != "wont_do" {
         return Err(blocked_message(&id));
     }
 
@@ -7190,9 +7219,10 @@ pub async fn handle_task_complete(
         Ok(done) => done,
         Err(e) => return Err(format!("ERROR: {}", e)),
     };
-    if !reason.trim().is_empty() {
-        if let Some(meta) = completed.payload.metadata.as_object_mut() {
-            if let Some(t) = meta.get_mut("task").and_then(|v| v.as_object_mut()) {
+    if let Some(meta) = completed.payload.metadata.as_object_mut() {
+        if let Some(t) = meta.get_mut("task").and_then(|v| v.as_object_mut()) {
+            t.insert("resolution".to_string(), json!(resolution));
+            if !reason.trim().is_empty() {
                 t.insert("close_reason".to_string(), json!(reason.trim()));
             }
         }
@@ -7422,18 +7452,26 @@ pub async fn handle_task_complete(
     let session_roots = session_file_roots_for(&args, &task);
     clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
     // Emit after commit. Retain the outbox row until confirmed delivery:
-    // bus.emit() has no delivery confirmation, so clearing here would drop the
-    // durable row on a refused/dropped/queued dispatch. Replay emits+clears.
+    // clear_completion_event runs only when emit_confirmed succeeds, so a
+    // recursion refusal, queue eviction/drop, durable append failure, or
+    // subscriber delivery failure preserves the durable row for replay.
     // When no pulse was emitted, preserve any existing pending outbox row.
     if let Some(lesson_id) = inline_lesson.clone() {
-        bus.emit(
-            crate::events::ThalamicPulse::Superseded {
-                old_id: id.clone(),
-                new_id: lesson_id,
-                namespace: namespace.clone(),
-            },
-            &crate::events::RecursionToken::root(),
-        );
+        if bus
+            .emit_confirmed(
+                crate::events::ThalamicPulse::Superseded {
+                    old_id: id.clone(),
+                    new_id: lesson_id,
+                    namespace: namespace.clone(),
+                },
+                &crate::events::RecursionToken::root(),
+            )
+            .await
+            .is_ok()
+        {
+            clear_completion_event(&store, &namespace, &id).await;
+            memories = list_now().await?;
+        }
     }
     let event_id = arg_str(&args, "event_id")
         .unwrap_or(&format!("complete-{}", id))
@@ -7517,6 +7555,7 @@ pub async fn handle_task_complete(
     let waiting = waiting_memories(&memories, &id, now);
     let mut reply = json!({
         "task": task_summary(&id, &completed.payload, false),
+        "resolution": resolution,
         "extracted_memory_ids": extracted,
         "follow_up_tasks_created": follow_up_created_ids,
         "task_intent_signals": signals,
@@ -19306,6 +19345,7 @@ exit 0
     fn assert_security_refusal(reply: &str) {
         assert!(reply.contains("ERROR [SECURITY]"), "{}", reply);
         assert!(reply.contains("github_pat"), "{}", reply);
+        assert!(!reply.contains(&scanner_fixture()), "{}", reply);
     }
 
     #[tokio::test]
@@ -23682,6 +23722,200 @@ exit 0
             rows_after.len(),
             rows_before.len(),
             "conflicting batch must not write follow-ups or extracted memories"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_complete_wont_do_and_archive_in_progress_guard_issue_436() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "duplicate task to drop", 2).await;
+        claim(&store, &id).await;
+
+        // 1. Archiving an in_progress task is refused and names both ways out.
+        let bus = Arc::new(crate::events::ThalamicBus::new(16));
+        let archive_outcome = crate::handlers::archive_memory::archive_memory(
+            json!({ "namespace": "MyProj", "id": id }),
+            store.clone(),
+            bus.clone(),
+        )
+        .await;
+        match archive_outcome {
+            crate::handlers::archive_memory::ArchiveOutcome::Invalid(msg) => {
+                assert!(msg.contains("neurostrata_task_update"), "{msg}");
+                assert!(msg.contains("wont_do"), "{msg}");
+            }
+            other => panic!("expected Invalid on archiving in_progress task, got {other:?}"),
+        }
+
+        // 2. Completing with resolution: "wont_do" and empty reason fails.
+        let err = handle_task_complete(
+            json!({
+                "id": id,
+                "namespace": "MyProj",
+                "session_id": "s1",
+                "resolution": "wont_do"
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            bus.clone(),
+        )
+        .await
+        .expect_err("wont_do without reason must fail");
+        assert!(err.contains("requires a non-empty 'reason'"), "{err}");
+
+        // 3. Completing with resolution: "wont_do" and a reason succeeds without an extracted memory,
+        //    and the gate does not flag done_without_extraction.
+        let reply = handle_task_complete(
+            json!({
+                "id": id,
+                "namespace": "MyProj",
+                "session_id": "s1",
+                "resolution": "wont_do",
+                "reason": "duplicate of myproj-other"
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            bus.clone(),
+        )
+        .await
+        .expect("wont_do with reason succeeds without memory");
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+        assert_eq!(parsed["resolution"], "wont_do", "{reply}");
+        assert_eq!(parsed["task"]["resolution"], "wont_do", "{reply}");
+        assert_eq!(
+            parsed["task"]["close_reason"], "duplicate of myproj-other",
+            "{reply}"
+        );
+
+        let memories = store.list("MyProj", None, None).await.unwrap();
+        let report = gate::evaluate(&memories, chrono::Utc::now().timestamp());
+        assert!(
+            !report
+                .violations
+                .iter()
+                .any(|v| v.id == id && v.kind == "done_without_extraction"),
+            "wont_do task must not trigger done_without_extraction: {:?}",
+            report.violations
+        );
+
+        // 4. An archived open task never reports ready: true and is excluded from ready: true listings.
+        let open_id = create_task(&store, "MyProj", "open task then archived", 2).await;
+        let archived_open = crate::handlers::archive_memory::archive_memory(
+            json!({ "namespace": "MyProj", "id": open_id }),
+            store.clone(),
+            bus,
+        )
+        .await;
+        assert!(archived_open.is_archived(), "{archived_open:?}");
+
+        let all_list: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({
+                    "namespace": "MyProj",
+                    "include_prompt_injection": false
+                }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let row = all_list["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == open_id)
+            .expect("archived open task appears in non-ready listing with archived label");
+        assert_eq!(row["archived"], true, "{row}");
+        assert_eq!(
+            row["ready"], false,
+            "archived task must not report ready: true: {row}"
+        );
+
+        let ready_list: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({
+                    "namespace": "MyProj",
+                    "ready": true,
+                    "include_prompt_injection": false
+                }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(
+            !ready_list["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == open_id),
+            "archived open task must not appear in ready: true listing: {ready_list}"
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_outbox_retained_when_delivery_unconfirmed_and_cleared_on_confirmed_replay()
+    {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "outbox retention on drop", 2).await;
+        claim(&store, &parent).await;
+
+        // Capacity-0 bus evicts lossy pulses immediately on push, so emit_confirmed
+        // fails and handle_task_complete retains the event_outbox row for replay.
+        let drop_bus = Arc::new(crate::events::ThalamicBus::new(0));
+        handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": parent,
+                "memory": { "content": "lesson whose pulse was evicted" },
+            }),
+            emb(),
+            store.clone(),
+            None,
+            drop_bus.clone(),
+        )
+        .await
+        .expect("completion succeeds even when bus evicts pulse");
+
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(&parent))
+                .await
+                .unwrap()
+                .is_some(),
+            "event_outbox row must be retained when emit_confirmed fails on eviction"
+        );
+
+        // Replaying against the capacity-0 bus still cannot confirm delivery,
+        // so the row stays retained and pass.pending is true.
+        let failed_pass = replay_pending_completion_events(&store, &drop_bus).await;
+        assert!(failed_pass.emitted.is_empty());
+        assert!(failed_pass.pending);
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(&parent))
+                .await
+                .unwrap()
+                .is_some(),
+            "event_outbox row must stay retained when replay emit_confirmed fails"
+        );
+
+        // Replaying against a healthy bus confirms delivery and clears the row.
+        let (good_bus, seen) = recording_bus();
+        let ok_pass = replay_pending_completion_events(&store, &good_bus).await;
+        assert_eq!(ok_pass.emitted, vec![parent.clone()]);
+        assert!(!ok_pass.pending);
+        let pulses = pulses_seen(&seen, 1).await;
+        assert_eq!(pulses.len(), 1);
+        assert!(
+            store
+                .get("MyProj", &completion_event_outbox_id(&parent))
+                .await
+                .unwrap()
+                .is_none(),
+            "event_outbox row must be cleared once replay delivery is confirmed"
         );
     }
 }
