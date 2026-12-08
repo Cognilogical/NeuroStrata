@@ -21276,10 +21276,10 @@ impl VectorStore for LadybugStore {
         let active_gen = self.active_generation(namespace, source_key).await?;
         let memories = self.list(namespace, None, None).await?;
 
-        // Only consider rows belonging to the requested source; legacy stores
-        // without a source_key or from other sources must not affect mention
-        // relinking (#587).
-        let filtered_memories: Vec<&SearchResult> = memories
+        // Source-scoped rows: mention detection and the mention-relink gate use
+        // only the requested source's rows, so a legacy unscoped source (or a
+        // different source) cannot enable or influence mention relinking (#587).
+        let source_memories: Vec<&SearchResult> = memories
             .iter()
             .filter(|m| {
                 row_source_key(&m.payload.metadata)
@@ -21288,10 +21288,11 @@ impl VectorStore for LadybugStore {
             })
             .collect();
 
-        // The published generation's logical paths. A stub materialised before
-        // the file was ingested is a placeholder; once the real node arrives it
-        // must be retired so the placeholder never shadows the real tree.
-        let active_paths: std::collections::HashSet<String> = filtered_memories
+        // The published generation's logical paths, namespace-wide. A stub
+        // materialised before the file was ingested is a placeholder; once the
+        // real node arrives it must be retired so the placeholder never shadows
+        // the real tree.
+        let active_paths: std::collections::HashSet<String> = memories
             .iter()
             .filter_map(|m| match crate::parser::ingest::split_scoped_id(&m.id) {
                 Some((_, gen, _)) if gen == active_gen => {
@@ -21300,11 +21301,20 @@ impl VectorStore for LadybugStore {
                 _ => None,
             })
             .collect();
-        // #487: a legacy store may have no generation-scoped ids at the active
-        // generation (no IngestGeneration rows / unscoped ids only). In that case
-        // mention rediscovery has no active symbol index to resolve against and
-        // must not delete existing mention-detector edges or scrub mentions.
-        let mention_relink_enabled = !active_paths.is_empty();
+        // #487 + #587: mention relinking is gated on the *requested source*
+        // having an active symbol index. A legacy store has no source-scoped
+        // rows, so this is empty and mention rediscovery/cleanup is skipped;
+        // another source's rows must never enable it for this source.
+        let mention_active_paths: std::collections::HashSet<String> = source_memories
+            .iter()
+            .filter_map(|m| match crate::parser::ingest::split_scoped_id(&m.id) {
+                Some((_, gen, _)) if gen == active_gen => {
+                    Some(crate::parser::ingest::logical_path_of(&m.id).to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        let mention_relink_enabled = !mention_active_paths.is_empty();
 
         // Ids stored before node ids became repository-relative are absolute, so
         // a rule written to match them declares C:/proj/src/foo.rs and matches
@@ -21312,11 +21322,16 @@ impl VectorStore for LadybugStore {
         // exist, and leave an ambiguous suffix alone rather than guess. Only the
         // active generation's nodes are reachable: a rule always re-attaches to
         // this source's published tree, never to a superseded one.
-        let known = KnownIds::active(filtered_memories.iter().map(|m| m.id.as_str()), active_gen);
+        let known = KnownIds::active(memories.iter().map(|m| m.id.as_str()), active_gen);
+        // The mention candidate index is scoped to the requested source (#587):
+        // a rule relinked under one source resolves mentions only against that
+        // source's published symbols.
+        let mention_known =
+            KnownIds::active(source_memories.iter().map(|m| m.id.as_str()), active_gen);
         // Cache warm-up for the mention pass below: derives the candidate
         // map once; every `detect_mentions` call thereafter reads the
         // memoized map instead of rebuilding it per memory.
-        let _ = known.mention_candidates();
+        let _ = mention_known.mention_candidates();
 
         let namespace_ids: std::collections::HashSet<&str> =
             memories.iter().map(|m| m.id.as_str()).collect();
@@ -21460,7 +21475,7 @@ impl VectorStore for LadybugStore {
                 let mut mentions = crate::mention::detect_mentions(
                     &memory.payload.content,
                     &memory.payload.location,
-                    &known,
+                    &mention_known,
                 );
                 mentions.retain(|m| m != &memory.id);
                 if let Some(arr) = memory
@@ -35519,7 +35534,11 @@ eurostrata\src\daemon.rs",
                 "probe",
                 &sym_id,
                 vec![0.0; 4],
-                retired_test_payload("symbol", "auto-ingestor", json!({})),
+                retired_test_payload(
+                    "symbol",
+                    "auto-ingestor",
+                    json!({ "source_key": PROBE_SOURCE }),
+                ),
             )
             .await
             .unwrap();
@@ -35565,7 +35584,11 @@ eurostrata\src\daemon.rs",
                 "probe",
                 &sym_id_gen2,
                 vec![0.0; 4],
-                retired_test_payload("symbol", "auto-ingestor", json!({})),
+                retired_test_payload(
+                    "symbol",
+                    "auto-ingestor",
+                    json!({ "source_key": PROBE_SOURCE }),
+                ),
             )
             .await
             .unwrap();
@@ -41410,7 +41433,12 @@ eurostrata\src\daemon.rs",
         assert_eq!(sidecar["descriptor"]["model"], json!("BGESmallENV15"));
 
         store
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("first upsert");
         assert!(
@@ -41501,7 +41529,9 @@ eurostrata\src\daemon.rs",
         // write_timeout() is read at invocation; the guard restores the
         // process-wide override only after this test's write has ended.
         let _timeout_guard = WriteTimeoutEnvGuard::set("1");
-        let timed_out = store.upsert("probe", "m1", vec![0.0; 4], payload).await;
+        let timed_out = store
+            .upsert("probe", "m1", vec![0.1, 0.2, 0.3, 0.4], payload)
+            .await;
         let err = timed_out.expect_err("the slow first write must time out to the caller");
         assert!(
             err.to_string().contains("the database is busy"),
@@ -41563,7 +41593,12 @@ eurostrata\src\daemon.rs",
             .with_serving_descriptor(Some(serving_descriptor_for("BGESmallENV15")));
         store.init("probe").await.expect("init");
         store
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("upsert");
         assert!(crate::model_choice::store_has_data(&fx.db));
@@ -41753,7 +41788,12 @@ eurostrata\src\daemon.rs",
             "a pristine store opened under a new model records that model"
         );
         store2
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("first upsert under the recorded model succeeds");
         assert!(crate::model_choice::store_has_data(&fx.db));
@@ -41846,7 +41886,12 @@ eurostrata\src\daemon.rs",
             "a fresh store records the served fallback under strict equality"
         );
         store
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("the first write must not be refused for a mistyped name");
         assert_eq!(read_sidecar(&fx.db)["has_data"], json!(true));
@@ -41880,7 +41925,12 @@ eurostrata\src\daemon.rs",
             "the recorded-pristine store is adopted instead of refused forever"
         );
         store
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("the adopted store accepts its first write");
         assert_eq!(read_sidecar(&fx.db)["has_data"], json!(true));
@@ -41931,7 +41981,12 @@ eurostrata\src\daemon.rs",
             "adoption keeps the store pristine"
         );
         store2
-            .upsert("probe", "m1", vec![0.0; 4], store_state_payload())
+            .upsert(
+                "probe",
+                "m1",
+                vec![0.1, 0.2, 0.3, 0.4],
+                store_state_payload(),
+            )
             .await
             .expect("first upsert under the remote model succeeds");
         let sidecar = read_sidecar(&fx.db);
