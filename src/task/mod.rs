@@ -5726,12 +5726,16 @@ async fn resolve_task_scope(
 /// What [`claim_into`] did with a claim.
 pub(crate) enum ClaimOutcome {
     /// The caller already held the task (or revived its own ended claim);
-    /// `wrote` says whether the row changed and must be saved.
-    Held { wrote: bool },
-    /// The caller is the new holder. `took_over_worktree` is where a stale
-    /// holder claimed, whose session file still names the task.
+    /// `wrote` says whether the row changed and must be saved. `scope` is
+    /// the caller's resolved scope, where its session file is refreshed.
+    Held { wrote: bool, scope: gate::GateScope },
+    /// The caller is the new holder, in the resolved `scope` (found from
+    /// `scope_root`). `took_over_worktree` is where a stale holder claimed,
+    /// whose session file still names the task.
     Claimed {
         took_over_worktree: Option<std::path::PathBuf>,
+        scope_root: std::path::PathBuf,
+        scope: gate::GateScope,
     },
     /// Another session holds a live claim: the error reply.
     Refused(String),
@@ -5742,10 +5746,12 @@ pub(crate) enum ClaimOutcome {
 /// and the claim's liveness, and this writes the result. `ctx` is the history
 /// entry of the claiming move. A caller without a session (absent, empty or
 /// `"unknown"`) keeps main's inputs and main's fields, with no claim object.
-pub(crate) fn claim_into(
+/// `scope` resolves and judges the caller's scope; it runs only on the paths
+/// that write, after the machine accepted the move, as on main.
+pub(crate) async fn claim_into(
     task: &mut Task,
     holder: claim::Holder,
-    scope: &gate::GateScope,
+    scope: impl std::future::Future<Output = Result<(std::path::PathBuf, gate::GateScope), String>>,
     assignee: Option<&str>,
     ctx: &Ctx,
     now: i64,
@@ -5810,6 +5816,7 @@ pub(crate) fn claim_into(
             // Rows written before attribution existed keep the holder but not
             // the branch/worktree: backfill what is missing so the strict gate
             // can judge them, and leave attributed rows as they are.
+            let (_, scope) = scope.await?;
             if claim::is_blank(branch.as_deref()) && scope.branch.is_some() {
                 branch = scope.branch.clone();
                 backfilled = true;
@@ -5829,14 +5836,20 @@ pub(crate) fn claim_into(
                         None,
                     );
                 }
-                return Ok(ClaimOutcome::Held { wrote: backfilled });
+                return Ok(ClaimOutcome::Held {
+                    wrote: backfilled,
+                    scope,
+                });
             };
             let revive = decision == KernelClaimDecision::ReviveOwnEnded;
             // A legacy claim has no seen_at to renew: it keeps main's rule
             // until a write makes it a claim object.
             let due = !held.legacy && claim::seen_at_due(&held, now);
             if !(revive || due || backfilled) {
-                return Ok(ClaimOutcome::Held { wrote: false });
+                return Ok(ClaimOutcome::Held {
+                    wrote: false,
+                    scope,
+                });
             }
             if held.legacy {
                 held.claimed_at = Some(at.clone());
@@ -5846,7 +5859,7 @@ pub(crate) fn claim_into(
             held.branch = branch;
             held.worktree = worktree;
             claim::write_claim(obj, &held, None);
-            return Ok(ClaimOutcome::Held { wrote: true });
+            return Ok(ClaimOutcome::Held { wrote: true, scope });
         }
         KernelClaimDecision::RefuseLiveHolder => {
             let age = match &current {
@@ -5909,6 +5922,7 @@ pub(crate) fn claim_into(
         KernelClaimDecision::ClaimFromOpen | KernelClaimDecision::DelegateToFsm => {}
     }
     *task = apply(task, Status::InProgress, &ctx).map_err(|e| format!("ERROR: {}", e))?;
+    let (scope_root, scope) = scope.await?;
     let obj = task_obj_mut(&mut task.payload);
     if !real {
         claim::write_legacy_holder(
@@ -5918,8 +5932,22 @@ pub(crate) fn claim_into(
             scope.worktree.as_deref(),
             assignee,
         );
-        return Ok(ClaimOutcome::Claimed { took_over_worktree });
+        return Ok(ClaimOutcome::Claimed {
+            took_over_worktree,
+            scope_root,
+            scope,
+        });
     }
+    // The caller's own legacy holder on an open row is not a previous holder:
+    // the claim starts fresh, keeping only the record before it.
+    let mut prior_history = Vec::new();
+    let current = match current {
+        Some(c) if c.legacy && c.holder.session_id == session => {
+            prior_history = c.history;
+            None
+        }
+        other => other,
+    };
     let mut held = match current {
         // The same session's live claim on an open task (unblocked, say)
         // carries on from when it was claimed.
@@ -5944,14 +5972,32 @@ pub(crate) fn claim_into(
             claimed_at: Some(at.clone()),
             seen_at: Some(at),
             ended: None,
-            history: Vec::new(),
+            history: prior_history,
             legacy: false,
         },
     };
     held.branch = scope.branch.clone();
     held.worktree = scope.worktree.clone();
     claim::write_claim(obj, &held, assignee);
-    Ok(ClaimOutcome::Claimed { took_over_worktree })
+    Ok(ClaimOutcome::Claimed {
+        took_over_worktree,
+        scope_root,
+        scope,
+    })
+}
+
+/// The caller's scope, resolved and then judged like an explicit one.
+async fn judged_scope(
+    args: &Value,
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    surface: &str,
+) -> Result<(std::path::PathBuf, gate::GateScope), String> {
+    let (root, scope) = resolve_task_scope(args, store, namespace).await;
+    match scan_resolved_scope(&scope, surface) {
+        Some(rejection) => Err(rejection),
+        None => Ok((root, scope)),
+    }
 }
 
 /// A resolved scope is persisted exactly like an explicit one, so the
@@ -6175,10 +6221,6 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         );
     }
     let from = task.status();
-    let (scope_root, scope) = resolve_task_scope(&args, &store, &namespace).await;
-    if let Some(rejection) = scan_resolved_scope(&scope, "task_claim") {
-        return rejection;
-    }
     let ctx = Ctx {
         reason: "claim".to_string(),
         extraction_edge_exists: false,
@@ -6192,10 +6234,11 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     let now = chrono::Utc::now().timestamp();
     // The worktree a stale holder claimed in; its session file still names
     // the task under the old session until it is cleared after this claim.
-    let taken_over_worktree =
-        match claim_into(&mut task, holder, &scope, Some(&assignee), &ctx, now) {
+    let scope = judged_scope(&args, &store, &namespace, "task_claim");
+    let (taken_over_worktree, scope_root, scope) =
+        match claim_into(&mut task, holder, scope, Some(&assignee), &ctx, now).await {
             Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
-            Ok(ClaimOutcome::Held { wrote }) => {
+            Ok(ClaimOutcome::Held { wrote, scope }) => {
                 if wrote {
                     if let Err(e) = save_task(
                         &store,
@@ -6261,7 +6304,11 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                 add_task_decisions(&mut body, &store, &namespace, &id).await;
                 return encode(&body);
             }
-            Ok(ClaimOutcome::Claimed { took_over_worktree }) => took_over_worktree,
+            Ok(ClaimOutcome::Claimed {
+                took_over_worktree,
+                scope_root,
+                scope,
+            }) => (took_over_worktree, scope_root, scope),
         };
 
     // No re-read guard here: the per-task claim lock above is held across
@@ -6617,23 +6664,14 @@ pub async fn handle_task_update(
             // holder's attribution untouched.
             if let (true, true, Some(session)) = (claiming, unclaimed, &caller_session) {
                 new_claim = true;
-                let (_, scope) = resolve_task_scope(&args, &store, &namespace).await;
-                if let Some(rejection) = scan_resolved_scope(&scope, "task_update") {
-                    return rejection;
-                }
+                let scope = judged_scope(&args, &store, &namespace, "task_update");
                 let holder = claim::Holder {
                     session_id: session.clone(),
                     agent_id: None,
                 };
                 let now = chrono::Utc::now().timestamp();
-                match claim_into(
-                    &mut task,
-                    holder,
-                    &scope,
-                    new_assignee.as_deref(),
-                    &ctx,
-                    now,
-                ) {
+                match claim_into(&mut task, holder, scope, new_assignee.as_deref(), &ctx, now).await
+                {
                     Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
                     Ok(ClaimOutcome::Held { .. } | ClaimOutcome::Claimed { .. }) => {}
                 }
@@ -6689,6 +6727,17 @@ pub async fn handle_task_update(
     } else {
         None
     };
+
+    // The holder's own update keeps its lease; another session's does not.
+    if let Some(caller) = arg_str(&args, "session_id") {
+        let now = chrono::Utc::now().timestamp();
+        claim::touch(
+            task_obj_mut(&mut task.payload),
+            caller,
+            now,
+            &machine::timestamp(),
+        );
+    }
 
     // Field updates ride on whatever the transition produced.
     {
@@ -8082,6 +8131,15 @@ pub async fn handle_task_complete(
         Ok(done) => done,
         Err(e) => return Err(format!("ERROR: {}", e)),
     };
+    // The holder's own completion is its last call on the lease.
+    if let Some(caller) = arg_str(&args, "session_id") {
+        claim::touch(
+            task_obj_mut(&mut completed.payload),
+            caller,
+            chrono::Utc::now().timestamp(),
+            &machine::timestamp(),
+        );
+    }
     // The finished claim stays readable; the done row keeps the old fields,
     // as on main, for the readers that list who finished it.
     claim::end_held(
@@ -17171,6 +17229,86 @@ exit 0
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
         assert_eq!(task["claim"]["history"][0]["holder"]["session_id"], "ses_a");
         assert_eq!(task["claim"]["history"][0]["ended"]["reason"], "stale");
+    }
+
+    /// An older daemon claims through the fields only: a released claim
+    /// object beside them does not make that live claim takeable.
+    #[tokio::test]
+    async fn a_field_only_claim_beside_an_ended_object_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "open",
+                    "note": "handing back", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("in_progress");
+            t["assignee"] = json!("agent-c");
+            t["session_id"] = json!("ses_c");
+            t["updated_at"] = stamp_secs_ago(60);
+        })
+        .await;
+        let refused = claim_as(&store, &id, "ses_b").await;
+        assert!(refused.starts_with("ERROR:"), "{refused}");
+        assert!(refused.contains("claimed by agent-c"), "{refused}");
+        let repeat: Value = serde_json::from_str(&claim_as(&store, &id, "ses_c").await).unwrap();
+        assert_eq!(
+            repeat["note"], "already claimed by this session",
+            "{repeat}"
+        );
+        assert_eq!(repeat["claim"]["holder"]["session_id"], "ses_c", "{repeat}");
+        assert_eq!(
+            repeat["claim"]["history"][0]["holder"]["session_id"],
+            "ses_a"
+        );
+    }
+
+    /// The holder's own note renews its lease once due; another session's
+    /// note never does.
+    #[tokio::test]
+    async fn the_holders_own_note_renews_seen_at() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let old = stamp_secs_ago(super::claim::SEEN_AT_REFRESH_SECS + 1);
+        edit_task(&store, &id, |t| t["claim"]["seen_at"] = old.clone()).await;
+        let note = |session: &'static str| {
+            handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "note": "progress",
+                        "session_id": session }),
+                emb(),
+                store.clone(),
+            )
+        };
+        note("ses_c").await;
+        assert_eq!(stored_task(&store, &id).await["claim"]["seen_at"], old);
+        note("ses_a").await;
+        let task = stored_task(&store, &id).await;
+        assert!(
+            secs_ago(&task["claim"]["seen_at"]) < 60,
+            "not renewed: {task}"
+        );
+    }
+
+    /// Only an in-progress row's claim is live: a legacy done row that still
+    /// names its holder shows it, not live.
+    #[tokio::test]
+    async fn a_done_rows_claim_is_not_live() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("done");
+            t["session_id"] = json!("ses_a");
+            t["updated_at"] = stamp_secs_ago(60);
+        })
+        .await;
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["claim"]["holder"]["session_id"], "ses_a", "{read}");
+        assert_eq!(read["claim"]["live"], false, "{read}");
     }
 
     #[tokio::test]

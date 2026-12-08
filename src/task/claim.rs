@@ -79,19 +79,31 @@ pub struct Claim {
 /// absent, so a corrupt row keeps main's behavior through the old fields.
 pub fn read_claim(task: &Value) -> Option<Claim> {
     let view = legacy_view(task);
+    let field = view.session_id.filter(|s| !s.is_empty());
     let mut history = Vec::new();
     if let Some(c) = task.get("claim").filter(|c| !c.is_null()) {
         match serde_json::from_value::<Claim>(c.clone()) {
             // An older daemon releases and claims through the old fields
-            // only, so a live object they no longer name is out of date:
-            // the fields say who holds the task, the object keeps its history.
-            Ok(claim)
-                if claim.ended.is_some()
-                    || view.session_id == Some(claim.holder.session_id.as_str()) =>
-            {
-                return Some(claim)
-            }
-            Ok(claim) => history = claim.history,
+            // only, so the fields are newer than an object they contradict.
+            Ok(mut claim) => match field {
+                // No holder in the fields: a live object was released.
+                None => {
+                    if claim.ended.is_none() {
+                        let at = claim.seen_at.clone().unwrap_or_default();
+                        end_claim(&mut claim, EndReason::Released, &at, None, None);
+                    }
+                    return Some(claim);
+                }
+                Some(s) if s == claim.holder.session_id => return Some(claim),
+                // Another session claimed through the fields: it holds the
+                // task by main's rules, and the object's record is kept.
+                Some(_) => {
+                    if let Some(ended) = claim.ended.take() {
+                        archive(&mut claim, ended);
+                    }
+                    history = claim.history;
+                }
+            },
             Err(e) => tracing::warn!("task claim object is unreadable, using legacy fields: {e}"),
         }
     }
@@ -369,10 +381,36 @@ pub fn revive(claim: &mut Claim, at: &str) {
 /// The `claim` field of the `task_claim` and `task_get` replies: the claim
 /// as [`claim_view`] shows it, or `null` when the row has none.
 pub fn view_of(task: Option<&Value>, now: i64) -> Value {
-    match task.and_then(read_claim) {
-        Some(c) => claim_view(Some(&c), state(&c, updated_at_of(task, now), now)),
-        None => Value::Null,
+    let Some(c) = task.and_then(read_claim) else {
+        return Value::Null;
+    };
+    // Only an in-progress task is held; a blocked or done row's claim is not live.
+    let in_progress =
+        task.and_then(|t| t.get("status")).and_then(Value::as_str) == Some("in_progress");
+    let st = if in_progress {
+        state(&c, updated_at_of(task, now), now)
+    } else {
+        KernelClaimState::Stale
+    };
+    claim_view(Some(&c), st)
+}
+
+/// The holder's own call keeps its lease: renews `seen_at` when `session`
+/// holds the live claim object and the renewal is due. Another session, a
+/// legacy row, or an ended claim changes nothing. Returns whether it wrote.
+pub fn touch(task: &mut Map<String, Value>, session: &str, now: i64, at: &str) -> bool {
+    if !is_session(Some(session)) {
+        return false;
     }
+    let Some(mut c) = read_claim(&Value::Object(task.clone())) else {
+        return false;
+    };
+    if c.legacy || c.ended.is_some() || c.holder.session_id != session || !seen_at_due(&c, now) {
+        return false;
+    }
+    c.seen_at = Some(at.into());
+    write_claim(task, &c, None);
+    true
 }
 
 /// `{holder, live, claimed_at, seen_at, ended, history}` for `task_get`.
@@ -574,6 +612,57 @@ mod tests {
         assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
         c.seen_at = None;
         assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
+    }
+
+    #[test]
+    fn fields_that_contradict_the_object_win() {
+        let mut task = Map::new();
+        let mut c = claim(10);
+        c.history.push(PastClaim {
+            holder: holder("Z"),
+            claimed_at: None,
+            ended: Ended {
+                reason: EndReason::Stale,
+                at: ts(500),
+                by: None,
+                note: None,
+            },
+        });
+        write_claim(&mut task, &c, Some("me"));
+        // An older daemon claimed for C through the fields only.
+        task.insert("session_id".into(), json!("C"));
+        let read = read_claim(&Value::Object(task.clone())).unwrap();
+        assert!(read.legacy);
+        assert_eq!(read.holder.session_id, "C");
+        assert_eq!(read.history.len(), 1);
+        assert_eq!(read.history[0].holder.session_id, "Z");
+
+        // An ended object stays on record when the fields name C.
+        end_claim(&mut c, EndReason::Released, &ts(5), None, None);
+        write_claim(&mut task, &c, None);
+        task.insert("session_id".into(), json!("C"));
+        let read = read_claim(&Value::Object(task.clone())).unwrap();
+        assert_eq!(read.holder.session_id, "C");
+        assert_eq!(read.history.len(), 2);
+        assert_eq!(read.history[1].holder.session_id, "A");
+        assert_eq!(read.history[1].ended.reason, EndReason::Released);
+
+        // A live object with no holder in the fields was released.
+        let mut live = Map::new();
+        write_claim(&mut live, &claim(10), None);
+        live.remove("session_id");
+        let read = read_claim(&Value::Object(live)).unwrap();
+        assert_eq!(read.ended.unwrap().reason, EndReason::Released);
+    }
+
+    #[test]
+    fn touch_renews_only_the_holders_due_lease() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(SEEN_AT_REFRESH_SECS + 1), None);
+        assert!(!touch(&mut task, "B", NOW, &ts(0)));
+        assert!(touch(&mut task, "A", NOW, &ts(0)));
+        assert_eq!(task["claim"]["seen_at"], json!(ts(0)));
+        assert!(!touch(&mut task, "A", NOW, &ts(0)), "not due again");
     }
 
     #[test]
