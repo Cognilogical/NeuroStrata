@@ -1029,6 +1029,11 @@ mod tests {
             "tool arguments (args_ref), the caller root",
         ),
         (
+            "src/server.rs",
+            r#"a.get("session_id")"#,
+            "tool arguments (receipt_session), the caller's own session",
+        ),
+        (
             "src/synaptic_mesh/attention.rs",
             r#"arguments.get("session_id")"#,
             "tool arguments of a recorded MCP call",
@@ -1105,22 +1110,78 @@ mod tests {
         ),
     ];
 
-    #[test]
-    fn the_compatibility_fields_are_touched_only_in_claim_rs() {
+    /// Functions whose `(receiver, "key")` call reads a tool call's
+    /// arguments, not a task row.
+    const ARGUMENT_READERS: &[&str] = &["arg_str", "required_str"];
+
+    /// The holder helpers. A function or closure of that name outside
+    /// claim.rs is a second copy of who holds a task (as #598's resolver and
+    /// the guard once had).
+    const HOLDER_HELPERS: &str = "holder_of|holder_session|held_by|row_session|row_holder";
+
+    /// Every task-row access to the compatibility fields in `code`, the
+    /// production code of the file at `rel`, as `rel:line: access`.
+    fn field_sites(rel: &str, code: &str) -> Vec<String> {
         const KEYS: &str = "assignee|session_id|branch|worktree";
         // A map access with a literal key (`t.get("session_id")`, also split
-        // over lines), the task accessor, the summary's field reader, and the
-        // per-row helpers that take the key as their second argument.
+        // over lines), the task accessor, the summary's field reader, and
+        // index or pointer access.
         let method = regex::Regex::new(&format!(
             r#"(\w+|\))\s*\.\s*(get|get_mut|remove|insert|contains_key|entry)\(\s*"({KEYS})""#
         ))
         .unwrap();
         let helper = regex::Regex::new(&format!(
-            r#"\b(task_field|field)\(\s*"({KEYS})"|\b(task_meta|task_matches)\(\s*[^,()]+,\s*"({KEYS})"|\[\s*"({KEYS})"\s*\]|\bpointer(_mut)?\(\s*"/task/({KEYS})""#
+            r#"\b(task_field|field)\(\s*"({KEYS})"|\[\s*"({KEYS})"\s*\]|\bpointer(_mut)?\(\s*"/task/({KEYS})""#
+        ))
+        .unwrap();
+        // Any per-row helper that takes the key as its second argument
+        // (`task_meta_str(r, "session_id")`), unless it reads arguments.
+        let keyed =
+            regex::Regex::new(&format!(r#"\b(\w+)\(\s*[^,()]+,\s*"({KEYS})"\s*[,)]"#)).unwrap();
+        let copy = regex::Regex::new(&format!(
+            r#"\bfn\s+({HOLDER_HELPERS})\b|\blet\s+({HOLDER_HELPERS})\s*=\s*(move\s*)?\|"#
         ))
         .unwrap();
         // A row written as a literal: `"session_id": "..."`.
         let literal = regex::Regex::new(&format!(r#""({KEYS})"\s*:\s*"[^"]*""#)).unwrap();
+        let line_of = |at: usize| code[..at].matches('\n').count() + 1;
+        let compact = |m: regex::Match<'_>| m.as_str().split_whitespace().collect::<String>();
+        let mut sites = Vec::new();
+        for m in method.find_iter(code) {
+            let access = format!("{})", compact(m));
+            if NOT_TASK_ROWS
+                .iter()
+                .any(|(file, allowed, _)| *file == rel && *allowed == access)
+            {
+                continue;
+            }
+            sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
+        }
+        for m in helper.find_iter(code).chain(copy.find_iter(code)) {
+            sites.push(format!("{rel}:{}: {}", line_of(m.start()), compact(m)));
+        }
+        for c in keyed.captures_iter(code) {
+            if ARGUMENT_READERS.contains(&&c[1]) {
+                continue;
+            }
+            let m = c.get(0).unwrap();
+            sites.push(format!("{rel}:{}: {}", line_of(m.start()), compact(m)));
+        }
+        for m in literal.find_iter(code) {
+            let access = compact(m);
+            if NOT_ROW_WRITES
+                .iter()
+                .any(|(file, allowed, _)| *file == rel && *allowed == access)
+            {
+                continue;
+            }
+            sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
+        }
+        sites
+    }
+
+    #[test]
+    fn the_compatibility_fields_are_touched_only_in_claim_rs() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
         rust_files(&root.join("src"), &mut files);
@@ -1135,39 +1196,40 @@ mod tests {
                 continue;
             }
             let code = production_code(&std::fs::read_to_string(&path).unwrap());
-            let line_of = |at: usize| code[..at].matches('\n').count() + 1;
-            for m in method.find_iter(&code) {
-                let access: String = m.as_str().split_whitespace().collect();
-                let access = format!("{access})");
-                if NOT_TASK_ROWS
-                    .iter()
-                    .any(|(file, allowed, _)| *file == rel && *allowed == access)
-                {
-                    continue;
-                }
-                sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
-            }
-            for m in helper.find_iter(&code) {
-                let access: String = m.as_str().split_whitespace().collect();
-                sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
-            }
-            for m in literal.find_iter(&code) {
-                let access: String = m.as_str().split_whitespace().collect();
-                if NOT_ROW_WRITES
-                    .iter()
-                    .any(|(file, allowed, _)| *file == rel && *allowed == access)
-                {
-                    continue;
-                }
-                sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
-            }
+            sites.extend(field_sites(&rel, &code));
         }
         assert!(
             sites.is_empty(),
-            "task-row access to the compatibility fields outside claim.rs; use \
-             read_claim/legacy_view/write_claim:\n{}",
+            "task-row access to the compatibility fields, or a copy of a holder \
+             helper, outside claim.rs; use holder_session/held_by/read_claim/\
+             legacy_view/write_claim:\n{}",
             sites.join("\n")
         );
+    }
+
+    /// The scan finds #598's old shapes of a holder read and leaves argument
+    /// reads alone.
+    #[test]
+    fn the_field_scan_finds_holder_reads_and_helper_copies() {
+        let found = |code: &str| field_sites("src/x.rs", code);
+        for code in [
+            r#"t.get("session_id")"#,
+            r#"task_meta_str(r, "session_id")"#,
+            r#"task_meta(r, "assignee")"#,
+            r#"fn holder_session(row: &SearchResult) -> Option<&str> { None }"#,
+            r#"fn held_by(row: &SearchResult, caller: &Caller<'_>) -> bool { false }"#,
+            r#"let held_by = |m: &SearchResult, s: &str| false;"#,
+        ] {
+            assert_eq!(found(code).len(), 1, "{code}");
+        }
+        for code in [
+            r#"arg_str(&args, "session_id")"#,
+            r#"required_str(&args, "session_id")"#,
+            r#"task_meta_str(r, "updated_at")"#,
+            r#"claim::held_by(r, caller.session_id)"#,
+        ] {
+            assert!(found(code).is_empty(), "{code}");
+        }
     }
 
     #[test]
