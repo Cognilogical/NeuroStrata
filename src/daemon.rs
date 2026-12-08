@@ -587,12 +587,11 @@ fn register_default_subscribers(
     bus.register(Box::new(
         crate::events::subscribers::PostIngestNormalize::new(),
     ));
-    // Two recoveries run once subscribers are in place: the bus cannot replay
-    // a pulse lost between the parent's commit and `emit`, and a child parked
-    // before that commit may still be staged after a stop. Both use durable
-    // store state, not in-memory bus state, so neither needs the old process.
-    // A transient store error must not strand them until the next daemon
-    // restart: repeat the passes while either reports unfinished work.
+    // One recovery runs once subscribers are in place: the bus cannot replay
+    // a pulse lost between the parent's commit and `emit`. It uses durable
+    // store state, not in-memory bus state, so it needs no old process. A
+    // transient store error must not strand it until the next daemon
+    // restart: repeat the pass while it reports unfinished work.
     let replay_store = vector_store.clone();
     let replay_bus = Arc::clone(bus);
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -603,28 +602,25 @@ fn register_default_subscribers(
                 interval.tick().await;
                 let pulses =
                     crate::task::replay_pending_completion_events(&replay_store, &replay_bus).await;
-                let children = crate::task::activate_committed_follow_ups(&replay_store).await;
-                // Exit only when both passes are genuinely finished: no
-                // work done this pass AND nothing left pending. A pass whose
-                // scan failed reports pending with empty lists -- reading
-                // that as "done" would strand the retained work until the
-                // next restart, which is what this loop exists to prevent.
-                if pulses.emitted.is_empty()
-                    && children.failed.is_empty()
-                    && !pulses.pending
-                    && !children.pending
-                {
+                // Exit only when the pass is genuinely finished: no work done
+                // this pass AND nothing left pending. A pass whose scan failed
+                // reports pending with empty lists -- reading that as "done"
+                // would strand the retained work until the next restart,
+                // which is what this loop exists to prevent.
+                if pulses.emitted.is_empty() && !pulses.pending {
                     break;
                 }
                 tracing::warn!(
-                    "startup recovery pending: {} completion pulse(s), {} follow-up failure(s), replay pending: {}, activation pending: {}; retrying",
+                    "startup recovery pending: {} completion pulse(s), replay pending: {}; retrying",
                     pulses.emitted.len(),
-                    children.failed.len(),
-                    pulses.pending,
-                    children.pending
+                    pulses.pending
                 );
             }
         });
+    } else {
+        tracing::warn!(
+            "no current tokio runtime; skipping startup recovery loop (pending completion events will not be replayed in this process)"
+        );
     }
 }
 

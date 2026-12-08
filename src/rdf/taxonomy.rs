@@ -29,7 +29,7 @@ use crate::rdf::action::{
     EdgeMutationOp, ExpectedHead, StagedMemoryWrite,
 };
 use crate::store::ladybug::LadybugStore;
-use crate::traits::{Embedder, MemoryPayload, VectorStore};
+use crate::traits::{Embedder, MemoryPayload, SearchResult, VectorStore};
 
 fn default_realization_status() -> String {
     "unknown".to_string()
@@ -3867,6 +3867,988 @@ pub async fn build_task_taxonomy_context(
     (thesis_json, Value::Array(concepts_json), capped_section)
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct LegacyTaxonomyMigrationReport {
+    pub namespace: String,
+    pub scanned: usize,
+    pub migrated: usize,
+    pub skipped: usize,
+    pub conflicts: usize,
+    pub failed: usize,
+    pub details: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct LegacyTaxonomyMigrationSummary {
+    pub namespaces: Vec<LegacyTaxonomyMigrationReport>,
+    pub scanned: usize,
+    pub migrated: usize,
+    pub skipped: usize,
+    pub conflicts: usize,
+    pub failed: usize,
+}
+
+/// Pre-namespace thesis spelling (`thesis-v<N>`): an earlier release wrote
+/// thesis rows before the namespace token became part of the id. It is
+/// migratable only inside the namespace that owns the row (the caller lists by
+/// namespace, and foreign mesh rows are refused before this is consulted).
+fn is_pre_namespace_thesis_row_id(id: &str) -> bool {
+    id.strip_prefix("thesis-v")
+        .map(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
+fn parse_legacy_thesis_version(id: &str) -> Option<u64> {
+    let rest = id.strip_prefix("thesis-")?;
+    let version = match rest.rsplit_once("--v") {
+        Some((_token, version)) => version,
+        // Pre-namespace spelling: `thesis-v<N>` (no namespace token).
+        None => rest.strip_prefix('v')?,
+    };
+    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    version.parse::<u64>().ok()
+}
+
+/// A canonical concept slug is already in normalized kebab form. The legacy id
+/// grammar is looser than DR-2 and `concept_row_id` embeds the slug verbatim: a
+/// slug like `Core Concept` or `core~concept` would mint an address the write
+/// gate refuses. Such rows are reported and left in place, never migrated into
+/// a non-DR-2 canonical row id.
+fn legacy_concept_slug_is_canonical(slug: &str) -> bool {
+    !slug.is_empty() && domain::normalize_domain_slug(slug).as_deref() == Some(slug)
+}
+
+fn parse_legacy_concept_version_and_slug(
+    id: &str,
+    payload: &MemoryPayload,
+) -> Option<(String, u64)> {
+    let rest = id.strip_prefix("concept-")?;
+    let (_token, tail) = rest.rsplit_once("--")?;
+    let (slug_from_id, version_s) = tail.rsplit_once("-v")?;
+    if version_s.is_empty() || !version_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let version = version_s.parse::<u64>().ok()?;
+    // Concept payloads store the canonical slug at `metadata.concept.slug`;
+    // only fall back to the top-level slug and then the legacy ID segment.
+    let nested_slug = payload
+        .metadata
+        .get("concept")
+        .and_then(|v| v.get("slug"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let slug = nested_slug
+        .or_else(|| {
+            payload
+                .metadata
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| slug_from_id.to_string());
+    if !legacy_concept_slug_is_canonical(&slug) {
+        return None;
+    }
+    Some((slug, version))
+}
+
+/// What one migration pass knows before it writes anything: which legacy ids
+/// have a canonical successor, which row is the live target of each concept
+/// slug / thesis family, and every id an edge may safely name afterwards.
+#[derive(Debug, Default)]
+struct LegacyTaxonomyMigrationPlan {
+    canonical_by_legacy: BTreeMap<String, String>,
+    concept_target: BTreeMap<String, String>,
+    latest_concept_version: BTreeMap<String, u64>,
+    latest_thesis_version: Option<u64>,
+    thesis_target: Option<String>,
+    known_row_ids: BTreeSet<String>,
+}
+
+impl LegacyTaxonomyMigrationPlan {
+    /// Resolve one declared edge target to the row that will exist after the
+    /// migration: a row id keeps its (canonicalized) spelling, a concept slug
+    /// resolves to the row that stays active, and anything else is dropped so
+    /// a URL, path, or dangling reference can never abort the batch.
+    fn resolve_edge_target(&self, raw: &str) -> Option<String> {
+        let target = raw.trim();
+        if target.is_empty() {
+            return None;
+        }
+        if let Some(canonical) = self.canonical_by_legacy.get(target) {
+            return self
+                .known_row_ids
+                .contains(canonical)
+                .then(|| canonical.clone());
+        }
+        if self.known_row_ids.contains(target) {
+            return Some(target.to_string());
+        }
+        self.concept_target.get(target).cloned()
+    }
+}
+
+fn plan_legacy_taxonomy_migration(
+    rows: &[SearchResult],
+    namespace: &str,
+    now_ts: i64,
+) -> LegacyTaxonomyMigrationPlan {
+    use crate::domain::is_legacy_taxonomy_row_id;
+
+    let mut plan = LegacyTaxonomyMigrationPlan {
+        known_row_ids: rows.iter().map(|row| row.id.clone()).collect(),
+        ..Default::default()
+    };
+    // (version, post-migration row id) per family, active rows only: a retired
+    // version must never become the target that retires a live one.
+    let mut concept_candidates: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+    let mut thesis_candidates: Vec<(u64, String)> = Vec::new();
+
+    for row in rows {
+        if crate::store::ladybug::has_foreign_mesh_origin(&row.payload.metadata) {
+            continue;
+        }
+        // A ReBAC-restricted row has no principal here to evaluate its ACL
+        // against (the migration runs as a trusted operator command), so it is
+        // never auto-migrated: rewriting its id would move content the
+        // operator may not be allowed to read. It stays legacy until an
+        // authorized principal migrates it explicitly.
+        if crate::rebac::is_restricted(&row.payload.metadata) {
+            continue;
+        }
+        let active = is_active_payload(&row.payload, now_ts);
+        match row.payload.memory_type.as_str() {
+            "thesis" => {
+                let legacy =
+                    is_legacy_taxonomy_row_id(&row.id) || is_pre_namespace_thesis_row_id(&row.id);
+                if legacy {
+                    let Some(version) = parse_legacy_thesis_version(&row.id) else {
+                        continue;
+                    };
+                    let canonical = thesis_row_id(namespace, version);
+                    if canonical != row.id {
+                        plan.canonical_by_legacy
+                            .insert(row.id.clone(), canonical.clone());
+                    }
+                    if active {
+                        plan.known_row_ids.insert(canonical.clone());
+                        thesis_candidates.push((version, canonical));
+                    }
+                } else if active {
+                    let version = row
+                        .payload
+                        .metadata
+                        .get("thesis_version")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1);
+                    thesis_candidates.push((version, row.id.clone()));
+                }
+            }
+            "concept" => {
+                if is_legacy_taxonomy_row_id(&row.id) {
+                    let Some((slug, version)) =
+                        parse_legacy_concept_version_and_slug(&row.id, &row.payload)
+                    else {
+                        continue;
+                    };
+                    let canonical = concept_row_id(namespace, &slug, version);
+                    if canonical != row.id {
+                        plan.canonical_by_legacy
+                            .insert(row.id.clone(), canonical.clone());
+                    }
+                    if active {
+                        plan.known_row_ids.insert(canonical.clone());
+                        concept_candidates
+                            .entry(slug)
+                            .or_default()
+                            .push((version, canonical));
+                    }
+                } else if active {
+                    if let Some(spec) = ConceptSpec::from_payload(&row.payload) {
+                        let version = row
+                            .payload
+                            .metadata
+                            .get("concept_version")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1);
+                        concept_candidates
+                            .entry(spec.slug)
+                            .or_default()
+                            .push((version, row.id.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (slug, mut candidates) in concept_candidates {
+        candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        if let Some((version, id)) = candidates.pop() {
+            plan.latest_concept_version.insert(slug.clone(), version);
+            plan.concept_target.insert(slug, id);
+        }
+    }
+    thesis_candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    if let Some((version, id)) = thesis_candidates.pop() {
+        plan.latest_thesis_version = Some(version);
+        plan.thesis_target = Some(id);
+    }
+    plan
+}
+
+/// Metadata link fields are arrays, except `supersedes`, which thesis rows
+/// stored as a bare string.
+fn metadata_target_strings(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(items) => items.iter().filter_map(|item| item.as_str()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Outgoing edges the canonical successor should carry. Only targets that
+/// resolve to a row that exists after this migration are emitted: the graph has
+/// no `BROADER` relationship table (SKOS links materialize as `RELATES_TO`,
+/// matching `upsert_concept`), and an unresolved slug, URL, or dangling legacy
+/// id would otherwise reach the batch as an invalid or missing endpoint.
+fn legacy_edge_deltas(
+    payload: &MemoryPayload,
+    canonical_id: &str,
+    plan: &LegacyTaxonomyMigrationPlan,
+) -> Vec<EdgeDelta> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut push = |raw: &str, relation: &str| {
+        let Some(target) = plan.resolve_edge_target(raw) else {
+            return;
+        };
+        if target == canonical_id || !seen.insert((relation.to_string(), target.clone())) {
+            return;
+        }
+        out.push(EdgeDelta {
+            source: canonical_id.to_string(),
+            relation: relation.to_string(),
+            target,
+            existed_before: false,
+            op: EdgeMutationOp::EnsurePresent,
+        });
+    };
+    for (key, relation) in [
+        ("governs", "GOVERNS"),
+        ("depends_on", "DEPENDS_ON"),
+        ("related_to", "RELATES_TO"),
+        ("relates_to", "RELATES_TO"),
+        ("extracted_from", "EXTRACTED_FROM"),
+        // No SUPERSEDES relationship table exists; the pointer survives in
+        // metadata and is mirrored as a generic link.
+        ("supersedes", "RELATES_TO"),
+        ("evidence_refs", "RELATES_TO"),
+    ] {
+        let Some(value) = payload.metadata.get(key) else {
+            continue;
+        };
+        for target in metadata_target_strings(value) {
+            push(target, relation);
+        }
+    }
+    if payload.memory_type == "concept" {
+        if let Some(concept_meta) = payload.metadata.get("concept") {
+            for (key, relation) in [
+                ("broader", "RELATES_TO"),
+                ("related_concepts", "RELATES_TO"),
+                ("related", "RELATES_TO"),
+                ("evidence_refs", "RELATES_TO"),
+            ] {
+                let Some(value) = concept_meta.get(key) else {
+                    continue;
+                };
+                for target in metadata_target_strings(value) {
+                    push(target, relation);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Edges other rows already hold into a legacy id are moved with it: the
+/// legacy row is retired, so an incoming link left on the tilde spelling would
+/// point at history. Edge mutations are not bound to the row being written, so
+/// the remove/re-add pair rides in the legacy row's migration batch. Sources
+/// that are themselves legacy rows are skipped: their own migration rebuilds
+/// their outgoing links from metadata.
+fn incoming_edge_deltas(
+    legacy_id: &str,
+    canonical_id: &str,
+    incoming: &[(String, String)],
+    plan: &LegacyTaxonomyMigrationPlan,
+    seen: &mut BTreeSet<(String, String, String)>,
+) -> Vec<EdgeDelta> {
+    let mut out = Vec::new();
+    for (source, relation) in incoming {
+        if source == legacy_id {
+            continue;
+        }
+        let canonical_source = plan
+            .canonical_by_legacy
+            .get(source)
+            .cloned()
+            .unwrap_or_else(|| source.clone());
+        if !seen.insert((source.clone(), relation.clone(), legacy_id.to_string())) {
+            continue;
+        }
+        out.push(EdgeDelta {
+            source: source.clone(),
+            relation: relation.clone(),
+            target: legacy_id.to_string(),
+            existed_before: true,
+            op: EdgeMutationOp::Remove,
+        });
+        // A canonical row that pointed at the legacy row must not end up
+        // pointing at itself once the target moves.
+        if canonical_source != canonical_id {
+            let canonical_key = (
+                canonical_source.clone(),
+                relation.clone(),
+                canonical_id.to_string(),
+            );
+            if seen.insert(canonical_key) {
+                out.push(EdgeDelta {
+                    source: canonical_source,
+                    relation: relation.clone(),
+                    target: canonical_id.to_string(),
+                    existed_before: false,
+                    op: EdgeMutationOp::EnsurePresent,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Migrate legacy tilde-escaped taxonomy thesis/concept row IDs to DR-2-safe
+/// canonical IDs (issue #468).
+///
+/// Inventory is by namespace + memory type (`thesis`/`concept`), not by ID
+/// prefix scan alone. Each active legacy row is migrated transactionally with
+/// CAS/fingerprint checks: the canonical successor is written and the legacy row
+/// is retired atomically with `superseded_by`/`valid_to` preserved as history.
+/// Legacy rows are never deleted; inactive legacy rows remain readable and are
+/// reported as skipped. Idempotent: reruns skip already-migrated/inactive rows.
+const METADATA_REF_FIELDS: &[&str] = &[
+    "governs",
+    "depends_on",
+    "relates_to",
+    "related_to",
+    "contains",
+    "extracted_from",
+    "supersedes",
+    "evidence_refs",
+];
+
+fn rewrite_ref_value(value: &mut Value, canonical_by_legacy: &BTreeMap<String, String>) -> bool {
+    match value {
+        Value::String(s) => {
+            if let Some(canonical) = canonical_by_legacy.get(s.as_str()) {
+                *s = canonical.clone();
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items.iter_mut() {
+                match item {
+                    Value::String(_) => {
+                        if rewrite_ref_value(item, canonical_by_legacy) {
+                            changed = true;
+                        }
+                    }
+                    Value::Object(map) => {
+                        for k in ["id", "target", "target_id", "ref", "memory_id", "anchor"] {
+                            if let Some(v) = map.get_mut(k) {
+                                if rewrite_ref_value(v, canonical_by_legacy) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        // also rewrite any nested string values in anchor objects
+                        for (_k, v) in map.iter_mut() {
+                            // avoid double-rewriting handled keys? handled above; harmless
+                            let _ = v;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for (_k, v) in map.iter_mut() {
+                if rewrite_ref_value(v, canonical_by_legacy) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn rewrite_legacy_refs_in_metadata(
+    payload: &mut MemoryPayload,
+    canonical_by_legacy: &BTreeMap<String, String>,
+) -> bool {
+    let Some(metadata) = payload.metadata.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for key in METADATA_REF_FIELDS {
+        if let Some(v) = metadata.get_mut(*key) {
+            if rewrite_ref_value(v, canonical_by_legacy) {
+                changed = true;
+            }
+        }
+    }
+    if let Some(anchors) = metadata.get_mut("bi_directional_anchors") {
+        if rewrite_ref_value(anchors, canonical_by_legacy) {
+            changed = true;
+        }
+    }
+    if let Some(concept) = metadata.get_mut("concept").and_then(|v| v.as_object_mut()) {
+        for key in [
+            "broader",
+            "related_concepts",
+            "related",
+            "evidence_refs",
+            "governs",
+            "depends_on",
+            "relates_to",
+            "contains",
+            "extracted_from",
+            "supersedes",
+        ] {
+            if let Some(v) = concept.get_mut(key) {
+                if rewrite_ref_value(v, canonical_by_legacy) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+pub async fn migrate_legacy_taxonomy_row_ids(
+    store: &LadybugStore,
+    namespace: &str,
+    dry_run: bool,
+) -> Result<LegacyTaxonomyMigrationReport, String> {
+    use crate::domain::is_legacy_taxonomy_row_id;
+    use crate::rdf::scenario::fingerprint_live_row;
+
+    let mut report = LegacyTaxonomyMigrationReport {
+        namespace: namespace.to_string(),
+        ..Default::default()
+    };
+
+    let rows = store
+        .list(namespace, None, None)
+        .await
+        .map_err(|e| format!("list rows failed: {e}"))?;
+    let now_ts = chrono::Utc::now().timestamp();
+    let plan = plan_legacy_taxonomy_migration(&rows, namespace, now_ts);
+    let incoming_edges: BTreeMap<String, Vec<(String, String)>> = {
+        let mut map: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (source, relation, target, _) in store.list_edges(namespace).await.unwrap_or_default() {
+            map.entry(target).or_default().push((source, relation));
+        }
+        map
+    };
+
+    // Residue A: rewrite metadata-only inbound refs to migrated legacy IDs.
+    // CAS-guarded; respects skip rules (foreign-mesh/restricted/inactive).
+    // Dry-run does not mutate.
+    if !plan.canonical_by_legacy.is_empty() {
+        let mut seen_ref: BTreeSet<String> = BTreeSet::new();
+        let mut ref_writes: Vec<StagedMemoryWrite> = Vec::new();
+        let mut ref_heads: Vec<ExpectedHead> = Vec::new();
+        for row in &rows {
+            if !seen_ref.insert(row.id.clone()) {
+                continue;
+            }
+            // Skip legacy rows being migrated themselves (handled by main loop).
+            if plan.canonical_by_legacy.contains_key(&row.id) {
+                continue;
+            }
+            if !is_active_payload(&row.payload, now_ts) {
+                continue;
+            }
+            if crate::store::ladybug::has_foreign_mesh_origin(&row.payload.metadata) {
+                continue;
+            }
+            if crate::rebac::is_restricted(&row.payload.metadata) {
+                continue;
+            }
+            let Some((mut vector, mut payload)) = store
+                .get(namespace, &row.id)
+                .await
+                .map_err(|e| format!("get row {} for metadata ref rewrite failed: {e}", row.id))?
+            else {
+                continue;
+            };
+            if !rewrite_legacy_refs_in_metadata(&mut payload, &plan.canonical_by_legacy) {
+                continue;
+            }
+            if vector.is_empty() {
+                vector = vec![0.0_f32; store.configured_dimensions()];
+            }
+            let expected_fingerprint = fingerprint_live_row(Some(&row.payload), now_ts);
+            ref_heads.push(ExpectedHead::RowFingerprint {
+                row_id: row.id.clone(),
+                expected_fingerprint,
+            });
+            ref_writes.push(StagedMemoryWrite {
+                id: row.id.clone(),
+                vector,
+                payload,
+            });
+            report.details.push(format!(
+                "metadata-ref-rewrite {} (legacy refs -> canonical)",
+                row.id
+            ));
+        }
+        if !ref_writes.is_empty() && !dry_run {
+            let batch = ActionWriteSet {
+                expected_heads: ref_heads,
+                writes: ref_writes,
+                edge_deltas: vec![],
+            };
+            match store.commit_action_batch(namespace, batch).await {
+                Ok(()) => {}
+                Err(ActionError::ConflictWithNewerVersion { .. }) => {
+                    report.conflicts += 1;
+                    report.details.push(
+                        "conflict: metadata ref rewrite batch CAS/conflict (some refs may remain)"
+                            .to_string(),
+                    );
+                }
+                Err(e) => {
+                    report.failed += 1;
+                    report
+                        .details
+                        .push(format!("fail: metadata ref rewrite batch failed: {e}"));
+                }
+            }
+        } else if !ref_writes.is_empty() && dry_run {
+            report
+                .details
+                .push("dry-run: would rewrite metadata refs on non-legacy rows".to_string());
+        }
+    }
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for row in &rows {
+        if row.payload.memory_type != "thesis" && row.payload.memory_type != "concept" {
+            continue;
+        }
+        let id = row.id.clone();
+        let payload = row.payload.clone();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        report.scanned += 1;
+
+        // Private rows are sovereign: never rewrite a row carrying mesh
+        // provenance we did not write (foreign / mesh-import). Migration retires
+        // the legacy row and would edit a row this process does not own.
+        if crate::store::ladybug::has_foreign_mesh_origin(&payload.metadata) {
+            report.skipped += 1;
+            report.details.push(format!(
+                "skip {id}: foreign mesh provenance — not ours to migrate"
+            ));
+            continue;
+        }
+
+        // Restricted rows are sovereign: without a caller principal the
+        // migration cannot prove it may act for their ACL, so it leaves them
+        // untouched (the taxonomy readers keep filtering them by principal).
+        if crate::rebac::is_restricted(&payload.metadata) {
+            report.skipped += 1;
+            report.details.push(format!(
+                "skip {id}: restricted row (visible_to ACL) is not auto-migrated"
+            ));
+            continue;
+        }
+
+        // Pre-namespace `thesis-v<N>` ids predate the namespace token and are
+        // only migratable inside the namespace that owns the row (foreign mesh
+        // rows were refused above).
+        let is_legacy_row = is_legacy_taxonomy_row_id(&id)
+            || (payload.memory_type == "thesis" && is_pre_namespace_thesis_row_id(&id));
+        if !is_legacy_row {
+            report.skipped += 1;
+            report
+                .details
+                .push(format!("skip {id}: not a legacy taxonomy id"));
+            continue;
+        }
+
+        // Activity is judged by the same predicate the taxonomy uses everywhere
+        // else (`is_active_payload`), not by `valid_to` alone: a zero `valid_to`
+        // is active, and a row retired only by a nonempty `superseded_by` (or
+        // `archived`/conflict markers) is inactive. Checking `valid_to` in
+        // isolation skips zero-expiry rows that are still live and resurrects
+        // rows whose canonical copy later drops the superseded marker.
+        let is_active = is_active_payload(&payload, now_ts);
+        if !is_active {
+            report.skipped += 1;
+            report.details.push(format!(
+                "skip {id}: legacy row is inactive (retained/readable)"
+            ));
+            continue;
+        }
+
+        let (canonical_id, row_version, latest_version, latest_target) = match payload
+            .memory_type
+            .as_str()
+        {
+            "thesis" => {
+                let Some(version) = parse_legacy_thesis_version(&id) else {
+                    report.failed += 1;
+                    report
+                        .details
+                        .push(format!("fail {id}: cannot parse thesis version"));
+                    continue;
+                };
+                (
+                    thesis_row_id(namespace, version),
+                    version,
+                    plan.latest_thesis_version,
+                    plan.thesis_target.clone(),
+                )
+            }
+            "concept" => {
+                let Some((slug, version)) = parse_legacy_concept_version_and_slug(&id, &payload)
+                else {
+                    report.failed += 1;
+                    report.details.push(format!(
+                            "fail {id}: cannot parse concept slug/version (slug must be canonical kebab)"
+                        ));
+                    continue;
+                };
+                (
+                    concept_row_id(namespace, &slug, version),
+                    version,
+                    plan.latest_concept_version.get(&slug).copied(),
+                    plan.concept_target.get(&slug).cloned(),
+                )
+            }
+            other => {
+                report.skipped += 1;
+                report
+                    .details
+                    .push(format!("skip {id}: unexpected memory_type {other}"));
+                continue;
+            }
+        };
+
+        if canonical_id == id {
+            report.skipped += 1;
+            report
+                .details
+                .push(format!("skip {id}: canonical id already matches"));
+            continue;
+        }
+
+        // Defense in depth: a canonical address is only ever written when it
+        // satisfies DR-2, so an unparseable slug can never mint a row the write
+        // gate would refuse (or silently fork under a legacy spelling).
+        if crate::domain::validate_id(&canonical_id).is_err() {
+            report.failed += 1;
+            report.details.push(format!(
+                "fail {id}: canonical id {canonical_id} is not DR-2 valid"
+            ));
+            continue;
+        }
+
+        let mut edge_deltas = legacy_edge_deltas(&payload, &canonical_id, &plan);
+        if let Some(incoming) = incoming_edges.get(&id) {
+            let mut seen_edges: BTreeSet<(String, String, String)> = edge_deltas
+                .iter()
+                .map(|e| (e.source.clone(), e.relation.clone(), e.target.clone()))
+                .collect();
+            edge_deltas.extend(incoming_edge_deltas(
+                &id,
+                &canonical_id,
+                incoming,
+                &plan,
+                &mut seen_edges,
+            ));
+        }
+
+        // Never create dual-active versions. If canonical already exists (active
+        // or inactive), retire the legacy row pointing to it. Never overwrite an
+        // existing canonical row's history: doing so would clobber a canonical
+        // version a sibling migration or live writer already established.
+        if let Some((_, existing_payload)) = store
+            .get(namespace, &canonical_id)
+            .await
+            .map_err(|e| format!("get canonical {canonical_id} failed: {e}"))?
+        {
+            let existing_active = is_active_payload(&existing_payload, now_ts);
+            if existing_active {
+                let legacy_fp = fingerprint_live_row(Some(&payload), now_ts);
+                let mut retired = payload.clone();
+                if !retired.metadata.is_object() {
+                    retired.metadata = json!({});
+                }
+                if let Some(meta) = retired.metadata.as_object_mut() {
+                    meta.insert("superseded_by".to_string(), json!(canonical_id.clone()));
+                    meta.insert("valid_to".to_string(), json!(now_ts));
+                    meta.insert(
+                        "migrated_to_canonical_id".to_string(),
+                        json!(canonical_id.clone()),
+                    );
+                }
+                let mut vector = store
+                    .get(namespace, &id)
+                    .await
+                    .map_err(|e| format!("get legacy {id} for vector failed: {e}"))?
+                    .map(|(v, _)| v)
+                    .unwrap_or_default();
+                if vector.is_empty() {
+                    vector = vec![0.0_f32; store.configured_dimensions()];
+                }
+                let batch = ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: id.clone(),
+                        expected_fingerprint: legacy_fp,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: id.clone(),
+                        vector,
+                        payload: retired,
+                    }],
+                    edge_deltas: edge_deltas.clone(),
+                };
+                if dry_run {
+                    report.migrated += 1;
+                    report.details.push(format!(
+                        "dry-run {id} -> {canonical_id} (would retire legacy; canonical already active)"
+                    ));
+                } else {
+                    match store.commit_action_batch(namespace, batch).await {
+                        Ok(()) => {
+                            report.migrated += 1;
+                            report.details.push(format!(
+                                "migrated {id} -> {canonical_id} (retired legacy; canonical already active)"
+                            ));
+                        }
+
+                        Err(ActionError::ConflictWithNewerVersion { .. }) => {
+                            report.conflicts += 1;
+                            report.details.push(format!(
+                                "conflict {id}: CAS/conflict while retiring legacy against active canonical"
+                            ));
+                        }
+                        Err(e) => {
+                            report.failed += 1;
+                            report.details.push(format!("fail {id}: {e}"));
+                        }
+                    }
+                }
+                continue;
+            } else {
+                // Canonical exists but is inactive — do NOT overwrite it.
+                // Retire the legacy row pointing at the canonical head instead.
+                let legacy_fp = fingerprint_live_row(Some(&payload), now_ts);
+                let mut retired = payload.clone();
+                if !retired.metadata.is_object() {
+                    retired.metadata = json!({});
+                }
+                if let Some(meta) = retired.metadata.as_object_mut() {
+                    meta.insert("superseded_by".to_string(), json!(canonical_id.clone()));
+                    meta.insert("valid_to".to_string(), json!(now_ts));
+                    meta.insert(
+                        "migrated_to_canonical_id".to_string(),
+                        json!(canonical_id.clone()),
+                    );
+                }
+                let mut vector = store
+                    .get(namespace, &id)
+                    .await
+                    .map_err(|e| format!("get legacy {id} for vector failed: {e}"))?
+                    .map(|(v, _)| v)
+                    .unwrap_or_default();
+                if vector.is_empty() {
+                    vector = vec![0.0_f32; store.configured_dimensions()];
+                }
+                let batch = ActionWriteSet {
+                    expected_heads: vec![ExpectedHead::RowFingerprint {
+                        row_id: id.clone(),
+                        expected_fingerprint: legacy_fp,
+                    }],
+                    writes: vec![StagedMemoryWrite {
+                        id: id.clone(),
+                        vector,
+                        payload: retired,
+                    }],
+                    edge_deltas: edge_deltas.clone(),
+                };
+                if dry_run {
+                    report.migrated += 1;
+                    report.details.push(format!(
+                        "dry-run {id} -> {canonical_id} (canonical already retired; legacy retired to it)"
+                    ));
+                } else {
+                    match store.commit_action_batch(namespace, batch).await {
+                        Ok(()) => {
+                            report.migrated += 1;
+                            report.details.push(format!(
+                                "migrated {id} -> {canonical_id} (canonical already retired; legacy retired to it)"
+                            ));
+                        }
+                        Err(ActionError::ConflictWithNewerVersion { .. }) => {
+                            report.conflicts += 1;
+                            report.details.push(format!(
+                                "conflict {id}: CAS/conflict while retiring legacy to retired canonical"
+                            ));
+                        }
+                        Err(e) => {
+                            report.failed += 1;
+                            report.details.push(format!("fail {id}: {e}"));
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        let legacy_fp = fingerprint_live_row(Some(&payload), now_ts);
+        let mut canonical_payload = payload.clone();
+        // Residue A: rewrite metadata refs inside migrated canonical payload too.
+        let _ = rewrite_legacy_refs_in_metadata(&mut canonical_payload, &plan.canonical_by_legacy);
+        if !canonical_payload.metadata.is_object() {
+            canonical_payload.metadata = json!({});
+        }
+        if let Some(meta) = canonical_payload.metadata.as_object_mut() {
+            meta.insert("migrated_from_legacy_id".to_string(), json!(id.clone()));
+            // The row id is the authority for the version; the copied payload
+            // may still carry the legacy (often `1`) counter and a later
+            // upsert would then mint a duplicate version.
+            meta.insert(
+                format!("{}_version", payload.memory_type),
+                json!(row_version),
+            );
+            // A legacy supersession pointer must follow its row to the
+            // canonical spelling: dropping it resurrects history, keeping the
+            // tilde pins it to a retired row.
+            if let Some(target) = meta
+                .get("superseded_by")
+                .and_then(|v| v.as_str())
+                .and_then(|s| plan.canonical_by_legacy.get(s))
+                .filter(|canonical| plan.known_row_ids.contains(*canonical))
+                .cloned()
+            {
+                meta.insert("superseded_by".to_string(), json!(target));
+            }
+            // Multiple live versions of one concept/thesis family: an older
+            // canonical row must not stay active beside the newest version.
+            if let (Some(latest), Some(target)) = (latest_version, latest_target.as_ref()) {
+                if row_version < latest {
+                    meta.insert("superseded_by".to_string(), json!(target));
+                    meta.insert("valid_to".to_string(), json!(now_ts));
+                }
+            }
+        }
+
+        let mut retired_payload = payload.clone();
+        if !retired_payload.metadata.is_object() {
+            retired_payload.metadata = json!({});
+        }
+        if let Some(meta) = retired_payload.metadata.as_object_mut() {
+            meta.insert("superseded_by".to_string(), json!(canonical_id.clone()));
+            meta.insert("valid_to".to_string(), json!(now_ts));
+            meta.insert(
+                "migrated_to_canonical_id".to_string(),
+                json!(canonical_id.clone()),
+            );
+        }
+
+        let mut vector = store
+            .get(namespace, &id)
+            .await
+            .map_err(|e| format!("get legacy {id} for vector failed: {e}"))?
+            .map(|(v, _)| v)
+            .unwrap_or_default();
+        if vector.is_empty() {
+            vector = vec![0.0_f32; store.configured_dimensions()];
+        }
+
+        let batch = ActionWriteSet {
+            expected_heads: vec![
+                ExpectedHead::RowFingerprint {
+                    row_id: id.clone(),
+                    expected_fingerprint: legacy_fp,
+                },
+                ExpectedHead::AbsentOrInactive {
+                    row_id: canonical_id.clone(),
+                },
+            ],
+            writes: vec![
+                StagedMemoryWrite {
+                    id: canonical_id.clone(),
+                    vector: vector.clone(),
+                    payload: canonical_payload,
+                },
+                StagedMemoryWrite {
+                    id: id.clone(),
+                    vector,
+                    payload: retired_payload,
+                },
+            ],
+            edge_deltas,
+        };
+
+        if dry_run {
+            report.migrated += 1;
+            report
+                .details
+                .push(format!("dry-run {id} -> {canonical_id}"));
+        } else {
+            match store.commit_action_batch(namespace, batch).await {
+                Ok(()) => {
+                    report.migrated += 1;
+                    report
+                        .details
+                        .push(format!("migrated {id} -> {canonical_id}"));
+                }
+
+                Err(ActionError::ConflictWithNewerVersion { .. }) => {
+                    report.conflicts += 1;
+                    report
+                        .details
+                        .push(format!("conflict {id}: CAS/conflict during migration"));
+                }
+                Err(e) => {
+                    report.failed += 1;
+                    report.details.push(format!("fail {id}: {e}"));
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3931,6 +4913,58 @@ mod tests {
             })
             .await
             .expect("seed the raw taxonomy row");
+    }
+
+    async fn seed_raw_taxonomy_row_with_metadata(
+        store: &LadybugStore,
+        namespace: &str,
+        id: &str,
+        memory_type: &str,
+        metadata: serde_json::Value,
+    ) {
+        let query = format!(
+            "CREATE (:Memory {{id: '{}', namespace: '{}', content: 'seeded {}', user_id: 'alice', memory_type: '{}', agent_name: '', location: '', location_lines: '', metadata: '{}'}})",
+            crate::store::ladybug::escape_ladybug_string(id),
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            memory_type,
+            memory_type,
+            crate::store::ladybug::escape_ladybug_string(&metadata.to_string()),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the raw taxonomy row (custom metadata)");
+    }
+
+    /// Create one graph edge directly: the raw legacy spellings the migration
+    /// must repair only exist in databases written before the strict gate.
+    async fn seed_raw_edge(
+        store: &LadybugStore,
+        namespace: &str,
+        source: &str,
+        relation: &str,
+        target: &str,
+    ) {
+        let query = format!(
+            "MATCH (a:Memory {{id: '{}', namespace: '{}'}}), (b:Memory {{id: '{}', namespace: '{}'}}) CREATE (a)-[:{} {{source: '{}', valid_from: 0, valid_to: 0, generation: 0, extractor: 'test', evidence_id: '{}'}}]->(b)",
+            crate::store::ladybug::escape_ladybug_string(source),
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            crate::store::ladybug::escape_ladybug_string(target),
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            relation,
+            crate::store::ladybug::escape_ladybug_string(namespace),
+            crate::store::ladybug::escape_ladybug_string(source),
+        );
+        store
+            .with_conn(move |conn| {
+                conn.query(&query)?;
+                Ok(())
+            })
+            .await
+            .expect("seed the raw edge");
     }
 
     fn concept_batch(_namespace: &str, id: &str, slug: &str) -> ActionWriteSet {
@@ -4046,6 +5080,637 @@ mod tests {
                 .metadata["superseded_by"],
             "concept-team.2e.proj--core-concept-v2"
         );
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_migrates_active_rows_idempotently() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        seed_raw_taxonomy_row(&store, ns, "thesis-team~2eproj--v1", "thesis", None).await;
+        seed_raw_taxonomy_row(
+            &store,
+            ns,
+            "concept-team~2eproj--core-concept-v1",
+            "concept",
+            Some("core-concept"),
+        )
+        .await;
+        seed_raw_taxonomy_row(
+            &store,
+            ns,
+            "concept-team~2eproj--sibling-concept-v1",
+            "concept",
+            Some("sibling-concept"),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migration");
+        assert_eq!(report.scanned, 3, "{:?}", report.details);
+        assert_eq!(report.migrated, 3, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+
+        let thesis_id = thesis_row_id(ns, 1);
+        let concept_a = concept_row_id(ns, "core-concept", 1);
+        let concept_b = concept_row_id(ns, "sibling-concept", 1);
+
+        let (_, thesis) = store.get(ns, &thesis_id).await.unwrap().unwrap();
+        assert_eq!(
+            thesis.metadata["migrated_from_legacy_id"],
+            "thesis-team~2eproj--v1"
+        );
+        assert!(thesis.metadata.get("superseded_by").is_none());
+        assert!(thesis.metadata.get("valid_to").is_none());
+
+        let (_, old_thesis) = store
+            .get(ns, "thesis-team~2eproj--v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_thesis.metadata["superseded_by"], thesis_id);
+        assert_eq!(old_thesis.metadata["migrated_to_canonical_id"], thesis_id);
+        assert!(old_thesis.metadata.get("valid_to").is_some());
+
+        let (_, c1) = store.get(ns, &concept_a).await.unwrap().unwrap();
+        assert_eq!(
+            c1.metadata["migrated_from_legacy_id"],
+            "concept-team~2eproj--core-concept-v1"
+        );
+        let (_, c2) = store.get(ns, &concept_b).await.unwrap().unwrap();
+        assert_eq!(
+            c2.metadata["migrated_from_legacy_id"],
+            "concept-team~2eproj--sibling-concept-v1"
+        );
+
+        // idempotent rerun
+        let report2 = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("rerun");
+        assert_eq!(report2.migrated, 0, "{:?}", report2.details);
+        assert_eq!(report2.conflicts, 0, "{:?}", report2.details);
+        assert_eq!(report2.failed, 0, "{:?}", report2.details);
+        assert!(report2.skipped >= 3, "{:?}", report2.details);
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_uses_nested_concept_slug_before_legacy_id_fallback() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        // Legacy row whose nested canonical slug differs from its ID segment:
+        // migration must mint the canonical id from metadata.concept.slug.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "concept-team~2eproj--core-concept-v1",
+            "concept",
+            json!({
+                "concept": {
+                    "slug": "memory-architecture",
+                    "pref_label": "Seeded Label",
+                    "definition": "Seeded definition"
+                },
+                "concept_version": 1,
+                "valid_from": 0
+            }),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.scanned, 1, "{:?}", report.details);
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+
+        let canonical_id = concept_row_id(ns, "memory-architecture", 1);
+        assert_eq!(canonical_id, "concept-team.2e.proj--memory-architecture-v1");
+        assert!(store.get(ns, &canonical_id).await.unwrap().is_some());
+        let (_, old) = store
+            .get(ns, "concept-team~2eproj--core-concept-v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.metadata["superseded_by"], canonical_id);
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_handles_dotted_and_hyphen_namespaces() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "a-b.c";
+        store.init(ns).await.expect("init");
+        // legacy tilde-escaped namespace token for a-b.c -> a~2db~2ec
+        seed_raw_taxonomy_row(&store, ns, "thesis-a~2db~2ec--v1", "thesis", None).await;
+        seed_raw_taxonomy_row(
+            &store,
+            ns,
+            "concept-a~2db~2ec--core-concept-v1",
+            "concept",
+            Some("core-concept"),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+        assert_eq!(report.migrated, 2, "{:?}", report.details);
+
+        let thesis = thesis_row_id(ns, 1);
+        let concept = concept_row_id(ns, "core-concept", 1);
+        assert!(store.get(ns, &thesis).await.unwrap().is_some());
+        assert!(store.get(ns, &concept).await.unwrap().is_some());
+        let (_, old) = store
+            .get(ns, "thesis-a~2db~2ec--v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.metadata["superseded_by"], thesis);
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_dry_run_and_canonical_active_conflict() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        let legacy_id = "thesis-team~2eproj--v1";
+        let canonical = thesis_row_id(ns, 1);
+        seed_raw_taxonomy_row(&store, ns, legacy_id, "thesis", None).await;
+
+        let dry = migrate_legacy_taxonomy_row_ids(&store, ns, true)
+            .await
+            .expect("dry-run");
+        assert_eq!(dry.migrated, 1, "{:?}", dry.details);
+        assert_eq!(dry.failed, 0, "{:?}", dry.details);
+        assert_eq!(dry.conflicts, 0, "{:?}", dry.details);
+        assert!(store.get(ns, &canonical).await.unwrap().is_none());
+        let (_, legacy) = store.get(ns, legacy_id).await.unwrap().unwrap();
+        assert!(legacy.metadata.get("superseded_by").is_none());
+        assert!(legacy.metadata.get("migrated_to_canonical_id").is_none());
+        assert!(
+            legacy.metadata.get("valid_to").is_none(),
+            "dry-run must never write: {:?}",
+            legacy.metadata
+        );
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+
+        let report2 = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("rerun");
+        assert_eq!(report2.migrated, 0, "{:?}", report2.details);
+        assert_eq!(report2.conflicts, 0, "{:?}", report2.details);
+
+        // canonical-already-active case: retire legacy only (no dual active)
+        let ns2 = "team.proj2";
+        store.init(ns2).await.expect("init ns2");
+        let legacy2 = "thesis-team~2eproj2--v1";
+        let canonical2 = thesis_row_id(ns2, 1);
+        seed_raw_taxonomy_row(&store, ns2, &canonical2, "thesis", None).await;
+        seed_raw_taxonomy_row(&store, ns2, legacy2, "thesis", None).await;
+        let report3 = migrate_legacy_taxonomy_row_ids(&store, ns2, false)
+            .await
+            .expect("migrate conflict case");
+        assert_eq!(report3.failed, 0, "{:?}", report3.details);
+        assert_eq!(report3.conflicts, 0, "{:?}", report3.details);
+        assert_eq!(report3.migrated, 1, "{:?}", report3.details);
+        let (_, canon) = store.get(ns2, &canonical2).await.unwrap().unwrap();
+        assert!(canon.metadata.get("superseded_by").is_none());
+        let (_, old) = store.get(ns2, legacy2).await.unwrap().unwrap();
+        assert_eq!(old.metadata["superseded_by"], canonical2);
+        assert_eq!(old.metadata["migrated_to_canonical_id"], canonical2);
+        assert!(old.metadata.get("valid_to").is_some());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_uses_activity_predicate_not_valid_to_alone() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        // `valid_to: 0` means "never expires" under `is_active_payload`; the old
+        // valid_to-only check skipped it, stranding the tilde ID. It must migrate.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "thesis-team~2eproj--v1",
+            "thesis",
+            json!({"thesis_version": 1, "valid_from": 0, "valid_to": 0}),
+        )
+        .await;
+
+        // A nonempty `superseded_by` marks the row inactive; the old valid_to-only
+        // check migrated it, then the canonical copy dropped the marker and
+        // resurrected the historical row. It must be skipped.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "thesis-team~2eproj--v2",
+            "thesis",
+            json!({"thesis_version": 2, "valid_from": 0, "superseded_by": "thesis-team.2e.proj--v99"}),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.skipped, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+
+        let canonical = thesis_row_id(ns, 1);
+        assert!(store.get(ns, &canonical).await.unwrap().is_some());
+        let (_, old) = store
+            .get(ns, "thesis-team~2eproj--v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.metadata["superseded_by"], canonical);
+        assert_eq!(old.metadata["migrated_to_canonical_id"], canonical);
+
+        // The superseded-by row was left untouched: no canonical copy, no retire.
+        let (_, retired) = store
+            .get(ns, "thesis-team~2eproj--v2")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            retired.metadata["superseded_by"],
+            "thesis-team.2e.proj--v99"
+        );
+        assert!(retired.metadata.get("migrated_to_canonical_id").is_none());
+        assert!(store
+            .get(ns, &thesis_row_id(ns, 2))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_skips_foreign_mesh_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        // A legacy tilde thesis row carrying foreign mesh provenance is not ours
+        // to rewrite: migration must skip it, not retire it or copy it.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "thesis-team~2eproj--v1",
+            "thesis",
+            json!({"thesis_version": 1, "valid_from": 0, "mesh": {"origin": "foreign"}}),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 0, "{:?}", report.details);
+        assert_eq!(report.skipped, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+
+        // Row untouched: still active, no canonical successor, no retire markers.
+        let (_, row) = store
+            .get(ns, "thesis-team~2eproj--v1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.metadata.get("superseded_by").is_none());
+        assert!(row.metadata.get("migrated_to_canonical_id").is_none());
+        assert!(store
+            .get(ns, &thesis_row_id(ns, 1))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_rejects_non_dr2_concept_slug() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        seed_raw_taxonomy_row(
+            &store,
+            ns,
+            "concept-team~2eproj--core-concept-v1",
+            "concept",
+            Some("Bad Slug"),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migration must report, not abort");
+        assert_eq!(report.migrated, 0, "{:?}", report.details);
+        assert_eq!(report.failed, 1, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+
+        // No non-DR-2 canonical row was minted; the legacy row is untouched.
+        let concepts = store.list(ns, None, Some("concept")).await.expect("list");
+        assert_eq!(concepts.len(), 1, "{concepts:?}");
+        assert_eq!(concepts[0].id, "concept-team~2eproj--core-concept-v1");
+        assert!(concepts[0].payload.metadata.get("superseded_by").is_none());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_migrates_pre_namespace_thesis_ids() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        // Pre-namespace spelling: no namespace token at all.
+        seed_raw_taxonomy_row(&store, ns, "thesis-v1", "thesis", None).await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+
+        let canonical = thesis_row_id(ns, 1);
+        let (_, thesis) = store.get(ns, &canonical).await.unwrap().unwrap();
+        assert_eq!(thesis.metadata["migrated_from_legacy_id"], "thesis-v1");
+        let (_, old) = store.get(ns, "thesis-v1").await.unwrap().unwrap();
+        assert_eq!(old.metadata["superseded_by"], canonical);
+
+        let rerun = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("rerun");
+        assert_eq!(rerun.migrated, 0, "{:?}", rerun.details);
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_supersedes_older_concept_versions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        // Two live versions of one slug: only the newest may stay active.
+        seed_raw_taxonomy_row(
+            &store,
+            ns,
+            "concept-team~2eproj--core-concept-v1",
+            "concept",
+            Some("core-concept"),
+        )
+        .await;
+        seed_raw_taxonomy_row(
+            &store,
+            ns,
+            "concept-team~2eproj--core-concept-v2",
+            "concept",
+            Some("core-concept"),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 2, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+
+        let v1 = concept_row_id(ns, "core-concept", 1);
+        let v2 = concept_row_id(ns, "core-concept", 2);
+        let (_, p1) = store.get(ns, &v1).await.unwrap().unwrap();
+        assert_eq!(p1.metadata["superseded_by"], v2);
+        assert!(p1.metadata["valid_to"].as_i64().unwrap() > 0);
+        assert_eq!(p1.metadata["concept_version"], 1);
+        let (_, p2) = store.get(ns, &v2).await.unwrap().unwrap();
+        assert!(p2.metadata.get("superseded_by").is_none());
+        assert_eq!(p2.metadata["concept_version"], 2);
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let active: Vec<_> = store
+            .list(ns, None, Some("concept"))
+            .await
+            .expect("list")
+            .into_iter()
+            .filter(|row| is_active_payload(&row.payload, now_ts))
+            .collect();
+        assert_eq!(active.len(), 1, "{active:?}");
+        assert_eq!(active[0].id, v2);
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_preserves_skos_links_and_guards_non_row_refs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        // Already-canonical neighbours: slug targets resolve to real rows.
+        seed_raw_taxonomy_row(
+            &store,
+            ns,
+            "concept-team.2e.proj--parent-concept-v1",
+            "concept",
+            Some("parent-concept"),
+        )
+        .await;
+        seed_raw_taxonomy_row(
+            &store,
+            ns,
+            "concept-team.2e.proj--sibling-concept-v1",
+            "concept",
+            Some("sibling-concept"),
+        )
+        .await;
+        // Legacy row whose SKOS/ref fields mix slugs, row ids, URLs and bare
+        // paths: only resolvable row targets may reach the batch.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "concept-team~2eproj--core-concept-v1",
+            "concept",
+            json!({
+                "concept": {
+                    "slug": "core-concept",
+                    "pref_label": "Core",
+                    "definition": "Core definition",
+                    "broader": ["parent-concept"],
+                    "related": ["sibling-concept"],
+                    "evidence_refs": ["https://example.invalid/evidence", "sibling-concept"]
+                },
+                "governs": ["src/rdf/taxonomy.rs"],
+                "depends_on": ["not-a-row"],
+                "supersedes": "thesis-v1",
+                "concept_version": 1,
+                "valid_from": 0
+            }),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+
+        let core = concept_row_id(ns, "core-concept", 1);
+        let parent = concept_row_id(ns, "parent-concept", 1);
+        let sibling = concept_row_id(ns, "sibling-concept", 1);
+        let edges = store.list_edges(ns).await.expect("edges");
+        for target in [&parent, &sibling] {
+            assert!(
+                edges.iter().any(|(from, relation, to, _)| from == &core
+                    && relation == "RELATES_TO"
+                    && to == target),
+                "missing RELATES_TO {core} -> {target}: {edges:?}"
+            );
+        }
+        assert!(
+            !edges
+                .iter()
+                .any(|(_, _, to, _)| to.contains("example.invalid") || to == "src/rdf/taxonomy.rs"),
+            "non-row refs must never become endpoints: {edges:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_rewrites_incoming_edges() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let source = concept_row_id(ns, "source-concept", 1);
+        seed_raw_taxonomy_row(&store, ns, &source, "concept", Some("source-concept")).await;
+        let legacy = "concept-team~2eproj--core-concept-v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "concept", Some("core-concept")).await;
+        seed_raw_edge(&store, ns, &source, "RELATES_TO", legacy).await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+
+        // The edge another row held into the legacy id follows it to the
+        // canonical spelling; nothing is left pointing at the retired row.
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        let edges = store.list_edges(ns).await.expect("edges");
+        assert!(
+            edges.iter().any(|(from, rel, to, _)| from == &source
+                && rel == "RELATES_TO"
+                && to == &canonical),
+            "missing rewritten incoming edge {source} -> {canonical}: {edges:?}"
+        );
+        assert!(
+            !edges.iter().any(|(_, _, to, _)| to == legacy),
+            "incoming link still pinned to retired id: {edges:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_skips_restricted_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy = "thesis-team~2eproj--v1";
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            legacy,
+            "thesis",
+            json!({
+                "thesis_version": 1,
+                "valid_from": 0,
+                "visible_to": ["bob"]
+            }),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.migrated, 0, "{:?}", report.details);
+        assert_eq!(report.skipped, 1, "{:?}", report.details);
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.conflicts, 0, "{:?}", report.details);
+
+        // No canonical row was invented and the restricted row is untouched.
+        assert!(store
+            .get(ns, &thesis_row_id(ns, 1))
+            .await
+            .unwrap()
+            .is_none());
+        let (_, row) = store.get(ns, legacy).await.unwrap().unwrap();
+        assert!(row.metadata.get("superseded_by").is_none());
+        assert!(row.metadata.get("migrated_to_canonical_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_concurrent_runs_migrate_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(LadybugStore::new(&tmp.path().join("db"), 4).expect("store"));
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy = "concept-team~2eproj--core-concept-v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "concept", Some("core-concept")).await;
+
+        // Two operators racing on one legacy row: the CAS on the legacy
+        // fingerprint lets exactly one migration through; the loser either
+        // sees the retired row and skips, or conflicts.
+        let (a, b) = tokio::join!(
+            migrate_legacy_taxonomy_row_ids(&store, ns, false),
+            migrate_legacy_taxonomy_row_ids(&store, ns, false)
+        );
+        let a = a.expect("run a");
+        let b = b.expect("run b");
+        assert_eq!(
+            a.migrated + b.migrated,
+            1,
+            "a={:?} b={:?}",
+            a.details,
+            b.details
+        );
+        assert_eq!(
+            a.failed + b.failed,
+            0,
+            "a={:?} b={:?}",
+            a.details,
+            b.details
+        );
+        assert!(a.conflicts + b.conflicts <= 1);
+
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        let rows = store.list(ns, None, Some("concept")).await.expect("list");
+        assert_eq!(
+            rows.iter().filter(|row| row.id == canonical).count(),
+            1,
+            "{rows:?}"
+        );
+        let (_, old) = store.get(ns, legacy).await.unwrap().unwrap();
+        assert_eq!(old.metadata["superseded_by"], canonical);
     }
 
     #[tokio::test]
@@ -6642,5 +8307,178 @@ mod tests {
             vec!["typo_field".to_string()]
         );
         assert!(unknown_taxonomy_request_fields(&json!({})).is_empty());
+    }
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_preserves_future_valid_to() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let future = now + 86_400;
+        let legacy = "concept-team~2eproj--future-v1";
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            legacy,
+            "concept",
+            json!({
+                "concept_slug": "future",
+                "concept_version": 1,
+                "valid_from": 1,
+                "valid_to": future,
+            }),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.migrated, 1, "{:?}", report.details);
+
+        let canonical = concept_row_id(ns, "future", 1);
+        let (_, migrated) = store.get(ns, &canonical).await.unwrap().unwrap();
+        assert_eq!(migrated.metadata["valid_to"], json!(future));
+
+        let (_, old) = store.get(ns, legacy).await.unwrap().unwrap();
+        assert_eq!(old.metadata["superseded_by"], canonical);
+        let old_vt = old.metadata["valid_to"].as_i64().unwrap_or_else(|| {
+            old.metadata["valid_to"]
+                .as_str()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+        });
+        let now_after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            old_vt <= now_after + 5,
+            "legacy row should be expired: {old_vt} now={now_after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_rewrites_metadata_refs_visible_in_object_view() {
+        use crate::graph_read::object_view::{hydrate_object_view, ObjectViewRequest};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy = "concept-team~2eproj--core-concept-v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "concept", Some("core-concept")).await;
+        // Metadata-only inbound ref (no graph edge): must be rewritten.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            "rule-governs-legacy",
+            "rule",
+            json!({"governs": [legacy], "valid_from": "1"}),
+        )
+        .await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+
+        let canonical = concept_row_id(ns, "core-concept", 1);
+        let (_, rule) = store.get(ns, "rule-governs-legacy").await.unwrap().unwrap();
+        let governs = rule.metadata["governs"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(governs.iter().any(|v| v.as_str() == Some(&canonical)));
+        assert!(!governs.iter().any(|v| v.as_str() == Some(legacy)));
+
+        let view = hydrate_object_view(
+            &store,
+            &ObjectViewRequest {
+                namespace: ns.to_string(),
+                id: canonical.clone(),
+                scenario_id: None,
+                include_history_limit: None,
+                evaluate_action_preconditions: None,
+                max_bytes: None,
+                project_root: None,
+                principal: None,
+            },
+            "admin",
+        )
+        .await
+        .expect("object view");
+        let has_rewritten_incoming = view
+            .links
+            .values()
+            .flatten()
+            .any(|l| l.direction == "incoming" && l.id == "rule-governs-legacy");
+        assert!(
+            has_rewritten_incoming,
+            "expected rewritten metadata ref to be visible in object view: {:?}",
+            view.links
+        );
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_rebounds_graph_only_legacy_source_edge() {
+        use crate::rdf::action::{ActionWriteSet, EdgeDelta, EdgeMutationOp};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::new(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy_source = "concept-team~2eproj--source-concept-v1";
+        let legacy_target = "concept-team~2eproj--target-concept-v1";
+        seed_raw_taxonomy_row(&store, ns, legacy_source, "concept", Some("source-concept")).await;
+        seed_raw_taxonomy_row(&store, ns, legacy_target, "concept", Some("target-concept")).await;
+
+        // Graph-only edge between two legacy rows (no metadata ref).
+        store
+            .commit_action_batch(
+                ns,
+                ActionWriteSet {
+                    expected_heads: Vec::new(),
+                    writes: Vec::new(),
+                    edge_deltas: vec![EdgeDelta {
+                        source: legacy_source.to_string(),
+                        relation: "RELATES_TO".to_string(),
+                        target: legacy_target.to_string(),
+                        existed_before: false,
+                        op: EdgeMutationOp::EnsurePresent,
+                    }],
+                },
+            )
+            .await
+            .expect("seed graph-only legacy edge");
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migrate");
+        assert_eq!(report.failed, 0, "{:?}", report.details);
+        assert_eq!(report.migrated, 2, "{:?}", report.details);
+
+        let canonical_source = concept_row_id(ns, "source-concept", 1);
+        let canonical_target = concept_row_id(ns, "target-concept", 1);
+        let edges = store.list_edges(ns).await.expect("list edges");
+        assert!(
+            edges.iter().any(|(from, rel, to, _)| {
+                from == &canonical_source && rel == "RELATES_TO" && to == &canonical_target
+            }),
+            "expected rebound canonical edge, got: {edges:?}"
+        );
+        assert!(
+            !edges
+                .iter()
+                .any(|(from, _rel, to, _)| { from == legacy_source && to == legacy_target }),
+            "legacy-source->legacy-target edge should be removed: {edges:?}"
+        );
     }
 }
