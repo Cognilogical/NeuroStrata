@@ -7904,7 +7904,7 @@ impl LadybugStore {
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_admitted(what, None, false, f)
+        self.write_with_deadline_admitted(what, None, false, write_turn_budget(), f)
             .await
     }
 
@@ -7920,7 +7920,7 @@ impl LadybugStore {
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_admitted(what, incoming_bytes, false, f)
+        self.write_with_deadline_admitted(what, incoming_bytes, false, write_turn_budget(), f)
             .await
     }
 
@@ -7938,8 +7938,44 @@ impl LadybugStore {
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
-        self.write_with_deadline_admitted(what, Some(incoming_bytes), true, f)
+        self.write_with_deadline_admitted(what, Some(incoming_bytes), true, write_turn_budget(), f)
             .await
+    }
+
+    /// A full-store migration runs under [`migration_write_budget`], not the
+    /// per-write budget: it rewrites every row in one turn and is bounded by the
+    /// store's size, not by a single statement. Unmetered (the migration must
+    /// run on an over-cap store to recover it).
+    async fn write_with_deadline_migration<T, F>(&self, what: &'static str, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
+    {
+        self.write_with_deadline_admitted(what, None, false, migration_write_budget(), f)
+            .await
+    }
+
+    /// Cap-admitted migration: schema init and the first-open migration leg.
+    /// Same [`migration_write_budget`] as [`Self::write_with_deadline_migration`],
+    /// but with the `max_db_bytes` admission check taken inside the writer turn.
+    async fn write_with_deadline_migration_recovery<T, F>(
+        &self,
+        what: &'static str,
+        incoming_bytes: u64,
+        f: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
+    {
+        self.write_with_deadline_admitted(
+            what,
+            Some(incoming_bytes),
+            true,
+            migration_write_budget(),
+            f,
+        )
+        .await
     }
 
     /// [`Self::write_with_deadline_unmetered`] with the `max_db_bytes` admission check
@@ -7955,6 +7991,7 @@ impl LadybugStore {
         what: &'static str,
         incoming_bytes: Option<u64>,
         recovery: bool,
+        budget: std::time::Duration,
         f: F,
     ) -> Result<T>
     where
@@ -7984,7 +8021,7 @@ impl LadybugStore {
         // store is busy; a caller that gives up after the statement was
         // dispatched still leaves the dirty mark behind, because the mark is
         // owned by the blocking task rather than by this future.
-        let outcome = bounded(what, write_turn_budget(), true, async move {
+        let outcome = bounded(what, budget, true, async move {
             // One writer at a time, because the engine refuses the second
             // rather than making it wait. The deadline covers this queue too:
             // a caller stuck behind a stalled write hears that the database is
@@ -13570,24 +13607,24 @@ fn structural_owner_for_bare_id(
     }
 }
 
-/// Every tenant namespace an edge incident on `id` touches (`#9`).
-///
-/// A row that declares one owner must not be recovered into it when an
-/// existing edge already pins it to a different tenant: edges are structural,
-/// caller-independent evidence. Both orientations are read because the store's
-/// mesh edges are directed while several declarations are not, and every
-/// relationship table is probed for its own `source` column so a schema an
-/// older binary wrote (only `source STRING`) reads cleanly.
-fn incident_edge_namespaces(conn: &Connection, id: &str) -> Result<HashSet<String>> {
-    let mut out: HashSet<String> = HashSet::new();
-    let safe_id = escape_ladybug_string(id);
-    for table in [
-        "RELATES_TO",
-        "CONTAINS",
-        "GOVERNS",
-        "EXTRACTED_FROM",
-        "DEPENDS_ON",
-    ] {
+/// The relationship tables whose incident edges carry structural, caller-
+/// independent namespace evidence (`#9`).
+const EDGE_TABLES: [&str; 5] = [
+    "RELATES_TO",
+    "CONTAINS",
+    "GOVERNS",
+    "EXTRACTED_FROM",
+    "DEPENDS_ON",
+];
+
+/// The edge tables that actually exist, each with whether its schema carries a
+/// `source` column. Resolved once per recovery pass so the per-row edge probe
+/// does not re-issue a `table_info` call for every pending row (a legacy store
+/// with thousands of bare rows otherwise spends the whole write budget on
+/// schema probes for tables that do not exist).
+fn edge_tables_with_source(conn: &Connection) -> Result<Vec<(&'static str, bool)>> {
+    let mut existing: Vec<(&'static str, bool)> = Vec::new();
+    for table in EDGE_TABLES {
         if !table_exists_checked(conn, table)? {
             continue;
         }
@@ -13609,6 +13646,30 @@ fn incident_edge_namespaces(conn: &Connection, id: &str) -> Result<HashSet<Strin
                 break;
             }
         }
+        existing.push((table, has_source));
+    }
+    Ok(existing)
+}
+
+/// Every tenant namespace an edge incident on `id` touches (`#9`).
+///
+/// A row that declares one owner must not be recovered into it when an
+/// existing edge already pins it to a different tenant: edges are structural,
+/// caller-independent evidence. Both orientations are read because the store's
+/// mesh edges are directed while several declarations are not, and every
+/// relationship table is probed for its own `source` column so a schema an
+/// older binary wrote (only `source STRING`) reads cleanly.
+///
+/// `edge_tables` is the [`edge_tables_with_source`] snapshot for this pass,
+/// computed once so the probe never re-issues schema lookups per row.
+fn incident_edge_namespaces(
+    conn: &Connection,
+    id: &str,
+    edge_tables: &[(&'static str, bool)],
+) -> Result<HashSet<String>> {
+    let mut out: HashSet<String> = HashSet::new();
+    let safe_id = escape_ladybug_string(id);
+    for &(table, has_source) in edge_tables {
         let projection = if has_source { ", r.source" } else { "" };
         let outgoing = format!(
             "MATCH (m:Memory {{id: '{safe_id}'}})-[r:{table}]->(o:Memory) RETURN o.namespace{projection}"
@@ -13949,6 +14010,12 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
         all_rows.push((id, migration_value_string(row.get(1)), location));
     }
 
+    // Resolve the edge-table schema once, before either pass probes incident
+    // edges. The probe is per-row; the set of relationship tables (and whether
+    // each carries a `source` column) is per-store, so probing it per row would
+    // issue thousands of redundant `table_info` calls on a large legacy store.
+    let edge_tables = edge_tables_with_source(conn)?;
+
     let mut known_namespaces: HashSet<String> = all_rows
         .iter()
         .filter_map(|(_, namespace, _)| namespace.clone())
@@ -13985,7 +14052,7 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
             continue;
         };
         let declared = metadata.as_deref().and_then(namespace_from_metadata);
-        let edges = incident_edge_namespaces(conn, &id)?;
+        let edges = incident_edge_namespaces(conn, &id, &edge_tables)?;
         // `#3`: a well-formed scoped id is forgeable, so it is never ownership
         // evidence by itself. Corroboration must come from outside the row's
         // own id: an edge already pins it to the tenant, or exactly one
@@ -14045,7 +14112,7 @@ fn migrate_null_namespaces(conn: &Connection) -> Result<(usize, usize)> {
     // ---- Pass 2: bare identities -----------------------------------------
     for (id, metadata, protected, location) in remaining {
         let declared = metadata.as_deref().and_then(namespace_from_metadata);
-        let edges = incident_edge_namespaces(conn, &id)?;
+        let edges = incident_edge_namespaces(conn, &id, &edge_tables)?;
 
         // Structural owner from a unique qualified sibling...
         let mut owner = structural_owner_for_bare_id(&id, location.as_deref(), &all_rows);
@@ -18440,7 +18507,10 @@ impl VectorStore for LadybugStore {
                 && self.open_provenance.is_verified()
             {
                 let retried = self
-                    .write_with_deadline("retrying store migration recovery", migrate_legacy_store)
+                    .write_with_deadline_migration(
+                        "retrying store migration recovery",
+                        migrate_legacy_store,
+                    )
                     .await?;
                 self.migration_recovery_pending.store(
                     migration_report_needs_retry(&retried),
@@ -18583,7 +18653,7 @@ impl VectorStore for LadybugStore {
             0
         };
         let outcome =
-            self.write_with_deadline_recovery("initializing schema", incoming, move |conn| {
+            self.write_with_deadline_migration_recovery("initializing schema", incoming, move |conn| {
 
             // An interrupted rename swap must be resumed or rolled back before
             // a fresh `Memory` table can be created; otherwise this open would
@@ -26580,6 +26650,21 @@ fn write_timeout() -> std::time::Duration {
         .filter(|s| *s > 0)
         .unwrap_or(30);
     std::time::Duration::from_secs(secs)
+}
+
+/// How long a full-store migration may wait. A migration runs the whole store
+/// through one write turn — a row-by-row rewrite that is bounded by the store's
+/// row count, not by a single statement — so it legitimately outlasts the
+/// per-write budget (`write_timeout`). The per-write budget is a defence against
+/// one stuck statement; a migration is not "stuck" just because it is still
+/// walking thousands of rows. Override with NEUROSTRATA_MIGRATION_TIMEOUT_SECS.
+fn migration_write_budget() -> std::time::Duration {
+    let secs = std::env::var("NEUROSTRATA_MIGRATION_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(600);
+    std::time::Duration::from_secs(secs.min(u32::MAX as u64))
 }
 
 /// How many times a write retries after being refused the write transaction.
