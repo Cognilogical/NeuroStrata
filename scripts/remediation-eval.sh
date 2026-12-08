@@ -9,6 +9,14 @@
 # Refuses tracked dirty trees unless EVAL_ALLOW_DIRTY=1. The runner requires
 # every expected test to print `test <name> ... ok` and requires zero ignored
 # tests, so a renamed test or a zero-match filter cannot pass silently.
+#
+# Same-path reruns: an in-checkout --json path that already holds a receipt
+# is accepted only when the receipt carries the schema marker this script
+# writes ("schema": "remediation-eval-receipt"). Receipts written before the
+# marker existed are refused like any other existing file; delete such a
+# pre-marker receipt once and rerun -- the new run writes a marked receipt
+# and later reruns to the same path work. The refusal prints this note when
+# it recognizes the legacy shape.
 set -euo pipefail
 
 suite=""
@@ -156,6 +164,12 @@ secure_lock_root() {
 
 if [ -n "$out" ]; then
   mkdir -p "$(dirname "$out")"
+  # Reject symlinked output paths before resolution so a symlink inside an
+  # untrusted checkout cannot redirect lock/removal to an arbitrary target.
+  if [ -L "$out" ]; then
+    echo "refusing --json path that is a symlink: $out" >&2
+    exit 2
+  fi
   out_abs=$(abspath "$out")
   script_abs=$(abspath "$root/scripts/remediation-eval.sh")
   reject_output() {
@@ -179,8 +193,30 @@ if [ -n "$out" ]; then
   case "$out_abs" in
     "$root_abs"|"$root_abs"/*)
       relative_out=${out_abs#"$root_abs"/}
-      if [ -e "$out_abs" ] || git -C "$root" ls-files --error-unmatch -- "$relative_out" >/dev/null 2>&1; then
-        reject_output "tracked or existing repository file"
+      if git -C "$root" ls-files --error-unmatch -- "$relative_out" >/dev/null 2>&1; then
+        reject_output "tracked repository file"
+      fi
+      if [ -e "$out_abs" ]; then
+        # #491: allow rerunning to the same untracked in-checkout path when it
+        # already holds a remediation-eval receipt this script wrote on a
+        # previous run. Tracked files are always rejected above so a post-lock
+        # removal can never dirty the git worktree.
+        own_receipt=0
+        if [ -f "$out_abs" ] && [ ! -L "$out_abs" ]; then
+          if jq -e '(.run_id|type=="string") and (.suite|type=="string") and (.verdict|type=="string") and (.commit|type=="string") and (.expected|type=="array") and (.passed|type=="number") and (.failed|type=="number") and (.ignored|type=="number") and (.thresholds|type=="object") and (.schema=="remediation-eval-receipt")' "$out_abs" >/dev/null 2>&1; then
+            own_receipt=1
+          elif jq -e '(.run_id|type=="string") and (.suite|type=="string") and ((.verdict=="PASS") or (.verdict=="FAIL")) and (.commit|type=="string") and (.expected|type=="array") and (.passed|type=="number") and (.failed|type=="number") and (.ignored|type=="number") and (.thresholds|type=="object") and (has("schema")|not)' "$out_abs" >/dev/null 2>&1; then
+            # F4: the file is a receipt written before the schema marker
+            # existed (the nine legacy fields, no marker). It stays refused
+            # -- the marker is what tells an own receipt from a look-alike
+            # -- but name the one-time manual step instead of refusing with
+            # no explanation.
+            echo "note: $out looks like a pre-marker receipt written before receipts carried the schema marker; delete it once and rerun -- the new run writes a marked receipt and later reruns to the same path work" >&2
+          fi
+        fi
+        if [ "$own_receipt" -ne 1 ]; then
+          reject_output "tracked or existing repository file"
+        fi
       fi
       ;;
   esac
@@ -276,9 +312,6 @@ if [ -n "$out" ]; then
     lock_owned=1
   fi
 
-  if [ -e "$out_abs" ]; then
-    rm -f -- "$out_abs"
-  fi
   printf 'run_id=%s\n' "$run_id"
 fi
 
@@ -287,6 +320,15 @@ if [ "${EVAL_ALLOW_DIRTY:-0}" != "1" ]; then
     echo "refusing to run on a tracked dirty tree (set EVAL_ALLOW_DIRTY=1 for local TDD)" >&2
     exit 3
   fi
+fi
+
+# #491: remove a pre-existing output only after the lock is held and the
+# dirty-tree preflight has passed, so a dirty-tree exit does not delete a
+# tracked receipt before evaluation starts. The guard above has already
+# accepted this path; publication replaces it atomically on success, and a
+# later suite/evaluation failure leaves no stale PASS receipt behind.
+if [ -n "${out_abs:-}" ] && [ -e "$out_abs" ]; then
+  rm -f -- "$out_abs"
 fi
 
 entry=$(jq -c --arg s "$suite" '.suites[$s] // empty' "$reg_snapshot")
@@ -369,7 +411,7 @@ result=$(jq -n \
   --argjson ignored "$ignored" \
   --argjson expected "$(printf '%s\n' "${expected[@]}" | jq -R . | jq -s .)" \
   --argjson thresholds "$(jq -c --arg s "$suite" '.suites[$s].thresholds' "$reg_snapshot")" \
-  '{suite:$suite, commit:$commit, run_id:$run_id, passed:$passed, failed:$failed, ignored:$ignored, expected:$expected, thresholds:$thresholds, verdict:(if $failed==0 and $ignored==0 then "PASS" else "FAIL" end)}')
+  '{suite:$suite, commit:$commit, run_id:$run_id, passed:$passed, failed:$failed, ignored:$ignored, expected:$expected, thresholds:$thresholds, schema:"remediation-eval-receipt", verdict:(if $failed==0 and $ignored==0 then "PASS" else "FAIL" end)}')
 
 if [ -n "$out" ]; then
   mkdir -p "$(dirname "$out_abs")"

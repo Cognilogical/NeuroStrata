@@ -1944,16 +1944,16 @@ export class NeuroStrataMCPClient {
         this.pendingDaemonAdvisory = null;
         return text;
     }
-    async listToolNames() {
+    async listToolNames(timeoutMs) {
         const id = ++this.requestId;
-        const response = await this.post(buildToolsListRequest(id));
+        const response = await this.post(buildToolsListRequest(id), timeoutMs);
         if (response.error)
             throw new Error(`[${response.error.code ?? '?'}] ${response.error.message ?? 'tools/list failed'}`);
         return extractToolNames(response.result);
     }
-    async post(body) {
+    async post(body, timeoutMs = this.timeoutMs) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
             const response = await fetch(this.endpoint, {
                 method: 'POST',
@@ -1967,7 +1967,7 @@ export class NeuroStrataMCPClient {
         }
         catch (err) {
             if (err instanceof Error && err.name === 'AbortError')
-                throw new Error(`request timed out after ${this.timeoutMs}ms`);
+                throw new Error(`request timed out after ${timeoutMs}ms`);
             throw err;
         }
         finally {
@@ -2282,6 +2282,9 @@ export function persistConceptualBridges(projectRoot, bridges, home = homedir())
 // Generational context-graph working set
 // ──────────────────────────────────────────────────────────────────────
 export const WORKING_SET_MAX_FRAME_BYTES = 4096;
+/** Startup capability negotiation is a probe, not a request: session start
+ *  must not wait out the full daemon request timeout on a cold daemon. */
+export const STARTUP_CAPABILITY_TIMEOUT_MS = 750;
 export const WORKING_SET_MAX_IDLE_TURNS = 3;
 export const WORKING_SET_STUB_MAX_BYTES = 192;
 export const WORKING_SET_MAX_ROOTS = 32;
@@ -2343,6 +2346,7 @@ const STATE_KEYS = [
     'session_id',
     'epoch',
     'turn_seq',
+    'rule_window_seq',
     'active_turn_id',
     'recent_event_ids',
     'max_frame_bytes',
@@ -2528,6 +2532,7 @@ function wsBlankState(scope) {
         session_id: scope.sessionId,
         epoch: scope.epoch,
         turn_seq: 0,
+        rule_window_seq: 0,
         active_turn_id: null,
         recent_event_ids: [],
         max_frame_bytes: WORKING_SET_MAX_FRAME_BYTES,
@@ -2790,7 +2795,7 @@ function wsSameOrder(values, sorted, compare) {
 function wsValidateState(value, scope) {
     const rec = wsRecord(value);
     if (!rec ||
-        !wsExactKeys(rec, STATE_KEYS.filter((key) => key !== 'edges'), ['edges']))
+        !wsExactKeys(rec, STATE_KEYS.filter((key) => key !== 'edges' && key !== 'rule_window_seq'), ['edges', 'rule_window_seq']))
         return null;
     if (rec.version !== 1 ||
         rec.project_id !== scope.projectId ||
@@ -2799,6 +2804,7 @@ function wsValidateState(value, scope) {
         rec.epoch !== scope.epoch)
         return null;
     if (!wsU32(rec.turn_seq) ||
+        (Object.hasOwn(rec, 'rule_window_seq') && !wsU32(rec.rule_window_seq)) ||
         !wsU32(rec.used_frame_bytes) ||
         rec.used_frame_bytes > WORKING_SET_MAX_FRAME_BYTES)
         return null;
@@ -2882,6 +2888,8 @@ function wsValidateState(value, scope) {
         session_id: scope.sessionId,
         epoch: scope.epoch,
         turn_seq: rec.turn_seq,
+        // Additive rotation cursor: absent in caches written before it existed.
+        rule_window_seq: rec.rule_window_seq ?? 0,
         active_turn_id: rec.active_turn_id,
         recent_event_ids: [...rec.recent_event_ids],
         max_frame_bytes: WORKING_SET_MAX_FRAME_BYTES,
@@ -3882,10 +3890,18 @@ function wsFitNodeLine(node, collection, available) {
 function wsGoldenProjection(node, summary) {
     return `  - ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(summary)}\n`;
 }
+/** The handoff note the session file carries, as the first context line. */
+function wsHandoffLine(activeSession) {
+    const note = wsNormalizedText(asString(activeSession.handoff_note) ?? '').trim();
+    if (note === '')
+        return '';
+    return `[NeuroStrata Handoff] ${wsTruncateUtf8(note, WORKING_SET_SUMMARY_MAX_BYTES)}\n`;
+}
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(state, activeSession) {
     const close = `${WORKING_SET_FRAME_CLOSE}\n`;
     const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`;
+    const handoff = wsHandoffLine(activeSession);
     const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n';
     const workingHeading = '[NeuroStrata Working Set]\n';
     const roots = [...state.roots].sort((a, b) => wsNodeCompare(a, b, wsNodeTier(a, 'roots'), wsNodeTier(b, 'roots')));
@@ -3920,7 +3936,7 @@ export function renderWorkingSetFrame(state, activeSession) {
             .filter((node) => node.kind === 'task_header')
             .map((node) => ({ node, line: wsRenderNodeLine(node, 'roots') }))
     ];
-    const baseBytes = Buffer.byteLength(header + goldenHeading + workingHeading + close);
+    const baseBytes = Buffer.byteLength(header + handoff + goldenHeading + workingHeading + close);
     const goldenLines = [];
     const workingLines = [];
     if (immortal.every(({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES) &&
@@ -4004,17 +4020,36 @@ export function renderWorkingSetFrame(state, activeSession) {
                 .map((node) => node.id)
                 .sort()
                 .join('\n'));
-            goldenLines.push(`[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`);
+            const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
+            goldenLines.push(manifest);
+            // Rules the frame could not hold still arrive: each call renders the
+            // window after the last one. The rotation cursor advances on every tool
+            // cycle (turn_seq alone stalls when tool cycles are not turns), so later
+            // tool calls show the rules this one left out.
+            const availableBytes = WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest);
+            const start = golden.length > 0
+                ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
+                : 0;
+            const rotated = [...golden.slice(start), ...golden.slice(0, start)];
+            let deferredUsed = 0;
+            for (const node of rotated) {
+                const line = wsGoldenProjection(node, wsTruncateUtf8(node.summary, WORKING_SET_SUMMARY_MAX_BYTES));
+                if (deferredUsed + Buffer.byteLength(line) > availableBytes)
+                    break;
+                goldenLines.push(line);
+                deferredUsed += Buffer.byteLength(line);
+            }
         }
     }
     let text = header +
+        handoff +
         goldenHeading +
         goldenLines.join('') +
         workingHeading +
         workingLines.join('') +
         close;
     if (Buffer.byteLength(text) > WORKING_SET_MAX_FRAME_BYTES) {
-        text = `${WORKING_SET_FRAME_OPEN}\n${goldenHeading}${workingHeading}${close}`;
+        text = `${WORKING_SET_FRAME_OPEN}\n${handoff}${goldenHeading}${workingHeading}${close}`;
     }
     return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) };
 }
@@ -4039,14 +4074,15 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
     const open = `${WORKING_SET_TIER0_OPEN}\n`;
     const close = `${WORKING_SET_TIER0_CLOSE}\n`;
     const rules = wsGoldenRules(state, parent);
+    const handoff = wsHandoffLine(parent);
     const projections = rules.map((rule) => wsGoldenProjection({ id: rule.id }, wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)));
-    let body = projections.join('');
+    let body = handoff + projections.join('');
     if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
         const idsHash = wsSha(rules
             .map((rule) => rule.id)
             .sort()
             .join('\n'));
-        body = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
+        body = `${handoff}[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
         while (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES &&
             body.length > 0)
             body = wsTruncateUtf8(body, Buffer.byteLength(body) - 1);
@@ -4832,6 +4868,11 @@ export async function runWorkingSetToolCycle(input) {
     }
     const state = await loadWorkingSet(scope);
     const parent = wsActiveParent(scope);
+    // Tool cycles are not turns, so they leave turn_seq (the TTL clock) alone;
+    // the deferred-rule window still advances on every call.
+    if (!input.advanceTurn)
+        state.rule_window_seq =
+            state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1;
     const final = wsFinalize(state, scope, parent);
     const changed = final.fingerprint !== beforeFingerprint &&
         final.fingerprint !== beforeInjected;
@@ -5210,8 +5251,19 @@ export const injectedMemoryIds = new Set();
  * edit never delivers its recall block, so the ids it consumed have to be
  * given back -- otherwise the allowed retry finds the path and the memories
  * already marked as delivered and returns no snippets at all.
+ *
+ * Records are queued per path (#534 race 2): overlapping prefetches for the
+ * same path each register their own record instead of overwriting the
+ * previous one, so one call's confirm/restore can no longer consume another
+ * call's record.
  */
 const pendingPrefetchDeliveries = new Map();
+// #534: shared ownership so a denied overlapping prefetch does not strip
+// another file's already-delivered recall. pendingIdOwners counts pending
+// prefetches that claimed an id; confirmedInjectedIds pins ids that were
+// handed to a caller at least once.
+export const pendingIdOwners = new Map();
+const confirmedInjectedIds = new Set();
 function recordPrefetchedPath(key) {
     prefetchedPaths.set(key, Date.now());
     if (prefetchedPaths.size > PREFETCH_LRU_CAP) {
@@ -5452,12 +5504,45 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
     if (normalized === '')
         return [];
     const key = `${namespace}:${normalized}`;
+    // #534 race 2: register a pending record for THIS invocation on every
+    // path that returns snippets-or-nothing, including the dedup early return
+    // (which claims nothing but is still settled by its caller's confirm).
+    const claimed = [];
+    const delivered = [];
+    let populatedPathCache = false;
+    const registerDelivery = () => {
+        // Do not enqueue no-op records: cache hits / empty results with no
+        // ownership claim and no path-cache population have nothing to settle.
+        if (claimed.length === 0 && delivered.length === 0 && !populatedPathCache) {
+            return;
+        }
+        const handle = Object.freeze({
+            claimed: Object.freeze([...claimed]),
+            delivered: Object.freeze([...delivered])
+        });
+        const rec = {
+            claimed: [...claimed],
+            delivered: [...delivered],
+            populatedPathCache,
+            handle
+        };
+        const queue = pendingPrefetchDeliveries.get(key);
+        if (queue)
+            queue.push(rec);
+        else
+            pendingPrefetchDeliveries.set(key, [rec]);
+        if (opts?.delivery)
+            opts.delivery.handle = handle;
+    };
     if (prefetchedPaths.has(key)) {
         touchPrefetchedPath(key);
+        // Cache hit: no new IDs claimed/delivered and this call did not populate
+        // the path cache, so there is no delivery record to settle.
         return [];
     }
-    if (!mcpClient)
+    if (!mcpClient) {
         return [];
+    }
     try {
         const text = await mcpClient.callTool('neurostrata_memories_for_file', {
             namespace,
@@ -5466,6 +5551,7 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
             max_chars: PREFETCH_MAX_CHARS
         });
         recordPrefetchedPath(key);
+        populatedPathCache = true;
         if (opts?.resolved) {
             try {
                 const resolved = JSON.parse(text).resolved_path;
@@ -5516,36 +5602,107 @@ export async function prefetchMemoriesForFile(namespace, filePath, opts) {
         const entries = parseRawFileRecallEntries(text, normalized);
         cacheSubagentFileRecall(key, entries);
         const out = [];
-        const added = [];
+        // `claimed` are ids this prefetch took ownership of (decremented on
+        // confirm/restore). `delivered` are the subset of claimed ids whose
+        // snippet actually reached `out` -- only those may be pinned as delivered.
         for (const entry of entries) {
             if (entry.dedupKey) {
-                if (injectedMemoryIds.has(entry.dedupKey))
+                if (injectedMemoryIds.has(entry.dedupKey)) {
+                    // #534: already injected this session. Share ownership only while
+                    // another prefetch still holds a pending (unconfirmed) claim, so a
+                    // denial of that prefetch cannot strip this file's recall. The id is
+                    // claimed for ownership bookkeeping but its snippet is NOT re-sent,
+                    // so it must not be pinned as delivered on confirm (#569).
+                    const owners = pendingIdOwners.get(entry.dedupKey) ?? 0;
+                    if (owners > 0 && !entry.pointer) {
+                        pendingIdOwners.set(entry.dedupKey, owners + 1);
+                        claimed.push(entry.dedupKey);
+                    }
                     continue;
+                }
                 // A pointer is not the memory: a later touch may still send it whole.
                 if (!entry.pointer) {
                     injectedMemoryIds.add(entry.dedupKey);
-                    added.push(entry.dedupKey);
+                    pendingIdOwners.set(entry.dedupKey, (pendingIdOwners.get(entry.dedupKey) ?? 0) + 1);
+                    claimed.push(entry.dedupKey);
+                    delivered.push(entry.dedupKey);
                 }
             }
             out.push(entry.snippet);
         }
-        pendingPrefetchDeliveries.set(key, added);
+        registerDelivery();
         return out;
     }
     catch {
+        registerDelivery();
         return [];
     }
+}
+/**
+ * Take one pending record out of a path's queue. With a handle, the record
+ * is the one that invocation registered -- a handle that is no longer queued
+ * (already settled, or cleared by a session reset) settles nothing, so one
+ * call can never consume another call's record (#534 race 2). Without a
+ * handle, the oldest outstanding record is taken (the pre-handle call
+ * shape, unambiguous when only one prefetch is outstanding for the path).
+ */
+function takePendingDelivery(key, handle) {
+    const queue = pendingPrefetchDeliveries.get(key);
+    if (!queue || queue.length === 0)
+        return undefined;
+    let idx = 0;
+    if (handle !== undefined) {
+        idx = queue.findIndex((r) => r.handle === handle);
+        if (idx < 0)
+            return undefined;
+    }
+    const [rec] = queue.splice(idx, 1);
+    if (queue.length === 0)
+        pendingPrefetchDeliveries.delete(key);
+    return rec;
 }
 /**
  * Mark a prefetch as delivered: its memories were handed to the caller, so the
  * dedup state stays and a later touch of the same file does not re-inject
  * them.
  */
-export function confirmPrefetchDelivery(namespace, filePath) {
+export function confirmPrefetchDelivery(namespace, filePath, handle) {
     const normalized = filePath.trim();
     if (!normalized)
         return;
-    pendingPrefetchDeliveries.delete(`${namespace}:${normalized}`);
+    const key = `${namespace}:${normalized}`;
+    const rec = takePendingDelivery(key, handle);
+    if (rec !== undefined) {
+        for (const id of rec.claimed) {
+            const n = (pendingIdOwners.get(id) ?? 1) - 1;
+            if (n <= 0)
+                pendingIdOwners.delete(id);
+            else
+                pendingIdOwners.set(id, n);
+        }
+        // Pin only ids whose snippet this prefetch actually returned (#569).
+        for (const id of rec.delivered) {
+            confirmedInjectedIds.add(id);
+        }
+        // A claimed-but-not-delivered id whose last owner just finished and was
+        // never delivered must not stay pinned in the session dedup, nor leave its
+        // path cache entry masking the retry.
+        let unconfirmedClaimCleared = false;
+        const deliveredSet = new Set(rec.delivered);
+        for (const id of rec.claimed) {
+            if (deliveredSet.has(id))
+                continue;
+            if (!pendingIdOwners.has(id) && !confirmedInjectedIds.has(id)) {
+                injectedMemoryIds.delete(id);
+                unconfirmedClaimCleared = true;
+            }
+        }
+        const remaining = pendingPrefetchDeliveries.get(key);
+        const hasRemainingOwner = !!remaining && remaining.length > 0;
+        if (unconfirmedClaimCleared && !hasRemainingOwner) {
+            prefetchedPaths.delete(key);
+        }
+    }
 }
 /**
  * Roll back the dedup state of a prefetch whose recall was never delivered
@@ -5553,20 +5710,62 @@ export function confirmPrefetchDelivery(namespace, filePath) {
  * prefetch consumed are returned, so the allowed retry still sees the
  * governing rules.
  */
-export function restorePrefetchDelivery(namespace, filePath) {
+export function restorePrefetchDelivery(namespace, filePath, handle) {
     const normalized = filePath.trim();
     if (!normalized)
         return;
     const key = `${namespace}:${normalized}`;
-    const added = pendingPrefetchDeliveries.get(key);
+    const rec = takePendingDelivery(key, handle);
     // Only a prefetch that is still pending was consumed but not delivered.
     // A path whose recall was already delivered keeps its dedup state.
-    if (added === undefined)
+    if (rec === undefined)
         return;
-    for (const id of added)
-        injectedMemoryIds.delete(id);
-    pendingPrefetchDeliveries.delete(key);
-    prefetchedPaths.delete(key);
+    for (const id of rec.claimed) {
+        const n = (pendingIdOwners.get(id) ?? 1) - 1;
+        if (n <= 0) {
+            pendingIdOwners.delete(id);
+            // #534: only strip the session dedup when no other prefetch still owns
+            // the id and no prefetch has already delivered it to a caller.
+            if (!confirmedInjectedIds.has(id))
+                injectedMemoryIds.delete(id);
+        }
+        else {
+            pendingIdOwners.set(id, n);
+        }
+    }
+    // Only evict the path cache when this invocation populated it. A cache-hit
+    // denial must not evict a path entry populated by another call.
+    const remaining = pendingPrefetchDeliveries.get(key);
+    const hasRemainingOwner = !!remaining && remaining.length > 0;
+    if (rec.populatedPathCache && !hasRemainingOwner) {
+        prefetchedPaths.delete(key);
+    }
+}
+/**
+ * Release a warm prefetch claim without pinning delivered ids as
+ * caller-confirmed. Keeps the path cache so subagent prompt warming can still
+ * reuse it, but frees owner counts so future real deliveries are not blocked.
+ */
+export function releasePrefetchDelivery(namespace, filePath, handle) {
+    const normalized = filePath.trim();
+    if (!normalized)
+        return;
+    const key = `${namespace}:${normalized}`;
+    const rec = takePendingDelivery(key, handle);
+    if (rec === undefined)
+        return;
+    for (const id of rec.claimed) {
+        const n = (pendingIdOwners.get(id) ?? 1) - 1;
+        if (n <= 0) {
+            pendingIdOwners.delete(id);
+            if (!confirmedInjectedIds.has(id))
+                injectedMemoryIds.delete(id);
+        }
+        else {
+            pendingIdOwners.set(id, n);
+        }
+    }
+    // Intentionally do NOT pin rec.delivered and do NOT delete prefetchedPaths.
 }
 async function recallMemoriesForSubagentFile(namespace, filePath, seenInPrompt) {
     const normalized = filePath.trim();
@@ -5974,7 +6173,7 @@ const MEMORY_MUTATION_TOOLS = new Set([
     'neurostrata_supersede_memory',
     'neurostrata_update_memory'
 ]);
-function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
+function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint) {
     if (!TASK_MUTATION_TOOLS.has(toolName) &&
         !MEMORY_MUTATION_TOOLS.has(toolName))
         return;
@@ -5984,15 +6183,24 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
     if (sessionId)
         activeSessionId = sessionId;
     const taskId = asString(payloadArgs.id);
+    const resetSessionId = sessionId ?? activeSessionId;
+    const resetTaskId = taskId ?? activeTaskId;
+    const resetWorktree = asString(payloadArgs.worktree) ??
+        asString(outerInput?.worktree) ??
+        asString(outerInput?.cwd) ??
+        worktreeHint;
     if (toolName === 'neurostrata_task_claim' ||
         toolName === 'neurostrata_task_complete' ||
         payloadArgs.note !== undefined) {
-        mutationsSinceNote = 0;
+        resetMutationsSinceNote(resetSessionId, resetTaskId, resetWorktree);
     }
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
         prefetchedPaths.clear();
         injectedMemoryIds.clear();
+        pendingPrefetchDeliveries.clear();
+        pendingIdOwners.clear();
+        confirmedInjectedIds.clear();
         subagentFileRecallCache.clear();
         return;
     }
@@ -6015,23 +6223,82 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput) {
 export let activeSessionId = null;
 export let activeTaskId = null;
 export let mutationsSinceNote = 0;
+/**
+ * Per-(session, task, worktree) Breath mutation counters (#572) so mutations
+ * in distinct worktrees or by distinct subagents do not share a scalar counter.
+ */
+export const mutationsByScope = new Map();
+function mutationWorktreeRoot(worktreeOrFile, fallbackWorktree) {
+    const candidate = (worktreeOrFile ?? fallbackWorktree ?? '').trim();
+    if (!candidate)
+        return effectiveProjectRoot(config);
+    const top = checkoutTop(candidate);
+    if (top)
+        return canonicalPath(top) ?? top;
+    return canonicalPath(candidate) ?? candidate;
+}
+function mutationScopeKey(sessionId, taskId, worktree) {
+    return JSON.stringify([
+        (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+            '__default_session__',
+        (taskId ?? activeTaskId ?? '__default_task__').trim() || '__default_task__',
+        mutationWorktreeRoot(worktree)
+    ]);
+}
+export function getMutationsSinceNote(sessionId, taskId, worktree) {
+    return (mutationsByScope.get(mutationScopeKey(sessionId, taskId, worktree)) ?? 0);
+}
+function bumpMutationsSinceNote(sessionId, taskId, worktree) {
+    const key = mutationScopeKey(sessionId, taskId, worktree);
+    const next = (mutationsByScope.get(key) ?? 0) + 1;
+    mutationsByScope.set(key, next);
+    mutationsSinceNote = next;
+    return next;
+}
+function resetMutationsSinceNote(sessionId, taskId, worktree) {
+    const sid = (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+        '__default_session__';
+    const tid = (taskId ?? activeTaskId ?? '__default_task__').trim() || '__default_task__';
+    if (worktree && worktree.trim() !== '') {
+        mutationsByScope.set(mutationScopeKey(sid, tid, worktree), 0);
+    }
+    for (const existingKey of Array.from(mutationsByScope.keys())) {
+        try {
+            const [kSid, kTid] = JSON.parse(existingKey);
+            if (kSid === sid && kTid === tid) {
+                mutationsByScope.set(existingKey, 0);
+            }
+        }
+        catch {
+            // ignore malformed key
+        }
+    }
+    mutationsSinceNote = 0;
+}
 export function resetState() {
     activeSessionId = null;
     activeTaskId = null;
     mutationsSinceNote = 0;
+    mutationsByScope.clear();
     cachedTaskInjection.clear();
     subagentFileRecallCache.clear();
     pendingPrefetchDeliveries.clear();
     prefetchedPaths.clear();
     injectedMemoryIds.clear();
+    pendingPrefetchDeliveries.clear();
+    pendingIdOwners.clear();
+    confirmedInjectedIds.clear();
     resetAllSessionEpochs();
 }
 export function resetClientForTesting() {
     mcpClient = undefined;
     resetState();
 }
-export function getTrackingState() {
-    return { activeTaskId, activeSessionId, mutationsSinceNote };
+export function getTrackingState(worktree) {
+    const count = worktree && worktree.trim() !== ''
+        ? getMutationsSinceNote(activeSessionId, activeTaskId, worktree)
+        : mutationsSinceNote;
+    return { activeTaskId, activeSessionId, mutationsSinceNote: count };
 }
 // ──────────────────────────────────────────────────────────────────────
 // Daemon memory advisory (#140)
@@ -6657,10 +6924,12 @@ const executeAfterHandler = async (output, secondArg) => {
             const seen = sessionSeenFiles(sessionId);
             if (!seen.has(dedupKey)) {
                 let snippets = [];
+                const delivery = {};
                 try {
                     snippets = await prefetchMemoriesForFile(config.namespace, fp, {
                         recordLedgerDir: config.projectRoot,
-                        resolved
+                        resolved,
+                        delivery
                     });
                     // Only mark the path as seen once the prefetch has actually run;
                     // a failed/empty prefetch leaves the path unmarked so a retry
@@ -6670,8 +6939,12 @@ const executeAfterHandler = async (output, secondArg) => {
                 catch {
                     snippets = [];
                 }
+                // Settle unconditionally, as the other handler sites do: an
+                // all-shared-claims prefetch returns no snippets, but its claims
+                // still have to be released or their owner counts leak (F5).
+                if (delivery.handle)
+                    confirmPrefetchDelivery(config.namespace, fp, delivery.handle);
                 if (snippets.length > 0) {
-                    confirmPrefetchDelivery(config.namespace, fp);
                     let block = `[NeuroStrata File Context — ${resolved.path ?? fp}]\n${snippets.join('\n')}`;
                     if (scope)
                         block = await dehydrateWorkingSetRecall(scope, block);
@@ -6782,7 +7055,10 @@ const executeBeforeHandler = async (input) => {
         if (inspection.taskClaimed ||
             inspection.taskCompleted ||
             inspection.note !== undefined) {
-            mutationsSinceNote = 0;
+            resetMutationsSinceNote(inspection.sessionId ?? hostSessionId ?? activeSessionId, inspection.id ?? activeTaskId, asString(args.worktree) ??
+                asString(args.cwd) ??
+                asString(args.workdir) ??
+                effectiveProjectRoot(config));
         }
         if (inspection.taskCompleted) {
             if (activeTaskId)
@@ -6793,14 +7069,26 @@ const executeBeforeHandler = async (input) => {
             cachedTaskInjection.clear();
             prefetchedPaths.clear();
             injectedMemoryIds.clear();
+            pendingPrefetchDeliveries.clear();
+            pendingIdOwners.clear();
+            confirmedInjectedIds.clear();
             subagentFileRecallCache.clear();
         }
         for (const fp of inspection.queriedFiles) {
             try {
+                const delivery = {};
                 await prefetchMemoriesForFile(config.namespace, fp, {
                     recordLedgerDir: config.projectRoot,
-                    projectRoot: config.projectRoot
+                    projectRoot: config.projectRoot,
+                    delivery
                 });
+                // Cache warming delivers to nobody: its point is the subagent
+                // recall cache the prefetch fills. Settle the claim immediately so
+                // warmed ids do not sit in the session dedup under owner counts no
+                // later settle can ever decrement (W3), but do not pin delivered ids
+                // as caller-confirmed before any caller consumes the snippet.
+                if (delivery.handle)
+                    releasePrefetchDelivery(config.namespace, fp, delivery.handle);
             }
             catch {
                 // prefetch never blocks execution
@@ -6808,12 +7096,15 @@ const executeBeforeHandler = async (input) => {
         }
     }
     // Track native task mutation tools (claim/update/complete) and memory mutations.
-    trackNativeTaskToolCall(toolName, firstRecord(args, altArgs), asRecord(input));
+    trackNativeTaskToolCall(toolName, firstRecord(args, altArgs), asRecord(input), effectiveProjectRoot(config));
     // Memory mutation tools (archive/add/update) invalidate all cached prompts and file recall.
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
         prefetchedPaths.clear();
         injectedMemoryIds.clear();
+        pendingPrefetchDeliveries.clear();
+        pendingIdOwners.clear();
+        confirmedInjectedIds.clear();
         subagentFileRecallCache.clear();
     }
     // Enhancement 1: resolve active task from daemon before subagent injection & mutating guard.
@@ -6854,6 +7145,7 @@ const executeBeforeHandler = async (input) => {
     let filePath;
     let recallPath;
     const resolved = {};
+    const delivery = {};
     if (isFileTouchTool(toolName)) {
         filePath = extractFilePath(args, altArgs, input?.input);
         if (filePath) {
@@ -6862,7 +7154,8 @@ const executeBeforeHandler = async (input) => {
                 snippets = await prefetchMemoriesForFile(config.namespace, recallPath, {
                     recordLedgerDir: config.projectRoot,
                     projectRoot: config.projectRoot,
-                    resolved
+                    resolved,
+                    delivery
                 });
             }
             catch {
@@ -6881,7 +7174,7 @@ const executeBeforeHandler = async (input) => {
         if (block)
             enqueuePendingRecall(block, asRecord(input), args);
         if (recallPath)
-            confirmPrefetchDelivery(config.namespace, recallPath);
+            confirmPrefetchDelivery(config.namespace, recallPath, delivery.handle);
         return { additionalContext: block, neurostrataContext: block, snippets };
     }
     // Mutating tool guard (fail closed). A provably read-only / verification
@@ -6897,20 +7190,20 @@ const executeBeforeHandler = async (input) => {
             : null;
         const guardPayload = rawStringInput ?? payload;
         const shellExempt = isZeroActionExemptShellPayload(toolName, payload);
+        const projectRoot = effectiveProjectRoot(config);
+        const cwd = asString(args.cwd) ?? asString(args.workdir) ?? projectRoot;
+        const session_id = asString(input?.session_id) ??
+            asString(input?.sessionID) ??
+            activeSessionId ??
+            undefined;
+        const active_task_id = asString(args.active_task_id) ?? activeTaskId;
+        const targetFilePath = filePath ?? extractFilePath(args, altArgs, input?.input);
+        const resolvedTargetPath = targetFilePath
+            ? absoluteToolPath(targetFilePath, cwd)
+            : undefined;
+        const worktree = mutationWorktreeRoot(asString(args.worktree) ?? resolvedTargetPath, cwd);
+        const scopedMutations = getMutationsSinceNote(session_id, active_task_id, worktree);
         if (config.strictMode) {
-            const call = {
-                name: toolName,
-                args,
-                session_id: asString(input?.session_id) ??
-                    asString(input?.sessionID) ??
-                    activeSessionId ??
-                    undefined
-            };
-            const projectRoot = effectiveProjectRoot(config);
-            const cwd = asString(args.cwd) ?? asString(args.workdir) ?? projectRoot;
-            const session_id = call.session_id;
-            const active_task_id = asString(args.active_task_id) ?? activeTaskId;
-            const worktree = asString(args.worktree) ?? cwd;
             if (!mcpClient) {
                 throw new Error(`Guard validation unavailable (NeuroStrata core degraded): no MCP client`);
             }
@@ -6925,7 +7218,7 @@ const executeBeforeHandler = async (input) => {
                     cwd,
                     is_mutating: !shellExempt,
                     use_sandbox: false,
-                    mutations_since_note: mutationsSinceNote
+                    mutations_since_note: scopedMutations
                 });
                 const result = parseGuardValidate(text);
                 if (result.verdict === 'reject') {
@@ -6941,7 +7234,7 @@ const executeBeforeHandler = async (input) => {
                 // prefetch dedup state is rolled back: an allowed retry must still
                 // see the governing rules.
                 if (recallPath)
-                    restorePrefetchDelivery(config.namespace, recallPath);
+                    restorePrefetchDelivery(config.namespace, recallPath, delivery.handle);
                 if (message.includes('Zero-Action Start violation:') ||
                     message.includes('Guard rejected'))
                     throw err;
@@ -6949,10 +7242,10 @@ const executeBeforeHandler = async (input) => {
             }
         }
         if (!shellExempt)
-            mutationsSinceNote++;
+            bumpMutationsSinceNote(session_id, active_task_id, worktree);
     }
     if (recallPath)
-        confirmPrefetchDelivery(config.namespace, recallPath);
+        confirmPrefetchDelivery(config.namespace, recallPath, delivery.handle);
     if (block) {
         enqueuePendingRecall(block, asRecord(input), args);
         return { additionalContext: block, neurostrataContext: block, snippets };
@@ -7040,7 +7333,7 @@ async function negotiateCapabilities() {
     if (!mcpClient)
         return;
     try {
-        const available = new Set(await mcpClient.listToolNames());
+        const available = new Set(await mcpClient.listToolNames(STARTUP_CAPABILITY_TIMEOUT_MS));
         const missing = REQUIRED_TOOLS.filter((t) => !available.has(t));
         setStatus({
             state: missing.length > 0 ? 'degraded' : 'ready',
@@ -7083,7 +7376,7 @@ export async function handleHookEvent(event) {
         addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config));
         stampHarnessSessionId(toolNameRaw, toolInput, asString(event.session_id) ?? asString(event.sessionID));
         // Track native task mutation tools (claim/update/complete) for state bookkeeping.
-        trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event));
+        trackNativeTaskToolCall(toolNameRaw, firstRecord(toolInput), asRecord(event), asString(event.cwd) ?? effectiveProjectRoot(config));
         // Code execution: inspect OpenCode V2 Code Mode to update task/session state.
         if (isCodeExecTool(toolNameRaw)) {
             const code = String(toolInput.code ?? asRecord(toolInput.input)?.code ?? '');
@@ -7101,7 +7394,13 @@ export async function handleHookEvent(event) {
             if (inspection.taskClaimed ||
                 inspection.taskCompleted ||
                 inspection.note !== undefined) {
-                mutationsSinceNote = 0;
+                resetMutationsSinceNote(inspection.sessionId ??
+                    asString(event.session_id) ??
+                    asString(event.sessionID) ??
+                    activeSessionId, inspection.id ?? activeTaskId, asString(toolInput.worktree) ??
+                    asString(toolInput.cwd) ??
+                    asString(event.cwd) ??
+                    effectiveProjectRoot(config));
             }
             if (inspection.taskCompleted) {
                 if (activeTaskId)
@@ -7112,11 +7411,20 @@ export async function handleHookEvent(event) {
                 cachedTaskInjection.clear();
                 prefetchedPaths.clear();
                 injectedMemoryIds.clear();
+                pendingPrefetchDeliveries.clear();
+                pendingIdOwners.clear();
+                confirmedInjectedIds.clear();
                 subagentFileRecallCache.clear();
             }
             for (const fp of inspection.queriedFiles) {
                 try {
-                    await prefetchMemoriesForFile(config.namespace, fp);
+                    const delivery = {};
+                    await prefetchMemoriesForFile(config.namespace, fp, { delivery });
+                    // Warming delivers to nobody, so settle the claim immediately
+                    // instead of leaking owner counts (W3), but do not pin delivered ids
+                    // as caller-confirmed before any caller consumes the snippet.
+                    if (delivery.handle)
+                        releasePrefetchDelivery(config.namespace, fp, delivery.handle);
                 }
                 catch {
                     // prefetch never blocks execution
@@ -7139,13 +7447,14 @@ export async function handleHookEvent(event) {
         // File-touch tools: prefetch governing memories, build recall block.
         let recallBlock;
         let recalledFilePath;
+        const delivery = {};
         if (isFileTouchTool(toolNameRaw)) {
             const filePath = extractFilePath(toolInput, undefined, toolInputRaw);
             if (filePath) {
                 recalledFilePath = absoluteToolPath(filePath, asString(event.cwd) ?? process.cwd());
                 try {
                     const resolved = {};
-                    const snippets = await prefetchMemoriesForFile(config.namespace, recalledFilePath, { resolved });
+                    const snippets = await prefetchMemoriesForFile(config.namespace, recalledFilePath, { resolved, delivery });
                     if (snippets.length > 0)
                         recallBlock = formatFileTouchRecallBlock(resolved.path ?? recalledFilePath, snippets);
                 }
@@ -7160,7 +7469,7 @@ export async function handleHookEvent(event) {
         // the rules that blocked it.
         const denyWithRecall = (reason) => {
             if (recalledFilePath)
-                restorePrefetchDelivery(config.namespace, recalledFilePath);
+                restorePrefetchDelivery(config.namespace, recalledFilePath, delivery.handle);
             return {
                 ...(recallBlock ? { systemMessage: recallBlock } : {}),
                 hookSpecificOutput: {
@@ -7191,15 +7500,22 @@ export async function handleHookEvent(event) {
                 ? toolInputRaw
                 : payload;
             const shellExempt = isZeroActionExemptShellPayload(toolNameRaw, payload);
+            const projectRoot = effectiveProjectRoot(config);
+            const cwd = asString(callArgs.cwd) ??
+                asString(callArgs.workdir) ??
+                asString(event.cwd) ??
+                projectRoot;
+            const session_id = asString(callArgs.session_id) ??
+                asString(event.session_id) ??
+                activeSessionId ??
+                undefined;
+            const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId;
+            const targetFilePath = extractFilePath(toolInput, undefined, toolInputRaw);
+            const resolvedTargetPath = recalledFilePath ??
+                (targetFilePath ? absoluteToolPath(targetFilePath, cwd) : undefined);
+            const worktree = mutationWorktreeRoot(asString(callArgs.worktree) ?? resolvedTargetPath, cwd);
+            const scopedMutations = getMutationsSinceNote(session_id, active_task_id, worktree);
             if (config.strictMode) {
-                const projectRoot = effectiveProjectRoot(config);
-                const cwd = asString(callArgs.cwd) ?? asString(callArgs.workdir) ?? projectRoot;
-                const session_id = asString(callArgs.session_id) ??
-                    asString(event.session_id) ??
-                    activeSessionId ??
-                    undefined;
-                const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId;
-                const worktree = asString(callArgs.worktree) ?? cwd;
                 try {
                     if (!mcpClient)
                         throw new Error('no MCP client');
@@ -7213,7 +7529,7 @@ export async function handleHookEvent(event) {
                         cwd,
                         is_mutating: !shellExempt,
                         use_sandbox: false,
-                        mutations_since_note: mutationsSinceNote
+                        mutations_since_note: scopedMutations
                     });
                     const result = parseGuardValidate(text);
                     if (result.verdict === 'reject') {
@@ -7233,10 +7549,10 @@ export async function handleHookEvent(event) {
                 }
             }
             if (!shellExempt)
-                mutationsSinceNote++;
+                bumpMutationsSinceNote(session_id, active_task_id, worktree);
         }
         if (recalledFilePath)
-            confirmPrefetchDelivery(config.namespace, recalledFilePath);
+            confirmPrefetchDelivery(config.namespace, recalledFilePath, delivery.handle);
         return {
             ...(recallBlock ? { systemMessage: recallBlock } : {}),
             hookSpecificOutput: {
@@ -7315,7 +7631,49 @@ function createHermesShim() {
     let activeSessionId = null;
     let activeTaskId = null;
     let mutationsSinceNote = 0;
+    const mutationsByScope = new Map();
     let executeRegistered = false;
+    function mutationScopeKey(sessionId, taskId, worktree) {
+        const wt = (worktree ?? sessionProjectDir ?? process.cwd()).trim() || process.cwd();
+        return JSON.stringify([
+            (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+                '__default_session__',
+            (taskId ?? activeTaskId ?? '__default_task__').trim() ||
+                '__default_task__',
+            canonicalRoot(wt) ?? wt
+        ]);
+    }
+    function getMutationsSinceNote(sessionId, taskId, worktree) {
+        return (mutationsByScope.get(mutationScopeKey(sessionId, taskId, worktree)) ?? 0);
+    }
+    function bumpMutationsSinceNote(sessionId, taskId, worktree) {
+        const key = mutationScopeKey(sessionId, taskId, worktree);
+        const next = (mutationsByScope.get(key) ?? 0) + 1;
+        mutationsByScope.set(key, next);
+        mutationsSinceNote = next;
+        return next;
+    }
+    function resetMutationsSinceNote(sessionId, taskId, worktree) {
+        const sid = (sessionId ?? activeSessionId ?? '__default_session__').trim() ||
+            '__default_session__';
+        const tid = (taskId ?? activeTaskId ?? '__default_task__').trim() ||
+            '__default_task__';
+        if (worktree && worktree.trim() !== '') {
+            mutationsByScope.set(mutationScopeKey(sid, tid, worktree), 0);
+        }
+        for (const existingKey of Array.from(mutationsByScope.keys())) {
+            try {
+                const [kSid, kTid] = JSON.parse(existingKey);
+                if (kSid === sid && kTid === tid) {
+                    mutationsByScope.set(existingKey, 0);
+                }
+            }
+            catch {
+                // ignore malformed key
+            }
+        }
+        mutationsSinceNote = 0;
+    }
     const HERMES_FILE_TOOLS = [
         'read_file',
         'read',
@@ -7452,6 +7810,7 @@ function createHermesShim() {
         activeSessionId = null;
         activeTaskId = null;
         mutationsSinceNote = 0;
+        mutationsByScope.clear();
     }
     async function injectSubagent(input) {
         const name = toolName(input);
@@ -7520,14 +7879,15 @@ function createHermesShim() {
         };
     }
     async function runMutatingToolGuard(call) {
+        const { session_id, active_task_id, worktree } = callState(call);
+        const scopedMutations = getMutationsSinceNote(session_id, active_task_id, worktree);
         if (!config.strictMode) {
-            mutationsSinceNote++;
+            bumpMutationsSinceNote(session_id, active_task_id, worktree);
             return { verdict: 'pass' };
         }
         const actionType = call.name;
         const payload = JSON.stringify(call.args);
         const cwd = process.cwd();
-        const { session_id, active_task_id, worktree } = callState(call);
         try {
             if (!mcpClient)
                 throw new Error('NeuroStrata MCP client not initialized');
@@ -7541,7 +7901,7 @@ function createHermesShim() {
                 cwd,
                 is_mutating: true,
                 use_sandbox: false,
-                mutations_since_note: mutationsSinceNote
+                mutations_since_note: scopedMutations
             });
             const result = parseGuardValidate(text);
             if (result.verdict === 'reject') {
@@ -7574,7 +7934,7 @@ function createHermesShim() {
             }
             return { verdict: 'unavailable', message };
         }
-        mutationsSinceNote++;
+        bumpMutationsSinceNote(session_id, active_task_id, worktree);
         return { verdict: 'pass' };
     }
     async function beforeTool(input) {
@@ -7589,13 +7949,19 @@ function createHermesShim() {
                 asString(input?.filePath) ??
                 asString(input?.path);
             if (filePath) {
+                const delivery = {};
                 try {
-                    const snippets = await prefetchMemoriesForFile(config.namespace, filePath, { projectRoot: sessionProjectDir });
+                    const snippets = await prefetchMemoriesForFile(config.namespace, filePath, { projectRoot: sessionProjectDir, delivery });
                     if (snippets.length > 0) {
                         console.info(`[NeuroStrata] File-touch recall for ${filePath}\n${snippets.join('\n')}`);
+                        confirmPrefetchDelivery(config.namespace, filePath, delivery.handle);
+                    }
+                    else {
+                        restorePrefetchDelivery(config.namespace, filePath, delivery.handle);
                     }
                 }
                 catch (error) {
+                    restorePrefetchDelivery(config.namespace, filePath, delivery.handle);
                     console.warn('[NeuroStrata] File-touch prefetch failed', {
                         file: filePath,
                         error: String(error)
@@ -7617,7 +7983,7 @@ function createHermesShim() {
             if (name === 'neurostrata_task_claim' ||
                 name === 'neurostrata_task_complete' ||
                 args.note !== undefined) {
-                mutationsSinceNote = 0;
+                resetMutationsSinceNote(sessionId ?? activeSessionId, taskId ?? activeTaskId, asString(args.worktree) ?? sessionProjectDir ?? process.cwd());
             }
             if (name === 'neurostrata_task_complete')
                 activeTaskId = null;

@@ -302,6 +302,17 @@ enum Commands {
         namespace: Option<String>,
     },
 
+    /// Migrate legacy tilde-escaped taxonomy thesis/concept row IDs to DR-2-safe
+    /// canonical IDs (#468). Idempotent; retires legacy rows atomically.
+    MigrateTaxonomyIds {
+        /// Limit migration to one namespace (default: all namespaces)
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Report what would change without writing
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Run an external plugin or helper, explicitly
     ///
     /// This used to happen implicitly for any unrecognised subcommand, which
@@ -3840,6 +3851,65 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn run_migrate_taxonomy_ids(
+    store: Arc<dyn crate::traits::VectorStore>,
+    scope: Option<&str>,
+    dry_run: bool,
+) -> anyhow::Result<()> {
+    let ls = crate::traits::VectorStore::as_any(&*store)
+        .downcast_ref::<crate::store::ladybug::LadybugStore>()
+        .ok_or_else(|| {
+            anyhow::anyhow!("migrate-taxonomy-ids requires the local LadybugDB store")
+        })?;
+
+    let mut namespaces = ls.list_namespaces().await?;
+    namespaces.sort();
+    if let Some(want) = scope {
+        if !namespaces.iter().any(|n| n.eq_ignore_ascii_case(want)) {
+            anyhow::bail!(
+                "no namespace '{}' here; known: {:?}. Refusing unscoped migration.",
+                want,
+                namespaces
+            );
+        }
+        namespaces.retain(|n| n.eq_ignore_ascii_case(want));
+    }
+
+    let mut summary = crate::rdf::taxonomy::LegacyTaxonomyMigrationSummary::default();
+    for ns in &namespaces {
+        let report = crate::rdf::taxonomy::migrate_legacy_taxonomy_row_ids(ls, ns, dry_run)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+        summary.scanned += report.scanned;
+        summary.migrated += report.migrated;
+        summary.skipped += report.skipped;
+        summary.conflicts += report.conflicts;
+        summary.failed += report.failed;
+        println!(
+            "namespace={} scanned={} migrated={} skipped={} conflicts={} failed={}{}",
+            report.namespace,
+            report.scanned,
+            report.migrated,
+            report.skipped,
+            report.conflicts,
+            report.failed,
+            if dry_run { " (dry-run)" } else { "" }
+        );
+        for detail in &report.details {
+            println!("  - {detail}");
+        }
+        summary.namespaces.push(report);
+    }
+    println!(
+        "TOTAL scanned={} migrated={} skipped={} conflicts={} failed={}",
+        summary.scanned, summary.migrated, summary.skipped, summary.conflicts, summary.failed
+    );
+    if summary.conflicts > 0 || summary.failed > 0 {
+        anyhow::bail!("taxonomy id migration completed with conflicts/failures");
+    }
+    Ok(())
+}
+
 async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()> {
     // Read-only by design: it names what an upgrade left
     // behind and how to fix it, and touches nothing itself.
@@ -4256,6 +4326,80 @@ mod tests {
         outcome
     }
 
+    /// `#212a`: the staging step creates its destination exclusively and
+    /// refuses a symlink there rather than writing through it.
+    #[cfg(unix)]
+    #[test]
+    fn stage_snapshot_member_refuses_a_symlinked_destination() {
+        let root = std::env::temp_dir().join(format!("mcp-stage-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let from = root.join("member");
+        std::fs::write(&from, b"store-bytes").unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let stage = root.join("member-0");
+        std::os::unix::fs::symlink(&victim, &stage).unwrap();
+
+        let err = stage_snapshot_member(&from, &stage)
+            .expect_err("a symlinked stage destination is refused");
+        assert!(
+            err.to_string().contains("symlink"),
+            "the refusal names the symlink: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"untouched",
+            "nothing is written through the rejected link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&stage)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the refused entry is left in place, not unlinked"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#212a` review finding: a refused restore must not delete a foreign
+    /// entry at a stage path. Staging now lives inside a private directory, so
+    /// a link planted at the old sibling path is neither followed nor removed.
+    #[cfg(unix)]
+    #[test]
+    fn restore_copy_leaves_a_foreign_stage_symlink_alone() {
+        let root = std::env::temp_dir().join(format!("mcp-restore-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+        // A directory where the WAL companion belongs fails the staging step.
+        std::fs::create_dir_all(snapshot.join("ladybug.store.wal")).unwrap();
+
+        let target = root.join("restored");
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        let foreign = root.join(format!("restored.restore-tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &foreign).unwrap();
+
+        let _ = copy_snapshot_into_place(&snapshot, &target)
+            .expect_err("the WAL member is a directory");
+        assert!(
+            std::fs::symlink_metadata(&foreign)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "a foreign entry at the legacy stage path survives the failed restore"
+        );
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"untouched",
+            "the foreign link's target is never written"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn copy_snapshot_into_place_is_failure_atomic_and_cleans_up_on_error() {
         // Issue #87: a companion copy that fails midway must not leave the
@@ -4286,15 +4430,9 @@ mod tests {
         );
         assert!(
             !root
-                .join(format!("restored.restore-tmp-{}", std::process::id()))
+                .join(format!(".restored.restore-{}", std::process::id()))
                 .exists(),
-            "the staged store copy is removed on failure"
-        );
-        assert!(
-            !root
-                .join(format!("restored.wal.restore-tmp-{}", std::process::id()))
-                .exists(),
-            "the staged WAL copy is removed on failure"
+            "the private staging directory is removed on failure"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4336,6 +4474,121 @@ mod tests {
                 .join(format!("restored.restore-tmp-{}", std::process::id()))
                 .exists(),
             "the staged store copy is removed on refusal"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_snapshot_into_place_refuses_a_preexisting_stage_directory() {
+        // #212a review finding (Codex P1): a directory already sitting at
+        // the predictable staging path `.{name}.restore-<pid>` is not
+        // ours by construction — a crashed restore's leftover is
+        // indistinguishable from a foreign directory — so the restore
+        // must refuse it and leave its contents exactly as found
+        // instead of recursively deleting them.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stage-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        let stage_dir = root.join(format!(".restored.restore-{}", std::process::id()));
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let foreign = stage_dir.join("foreign.txt");
+        std::fs::write(&foreign, b"not yours").unwrap();
+
+        let err = copy_snapshot_into_place(&snapshot, &target)
+            .expect_err("a pre-existing staging directory is refused");
+        assert!(
+            err.to_string().contains("already exists"),
+            "the refusal names the pre-existing path: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&foreign).unwrap(),
+            b"not yours",
+            "the foreign file inside the staging directory survives the refusal"
+        );
+        assert!(
+            !target.exists(),
+            "no store is installed when the staging directory is refused"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_snapshot_into_place_refuses_a_symlinked_stage_path() {
+        // #212a review finding (Codex P1): a symlink at the staging
+        // path is a pre-existing entry too. `Path::exists` follows the
+        // link, so the old code passed the path to `remove_dir_all`;
+        // the refusal must key on `symlink_metadata` and leave both
+        // the link and its target alone.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stage-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        let victim = root.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("precious.txt"), b"untouched").unwrap();
+        let stage_link = root.join(format!(".restored.restore-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &stage_link).unwrap();
+
+        let err = copy_snapshot_into_place(&snapshot, &target)
+            .expect_err("a symlinked staging path is refused");
+        assert!(
+            err.to_string().contains("already exists"),
+            "the refusal names the pre-existing path: {err}"
+        );
+        assert_eq!(
+            std::fs::read(victim.join("precious.txt")).unwrap(),
+            b"untouched",
+            "nothing is deleted through the refused link"
+        );
+        assert!(
+            std::fs::symlink_metadata(&stage_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the refused link is left in place, not unlinked"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_snapshot_into_place_refuses_a_file_at_the_stage_path() {
+        // #212a review finding (Codex P1): a regular file at the
+        // staging path is refused with the same message, not passed
+        // to a deletion attempt that fails with a misleading error.
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stage-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        let stage_file = root.join(format!(".restored.restore-{}", std::process::id()));
+        std::fs::write(&stage_file, b"someone else's file").unwrap();
+
+        let err = copy_snapshot_into_place(&snapshot, &target)
+            .expect_err("a file at the staging path is refused");
+        assert!(
+            err.to_string().contains("already exists"),
+            "the refusal names the pre-existing path: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&stage_file).unwrap(),
+            b"someone else's file",
+            "the file at the staging path is left byte-identical"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8361,6 +8614,28 @@ fn ensure_snapshot_verified(dir: &std::path::Path) -> anyhow::Result<()> {
     }
 }
 
+/// Stage one snapshot member beside its target under the same hardened rules
+/// as WAL preservation (`#212a`): the staged file is created exclusively
+/// (`create_new`), mode 0600, and is never opened through a symlink.
+///
+/// A leftover regular stage file from a crashed restore is removed first, so
+/// one interrupted run cannot wedge every later restore; a symlinked stage path
+/// is refused instead of unlinked or written through.
+fn stage_snapshot_member(from: &std::path::Path, stage: &std::path::Path) -> std::io::Result<u64> {
+    match std::fs::symlink_metadata(stage) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to stage through symlink path {stage:?}"),
+            ));
+        }
+        Ok(_) => std::fs::remove_file(stage)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    crate::store::ladybug::copy_regular_file_create_new_0600(from, stage)
+}
+
 /// Copy a snapshot's files into place for a restore: the store file, its
 /// WAL under the role the snapshot recorded, the checkpoint shadow and its
 /// pinned marker, and the store-state sidecar. Extracted from the Restore arm
@@ -8498,19 +8773,67 @@ fn copy_snapshot_into_place(
         }
     }
 
-    // Step A: stage every member the snapshot carries beside the target.
+    // Step A: stage every member the snapshot carries inside a private
+    // staging directory beside the target.
+    //
+    // The directory is created 0700, so no other account can add or replace an
+    // entry inside it between the checksum re-hash and the rename: the file
+    // that is verified is the file that is installed. A same-account actor can
+    // still move the directory itself, but every rename then fails and the
+    // restore aborts instead of installing bytes nobody verified. Nothing
+    // outside this directory is ever removed, so a foreign entry at a stage
+    // path we refuse is left exactly as found.
+    let stage_dir = match target.file_name().and_then(|n| n.to_str()) {
+        Some(name) => target
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(format!(".{name}.restore-{pid}")),
+        None => {
+            return Err(anyhow::anyhow!(
+                "cannot stage a restore for a target without a file name: {}",
+                target.display()
+            ))
+        }
+    };
+    // Refuse a pre-existing stage path (#212a review, Codex P1): the
+    // directory name is predictable (the pid is public), and nothing
+    // distinguishes a crashed restore's leftover from a foreign
+    // directory, so the previous behaviour — recursively deleting
+    // whatever already sat there on an "ours by construction"
+    // assumption — could destroy unrelated contents. `symlink_metadata`
+    // is the probe: it reports a directory, a plain file, and a symlink
+    // (including a dangling one, which `exists()` follows past) alike,
+    // and any of them refuses the restore with the entry left exactly
+    // as found. A leftover from a crashed restore of this same build is
+    // refused too; the operator removes it by hand, which is the
+    // deliberate price of never deleting a directory this restore did
+    // not create.
+    if std::fs::symlink_metadata(&stage_dir).is_ok() {
+        return Err(anyhow::anyhow!(
+            "the restore staging directory {} already exists; this restore did not create it and will not remove it — if it is the leftover of a crashed restore, remove it manually and retry",
+            stage_dir.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::DirBuilder::new().create(&stage_dir)?;
+
     let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     let mut staged_from: Vec<std::path::PathBuf> = Vec::new();
     for (index, (from, to)) in members.iter().enumerate() {
         if index > 0 && !from.exists() {
             continue;
         }
-        let stage = appended(to, &format!(".restore-tmp-{pid}"));
-        if let Err(e) = std::fs::copy(from, &stage) {
-            for (_, staged_path) in &staged {
-                let _ = std::fs::remove_file(staged_path);
-            }
-            let _ = std::fs::remove_file(&stage);
+        let stage = stage_dir.join(format!("member-{index}"));
+        if let Err(e) = stage_snapshot_member(from, &stage) {
+            // Remove only our own directory. The member that was refused is
+            // left untouched: the previous staging copy unlinked whatever sat
+            // at the stage path, including the symlink it had just rejected.
+            let _ = std::fs::remove_dir_all(&stage_dir);
             return Err(e.into());
         }
         staged.push((to.clone(), stage));
@@ -8561,9 +8884,7 @@ fn copy_snapshot_into_place(
             Ok(())
         })();
         if let Err(e) = staged_check {
-            for (_, staged_path) in &staged {
-                let _ = std::fs::remove_file(staged_path);
-            }
+            let _ = std::fs::remove_dir_all(&stage_dir);
             return Err(e);
         }
     }
@@ -8578,9 +8899,7 @@ fn copy_snapshot_into_place(
         }
         let prev = appended(target, &format!("{}.prev-tmp-{pid}", suffix));
         if let Err(e) = std::fs::rename(&path, &prev) {
-            for (_, staged_path) in &staged {
-                let _ = std::fs::remove_file(staged_path);
-            }
+            let _ = std::fs::remove_dir_all(&stage_dir);
             for (prev_path, dest) in &stashed {
                 let _ = std::fs::rename(prev_path, dest);
             }
@@ -8603,9 +8922,7 @@ fn copy_snapshot_into_place(
         for (prev, dest) in &stashed {
             let _ = std::fs::rename(prev, dest);
         }
-        for (_, stage) in &staged {
-            let _ = std::fs::remove_file(stage);
-        }
+        let _ = std::fs::remove_dir_all(&stage_dir);
     };
 
     for (index, (dest, stage)) in staged.iter().enumerate() {
@@ -8624,6 +8941,8 @@ fn copy_snapshot_into_place(
     for (prev, _) in &stashed {
         let _ = std::fs::remove_file(prev);
     }
+    // The staging directory is empty once every member is renamed into place.
+    let _ = std::fs::remove_dir_all(&stage_dir);
     Ok(())
 }
 
@@ -11332,6 +11651,10 @@ async fn run() -> anyhow::Result<()> {
                     }
                     Commands::Doctor { namespace } => {
                         run_doctor(&read, namespace.as_deref()).await?;
+                    }
+                    Commands::MigrateTaxonomyIds { namespace, dry_run } => {
+                        run_migrate_taxonomy_ids(vector_store.clone(), namespace.as_deref(), dry_run)
+                            .await?;
                     }
                     Commands::Laya { .. } => {
                         unreachable!("handled before store open")

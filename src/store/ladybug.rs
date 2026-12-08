@@ -2315,6 +2315,49 @@ fn cap_lock_path_for(local_path: &std::path::Path) -> std::path::PathBuf {
     canonical_store_path(local_path).with_extension("store-cap.lock")
 }
 
+/// Acquire the cross-process cap lock with a deadline. Uses a try-lock loop so
+/// a bounded caller cannot leak a stuck blocking thread when the lock is held
+/// by another process/handle (#515).
+fn acquire_cap_lock_exclusive(
+    lock_path: &std::path::Path,
+    budget: std::time::Duration,
+) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    // MEDIUM 4822961571: extreme budget values (e.g. huge
+    // NEUROSTRATA_WRITE_TIMEOUT_SECS) make `Instant::now() + budget` overflow
+    // and panic. Use checked_add; on overflow treat the deadline as effectively
+    // unbounded (1 year) rather than already-expired.
+    let deadline = std::time::Instant::now()
+        .checked_add(budget)
+        .unwrap_or_else(|| {
+            std::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)
+        });
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.raw_os_error() == Some(11)
+                    || e.raw_os_error() == Some(35) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for the cross-process cap lock",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Resolve symlinks and `..` components before deriving a shared sidecar
 /// path. A database that does not exist yet has no canonical form, so the
 /// nearest existing ancestor is resolved and the missing tail appended; two
@@ -3555,7 +3598,7 @@ fn sha256_regular_file(path: &std::path::Path) -> Option<[u8; 32]> {
     Some(hasher.finalize().into())
 }
 
-fn copy_regular_file_create_new_0600(
+pub(crate) fn copy_regular_file_create_new_0600(
     src: &std::path::Path,
     dst: &std::path::Path,
 ) -> std::io::Result<u64> {
@@ -6451,6 +6494,11 @@ impl LockedUnknownMigration {
 }
 
 impl LadybugStore {
+    /// The configured embedding dimension for this store.
+    pub fn configured_dimensions(&self) -> usize {
+        self.dimensions
+    }
+
     /// Construct a `LadybugStore` for tests with a small system footprint so
     /// `cargo test` (parallel by default) does not mmap-reserve 8 TiB per
     /// open. The defaults are 512 MiB max database size + 64 MiB buffer
@@ -8016,12 +8064,25 @@ impl LadybugStore {
         let cap_lock_path = incoming_bytes.map(|_| cap_lock_path_for(&local_path));
         let dirty = Arc::clone(&self.dirty);
 
+        // MEDIUM 4822961524: pass the *remaining* time from the outer deadline
+        // into the spawn_blocking cap-lock acquisition instead of starting a fresh
+        // budget, so the worker can't outlive the outer deadline.
+        let outer_deadline = std::time::Instant::now()
+            .checked_add(budget)
+            .unwrap_or_else(|| {
+                std::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)
+            });
+
         // One deadline covers both the wait for the writer's turn and the
         // statement itself. A caller that cannot get the turn hears that the
         // store is busy; a caller that gives up after the statement was
         // dispatched still leaves the dirty mark behind, because the mark is
         // owned by the blocking task rather than by this future.
-        let outcome = bounded(what, budget, true, async move {
+        let outcome = bounded(
+            what,
+            outer_deadline.saturating_duration_since(std::time::Instant::now()),
+            true,
+            async move {
             // One writer at a time, because the engine refuses the second
             // rather than making it wait. The deadline covers this queue too:
             // a caller stuck behind a stalled write hears that the database is
@@ -8036,28 +8097,35 @@ impl LadybugStore {
             // travels into the blocking task, so a caller that gives up at the
             // deadline cannot release the OS lock while the detached engine
             // write is still running.
+            //
+            // Acquisition is deadline-aware: a blocking lock_exclusive() inside
+            // spawn_blocking cannot be cancelled by bounded(), so a contended
+            // cap-lock would leak a stuck blocking thread past the write budget.
+            // Try-lock + short sleeps keeps the guard lifetime semantics while
+            // guaranteeing the blocking task exits by the deadline (#515).
+            // MEDIUM 4822961524: use remaining time from outer deadline for cap-lock
+            // acquisition so the blocking task cannot outlive the write turn budget.
             let cap_guard = if let Some(lock_path) = cap_lock_path {
-                match tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
-                    let file = std::fs::OpenOptions::new()
-                        .create(true)
-                        .truncate(false)
-                        .read(true)
-                        .write(true)
-                        .open(&lock_path)?;
-                    fs2::FileExt::lock_exclusive(&file)?;
-                    Ok(file)
+                let cap_budget = outer_deadline.saturating_duration_since(std::time::Instant::now());
+                // Capture the display path before the closure moves lock_path.
+                let lock_path_display = lock_path.display().to_string();
+                match tokio::task::spawn_blocking(move || {
+                    acquire_cap_lock_exclusive(&lock_path, cap_budget)
                 })
                 .await
                 {
                     Ok(Ok(file)) => Some(std::sync::Arc::new(file)),
                     Ok(Err(e)) => {
+                        // MEDIUM 4822961546: lock timeout is a busy/timeout condition,
+                        // not store full. Use a distinct error so callers can distinguish.
                         return Err(anyhow::anyhow!(
-                            "ERROR [STORE_FULL]: cannot hold the cross-process cap lock ({e})"
+                            "ERROR [CAP_LOCK_BUSY]: cannot hold cross-process cap lock for {} ({e})",
+                            lock_path_display
                         ))
                     }
                     Err(e) => {
                         return Err(anyhow::anyhow!(
-                            "ERROR [STORE_FULL]: the cap-lock task failed ({e})"
+                            "ERROR [CAP_LOCK_TASK_FAILED]: cap-lock spawn_blocking failed ({e})"
                         ))
                     }
                 }
@@ -19063,6 +19131,14 @@ impl VectorStore for LadybugStore {
         Some(self)
     }
 
+    async fn commit_action_batch(
+        &self,
+        namespace: &str,
+        batch: crate::rdf::action::ActionWriteSet,
+    ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+        LadybugStore::commit_action_batch(self, namespace, batch).await
+    }
+
     fn opened_via_recovery(&self) -> bool {
         self.opened_via_recovery()
     }
@@ -26649,7 +26725,9 @@ fn write_timeout() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|s| *s > 0)
         .unwrap_or(30);
-    std::time::Duration::from_secs(secs)
+    // MEDIUM 4822961571: cap at 1 year so `Instant::checked_add` in
+    // acquire_cap_lock_exclusive can never overflow when adding this budget.
+    std::time::Duration::from_secs(secs.min(86_400 * 365))
 }
 
 /// How long a full-store migration may wait. A migration runs the whole store
@@ -29245,6 +29323,38 @@ eurostrata\src\daemon.rs",
             .await
             .expect_err("a failed measurement must refuse the capped write");
         assert!(err.to_string().contains("STORE_FULL"), "{err}");
+    }
+
+    /// #515: a contended cap lock must not block past the acquisition bound.
+    /// The old blocking lock_exclusive() inside spawn_blocking could not be
+    /// cancelled by bounded(), leaking a stuck blocking thread on contention.
+    #[test]
+    fn held_cap_lock_does_not_block_past_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("cap.store-cap.lock");
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&holder).unwrap();
+
+        let budget = std::time::Duration::from_millis(100);
+        let start = std::time::Instant::now();
+        let err = acquire_cap_lock_exclusive(&lock_path, budget)
+            .expect_err("contended cap lock must time out");
+        let elapsed = start.elapsed();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            elapsed >= budget,
+            "should wait until the deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "must not block far past the bound (old bug: indefinite): {elapsed:?}"
+        );
     }
 
     /// PR #453 re-review: the sidecar lock must be derived from the canonical
@@ -53381,6 +53491,305 @@ impl LadybugStore {
         None
     }
 
+    /// Minimal pre-write enrichment for batch-staged memory rows (concept_iri/facets).
+    /// Used by task completion atomic path so completion-written memories carry the
+    /// same metadata enrichment as normal upsert.
+    pub async fn enrich_payload_for_batch(
+        &self,
+        namespace: &str,
+        _id: &str,
+        payload: &mut MemoryPayload,
+    ) {
+        if payload.metadata.is_object() {
+            let now_ts = chrono::Utc::now().timestamp();
+            crate::domain::materialize_facets_bitemporal(
+                &payload.memory_type,
+                &mut payload.metadata,
+                now_ts,
+            );
+        }
+        if payload.metadata.get("concept_iri").is_none() {
+            if let Some(domain_val) = payload.metadata.get("domain").cloned() {
+                let domains: Vec<String> = match &domain_val {
+                    serde_json::Value::String(s) => vec![s.clone()],
+                    serde_json::Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect(),
+                    _ => vec![],
+                };
+                let mut slugs: Vec<String> = domains
+                    .iter()
+                    .filter_map(|d| crate::domain::normalize_domain_slug(d))
+                    .collect();
+                slugs.sort();
+                slugs.dedup();
+                if !slugs.is_empty() {
+                    let rid = crate::registry::registry_row_id(namespace);
+                    let reg_payload_opt = match self.get(namespace, &rid).await {
+                        Ok(p) => p,
+                        Err(_) => None,
+                    };
+                    let mut iris: Vec<String> = Vec::new();
+                    if let Some((_, reg_payload)) = &reg_payload_opt {
+                        let entries =
+                            crate::registry::registry_domain_entries(&reg_payload.metadata);
+                        for slug in &slugs {
+                            for e in &entries {
+                                if e.get("slug").and_then(|s| s.as_str()) == Some(slug.as_str()) {
+                                    if let Some(iri) = e.get("concept_iri").and_then(|v| v.as_str())
+                                    {
+                                        if !iri.trim().is_empty()
+                                            && !iris.contains(&iri.to_string())
+                                        {
+                                            iris.push(iri.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if iris.is_empty() {
+                        let reg_meta = reg_payload_opt
+                            .as_ref()
+                            .map(|(_, p)| p.metadata.clone())
+                            .unwrap_or(serde_json::Value::Null);
+                        if let Some(cfg) = crate::ontology_grounding::resolve_config(&reg_meta) {
+                            if let Ok(vocab) = crate::ontology_grounding::load_vocabulary(&cfg.path)
+                            {
+                                iris = crate::ontology_grounding::concept_iris_from_vocabulary(
+                                    &vocab, &slugs,
+                                );
+                            }
+                        }
+                    }
+                    if !iris.is_empty() {
+                        let val = if iris.len() == 1 {
+                            serde_json::json!(iris[0])
+                        } else {
+                            let mut s = iris.clone();
+                            s.sort();
+                            s.dedup();
+                            serde_json::json!(s)
+                        };
+                        if let Some(obj) = payload.metadata.as_object_mut() {
+                            obj.insert("concept_iri".to_string(), val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Compute mention RELATES_TO edge deltas for a batch-staged memory row.
+    /// Also stamps `metadata.mentions` to match upsert behavior.
+    pub async fn mention_edge_deltas_for_batch(
+        &self,
+        namespace: &str,
+        id: &str,
+        payload: &mut MemoryPayload,
+    ) -> Result<Vec<crate::rdf::action::EdgeDelta>, String> {
+        if payload.user_id == "auto-ingestor" {
+            return Ok(Vec::new());
+        }
+        let ids = self
+            .mention_symbol_ids(namespace)
+            .await
+            .map_err(|e| e.to_string())?;
+        let known = crate::store::ladybug::KnownIds::new(ids.iter().map(|s| s.as_str()));
+        let mut mentions =
+            crate::mention::detect_mentions(&payload.content, &payload.location, &known);
+        mentions.retain(|m| m != id);
+        if let Some(arr) = payload
+            .metadata
+            .get("related_to")
+            .and_then(|v| v.as_array())
+        {
+            let declared: std::collections::HashSet<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect();
+            mentions.retain(|m| !declared.contains(m));
+        }
+        if let Some(obj) = payload.metadata.as_object_mut() {
+            if mentions.is_empty() {
+                obj.remove("mentions");
+            } else {
+                obj.insert("mentions".to_string(), serde_json::json!(mentions.clone()));
+            }
+        }
+        let mut out = Vec::new();
+        for m in mentions {
+            out.push(crate::rdf::action::EdgeDelta {
+                source: id.to_string(),
+                relation: "RELATES_TO".to_string(),
+                target: m,
+                existed_before: false,
+                op: crate::rdf::action::EdgeMutationOp::EnsurePresent,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Upsert-parity edge-target enrichment for a batch-staged memory row
+    /// (issue #532): rewrite unqualified targets in `payload.metadata` to
+    /// their resolved, unpinned spelling when unambiguous, and stage the stub
+    /// file or directory node a rule's unqualified `governs` target names
+    /// when it resolves to nothing yet, together with the `GOVERNS` edge
+    /// delta that anchors it. `exact_edge_targets` opts out exactly as it
+    /// does for an upsert.
+    pub async fn rewrite_targets_and_stub_nodes_for_batch(
+        &self,
+        namespace: &str,
+        id: &str,
+        payload: &mut MemoryPayload,
+    ) -> Result<
+        (
+            Vec<crate::rdf::action::StagedMemoryWrite>,
+            Vec<crate::rdf::action::EdgeDelta>,
+        ),
+        String,
+    > {
+        use crate::rdf::action::{EdgeDelta, EdgeMutationOp, StagedMemoryWrite};
+        const EDGE_KEYS: [&str; 5] = [
+            "related_to",
+            "contained_by",
+            "governs",
+            "extracted_from",
+            "depends_on",
+        ];
+        if payload
+            .metadata
+            .get("exact_edge_targets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let has_unqualified = EDGE_KEYS.iter().any(|key| {
+            payload
+                .metadata
+                .get(*key)
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|item| {
+                        item.as_str().is_some_and(|s| {
+                            !s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR)
+                        })
+                    })
+                })
+        });
+        if !has_unqualified {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // Fresh symbol list, not `mention_symbol_ids`: that cache is keyed to
+        // the active generations and assumes symbol rows only ever appear
+        // through ingest (which bumps a generation). A completion can name a
+        // file row written since the cache was seeded — a direct API upsert,
+        // or a stub materialised by an earlier upsert — so the one-shot batch
+        // path pays for a fresh read instead of trusting a stale entry.
+        let ids = self
+            .symbol_ids(namespace)
+            .await
+            .map_err(|e| e.to_string())?;
+        let known = KnownIds::new(ids.iter().map(|s| s.as_str()));
+        let mut stub_writes: Vec<StagedMemoryWrite> = Vec::new();
+        let mut stub_edges: Vec<EdgeDelta> = Vec::new();
+        for key in EDGE_KEYS {
+            let Some(arr) = payload
+                .metadata
+                .get(key)
+                .and_then(|v| v.as_array())
+                .cloned()
+            else {
+                continue;
+            };
+            let mut new_arr = Vec::with_capacity(arr.len());
+            let mut changed = false;
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    new_arr.push(item);
+                    continue;
+                };
+                if s.contains(crate::parser::ingest::NAMESPACE_SEPARATOR) {
+                    new_arr.push(Value::String(s.to_string()));
+                    continue;
+                }
+                if let Some(resolved) = known.resolve(s) {
+                    // Never pin a rule to one ingest generation: the stored
+                    // spelling is the unpinned `ns::path` form, as in upsert.
+                    let stored = match crate::parser::ingest::unpinned_target(&resolved) {
+                        Some(stored) => stored,
+                        None => resolved,
+                    };
+                    new_arr.push(Value::String(stored));
+                    changed = true;
+                    continue;
+                }
+                // Unqualified and unresolvable: a rule's governs target
+                // stages the same stub file node an upsert would
+                // materialise (spec §3.2), so the declaration still anchors
+                // instead of deferring forever.
+                if key == "governs" && payload.memory_type == "rule" {
+                    let node_path = crate::parser::ingest::normalize_node_path(s);
+                    if node_path.is_empty() {
+                        new_arr.push(Value::String(s.to_string()));
+                        continue;
+                    }
+                    let stub_id = crate::parser::ingest::qualified_id(namespace, &node_path);
+                    let already_staged = stub_writes.iter().any(|w| w.id == stub_id);
+                    let exists = if already_staged {
+                        true
+                    } else {
+                        self.get(namespace, &stub_id)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .is_some()
+                    };
+                    if !exists {
+                        stub_writes.push(StagedMemoryWrite {
+                            id: stub_id.clone(),
+                            // The same zero vector an upsert's stub carries
+                            // (R16): zeros of the store's width, not embedder
+                            // output, so no producer identity is recorded.
+                            vector: vec![0.0f32; self.dimensions],
+                            payload: MemoryPayload {
+                                content: String::new(),
+                                user_id: "auto-ingestor".to_string(),
+                                memory_type: if s.ends_with('/') {
+                                    "directory".to_string()
+                                } else {
+                                    "file".to_string()
+                                },
+                                agent_name: Some("neurostrata-stub".to_string()),
+                                location: node_path.clone(),
+                                location_lines: String::new(),
+                                metadata: serde_json::json!({
+                                    "stub": true,
+                                    "absolute_path": node_path,
+                                }),
+                            },
+                        });
+                    }
+                    stub_edges.push(EdgeDelta {
+                        source: id.to_string(),
+                        relation: "GOVERNS".to_string(),
+                        target: stub_id,
+                        existed_before: false,
+                        op: EdgeMutationOp::EnsurePresent,
+                    });
+                }
+                new_arr.push(Value::String(s.to_string()));
+            }
+            if changed {
+                if let Some(obj) = payload.metadata.as_object_mut() {
+                    obj.insert(key.to_string(), Value::Array(new_arr));
+                }
+            }
+        }
+        Ok((stub_writes, stub_edges))
+    }
+
     /// Atomically commit a staged kinetic `ActionWriteSet` inside a single LadybugDB write turn
     /// (`BEGIN TRANSACTION` -> ExpectedHead CAS -> row writes + edge mutations -> `COMMIT`,
     /// with `ROLLBACK` on any failure). Derived FTS and ontology indexes are refreshed only after
@@ -54050,6 +54459,13 @@ impl LadybugStore {
                     // 3. Apply staged memory writes inside the transaction.
                     let mut writes_done = 0usize;
                     let mut touches_taxonomy = false;
+                    // `Some(0)` is the pre-commit fault: fail before the first
+                    // row is written so the transaction aborts with zero rows.
+                    if fail_after == Some(0) {
+                        return Err(ActionError::Storage(
+                            "injected action batch fault after 0 writes".to_string(),
+                        ));
+                    }
                     // #409: record the store's embedding identity inside this
                     // writer's turn, before the first vector lands. A marker
                     // failure aborts the transaction with zero rows written,

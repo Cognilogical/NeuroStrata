@@ -319,6 +319,8 @@ neurostrata-mcp restore <backup_dir> --into <new_db_path>
 
 `restore` likewise **takes the target's store lock before it re-checks the destination and holds it until the database, every companion (`.wal`, `.wal.checkpoint`, `.shadow`, `.pinned.tmp`, `.store-state.json`), the post-install verification open, and the namespace listing have all completed**. A concurrent daemon or CLI command therefore cannot observe a half-restored store; the lock is released only after the restored set is complete or the failed copy has been rolled back.
 
+Each member is staged **inside a private `<parent>/.<target>.restore-<pid>` directory (mode 0700), created exclusively with no symlink followed** (`#212a`). The private directory is what makes the verified file the installed file: no other account can add or replace an entry between the checksum re-hash and the rename, and an actor who moves the directory itself makes every rename fail instead of installing bytes nobody verified. A symlink at a stage path is refused rather than written through, and because cleanup removes only this directory, a foreign entry at a stage path is never deleted. A pre-existing staging directory is refused, never cleared: the name is predictable and nothing distinguishes a crashed restore's leftover from a foreign directory, so an interrupted restore can block later retries until the operator inspects and removes `<parent>/.<target>.restore-<pid>` by hand; the refusal names the path. The staged copies are still re-hashed against `checksums.json` before anything is renamed into place.
+
 ### `semantic-eval`
 
 Offline v1.19.0 release gate: runs versioned SPARQL competency contracts and a 60-query four-arm retrieval ablation against real temporary LadybugDB stores, then writes one strict JSON receipt.
@@ -412,6 +414,16 @@ neurostrata-mcp taxonomy gaps
 neurostrata-mcp taxonomy advise [--top-k 5]
 neurostrata-mcp taxonomy validate-dag
 ```
+
+### `migrate-taxonomy-ids`
+
+Offline, idempotent migration for legacy tilde-escaped taxonomy thesis/concept row IDs (#468).
+
+```bash
+neurostrata-mcp migrate-taxonomy-ids [--namespace <ns>] [--dry-run]
+```
+
+Inventories active thesis/concept rows by namespace, maps legacy tilde IDs to canonical DR-2-safe IDs (`thesis_row_id`/`concept_row_id`), and atomically retires legacy rows with a CAS swap (canonical copy + legacy `superseded_by`/`migrated_to_canonical_id`). Inactive/migrated legacy rows are left readable and skipped. Reports scanned/migrated/skipped/conflicted/failed; exits nonzero on conflicts/failures. Safe to re-run; `--dry-run` reports without writing.
 
 ### `scenario`, `object-view`, `diff-tour` & `insights`
 

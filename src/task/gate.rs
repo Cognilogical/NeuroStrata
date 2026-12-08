@@ -527,14 +527,28 @@ pub fn evaluate_scoped(
                     .and_then(|t| t.get("assignee"))
                     .and_then(|a| a.as_str())
                     .unwrap_or("unknown");
+                let archived = row
+                    .payload
+                    .metadata
+                    .get("archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if claim_blocks_scope(meta, scope) {
+                    let detail = if archived {
+                        format!(
+                            "task '{}' is archived while still claimed by {} in this branch/worktree; release it via neurostrata_task_update (status: \"open\") or drop it via neurostrata_task_complete (resolution: \"wont_do\", reason: \"...\").",
+                            content, assignee
+                        )
+                    } else {
+                        format!(
+                            "task '{}' is claimed by {} and unfinished in this branch/worktree; finish it via neurostrata_task_complete or release it (task_update status open).",
+                            content, assignee
+                        )
+                    };
                     report.violations.push(Violation {
                         id: row.id.clone(),
                         kind: "in_progress",
-                        detail: format!(
-                            "task '{}' is claimed by {} and unfinished in this branch/worktree; finish it via neurostrata_task_complete or release it (task_update status open).",
-                            content, assignee
-                        ),
+                        detail,
                     });
                 }
                 if age_secs(meta, &["updated_at", "created_at"], now)
@@ -573,7 +587,14 @@ pub fn evaluate_scoped(
                     .and_then(|t| t.get("follow_up_staged"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if !grandfathered && !staged_follow_up && !extraction_exists(memories, &row.id, now)
+                let wont_do = meta
+                    .and_then(|t| t.get("resolution"))
+                    .and_then(Value::as_str)
+                    == Some("wont_do");
+                if !grandfathered
+                    && !staged_follow_up
+                    && !wont_do
+                    && !extraction_exists(memories, &row.id, now)
                 {
                     let violation = Violation {
                         id: row.id.clone(),
