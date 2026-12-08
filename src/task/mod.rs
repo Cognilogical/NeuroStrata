@@ -18,6 +18,7 @@ pub mod push_namespaces;
 pub mod receipt;
 pub mod resolve;
 pub mod routing;
+pub mod session_events;
 pub mod snapshot_readiness;
 pub mod tool_receipts;
 pub mod wiring;
@@ -4951,7 +4952,16 @@ pub async fn record_graph_query_with_root(
     query_hint: &str,
     caller_root: Option<&str>,
 ) {
-    record_graph_query_inner(store, namespace, tool_name, query_hint, caller_root, true).await;
+    record_graph_query_inner(
+        store,
+        namespace,
+        tool_name,
+        query_hint,
+        caller_root,
+        None,
+        true,
+    )
+    .await;
 }
 
 /// Append one legacy `queries[]` history row for a path returned by a single
@@ -4965,7 +4975,30 @@ pub async fn record_legacy_query_path(
     query_hint: &str,
     caller_root: Option<&str>,
 ) {
-    record_graph_query_inner(store, namespace, tool_name, query_hint, caller_root, false).await;
+    record_session_query_path(store, namespace, tool_name, query_hint, caller_root, None).await;
+}
+
+/// [`record_legacy_query_path`] for a call that names its session: the row
+/// carries the session id, so the session's handoff can list what it looked
+/// up.
+pub async fn record_session_query_path(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    tool_name: &str,
+    query_hint: &str,
+    caller_root: Option<&str>,
+    session: Option<&str>,
+) {
+    record_graph_query_inner(
+        store,
+        namespace,
+        tool_name,
+        query_hint,
+        caller_root,
+        session,
+        false,
+    )
+    .await;
 }
 
 async fn record_graph_query_inner(
@@ -4974,6 +5007,7 @@ async fn record_graph_query_inner(
     tool_name: &str,
     query_hint: &str,
     caller_root: Option<&str>,
+    session: Option<&str>,
     count_task: bool,
 ) {
     if check_namespace(namespace).is_err() {
@@ -5142,12 +5176,22 @@ async fn record_graph_query_inner(
             if let Some(arr) = doc.get_mut("queries").and_then(|v| v.as_array_mut()) {
                 // Legacy rows stay for compatibility; every quality-metric
                 // reader ignores them in favour of `events[]` receipts.
-                arr.push(json!({
-                    "ts": now,
-                    "tool": tool_name,
-                    "query": hint,
-                    "governed_prefixes": [governed_prefix],
-                }));
+                // The session id lets that session's handoff list its lookups.
+                arr.push(match session.filter(|s| claim::is_session(Some(s))) {
+                    Some(s) => json!({
+                        "ts": now,
+                        "tool": tool_name,
+                        "query": hint,
+                        "governed_prefixes": [governed_prefix],
+                        "session_id": s,
+                    }),
+                    None => json!({
+                        "ts": now,
+                        "tool": tool_name,
+                        "query": hint,
+                        "governed_prefixes": [governed_prefix],
+                    }),
+                });
             }
         });
     }
@@ -5219,8 +5263,15 @@ pub async fn record_tool_receipt(
                     let caller = resolve::Caller {
                         session_id,
                         folder: worktree,
+                        agent_id: None,
                     };
-                    resolve::active_task_for(&rows, &caller, now, is_active)
+                    let resolved = resolve::active_task_for(&rows, &caller, now, is_active);
+                    if let Some(own) = resolved
+                        .filter(|r| !r.held_by_another && resolve::renewal_due(r.row, &caller, now))
+                    {
+                        resolve::renew_seen_at(store, &ns, &own.row.id, session_id, now).await;
+                    }
+                    resolved
                         .map(|resolved| resolved.row)
                         .map(|r| r.id.clone())
                 }

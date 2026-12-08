@@ -4144,8 +4144,15 @@ async fn record_graph_query_for_caller_root(
         return;
     }
     // Legacy queries[] row (+ test ledger entry) without a counter bump.
-    crate::task::record_legacy_query_path(store, namespace, tool_name, query_hint, caller_root)
-        .await;
+    crate::task::record_session_query_path(
+        store,
+        namespace,
+        tool_name,
+        query_hint,
+        caller_root,
+        caller_session,
+    )
+    .await;
 
     let ns = resolve_namespace(store, namespace).await;
     let Ok(rows) = store.list(&ns, None, Some("task")).await else {
@@ -4166,9 +4173,15 @@ async fn record_graph_query_for_caller_root(
             let caller = crate::task::resolve::Caller {
                 session_id,
                 folder: root,
+                agent_id: None,
             };
-            crate::task::resolve::active_task_for(&rows, &caller, now, &is_active)
-                .map(|resolved| resolved.row)
+            let resolved = crate::task::resolve::active_task_for(&rows, &caller, now, &is_active);
+            if let Some(own) = resolved.filter(|r| {
+                !r.held_by_another && crate::task::resolve::renewal_due(r.row, &caller, now)
+            }) {
+                crate::task::resolve::renew_seen_at(store, &ns, &own.row.id, session_id, now).await;
+            }
+            resolved.map(|resolved| resolved.row)
         }
         None => root
             .and_then(|w| {
@@ -7088,6 +7101,10 @@ async fn get_snapshot_reading(
     // Set when the caller holds no task and is shown the folder's latest one:
     // the reply says so, so the session never reads it as its own claim.
     let mut fallback_task_line = String::new();
+    // A session is shown where its own work stopped: the latest handoff of
+    // the tasks it holds (one it inherited on `/clear` included) and of the
+    // folder's tasks whose claim ended. Absent without a session.
+    let mut handoffs_line = String::new();
     if let Some(root_str) = &inferred_root {
         let is_active = |m: &SearchResult| {
             m.payload.memory_type == "task"
@@ -7098,25 +7115,50 @@ async fn get_snapshot_reading(
                     .and_then(|v| v.as_str())
                     == Some("in_progress")
         };
+        if let Some(session) = session_id.as_deref() {
+            let handoffs =
+                crate::task::session_events::handoffs_for(&all_memories, session, root_str);
+            handoffs_line = format!(
+                "handoffs: {}",
+                serde_json::to_string(&handoffs).unwrap_or_else(|_| "[]".to_string())
+            );
+        }
         let active_task = match session_id.as_deref() {
             Some(session) => {
                 let caller = crate::task::resolve::Caller {
                     session_id: session,
                     folder: Some(root_str),
+                    agent_id: arguments
+                        .get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty()),
                 };
                 // The session file is this folder's: it names only a task
                 // claimed here, even when the caller holds one elsewhere.
                 let here = |m: &SearchResult| {
                     is_active(m) && crate::task::gate::task_in_worktree(m, root_str)
                 };
-                crate::task::resolve::active_task_for(&all_memories, &caller, now, here).map(
-                    |resolved| {
-                        if resolved.held_by_another {
-                            fallback_task_line = fallback_task_notice(&resolved.row.id);
-                        }
-                        resolved.row.id.clone()
-                    },
-                )
+                let resolved =
+                    crate::task::resolve::active_task_for(&all_memories, &caller, now, here);
+                if let Some(own) = resolved.filter(|r| {
+                    !r.held_by_another && crate::task::resolve::renewal_due(r.row, &caller, now)
+                }) {
+                    crate::task::resolve::renew_seen_at(
+                        &store,
+                        namespace,
+                        &own.row.id,
+                        session,
+                        now,
+                    )
+                    .await;
+                }
+                resolved.map(|resolved| {
+                    if resolved.held_by_another {
+                        fallback_task_line = fallback_task_notice(&resolved.row.id);
+                    }
+                    resolved.row.id.clone()
+                })
             }
             None => crate::task::active_task_for_root(&all_memories, root_str, is_active)
                 .map(|m| m.id.clone()),
@@ -7710,6 +7752,9 @@ async fn get_snapshot_reading(
     let mut parts: Vec<String> = vec![task_head.to_string()];
     if !fallback_task_line.is_empty() {
         parts.push(fallback_task_line);
+    }
+    if !handoffs_line.is_empty() {
+        parts.push(handoffs_line);
     }
     if !hooks_line.is_empty() {
         parts.push(hooks_line.clone());
@@ -14435,6 +14480,11 @@ async fn handle_guard_validate(
                     let caller = crate::task::resolve::Caller {
                         session_id,
                         folder: caller_worktree,
+                        agent_id: arguments
+                            .get("agent_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty()),
                     };
                     named_row
                         .filter(|m| {
@@ -14464,6 +14514,20 @@ async fn handle_guard_validate(
                     })
                 }),
             };
+            // The holder's own guard call keeps its lease.
+            if let (Some(session_id), Some(row)) = (caller_session, active_task_row) {
+                let caller = crate::task::resolve::Caller {
+                    session_id,
+                    folder: caller_worktree,
+                    agent_id: None,
+                };
+                if crate::task::resolve::renewal_due(row, &caller, now) {
+                    crate::task::resolve::renew_seen_at(
+                        &store, &namespace, &row.id, session_id, now,
+                    )
+                    .await;
+                }
+            }
             let active_task_id = active_task_row.map(|m| m.id.as_str());
             let session_id = arguments
                 .get("session_id")
@@ -32044,6 +32108,145 @@ mod context_plan_tests {
         assert!(!holder.contains("held by another session"), "{holder}");
         let unnamed = snapshot(None).await.expect("snapshot");
         assert!(!unnamed.contains("held by another session"), "{unnamed}");
+    }
+
+    /// A snapshot seeded with in-progress tasks in `root`, each with a claim
+    /// object `(id, holder session, ended, handoff note)`.
+    async fn handoff_snapshot_store(
+        root: &std::path::Path,
+        tasks: &[(&str, &str, bool, &str)],
+    ) -> Arc<dyn crate::traits::VectorStore> {
+        use crate::traits::MemoryPayload;
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(root.parent().unwrap().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("init namespace");
+        let now = crate::task::machine::timestamp();
+        for (id, session, ended, note) in tasks {
+            let mut task = serde_json::Map::new();
+            task.insert("status".into(), serde_json::json!("in_progress"));
+            task.insert("updated_at".into(), serde_json::json!(now));
+            task.insert(
+                "history".into(),
+                serde_json::json!([{ "from": "in_progress", "to": "in_progress",
+                    "at": now, "by": "agent", "session": session, "note": note }]),
+            );
+            let mut c = crate::task::claim::Claim {
+                holder: crate::task::claim::Holder {
+                    session_id: session.to_string(),
+                    agent_id: None,
+                },
+                worktree: Some(root.to_string_lossy().into_owned()),
+                branch: None,
+                claimed_at: Some(now.clone()),
+                seen_at: Some(now.clone()),
+                ended: None,
+                history: vec![],
+                legacy: false,
+            };
+            if *ended {
+                crate::task::claim::end_claim(
+                    &mut c,
+                    crate::task::claim::EndReason::SessionEnded,
+                    &now,
+                    None,
+                    None,
+                );
+            }
+            crate::task::claim::write_claim(&mut task, &c, Some("agent"));
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: format!("title {id}"),
+                        user_id: "tester".to_string(),
+                        memory_type: "task".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({ "task": serde_json::Value::Object(task) }),
+                    },
+                )
+                .await
+                .expect("seed task");
+        }
+        store
+    }
+
+    async fn snapshot_handoffs(
+        store: &Arc<dyn crate::traits::VectorStore>,
+        root: &std::path::Path,
+        session: &str,
+    ) -> Vec<serde_json::Value> {
+        let text = handle_get_snapshot(
+            serde_json::json!({
+                "namespace": "probe",
+                "project_root": root.to_string_lossy(),
+                "session_id": session,
+            }),
+            store.clone(),
+        )
+        .await
+        .expect("snapshot");
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("handoffs: "))
+            .unwrap_or_else(|| panic!("no handoffs line: {text}"));
+        serde_json::from_str::<Vec<serde_json::Value>>(line).unwrap()
+    }
+
+    fn handoff_root() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        (tmp, root)
+    }
+
+    /// x3oh: after `/clear` the new session holds its predecessor's task and
+    /// is shown the handoff written there.
+    #[tokio::test]
+    async fn snapshot_shows_the_handoff_the_session_inherited() {
+        let (_tmp, root) = handoff_root();
+        let note = "handoff (clear, 2026-12-08T10:00:00Z): status in_progress.";
+        let store = handoff_snapshot_store(&root, &[("task-a", "ses-new", false, note)]).await;
+        let handoffs = snapshot_handoffs(&store, &root, "ses-new").await;
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["task_id"], serde_json::json!("task-a"));
+        assert_eq!(handoffs[0]["reason"], serde_json::json!("clear"));
+        assert_eq!(handoffs[0]["note"], serde_json::json!(note));
+        assert_eq!(handoffs[0]["title"], serde_json::json!("title task-a"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_hides_handoffs_of_tasks_another_live_session_holds() {
+        let (_tmp, root) = handoff_root();
+        let note = "handoff (compact, 2026-12-08T10:00:00Z): status in_progress.";
+        let store = handoff_snapshot_store(&root, &[("task-a", "ses-a", false, note)]).await;
+        assert!(snapshot_handoffs(&store, &root, "ses-b").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_shows_handoffs_of_ended_claims() {
+        let (_tmp, root) = handoff_root();
+        let note = "handoff (prompt_input_exit, 2026-12-08T10:00:00Z): status in_progress.";
+        let store = handoff_snapshot_store(&root, &[("task-a", "ses-a", true, note)]).await;
+        let handoffs = snapshot_handoffs(&store, &root, "ses-b").await;
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(
+            handoffs[0]["reason"],
+            serde_json::json!("prompt_input_exit")
+        );
+        // A call with no session gets no handoffs field.
+        let text = handle_get_snapshot(
+            serde_json::json!({ "namespace": "probe", "project_root": root.to_string_lossy() }),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!text.contains("handoffs: "), "{text}");
     }
 
     /// A snapshot refreshes a detected harness using the namespace the caller

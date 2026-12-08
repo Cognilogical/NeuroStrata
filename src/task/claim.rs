@@ -1215,6 +1215,11 @@ mod tests {
             "tool arguments (receipt_session), the caller's own session",
         ),
         (
+            "src/task/session_events.rs",
+            r#"query.get("session_id")"#,
+            "a queries[] row of the session ledger (session_queries.json)",
+        ),
+        (
             "src/synaptic_mesh/attention.rs",
             r#"arguments.get("session_id")"#,
             "tool arguments of a recorded MCP call",
