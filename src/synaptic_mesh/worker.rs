@@ -210,6 +210,20 @@ const SIGNABILITY_PROBE_PAYLOAD: &[u8] = b"neurostrata-mesh signing-key signabil
 /// On success returns the written record (only for `Applied` — a written
 /// file); the record is `None` for skip/already-applied/quarantine
 /// outcomes and is consumed by the caller's bundle tracking.
+/// The newest lifecycle timestamp on a stored record, in unix seconds. Events
+/// from independent outboxes are ordered by event time, because their sequence
+/// numbers are separate counters.
+fn newest_lifecycle_timestamp(record: &MeshRecord) -> i64 {
+    let mut newest = record.lifecycle.created_at.timestamp();
+    for at in [record.lifecycle.archived_at, record.lifecycle.tombstoned_at]
+        .into_iter()
+        .flatten()
+    {
+        newest = newest.max(at.timestamp());
+    }
+    newest
+}
+
 fn apply_one(
     entry: &OutboxEntry,
     mesh: &MeshStorage,
@@ -360,14 +374,19 @@ fn apply_one(
         // previous global comparison.
         let same_origin = match (existing.bus_generation, record.bus_generation) {
             (Some(committed), Some(incoming)) => committed == incoming,
-            _ => true,
+            // A record written before the origin was recorded cannot be told
+            // apart from another outbox by its number alone, so fall back to
+            // the author: a foreign writer's sequence is not comparable, and
+            // treating it as comparable is what dropped its lifecycle update.
+            _ => !foreign_author,
         };
         let independent_collision = (foreign_author && (entry.op == OP_CREATED || is_taxonomy))
             || (is_taxonomy && entry.op == OP_CREATED && existing.content != record.content)
             // A different origin re-defining the same deterministic id is a
-            // concurrent definition even when `created_by` matches: a recreated
-            // outbox keeps the node id but restarts its sequence.
-            || (!same_origin && entry.op == OP_CREATED);
+            // concurrent definition only when the definitions actually differ:
+            // a recreated outbox re-emitting the same text is a duplicate, not
+            // a conflict for an operator to resolve.
+            || (!same_origin && entry.op == OP_CREATED && existing.content != record.content);
 
         // Durable revision ids are UUIDv5 derived from a bus key: they carry
         // NO chronological ordering. Order by the durable event's sequence;
@@ -377,10 +396,11 @@ fn apply_one(
         // outbox history suppress an independent collision before conflict
         // handling can preserve it.
         let stale = if !same_origin {
-            // Two independent counters: neither is "later", so a lower number
-            // is not a stale replay. Applying it is the only correct reading;
-            // suppression here is how a foreign archive used to vanish.
-            false
+            // Two independent counters, so the number carries no order. The
+            // event time does: a delayed event older than the stored state is
+            // stale, and one at or after it is the later mutation. Without
+            // this, whichever outbox drained last would win.
+            entry.ts < newest_lifecycle_timestamp(&existing)
         } else {
             match (existing.bus_seq, record.bus_seq) {
                 (Some(committed), Some(incoming)) => incoming <= committed,
@@ -694,11 +714,26 @@ fn sign_record_with_keypair(
     record.signer_did = Some(did.to_string());
     record.public_key = Some(hex::encode(pubkey));
     record.signature = None;
-    let val = serde_json::to_value(&*record).map_err(|e| e.to_string())?;
+    let val = signing_value(record)?;
     let payload = crate::did::canonical_signing_bytes(&val)?;
     let sig = crate::did::sign(&payload, &pkey)?;
     record.signature = Some(crate::did::encode_base64(&sig));
     Ok(())
+}
+
+/// The canonical-JSON value a mesh signature covers.
+///
+/// `bus_generation` is excluded on purpose. It is ordering metadata added after
+/// the v1 signature scheme: a peer running the previous implementation drops
+/// the unknown field on deserialize and reconstructs the payload without it, so
+/// signing over it would make a valid record fail verification on that peer.
+/// Both sides of the seal therefore canonicalise through this one function.
+pub(crate) fn signing_value(record: &MeshRecord) -> Result<serde_json::Value, String> {
+    let mut val = serde_json::to_value(record).map_err(|e| e.to_string())?;
+    if let Some(object) = val.as_object_mut() {
+        object.remove("bus_generation");
+    }
+    Ok(val)
 }
 
 /// Compress a batch of mesh records with zstd for bundle transport.
@@ -1020,7 +1055,12 @@ mod tests {
     use std::process::Command;
 
     fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        // Canonicalise the base first: the outbox refuses a symlinked ancestor
+        // by design, and macOS resolves the default temp root (/var) through a
+        // symlink to /private/var, which would panic every fixture here.
+        let base =
+            std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let dir = base.join(format!(
             "neurostrata-mesh-worker-{}-{}-{}",
             std::process::id(),
             tag,
@@ -2836,6 +2876,12 @@ mod tests {
         outbox.append(&create).unwrap();
         let first = drain_once(&outbox, &mesh, "node-a").unwrap();
         assert_eq!(first.applied, 1, "{first:?}");
+        // The archive below only exercises cross-origin ordering if the record
+        // actually exists first; assert the precondition rather than assuming
+        // the drain materialised it.
+        let created_record = stored_record(&mesh, &id);
+        assert_eq!(created_record.lifecycle.state, LifecycleState::Active);
+        assert_eq!(created_record.content, json!("the memory text"));
 
         // Node B's own outbox restarts at 1; its archive is still the later
         // mutation even though the number is smaller.
@@ -2885,5 +2931,78 @@ mod tests {
         );
         let record = stored_record(&mesh, &id);
         assert_eq!(record.content, json!("the memory text"));
+    }
+
+    /// A delayed event from another outbox must not roll back newer state.
+    /// Numbers are incomparable across origins, so event time decides which
+    /// mutation is later.
+    #[test]
+    fn a_delayed_older_event_cannot_roll_back_newer_state() {
+        let (mesh, outbox) = fixture("cross-origin-delayed", None);
+        let id = Uuid::now_v7();
+
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.ts = 1_700_000_000;
+        create.bus_seq = Some(100);
+        create.bus_key = Some("1:100:create".to_string());
+        outbox.append(&create).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        let mut archive = created(&id.to_string(), shareable_metadata());
+        archive.op = OP_ARCHIVED.to_string();
+        archive.ts = 1_700_000_500;
+        archive.bus_seq = Some(1);
+        archive.bus_key = Some("2:1:retire".to_string());
+        archive.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:1:retire");
+        outbox.append(&archive).unwrap();
+        let applied = drain_once(&outbox, &mesh, "node-b").unwrap();
+        assert_eq!(applied.applied, 1, "{applied:?}");
+
+        // Node A's original create arrives late, still carrying its older
+        // event time. The origin differs, so its number says nothing; the time
+        // says it is behind the archive.
+        let mut late = created(&id.to_string(), shareable_metadata());
+        late.ts = 1_700_000_000;
+        late.bus_seq = Some(100);
+        late.bus_key = Some("1:100:create-late".to_string());
+        late.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"1:100:create-late");
+        outbox.append(&late).unwrap();
+        let late_report = drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        assert_eq!(
+            late_report.applied, 0,
+            "the delayed event is stale: {late_report:?}"
+        );
+        assert_eq!(
+            stored_record(&mesh, &id).lifecycle.state,
+            LifecycleState::Archived
+        );
+    }
+
+    /// The v1 signature payload must not cover `bus_generation`. A peer running
+    /// the previous implementation drops the unknown field on deserialize, so
+    /// signing over it would make a valid record fail verification there.
+    #[test]
+    fn the_signing_payload_excludes_the_outbox_generation() {
+        let (mesh, outbox) = fixture("signing-payload-generation", None);
+        let id = Uuid::now_v7();
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.bus_seq = Some(7);
+        create.bus_key = Some("3:7:create".to_string());
+        outbox.append(&create).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        let mut record = stored_record(&mesh, &id);
+        assert_eq!(record.bus_generation, Some(3), "origin is recorded");
+        let value = super::signing_value(&record).unwrap();
+        assert!(
+            value.get("bus_generation").is_none(),
+            "the signed payload must not carry the origin: {value}"
+        );
+        // Removing the field is what an older peer reconstructs, so its
+        // verification payload matches this one byte for byte.
+        record.bus_generation = None;
+        let as_old_peer_sees_it = super::signing_value(&record).unwrap();
+        assert_eq!(value, as_old_peer_sees_it);
     }
 }

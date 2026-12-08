@@ -2479,7 +2479,7 @@ pub fn verify_record_signature(
             record.origin_mesh_epoch,
         )
     });
-    let payload_json = match serde_json::to_value(record) {
+    let payload_json = match super::worker::signing_value(record) {
         Ok(v) => match crate::did::canonical_signing_bytes(&v) {
             Ok(bytes) => Some(bytes),
             Err(e) => {
