@@ -3999,6 +3999,7 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             {
                 never_read += 1;
             }
+            let exact_row = crate::store::ladybug::has_exact_edge_targets(&memory.payload.metadata);
             for edge in crate::store::ladybug::edge_specs(&memory.payload.metadata) {
                 if known.contains(&edge.target_id) {
                     continue;
@@ -4006,10 +4007,11 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
                 match known.resolve(&edge.target_id) {
                     // A plain `ns::path` target that resolves to that same
                     // path is the stored form, not a declaration that still
-                    // needs resolving.
+                    // needs resolving -- unless the row is exact-target.
                     Some(ref resolved)
                         if crate::parser::ingest::is_stored_plain_target(
                             ns,
+                            exact_row,
                             &edge.target_id,
                             resolved,
                         ) => {}

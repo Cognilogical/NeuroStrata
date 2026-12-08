@@ -5,7 +5,7 @@
 //!   declared target is *fixable* and therefore blocking for AC4.
 //! - Orphaned: resolvable by nothing — warning only, non-blocking.
 
-use crate::store::ladybug::{edge_specs, KnownIds};
+use crate::store::ladybug::{edge_specs, has_exact_edge_targets, KnownIds};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetClass {
@@ -41,16 +41,19 @@ pub fn classify_namespace_targets(
     let mut summary = TargetClassificationSummary::default();
 
     for m in memories {
+        let exact_row = has_exact_edge_targets(&m.payload.metadata);
         for edge in edge_specs(&m.payload.metadata) {
             match classify_target(&known, &edge.target_id) {
                 TargetClass::Materialized => summary.materialized += 1,
                 // Post-ingest normalization stores own-namespace targets as
                 // plain `ns::path`. Such a target counts as stored only when
-                // it resolves to a node of that same path (generation aside);
-                // one reached through a different path still needs fixing.
+                // it resolves to a node of that same path (generation aside)
+                // and the row is not exact-target; one reached through a
+                // different path still needs fixing.
                 TargetClass::Declared(ref resolved)
                     if crate::parser::ingest::is_stored_plain_target(
                         namespace,
+                        exact_row,
                         &edge.target_id,
                         resolved,
                     ) =>
@@ -241,6 +244,26 @@ mod tests {
         let s = classify_namespace_targets("ns", &memories);
         assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
         assert_eq!(s.materialized, 1);
+    }
+
+    #[test]
+    fn classify_namespace_targets_counts_an_exact_rows_plain_target_as_declared() {
+        // An exact-target row binds only the literal id or its stripped
+        // alias, never the generation node, so the graph holds no link.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "note-1",
+                "agent",
+                serde_json::json!({
+                    "governs": ["ns::src/x.rs"],
+                    "exact_edge_targets": true,
+                }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories);
+        assert_eq!(s.materialized, 0);
+        assert_eq!(s.declared, 1);
     }
 
     #[test]

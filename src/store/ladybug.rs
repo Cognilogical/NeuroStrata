@@ -10214,6 +10214,16 @@ pub fn edge_specs(metadata: &serde_json::Value) -> Vec<EdgeSpec> {
     parse_edge_specs(&payload).0
 }
 
+/// Whether a row's edges bind only literal ids (`exact_edge_targets`, set on
+/// vault notes): the declared id, then its own-namespace-stripped alias, never
+/// a node that generation resolution would pick.
+pub fn has_exact_edge_targets(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("exact_edge_targets")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Source coordinates shared by every declaration on one row.
 ///
 /// `upsert` reads them from the payload being written; a rebind reads the same
