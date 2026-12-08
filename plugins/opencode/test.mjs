@@ -955,6 +955,48 @@ test('hook runner replies in the shape of the failing event (#400)', async () =>
   }
 })
 
+test('hook runner injects the working-set context at SessionStart', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const { mkdirSync, rmSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
+  const root = canonicalTempDir('ns-oc-cli-start-')
+  try {
+    writeMarker(root, 'gc-opencode')
+    mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
+    writeFileSync(
+      join(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({
+        namespace: 'gc-opencode',
+        session_id: 'ses-oc-cli',
+        task_id: 'task-oc-cli',
+        status: 'in_progress',
+        golden_rules: ['cli golden rule']
+      })
+    )
+    const env = { ...process.env }
+    delete env.NEUROSTRATA_NAMESPACE
+    delete env.NEUROSTRATA_HOOK_EVENT
+    const run = spawnSync(process.execPath, [runner], {
+      input: JSON.stringify({
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-oc-cli',
+        cwd: root
+      }),
+      cwd: root,
+      env,
+      encoding: 'utf8',
+      timeout: 30000
+    })
+    assert.equal(run.status, 0, run.stderr)
+    const reply = JSON.parse(run.stdout)
+    assert.equal(reply.hookSpecificOutput.hookEventName, 'SessionStart')
+    assert.match(reply.hookSpecificOutput.additionalContext, /cli golden rule/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // ── Task 5: OpenCode V2 3-tier projection, prompt activation, compaction ──
 test('OpenCode V2 context projects tier 0 into system and tier 2 into message tail', async () => {
   const root = canonicalTempDir('ns-opencode-v2-tier-')

@@ -2233,9 +2233,9 @@ export class NeuroStrataMCPClient {
     return text
   }
 
-  async listToolNames(): Promise<string[]> {
+  async listToolNames(timeoutMs?: number): Promise<string[]> {
     const id = ++this.requestId
-    const response = await this.post(buildToolsListRequest(id))
+    const response = await this.post(buildToolsListRequest(id), timeoutMs)
     if (response.error)
       throw new Error(
         `[${response.error.code ?? '?'}] ${response.error.message ?? 'tools/list failed'}`
@@ -2243,9 +2243,12 @@ export class NeuroStrataMCPClient {
     return extractToolNames(response.result)
   }
 
-  private async post(body: JsonRpcRequest): Promise<JsonRpcResponse> {
+  private async post(
+    body: JsonRpcRequest,
+    timeoutMs = this.timeoutMs
+  ): Promise<JsonRpcResponse> {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await fetch(this.endpoint, {
         method: 'POST',
@@ -2258,7 +2261,7 @@ export class NeuroStrataMCPClient {
       return (await response.json()) as JsonRpcResponse
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError')
-        throw new Error(`request timed out after ${this.timeoutMs}ms`)
+        throw new Error(`request timed out after ${timeoutMs}ms`)
       throw err
     } finally {
       clearTimeout(timer)
@@ -2666,6 +2669,9 @@ export function persistConceptualBridges(
 // ──────────────────────────────────────────────────────────────────────
 
 export const WORKING_SET_MAX_FRAME_BYTES = 4096
+/** Startup capability negotiation is a probe, not a request: session start
+ *  must not wait out the full daemon request timeout on a cold daemon. */
+export const STARTUP_CAPABILITY_TIMEOUT_MS = 750
 export const WORKING_SET_MAX_IDLE_TURNS = 3
 export const WORKING_SET_STUB_MAX_BYTES = 192
 export const WORKING_SET_MAX_ROOTS = 32
@@ -4717,6 +4723,13 @@ function wsGoldenProjection(node: WorkingSetNode, summary: string): string {
   return `  - ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(summary)}\n`
 }
 
+/** The handoff note the session file carries, as the first context line. */
+function wsHandoffLine(activeSession: Record<string, unknown>): string {
+  const note = wsNormalizedText(asString(activeSession.handoff_note) ?? '').trim()
+  if (note === '') return ''
+  return `[NeuroStrata Handoff] ${wsTruncateUtf8(note, WORKING_SET_SUMMARY_MAX_BYTES)}\n`
+}
+
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(
   state: WorkingSetState,
@@ -4724,6 +4737,7 @@ export function renderWorkingSetFrame(
 ): { text: string; usedBytes: number; fingerprint: string } {
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
+  const handoff = wsHandoffLine(activeSession)
   const goldenHeading = '[NeuroStrata Golden Rules — ALWAYS ENFORCED]\n'
   const workingHeading = '[NeuroStrata Working Set]\n'
   const roots = [...state.roots].sort((a, b) =>
@@ -4762,7 +4776,7 @@ export function renderWorkingSetFrame(
       .map((node) => ({ node, line: wsRenderNodeLine(node, 'roots') }))
   ]
   const baseBytes = Buffer.byteLength(
-    header + goldenHeading + workingHeading + close
+    header + handoff + goldenHeading + workingHeading + close
   )
   const goldenLines: string[] = []
   const workingLines: string[] = []
@@ -4885,20 +4899,37 @@ export function renderWorkingSetFrame(
           .sort()
           .join('\n')
       )
-      goldenLines.push(
-        `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
-      )
+      const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
+      goldenLines.push(manifest)
+      // Rules the frame could not hold still arrive: each call renders the
+      // window after the last one, chosen by the persisted turn, so later
+      // tool calls show the rules this one left out.
+      const availableBytes =
+        WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest)
+      const start = golden.length > 0 ? state.turn_seq % golden.length : 0
+      const rotated = [...golden.slice(start), ...golden.slice(0, start)]
+      let deferredUsed = 0
+      for (const node of rotated) {
+        const line = wsGoldenProjection(
+          node,
+          wsTruncateUtf8(node.summary, WORKING_SET_SUMMARY_MAX_BYTES)
+        )
+        if (deferredUsed + Buffer.byteLength(line) > availableBytes) break
+        goldenLines.push(line)
+        deferredUsed += Buffer.byteLength(line)
+      }
     }
   }
   let text =
     header +
+    handoff +
     goldenHeading +
     goldenLines.join('') +
     workingHeading +
     workingLines.join('') +
     close
   if (Buffer.byteLength(text) > WORKING_SET_MAX_FRAME_BYTES) {
-    text = `${WORKING_SET_FRAME_OPEN}\n${goldenHeading}${workingHeading}${close}`
+    text = `${WORKING_SET_FRAME_OPEN}\n${handoff}${goldenHeading}${workingHeading}${close}`
   }
   return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
 }
@@ -4930,13 +4961,14 @@ export function renderWorkingSetTier0Prefix(
   const open = `${WORKING_SET_TIER0_OPEN}\n`
   const close = `${WORKING_SET_TIER0_CLOSE}\n`
   const rules = wsGoldenRules(state, parent)
+  const handoff = wsHandoffLine(parent)
   const projections = rules.map((rule) =>
     wsGoldenProjection(
       { id: rule.id } as WorkingSetNode,
       wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)
     )
   )
-  let body = projections.join('')
+  let body = handoff + projections.join('')
   if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
     const idsHash = wsSha(
       rules
@@ -4944,7 +4976,7 @@ export function renderWorkingSetTier0Prefix(
         .sort()
         .join('\n')
     )
-    body = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
+    body = `${handoff}[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
     while (
       Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES &&
       body.length > 0

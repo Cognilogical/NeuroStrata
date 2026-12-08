@@ -217,6 +217,7 @@ import {
   dehydrateToolOutput,
   dehydrateRepeatedReadOutput,
   renderWorkingSetFrame,
+  renderWorkingSetTier0Prefix,
   upsertWorkingSetFrame,
   projectWorkingSetMessages,
   runWorkingSetToolCycle,
@@ -9133,6 +9134,48 @@ describe('working-set GC cycles, sweep, and rendering', () => {
         `[NeuroStrata Golden Rule Manifest] count=5 | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
       )
     )
+  })
+
+  it('delivers Golden Rules the frame could not hold on later calls', () => {
+    const scope = wsScope(REPO_ROOT)
+    // Ids long enough that even zero-length summaries cannot all fit: the
+    // renderer has to fall back to the manifest and defer the rest.
+    const rules = Array.from({ length: 5 }, (_, i) =>
+      wsNode(`rule:deferred-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+        summary: 's'.repeat(512)
+      })
+    )
+    const frames = [0, 1, 2, 3, 4].map((turn) =>
+      renderWorkingSetFrame(wsState(scope, { roots: rules, turn_seq: turn }), {})
+    )
+    for (const frame of frames) {
+      assert.ok(frame.text.includes('[NeuroStrata Golden Rule Manifest]'))
+      assert.ok(Buffer.byteLength(frame.text) <= 4096)
+    }
+    for (let i = 0; i < rules.length; i++)
+      assert.ok(
+        frames[i].text.includes(`  - rule:deferred-${i}-`),
+        `rule ${i} arrives on call ${i}`
+      )
+    assert.notEqual(frames[0].fingerprint, frames[1].fingerprint)
+  })
+
+  it('renders the handoff note before the Golden Rules', () => {
+    const scope = wsScope(REPO_ROOT)
+    const state = wsState(scope, {
+      roots: [wsNode('rule:one', 'golden_rule', { summary: 'a rule' })]
+    })
+    const frame = renderWorkingSetFrame(state, {
+      handoff_note: 'finish the packer'
+    })
+    const handoffAt = frame.text.indexOf('[NeuroStrata Handoff] finish the packer')
+    const rulesAt = frame.text.indexOf('[NeuroStrata Golden Rules')
+    assert.ok(handoffAt >= 0, frame.text)
+    assert.ok(rulesAt > handoffAt)
+    const tier0 = renderWorkingSetTier0Prefix(state, {
+      handoff_note: 'finish the packer'
+    })
+    assert.ok(tier0.text.includes('[NeuroStrata Handoff] finish the packer'))
   })
 
   it('upserts mutable sinks in precedence order and replaces legacy blocks once', () => {

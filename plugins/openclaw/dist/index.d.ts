@@ -261,7 +261,7 @@ export declare class NeuroStrataMCPClient {
     /** Drain the advisory captured by the last errored callTool, if any. */
     flushPendingAdvisory(): string | null;
     callTool(name: string, args: unknown): Promise<string>;
-    listToolNames(): Promise<string[]>;
+    listToolNames(timeoutMs?: number): Promise<string[]>;
     private post;
 }
 export interface GuardValidateResult {
@@ -357,6 +357,9 @@ export declare function extractConceptualBridges(hits: unknown[]): ConceptualBri
  */
 export declare function persistConceptualBridges(projectRoot: string, bridges: ConceptualBridge[], home?: string): void;
 export declare const WORKING_SET_MAX_FRAME_BYTES = 4096;
+/** Startup capability negotiation is a probe, not a request: session start
+ *  must not wait out the full daemon request timeout on a cold daemon. */
+export declare const STARTUP_CAPABILITY_TIMEOUT_MS = 750;
 export declare const WORKING_SET_MAX_IDLE_TURNS = 3;
 export declare const WORKING_SET_STUB_MAX_BYTES = 192;
 export declare const WORKING_SET_MAX_ROOTS = 32;
