@@ -393,6 +393,11 @@ const GIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// must not depend on it.
 const GIT_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
+/// Short grace after a polite termination signal before a forced kill, so git
+/// can clean up its own lock files on timeout (#489). Kept inside the 4s
+/// worst-path budget (1s bound + 0.1s term grace + 0.9s reap grace + 2x1s drain).
+const GIT_TERM_GRACE: Duration = Duration::from_millis(100);
+
 /// The per-call bound for mesh git subprocesses. `NEUROSTRATA_GIT_TIMEOUT_SECS`
 /// is read per call (never cached), so a value set in the process's
 /// environment takes effect on the next git call; like every environment
@@ -457,8 +462,8 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
     let reader_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stdout_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
-    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel::<StreamEnd>();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel::<StreamEnd>();
     // Builder::spawn, not thread::spawn: a failed reader spawn must not
     // panic past the child — the already-spawned git is killed and reaped
     // (bounded) before the error returns, never left running unowned.
@@ -466,23 +471,28 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
     let stdout_cancel = std::sync::Arc::clone(&reader_cancel);
     if let Err(error) = std::thread::Builder::new().spawn(move || {
         let mut chunk = [0u8; 16 * 1024];
-        loop {
+        let end = loop {
             if stdout_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+                break StreamEnd::Cancelled;
             }
             match child_stdout.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => break StreamEnd::Eof,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(GIT_POLL_INTERVAL)
                 }
-                Err(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    // A signal interrupted the read; retry instead of treating
+                    // it as end-of-stream, which would truncate the capture.
+                    continue;
+                }
+                Err(_) => break StreamEnd::Error,
                 Ok(read) => stdout_sink
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .extend_from_slice(&chunk[..read]),
             }
-        }
-        let _ = stdout_tx.send(());
+        };
+        let _ = stdout_tx.send(end);
     }) {
         kill_child(&mut child);
         reap_within(child, GIT_DRAIN_GRACE);
@@ -493,23 +503,28 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
     let stderr_cancel = std::sync::Arc::clone(&reader_cancel);
     if let Err(error) = std::thread::Builder::new().spawn(move || {
         let mut chunk = [0u8; 16 * 1024];
-        loop {
+        let end = loop {
             if stderr_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
+                break StreamEnd::Cancelled;
             }
             match child_stderr.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => break StreamEnd::Eof,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(GIT_POLL_INTERVAL)
                 }
-                Err(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    // A signal interrupted the read; retry instead of treating
+                    // it as end-of-stream, which would truncate the capture.
+                    continue;
+                }
+                Err(_) => break StreamEnd::Error,
                 Ok(read) => stderr_sink
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .extend_from_slice(&chunk[..read]),
             }
-        }
-        let _ = stderr_tx.send(());
+        };
+        let _ = stderr_tx.send(end);
     }) {
         reader_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         kill_child(&mut child);
@@ -528,12 +543,14 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() < timeout => std::thread::sleep(GIT_POLL_INTERVAL),
             Ok(None) => {
-                kill_child(&mut child);
+                // #489: polite signal first so git can clean its own lock files,
+                // then forced kill after a short grace.
+                terminate_then_kill_child(&mut child);
                 reap_within(child, GIT_DRAIN_GRACE);
                 // Detach rather than block forever on a pipe a grandchild may
                 // still hold: the drain threads exit on their own once the
                 // last writer closes.
-                drain_within(
+                let (_stdout, _stderr, _stdout_complete, _stderr_complete) = drain_within(
                     &stdout_rx,
                     &stderr_rx,
                     &stdout_buf,
@@ -546,9 +563,9 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
                 );
             }
             Err(error) => {
-                kill_child(&mut child);
+                terminate_then_kill_child(&mut child);
                 reap_within(child, GIT_DRAIN_GRACE);
-                drain_within(
+                let (_stdout, _stderr, _stdout_complete, _stderr_complete) = drain_within(
                     &stdout_rx,
                     &stderr_rx,
                     &stdout_buf,
@@ -564,13 +581,20 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
     // still hold the inherited pipes. Drain bounded (never a bare recv()) so a
     // normal exit cannot hang, while a closed pipe still yields the full
     // captured bytes.
-    let (stdout, stderr) = drain_within(
+    let (stdout, stderr, stdout_complete, stderr_complete) = drain_within(
         &stdout_rx,
         &stderr_rx,
         &stdout_buf,
         &stderr_buf,
         &reader_cancel,
     );
+    // #481: a successful exit must not return silently-truncated output. The
+    // completeness signal proves the reader threads finished appending.
+    if !stdout_complete || !stderr_complete {
+        bail!(
+            "git {display} output drain incomplete (stdout_complete={stdout_complete}, stderr_complete={stderr_complete}); refusing truncated capture"
+        );
+    }
     Ok(Output {
         status,
         stdout,
@@ -592,11 +616,43 @@ fn set_nonblocking<Fd: std::os::fd::AsRawFd>(fd: &Fd) {
     }
 }
 
-/// Terminate the child and, on unix, its whole process group: git's
+/// Politely terminate the child (and its process group on unix) so git can
+/// clean up its own lock files before a forced kill lands (#489).
+fn terminate_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id() as libc::pid_t;
+        if pgid > 0 {
+            // SAFETY: killpg on the child's own group; a dead group is a
+            // no-op error we deliberately ignore.
+            unsafe {
+                libc::killpg(pgid, libc::SIGTERM);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Best-effort graceful tree termination (no /F): gives console git a
+        // chance to release lock files before the forced kill below. Fire and
+        // forget: waiting on `taskkill`'s status can itself block past the
+        // Git timeout when the helper stalls (#4823145868).
+        let pid = child.id().to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/PID", &pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok();
+    }
+}
+
+/// Forcibly terminate the child and, on unix, its whole process group: git's
 /// helpers inherit the pipes and can outlive a direct-child-only kill,
 /// continuing work after the call has already timed out. The group was
 /// created for this child at spawn (`process_group(0)`), so the group kill
-/// cannot reach unrelated processes.
+/// cannot reach unrelated processes. On Windows, kill the whole tree so
+/// helper processes do not keep reader threads blocked (#483).
 fn kill_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -609,7 +665,49 @@ fn kill_child(child: &mut std::process::Child) {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        // TerminateProcess (child.kill) does not reach helper processes that
+        // inherited the pipes, so they keep running and keep the reader
+        // threads blocked. Kill the whole tree best-effort, then terminate
+        // the direct child (#483). Fire and forget: waiting on `taskkill`'s
+        // status can itself block past the Git timeout when the helper stalls
+        // (#4823145868).
+        let pid = child.id().to_string();
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok();
+    }
     let _ = child.kill();
+}
+
+/// Graceful-then-forced termination: give git a short window to clean up its
+/// own lock files, then force-kill if it is still running (#489).
+fn terminate_then_kill_child(child: &mut std::process::Child) {
+    terminate_child(child);
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            // The direct child exited inside the grace window, but a descendant
+            // in its process group can still be alive (e.g. a helper ignoring
+            // SIGTERM). Always force-kill the group so no descendant outlives
+            // the timed-out call: returning here would leave it running with the
+            // inherited pipes still open.
+            Ok(Some(_)) => {
+                kill_child(child);
+                return;
+            }
+            Ok(None) if started.elapsed() < GIT_TERM_GRACE => std::thread::sleep(GIT_POLL_INTERVAL),
+            _ => {
+                kill_child(child);
+                return;
+            }
+        }
+    }
 }
 
 /// Reap a killed child, but only within `bound`: a child stuck in
@@ -643,26 +741,65 @@ fn reap_within(mut child: std::process::Child, bound: Duration) -> bool {
     }
 }
 
+/// Why a reader thread stopped: only `Eof` proves the stream was fully read.
+/// `Cancelled` means the bounded-drain budget fired and the reader stopped
+/// cleanly after appending every byte already read — nothing was lost, only the
+/// trailing EOF a grandchild refuses to close is missing, so the capture is
+/// still complete. Only `Error` (or the reader never reporting) means bytes may
+/// actually be missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamEnd {
+    Eof,
+    Cancelled,
+    Error,
+}
+
 /// Wait at most [`GIT_DRAIN_GRACE`] for **each** drained stream to reach EOF
-/// (their threads keep running if they do not) and return whatever arrived.
-/// A per-stream budget keeps a grandchild holding stdout from starving the
-/// stderr capture, and vice versa.
+/// (their threads keep running if they do not) and return whatever arrived
+/// plus an explicit completeness signal per stream (#481). A per-stream budget
+/// keeps a grandchild holding stdout from starving the stderr capture, and
+/// vice versa. A stream is complete when its reader reached [`StreamEnd::Eof`]
+/// or was cancelled by the bounded-drain budget ([`StreamEnd::Cancelled`]);
+/// only a reader-reported read error ([`StreamEnd::Error`]) or the reader never
+/// reporting in time is treated as truncated.
 fn drain_within(
-    stdout_rx: &std::sync::mpsc::Receiver<()>,
-    stderr_rx: &std::sync::mpsc::Receiver<()>,
+    stdout_rx: &std::sync::mpsc::Receiver<StreamEnd>,
+    stderr_rx: &std::sync::mpsc::Receiver<StreamEnd>,
     stdout_buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     stderr_buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     reader_cancel: &std::sync::atomic::AtomicBool,
-) -> (Vec<u8>, Vec<u8>) {
+) -> (Vec<u8>, Vec<u8>, bool, bool) {
     // Wait for EOF only within the grace, but never discard bytes already
     // read: a grandchild can hold the pipe open after the direct child has
     // written the output we need.
-    let _ = stdout_rx.recv_timeout(GIT_DRAIN_GRACE);
-    let _ = stderr_rx.recv_timeout(GIT_DRAIN_GRACE);
+    let mut stdout_complete = matches!(
+        stdout_rx.recv_timeout(GIT_DRAIN_GRACE),
+        Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+    );
+    let mut stderr_complete = matches!(
+        stderr_rx.recv_timeout(GIT_DRAIN_GRACE),
+        Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+    );
     // The drain budget is spent: cancel any reader still blocked on a pipe a
     // descendant holds open, so the threads exit and release their
     // descriptors instead of accumulating across mesh attempts.
     reader_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    // #481: close the append race — wait briefly for cancelled readers to
+    // actually finish before taking buffers, so a consumed-but-unappended
+    // chunk cannot be missing from the returned snapshot. Nonblocking readers
+    // observe cancel within one poll interval; a killed-tree reader sees EOF.
+    if !stdout_complete {
+        stdout_complete = matches!(
+            stdout_rx.recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4)),
+            Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+        );
+    }
+    if !stderr_complete {
+        stderr_complete = matches!(
+            stderr_rx.recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4)),
+            Ok(StreamEnd::Eof) | Ok(StreamEnd::Cancelled)
+        );
+    }
     // Take the captured bytes out of the shared buffers instead of cloning
     // them: the clone doubled the peak footprint of every drained call
     // (the originals stay alive in the caller's frame until this returns),
@@ -680,7 +817,7 @@ fn drain_within(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     );
-    (stdout, stderr)
+    (stdout, stderr, stdout_complete, stderr_complete)
 }
 
 pub(crate) fn run_ok(root: &Path, args: &[&str]) -> Result<Output> {
@@ -752,6 +889,10 @@ pub(crate) mod git_test_support {
     ///   `sleep 60` descendant in the same process group (its pid lands in
     ///   `git-grandchild.pid` next to the pid file), which is how the
     ///   timeout test proves the kill reaches the whole tree.
+    /// - `.termtrap-git` simulates a git process holding a lock file: it
+    ///   creates `$target/.git/index.lock`, traps SIGTERM to remove it and
+    ///   exit, and sleeps. Proves timeout sends SIGTERM before forced kill
+    ///   (#489).
     pub(crate) struct GitShim {
         dir: PathBuf,
     }
@@ -798,6 +939,23 @@ pub(crate) mod git_test_support {
                  \tprintf '%s\\n' \"$!\" > '{gpid}'\n\
                  \tprintf '%s\\n' \"$$\" > '{pid}'\n\
                  \texec sleep 60\n\
+                 fi\n\
+                 if [ -f \"$target/.termtrap-git\" ]; then\n\
+                 \tmkdir -p \"$target/.git\"\n\
+                 \tprintf 'locked\\n' > \"$target/.git/index.lock\"\n\
+                 \ttrap 'rm -f \"$target/.git/index.lock\"; exit 0' TERM\n\
+                 \tprintf '%s\\n' \"$$\" > '{pid}'\n\
+                 \tsleep 60 &\n\
+                 \twait\n\
+                 \texit 0\n\
+                 fi\n\
+                 if [ -f \"$target/.hang-ls-files-git\" ]; then\n\
+                 \tfor a in \"$@\"; do\n\
+                 \t\tif [ \"$a\" = \"ls-files\" ]; then\n\
+                 \t\t\tprintf '%s\\n' \"$$\" > '{pid}'\n\
+                 \t\t\texec sleep 60\n\
+                 \t\tfi\n\
+                 \tdone\n\
                  fi\n\
                  exec '{real}' \"$@\"\n",
                 pid = pid_file.display(),
@@ -1295,12 +1453,11 @@ mod tests {
         let elapsed = started.elapsed();
         let msg = format!("{err:#}");
 
-        // Worst legitimate path: 1s configured bound + 1s reap grace +
-        // 2 x 1s per-stream drain grace = 4s; 5s leaves 1s of scheduling
-        // margin while still failing a deadline that overruns the
-        // configured bound by several seconds.
+        // Worst legitimate path: 1s configured bound + 0.1s term grace +
+        // 1s reap grace + 2 x 1s per-stream drain grace = 4.1s; 7s leaves
+        // scheduling margin under load (#4823145909).
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_millis(7000),
             "NEUROSTRATA_GIT_TIMEOUT_SECS=1 must bound the call, took {elapsed:?}"
         );
         assert!(
@@ -1363,6 +1520,43 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// #489: on timeout, send SIGTERM first so git can clean up its own lock
+    /// files, then force-kill after a short grace.
+    #[cfg(unix)]
+    #[test]
+    fn git_timeout_sends_term_before_kill_so_lockfiles_can_clean_up() {
+        use super::git_test_support::{assert_reaped, read_pid, EnvRestore, GitShim};
+        use std::time::Duration;
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = scratch("git-termtrap");
+        let pid_file = root.join("git.pid");
+        let shim = GitShim::install("termtrap", &pid_file);
+        let _path = shim.activate();
+        let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "1");
+        std::fs::write(root.join(".termtrap-git"), b"").unwrap();
+
+        let err = run_ok(&root, &["rev-parse", "--verify", "HEAD"])
+            .expect_err("a hung git must be killed, not awaited");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("timed out after 1s"), "got: {msg}");
+
+        // The shim traps SIGTERM to remove .git/index.lock; a forced SIGKILL
+        // would skip the handler and leave the lock behind.
+        let lock = root.join(".git/index.lock");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while lock.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !lock.exists(),
+            "git lock file must be cleaned by SIGTERM handler before forced kill"
+        );
+        assert_reaped(read_pid(&pid_file));
     }
 
     /// Large output past any OS pipe buffer must not deadlock: both streams

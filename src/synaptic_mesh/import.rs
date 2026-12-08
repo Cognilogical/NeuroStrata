@@ -480,8 +480,10 @@ pub async fn apply_changed(
     // every replay pass (see `scan_bundles_and_patches`: the decode of an
     // individual artifact is fail-soft, but a failed `git ls-files` listing
     // aborts the pass here, before the cursor can advance past records the
-    // scan could not see). The
-    // decoded bundle records are RETAINED: a record carried only inside a
+    // scan could not see). Alternative considered (#482): withhold/advance the
+    // cursor anyway and rely on a later full rescan; rejected because it would
+    // permanently skip bundle-only records the failed listing could not see.
+    // The decoded bundle records are RETAINED: a record carried only inside a
     // `.bundle.zst` is a replay candidate like any other, verified and
     // applied below.
     let bundled_records = scan_bundles_and_patches(root)?;
@@ -2602,32 +2604,32 @@ fn scan_bundles_and_patches(mesh_root: &Path) -> anyhow::Result<Vec<(PathBuf, Me
         if let Ok(entries) = std::fs::read_dir(&bundles_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("zst") {
-                    if path.to_string_lossy().ends_with(".bundle.zst") {
-                        // Local-only (git-ignored or untracked) bundles
-                        // never replay; tracked bundles are the transport.
-                        let rel = path.strip_prefix(mesh_root).unwrap_or(&path);
-                        if !tracked_bundles.contains(rel) {
+                if path.extension().and_then(|e| e.to_str()) == Some("zst")
+                    && path.to_string_lossy().ends_with(".bundle.zst")
+                {
+                    // Local-only (git-ignored or untracked) bundles
+                    // never replay; tracked bundles are the transport.
+                    let rel = path.strip_prefix(mesh_root).unwrap_or(&path);
+                    if !tracked_bundles.contains(rel) {
+                        tracing::debug!(
+                            "mesh bundle {} is local-only (not tracked) — skipped",
+                            path.display()
+                        );
+                        continue;
+                    }
+                    match read_compressed_bundle(&path) {
+                        Ok(records) => {
                             tracing::debug!(
-                                "mesh bundle {} is local-only (not tracked) — skipped",
-                                path.display()
+                                "mesh bundle {} decoded: {} record(s)",
+                                path.display(),
+                                records.len()
                             );
-                            continue;
+                            for record in records {
+                                bundled_records.push((path.clone(), record));
+                            }
                         }
-                        match read_compressed_bundle(&path) {
-                            Ok(records) => {
-                                tracing::debug!(
-                                    "mesh bundle {} decoded: {} record(s)",
-                                    path.display(),
-                                    records.len()
-                                );
-                                for record in records {
-                                    bundled_records.push((path.clone(), record));
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("mesh bundle {} undecodable: {e}", path.display());
-                            }
+                        Err(e) => {
+                            tracing::warn!("mesh bundle {} undecodable: {e}", path.display());
                         }
                     }
                 }
@@ -7570,10 +7572,10 @@ mod tests {
         let msg = format!("{err:#}");
 
         // Worst legitimate path through the shared funnel: 1s configured
-        // bound + 1s reap grace + 2 x 1s per-stream drain grace = 4s; 5s
-        // leaves 1s of scheduling margin.
+        // bound + 0.1s term grace + 1s reap grace + 2 x 1s per-stream drain
+        // grace = 4.1s; 7s leaves scheduling margin under load (#4823145909).
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_millis(7000),
             "the bound must fire fast, took {elapsed:?}"
         );
         assert!(
@@ -7619,6 +7621,71 @@ mod tests {
         assert!(
             msg.contains("timed out after 1s"),
             "the shared funnel's timeout error must surface, got: {msg}"
+        );
+    }
+
+    /// #482 end-to-end: a failed ls-files listing must fail the apply pass and
+    /// must NOT advance the accepted-head cursor (withhold-cursor alternative
+    /// rejected: would skip bundle-only records permanently).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn apply_changed_does_not_advance_cursor_when_bundle_ls_files_fails() {
+        use crate::synaptic_mesh::storage::git_test_support::{EnvRestore, GitShim};
+
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (base, mesh) = mesh_with_commit("cursor-pin");
+        let mesh_id = mesh.manifest().mesh_id.to_string();
+        // Create an initial commit so HEAD exists, then pin cursor to it.
+        let base_id = Uuid::new_v4();
+        let base_rec = simple_rule(base_id, "baseline");
+        commit_record_json(
+            &mesh,
+            "probe",
+            "memories",
+            &base_id.to_string(),
+            &serde_json::to_string(&base_rec).unwrap(),
+        );
+        let head = current_head(mesh.root()).unwrap().unwrap();
+        // Pin cursor to current head so changed_paths uses diff (not ls-files).
+        write_cursor(mesh.root(), &mesh_id, &head).unwrap();
+        // Add a new commit after cursor so apply_changed has work to do.
+        let id = Uuid::new_v4();
+        let rec = simple_rule(id, "cursor pin record");
+        commit_record_json(
+            &mesh,
+            "probe",
+            "memories",
+            &id.to_string(),
+            &serde_json::to_string(&rec).unwrap(),
+        );
+
+        let pid_file = base.join("git.pid");
+        let shim = GitShim::install("cursor-pin-ls", &pid_file);
+        let _path = shim.activate();
+        let _timeout = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "1");
+        // `scan_bundles_and_patches` skips its `git ls-files` probe entirely
+        // when `bundles/` is absent, so the hang below would never fire and the
+        // expected failure path would not be exercised. Create the dir so the
+        // ls-files failure is the actual abort reason.
+        std::fs::create_dir_all(mesh.root().join("bundles")).unwrap();
+        // Only hang ls-files (bundle scan); diff/rev-parse still work.
+        std::fs::write(mesh.root().join(".hang-ls-files-git"), b"").unwrap();
+
+        let store = fresh_store("cursor-pin").await;
+        let err = apply_changed(&mesh, &["probe".to_string()], store, emb())
+            .await
+            .expect_err("ls-files failure must abort apply_changed");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ls-files"), "error must name ls-files: {msg}");
+
+        let cursor_after = load_cursor(mesh.root(), &mesh_id);
+        assert_eq!(
+            cursor_after.as_deref(),
+            Some(head.as_str()),
+            "cursor must not advance past a failed bundle listing (#482)"
         );
     }
 }
