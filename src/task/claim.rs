@@ -4,10 +4,14 @@
 //! only as compatibility copies for the push gate and older readers. This
 //! module is the single reader and writer of them.
 
-use super::gate::{age_of_timestamp, STALE_AFTER_SECS};
+use super::gate::{age_of_timestamp, age_secs, STALE_AFTER_SECS};
 use crate::formal_kernel::{KernelClaimState, KernelHolderRelation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+
+/// A holder's repeat claim renews `seen_at` at most this often, so a busy
+/// holder does not rewrite its row on every call.
+pub const SEEN_AT_REFRESH_SECS: i64 = 300;
 
 /// Who holds a claim. A caller is the holder when the session ids match.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -17,8 +21,8 @@ pub struct Holder {
     pub agent_id: Option<String>,
 }
 
-// Completed, HandedOver and SessionEnded are written once completion, hand
-// over and session end record their reason.
+// HandedOver and SessionEnded are written once hand over and session end
+// record their reason; until then only tests and older rows carry them.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,13 +78,23 @@ pub struct Claim {
 /// A `claim` object that does not deserialize is logged and then treated as
 /// absent, so a corrupt row keeps main's behavior through the old fields.
 pub fn read_claim(task: &Value) -> Option<Claim> {
+    let view = legacy_view(task);
+    let mut history = Vec::new();
     if let Some(c) = task.get("claim").filter(|c| !c.is_null()) {
         match serde_json::from_value::<Claim>(c.clone()) {
-            Ok(claim) => return Some(claim),
+            // An older daemon releases and claims through the old fields
+            // only, so a live object they no longer name is out of date:
+            // the fields say who holds the task, the object keeps its history.
+            Ok(claim)
+                if claim.ended.is_some()
+                    || view.session_id == Some(claim.holder.session_id.as_str()) =>
+            {
+                return Some(claim)
+            }
+            Ok(claim) => history = claim.history,
             Err(e) => tracing::warn!("task claim object is unreadable, using legacy fields: {e}"),
         }
     }
-    let view = legacy_view(task);
     let sid = view.session_id.filter(|s| !s.is_empty())?;
     Some(Claim {
         holder: Holder {
@@ -92,7 +106,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         claimed_at: None,
         seen_at: None,
         ended: None,
-        history: Vec::new(),
+        history,
         legacy: true,
     })
 }
@@ -170,25 +184,30 @@ pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {
     task.insert("assignee".into(), json!(assignee));
 }
 
+/// Ends a live `claim` object with `reason` and leaves the old fields as they
+/// are: completion keeps them on the done row, as main does. A row without a
+/// `claim` object, or with an ended one, is left unchanged.
+pub fn end_held(task: &mut Map<String, Value>, reason: EndReason, at: &str) {
+    let object = task
+        .get("claim")
+        .filter(|c| !c.is_null())
+        .and_then(|c| serde_json::from_value::<Claim>(c.clone()).ok());
+    if let Some(mut claim) = object.filter(|c| c.ended.is_none()) {
+        end_claim(&mut claim, reason, at, None, None);
+        task.insert(
+            "claim".into(),
+            serde_json::to_value(&claim).expect("claim serializes"),
+        );
+    }
+}
+
 /// Takes the holder off the row: a live `claim` object is ended with
 /// `reason`, and `assignee` and `session_id` go. `branch` and `worktree` go
 /// too when `drop_scope`; the machine's InProgress -> Open edge keeps them,
 /// as on main, and the release handlers drop them. A row without a `claim`
 /// object only loses the fields.
 pub fn clear_holder(task: &mut Map<String, Value>, reason: EndReason, at: &str, drop_scope: bool) {
-    let object = task
-        .get("claim")
-        .filter(|c| !c.is_null())
-        .and_then(|c| serde_json::from_value::<Claim>(c.clone()).ok());
-    if let Some(mut claim) = object {
-        if claim.ended.is_none() {
-            end_claim(&mut claim, reason, at, None, None);
-        }
-        task.insert(
-            "claim".into(),
-            serde_json::to_value(&claim).expect("claim serializes"),
-        );
-    }
+    end_held(task, reason, at);
     task.remove("assignee");
     task.remove("session_id");
     if drop_scope {
@@ -227,8 +246,6 @@ pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Optio
 
 /// Liveness of the claim. A legacy claim follows the task `updated_at` rule;
 /// any other claim follows its own `seen_at`.
-// Read once claiming decides through the kernel on the claim's own liveness.
-#[allow(dead_code)]
 pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     if claim.legacy {
         return match task_updated_at {
@@ -257,9 +274,24 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
     }
 }
 
+/// When the task was last updated, from `updated_at` (else `created_at`): the
+/// input [`state`] judges a legacy claim by.
+pub fn updated_at_of(task: Option<&Value>, now: i64) -> Option<i64> {
+    age_secs(task, &["updated_at", "created_at"], now).map(|age| now.saturating_sub(age))
+}
+
+/// Whether the holder's repeat claim renews `seen_at`: once it is
+/// `SEEN_AT_REFRESH_SECS` old, or missing or unreadable.
+pub fn seen_at_due(claim: &Claim, now: i64) -> bool {
+    claim
+        .seen_at
+        .as_deref()
+        .and_then(|t| age_of_timestamp(t, now))
+        .is_none_or(|age| age >= SEEN_AT_REFRESH_SECS)
+}
+
 /// Relation of the caller's session to the holder; the agent id is ignored so
 /// a subagent of the holder session counts as the holder.
-#[allow(dead_code)]
 pub fn relation_of(claim: Option<&Claim>, caller_session: Option<&str>) -> KernelHolderRelation {
     let Some(c) = claim.filter(|c| !c.holder.session_id.is_empty()) else {
         return KernelHolderRelation::Unheld;
@@ -295,6 +327,7 @@ fn archive(claim: &mut Claim, ended: Ended) {
 }
 
 /// Moves the claim to `to`, recording the previous holder as handed over.
+// Called once the hand-over tool lands; tested here so its record is fixed.
 #[allow(dead_code)]
 pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
     let ended = Ended {
@@ -333,8 +366,16 @@ pub fn revive(claim: &mut Claim, at: &str) {
     claim.seen_at = Some(at.into());
 }
 
+/// The `claim` field of the `task_claim` and `task_get` replies: the claim
+/// as [`claim_view`] shows it, or `null` when the row has none.
+pub fn view_of(task: Option<&Value>, now: i64) -> Value {
+    match task.and_then(read_claim) {
+        Some(c) => claim_view(Some(&c), state(&c, updated_at_of(task, now), now)),
+        None => Value::Null,
+    }
+}
+
 /// `{holder, live, claimed_at, seen_at, ended, history}` for `task_get`.
-#[allow(dead_code)]
 pub fn claim_view(claim: Option<&Claim>, state: KernelClaimState) -> Value {
     match claim {
         None => json!({"holder": null, "live": false, "history": []}),
