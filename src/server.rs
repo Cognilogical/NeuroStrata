@@ -7306,52 +7306,19 @@ async fn get_snapshot_reading(
     let doctor_ran = doctor_rows.is_some();
     let doctor_read_failed = trigger && !doctor_ran;
     if let Some(all_memories) = doctor_rows {
-        let known =
-            crate::store::ladybug::KnownIds::new(all_memories.iter().map(|m| m.id.as_str()));
-        let mut unqualified_ingested = 0usize;
-        let mut resolvable = 0usize;
-        let mut missing = 0usize;
-        let mut missing_samples: Vec<String> = Vec::new();
-        for m in all_memories.iter() {
-            if m.payload.user_id == "auto-ingestor"
-                && !crate::parser::ingest::is_qualified(namespace, &m.id)
-            {
-                unqualified_ingested += 1;
-            }
-            let exact_row = crate::store::ladybug::has_exact_edge_targets(&m.payload.metadata);
-            for edge in crate::store::ladybug::edge_specs(&m.payload.metadata) {
-                if exact_row {
-                    if crate::parser::ingest::exact_target_match(
-                        namespace,
-                        &edge.target_id,
-                        |candidate| known.contains(candidate),
-                    )
-                    .is_none()
-                    {
-                        missing += 1;
-                        missing_samples.push(edge.target_id.clone());
-                    }
-                    continue;
-                }
-                if known.contains(&edge.target_id) {
-                    continue;
-                }
-                match known.resolve(&edge.target_id) {
-                    Some(ref resolved)
-                        if crate::parser::ingest::is_stored_plain_target(
-                            namespace,
-                            exact_row,
-                            &edge.target_id,
-                            resolved,
-                        ) => {}
-                    Some(_) => resolvable += 1,
-                    None => {
-                        missing += 1;
-                        missing_samples.push(edge.target_id.clone());
-                    }
-                }
-            }
-        }
+        let unqualified_ingested = all_memories
+            .iter()
+            .filter(|m| {
+                m.payload.user_id == "auto-ingestor"
+                    && !crate::parser::ingest::is_qualified(namespace, &m.id)
+            })
+            .count();
+        // The completion check's rule, so the doctor reports what blocks it.
+        let targets =
+            crate::diagnostic::classify::classify_namespace_targets(namespace, all_memories);
+        let resolvable = targets.declared;
+        let missing = targets.orphaned;
+        let mut missing_samples = targets.orphaned_targets;
         // The three smallest, so the sample does not depend on which read
         // the doctor used or the order the store returned its rows.
         missing_samples.sort();
@@ -24449,6 +24416,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Post-ingest normalization stores a rule's own-namespace target as
+    /// plain `ns::path`. The snapshot doctor counts it as stored, as the CLI
+    /// doctor and the completion check do; a bare path still needs fixing.
+    #[tokio::test]
+    async fn snapshot_doctor_does_not_report_a_stored_plain_target() {
+        async fn doctor_text(target: &str) -> String {
+            let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+            let mut ingested = payload("file");
+            ingested.user_id = "auto-ingestor".to_string();
+            store
+                .upsert(
+                    "probe",
+                    "probe::3::src/x.rs",
+                    vec![0.1, 0.2, 0.3, 0.4],
+                    ingested,
+                )
+                .await
+                .expect("seed the file");
+            let mut rule = payload("rule");
+            rule.memory_type = "rule".to_string();
+            rule.metadata = serde_json::json!({ "governs": [target] });
+            store
+                .upsert("probe", "rule-1", vec![0.1, 0.2, 0.3, 0.4], rule)
+                .await
+                .expect("seed the rule");
+            get_snapshot_reading(
+                serde_json::json!({ "namespace": "probe" }),
+                store,
+                SnapshotRead::Full,
+            )
+            .await
+            .expect("snapshot")
+        }
+        let stored = doctor_text("probe::src/x.rs").await;
+        assert!(
+            !stored.contains("resolvable declared targets (older form)"),
+            "{stored}"
+        );
+        let bare = doctor_text("src/x.rs").await;
+        assert!(
+            bare.contains("resolvable declared targets (older form): 1"),
+            "{bare}"
+        );
     }
 
     // ── Search evidence rendering tests ───────────────────────────────
