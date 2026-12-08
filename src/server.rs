@@ -4110,16 +4110,6 @@ fn receipt_session(args: Option<&Value>) -> String {
     .unwrap_or_else(crate::task::current_session_id)
 }
 
-/// The snapshot's line for a task the caller does not hold: the folder's
-/// latest in-progress task, shown because the caller holds none
-/// (`resolve::fallback_allowed`).
-fn fallback_task_notice(task_id: &str) -> String {
-    format!(
-        "Active task: {task_id} is the folder's latest task, held by another session; \
-         claim or create your own before editing."
-    )
-}
-
 /// Stamp one graph-first lookup on the caller's own in-progress task.
 ///
 /// The shared recorder attributes a lookup to the lowest-id in-progress row in
@@ -4165,8 +4155,9 @@ async fn record_graph_query_for_caller_root(
             && crate::task::gate::task_status(r) == crate::task::machine::Status::InProgress
     };
     let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
-    // A lookup that names its session is credited to that session's task
-    // (the one resolver); without a session: root > lowest-id fallback.
+    // A lookup that names its session is credited to that session's own task
+    // (the one resolver), or to none; without a session: root > lowest id.
+    // The last tier keeps the one-task (no worktree stamped) case working.
     let session = crate::task::caller_session_id(caller_session);
     let chosen = match session.as_deref() {
         Some(session_id) => {
@@ -4175,13 +4166,11 @@ async fn record_graph_query_for_caller_root(
                 folder: root,
                 agent_id: None,
             };
-            let resolved = crate::task::resolve::active_task_for(&rows, &caller, now, &is_active);
-            if let Some(own) = resolved.filter(|r| {
-                !r.held_by_another && crate::task::resolve::renewal_due(r.row, &caller, now)
-            }) {
-                crate::task::resolve::renew_seen_at(store, &ns, &own.row.id, session_id, now).await;
+            let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
+            if let Some(row) = own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now)) {
+                crate::task::resolve::renew_seen_at(store, &ns, &row.id, session_id, now).await;
             }
-            resolved.map(|resolved| resolved.row)
+            own
         }
         None => root
             .and_then(|w| {
@@ -7098,9 +7087,6 @@ async fn get_snapshot_reading(
     let golden_rules =
         crate::task::collect_golden_rules(&store, namespace, Some(&all_memories)).await;
     let golden_section = crate::task::format_golden_rules_section(&golden_rules);
-    // Set when the caller holds no task and is shown the folder's latest one:
-    // the reply says so, so the session never reads it as its own claim.
-    let mut fallback_task_line = String::new();
     // A session is shown where its own work stopped: the latest handoff of
     // the tasks it holds (one it inherited on `/clear` included) and of the
     // folder's tasks whose claim ended. Absent without a session.
@@ -7139,26 +7125,14 @@ async fn get_snapshot_reading(
                 let here = |m: &SearchResult| {
                     is_active(m) && crate::task::gate::task_in_worktree(m, root_str)
                 };
-                let resolved =
-                    crate::task::resolve::active_task_for(&all_memories, &caller, now, here);
-                if let Some(own) = resolved.filter(|r| {
-                    !r.held_by_another && crate::task::resolve::renewal_due(r.row, &caller, now)
-                }) {
-                    crate::task::resolve::renew_seen_at(
-                        &store,
-                        namespace,
-                        &own.row.id,
-                        session,
-                        now,
-                    )
-                    .await;
+                let own = crate::task::resolve::active_task_for(&all_memories, &caller, here);
+                if let Some(row) =
+                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now))
+                {
+                    crate::task::resolve::renew_seen_at(&store, namespace, &row.id, session, now)
+                        .await;
                 }
-                resolved.map(|resolved| {
-                    if resolved.held_by_another {
-                        fallback_task_line = fallback_task_notice(&resolved.row.id);
-                    }
-                    resolved.row.id.clone()
-                })
+                own.map(|row| row.id.clone())
             }
             None => crate::task::active_task_for_root(&all_memories, root_str, is_active)
                 .map(|m| m.id.clone()),
@@ -7750,9 +7724,6 @@ async fn get_snapshot_reading(
         crate::task::snapshot_readiness::render_readiness_section(&readiness_input);
 
     let mut parts: Vec<String> = vec![task_head.to_string()];
-    if !fallback_task_line.is_empty() {
-        parts.push(fallback_task_line);
-    }
     if !handoffs_line.is_empty() {
         parts.push(handoffs_line);
     }
@@ -14491,19 +14462,12 @@ async fn handle_guard_validate(
                             crate::task::resolve::accepts_named(
                                 &memories,
                                 &caller,
-                                now,
                                 in_progress,
                                 &m.id,
                             )
                         })
                         .or_else(|| {
-                            crate::task::resolve::active_task_for(
-                                &memories,
-                                &caller,
-                                now,
-                                in_progress,
-                            )
-                            .map(|resolved| resolved.row)
+                            crate::task::resolve::active_task_for(&memories, &caller, in_progress)
                         })
                 }
                 None => named_row.or_else(|| {
@@ -32052,12 +32016,10 @@ mod context_plan_tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
-    /// A session that holds no task is shown the folder's latest one (#511),
-    /// and the snapshot says another session holds it, never that the caller
-    /// does. The holder's own snapshot and a call with no session carry no
-    /// such line.
+    /// A session that holds no task is shown none: the folder's latest task
+    /// is another session's, and no line offers it as a fallback.
     #[tokio::test]
-    async fn snapshot_labels_a_fallback_task_as_held_by_another_session() {
+    async fn snapshot_names_no_task_to_a_session_holding_nothing() {
         use crate::traits::MemoryPayload;
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
@@ -32101,13 +32063,18 @@ mod context_plan_tests {
             }
             handle_get_snapshot(args, store.clone())
         };
-        let label = "task-a is the folder's latest task, held by another session";
         let other = snapshot(Some("ses-new")).await.expect("snapshot");
-        assert!(other.contains(label), "{other}");
-        let holder = snapshot(Some("ses-a")).await.expect("snapshot");
-        assert!(!holder.contains("held by another session"), "{holder}");
-        let unnamed = snapshot(None).await.expect("snapshot");
-        assert!(!unnamed.contains("held by another session"), "{unnamed}");
+        assert!(!other.contains("Active task: task-a"), "{other}");
+        assert!(!other.contains("held by another session"), "{other}");
+        let file = std::fs::read_to_string(root.join(".NeuroStrata/active_session.json"))
+            .unwrap_or_default();
+        let sessions = serde_json::from_str::<serde_json::Value>(&file)
+            .ok()
+            .and_then(|f| f.get("sessions").cloned());
+        assert!(
+            sessions.as_ref().and_then(|s| s.get("ses-new")).is_none(),
+            "{file}"
+        );
     }
 
     /// A snapshot seeded with in-progress tasks in `root`, each with a claim

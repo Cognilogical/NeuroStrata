@@ -5265,15 +5265,11 @@ pub async fn record_tool_receipt(
                         folder: worktree,
                         agent_id: None,
                     };
-                    let resolved = resolve::active_task_for(&rows, &caller, now, is_active);
-                    if let Some(own) = resolved
-                        .filter(|r| !r.held_by_another && resolve::renewal_due(r.row, &caller, now))
-                    {
-                        resolve::renew_seen_at(store, &ns, &own.row.id, session_id, now).await;
+                    let own = resolve::active_task_for(&rows, &caller, is_active);
+                    if let Some(row) = own.filter(|r| resolve::renewal_due(r, &caller, now)) {
+                        resolve::renew_seen_at(store, &ns, &row.id, session_id, now).await;
                     }
-                    resolved
-                        .map(|resolved| resolved.row)
-                        .map(|r| r.id.clone())
+                    own.map(|r| r.id.clone())
                 }
                 None => worktree
                     .and_then(|w| pick(&|r| gate::task_in_worktree(r, w)))
@@ -13716,7 +13712,9 @@ exit 0
         let fields = build_dispatch_receipt(
             "evt-c15-worktree".to_string(),
             1,
-            "session-unmatched".to_string(),
+            // No session: a session holding nothing gets no task, so only a
+            // sessionless call takes the folder's task.
+            String::new(),
             ns.to_string(),
             "neurostrata_locate".to_string(),
             "q",

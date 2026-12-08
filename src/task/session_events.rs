@@ -62,7 +62,6 @@ impl SessionEventKind {
 pub struct SessionEvent {
     pub namespace: Option<String>,
     pub session_id: Option<String>,
-    pub agent_id: Option<String>,
     pub folder: Option<String>,
     pub kind: Option<SessionEventKind>,
     pub reason: Option<String>,
@@ -85,7 +84,6 @@ impl SessionEvent {
         Self {
             namespace: text("namespace"),
             session_id: text("session_id"),
-            agent_id: text("agent_id"),
             folder: text("folder"),
             kind: text("kind").as_deref().and_then(SessionEventKind::parse),
             reason: text("reason"),
@@ -778,6 +776,34 @@ mod tests {
         let c = claim_of(&f.store, "t-2").await;
         assert_eq!(c.holder.session_id, "ses-x", "after the grace it stays");
         assert_eq!(c.ended.unwrap().reason, EndReason::SessionEnded);
+    }
+
+    /// The handover, not a fallback, is how a session after `/clear` gets
+    /// its work: the new session resolves to its predecessor's claim, and a
+    /// session in another window still gets nothing.
+    #[tokio::test]
+    async fn after_clear_the_new_session_gets_its_predecessors_claim() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let mut end = event("end", "ses-a", &f.root());
+        end["reason"] = json!("clear");
+        send(&f, end, NOW).await;
+        let mut start = event("start", "ses-a2", &f.root());
+        start["replaces"] = json!("ses-a");
+        send(&f, start, NOW + 1).await;
+
+        let rows = in_progress_tasks(&f.store, NS).await;
+        let root = f.root();
+        let resolved = |session: &str| {
+            let caller = crate::task::resolve::Caller {
+                session_id: session,
+                folder: Some(root.as_str()),
+                agent_id: None,
+            };
+            crate::task::resolve::active_task_for(&rows, &caller, |_| true).map(|r| r.id.clone())
+        };
+        assert_eq!(resolved("ses-a2").as_deref(), Some("t-1"));
+        assert_eq!(resolved("ses-b"), None, "another window holds nothing");
     }
 
     #[tokio::test]

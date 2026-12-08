@@ -2194,7 +2194,6 @@ export type SessionEventKind = 'start' | 'end' | 'compact'
 export interface SessionEventBody {
   namespace: string
   session_id: string
-  agent_id?: string
   folder: string
   kind: SessionEventKind
   reason?: string
@@ -9590,8 +9589,6 @@ function lifecycleBody(
     folder,
     kind
   }
-  const agent = asString(event.agent_id ?? event.agentId)
-  if (agent) body.agent_id = agent
   const reason = asString(event.reason ?? event.trigger ?? event.source)
   if (reason) body.reason = reason
   return body
