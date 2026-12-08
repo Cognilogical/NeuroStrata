@@ -2315,6 +2315,49 @@ fn cap_lock_path_for(local_path: &std::path::Path) -> std::path::PathBuf {
     canonical_store_path(local_path).with_extension("store-cap.lock")
 }
 
+/// Acquire the cross-process cap lock with a deadline. Uses a try-lock loop so
+/// a bounded caller cannot leak a stuck blocking thread when the lock is held
+/// by another process/handle (#515).
+fn acquire_cap_lock_exclusive(
+    lock_path: &std::path::Path,
+    budget: std::time::Duration,
+) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)?;
+    // MEDIUM 4822961571: extreme budget values (e.g. huge
+    // NEUROSTRATA_WRITE_TIMEOUT_SECS) make `Instant::now() + budget` overflow
+    // and panic. Use checked_add; on overflow treat the deadline as effectively
+    // unbounded (1 year) rather than already-expired.
+    let deadline = std::time::Instant::now()
+        .checked_add(budget)
+        .unwrap_or_else(|| {
+            std::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)
+        });
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.raw_os_error() == Some(11)
+                    || e.raw_os_error() == Some(35) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for the cross-process cap lock",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Resolve symlinks and `..` components before deriving a shared sidecar
 /// path. A database that does not exist yet has no canonical form, so the
 /// nearest existing ancestor is resolved and the missing tail appended; two
@@ -8016,12 +8059,25 @@ impl LadybugStore {
         let cap_lock_path = incoming_bytes.map(|_| cap_lock_path_for(&local_path));
         let dirty = Arc::clone(&self.dirty);
 
+        // MEDIUM 4822961524: pass the *remaining* time from the outer deadline
+        // into the spawn_blocking cap-lock acquisition instead of starting a fresh
+        // budget, so the worker can't outlive the outer deadline.
+        let outer_deadline = std::time::Instant::now()
+            .checked_add(budget)
+            .unwrap_or_else(|| {
+                std::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)
+            });
+
         // One deadline covers both the wait for the writer's turn and the
         // statement itself. A caller that cannot get the turn hears that the
         // store is busy; a caller that gives up after the statement was
         // dispatched still leaves the dirty mark behind, because the mark is
         // owned by the blocking task rather than by this future.
-        let outcome = bounded(what, budget, true, async move {
+        let outcome = bounded(
+            what,
+            outer_deadline.saturating_duration_since(std::time::Instant::now()),
+            true,
+            async move {
             // One writer at a time, because the engine refuses the second
             // rather than making it wait. The deadline covers this queue too:
             // a caller stuck behind a stalled write hears that the database is
@@ -8036,28 +8092,35 @@ impl LadybugStore {
             // travels into the blocking task, so a caller that gives up at the
             // deadline cannot release the OS lock while the detached engine
             // write is still running.
+            //
+            // Acquisition is deadline-aware: a blocking lock_exclusive() inside
+            // spawn_blocking cannot be cancelled by bounded(), so a contended
+            // cap-lock would leak a stuck blocking thread past the write budget.
+            // Try-lock + short sleeps keeps the guard lifetime semantics while
+            // guaranteeing the blocking task exits by the deadline (#515).
+            // MEDIUM 4822961524: use remaining time from outer deadline for cap-lock
+            // acquisition so the blocking task cannot outlive the write turn budget.
             let cap_guard = if let Some(lock_path) = cap_lock_path {
-                match tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
-                    let file = std::fs::OpenOptions::new()
-                        .create(true)
-                        .truncate(false)
-                        .read(true)
-                        .write(true)
-                        .open(&lock_path)?;
-                    fs2::FileExt::lock_exclusive(&file)?;
-                    Ok(file)
+                let cap_budget = outer_deadline.saturating_duration_since(std::time::Instant::now());
+                // Capture the display path before the closure moves lock_path.
+                let lock_path_display = lock_path.display().to_string();
+                match tokio::task::spawn_blocking(move || {
+                    acquire_cap_lock_exclusive(&lock_path, cap_budget)
                 })
                 .await
                 {
                     Ok(Ok(file)) => Some(std::sync::Arc::new(file)),
                     Ok(Err(e)) => {
+                        // MEDIUM 4822961546: lock timeout is a busy/timeout condition,
+                        // not store full. Use a distinct error so callers can distinguish.
                         return Err(anyhow::anyhow!(
-                            "ERROR [STORE_FULL]: cannot hold the cross-process cap lock ({e})"
+                            "ERROR [CAP_LOCK_BUSY]: cannot hold cross-process cap lock for {} ({e})",
+                            lock_path_display
                         ))
                     }
                     Err(e) => {
                         return Err(anyhow::anyhow!(
-                            "ERROR [STORE_FULL]: the cap-lock task failed ({e})"
+                            "ERROR [CAP_LOCK_TASK_FAILED]: cap-lock spawn_blocking failed ({e})"
                         ))
                     }
                 }
@@ -26649,7 +26712,9 @@ fn write_timeout() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|s| *s > 0)
         .unwrap_or(30);
-    std::time::Duration::from_secs(secs)
+    // MEDIUM 4822961571: cap at 1 year so `Instant::checked_add` in
+    // acquire_cap_lock_exclusive can never overflow when adding this budget.
+    std::time::Duration::from_secs(secs.min(86_400 * 365))
 }
 
 /// How long a full-store migration may wait. A migration runs the whole store
@@ -29245,6 +29310,38 @@ eurostrata\src\daemon.rs",
             .await
             .expect_err("a failed measurement must refuse the capped write");
         assert!(err.to_string().contains("STORE_FULL"), "{err}");
+    }
+
+    /// #515: a contended cap lock must not block past the acquisition bound.
+    /// The old blocking lock_exclusive() inside spawn_blocking could not be
+    /// cancelled by bounded(), leaking a stuck blocking thread on contention.
+    #[test]
+    fn held_cap_lock_does_not_block_past_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("cap.store-cap.lock");
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&holder).unwrap();
+
+        let budget = std::time::Duration::from_millis(100);
+        let start = std::time::Instant::now();
+        let err = acquire_cap_lock_exclusive(&lock_path, budget)
+            .expect_err("contended cap lock must time out");
+        let elapsed = start.elapsed();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            elapsed >= budget,
+            "should wait until the deadline: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "must not block far past the bound (old bug: indefinite): {elapsed:?}"
+        );
     }
 
     /// PR #453 re-review: the sidecar lock must be derived from the canonical

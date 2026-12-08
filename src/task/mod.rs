@@ -8414,11 +8414,21 @@ exit 0   # the gate passed and all project guards passed
 /// SHA-256 of the scaffolded pre-push hook body (excluding the trailing
 /// hash-marker line). Used to detect stale installed hooks on upgrade.
 pub(crate) fn hook_sha256() -> String {
+    hook_scaffold_sha256(SCAFFOLDED_PRE_PUSH_HOOK)
+}
+
+/// SHA-256 of the scaffolded pre-commit hook body (excluding the trailing
+/// hash-marker line). Used to detect stale installed hooks on upgrade.
+pub(crate) fn pre_commit_hook_sha256() -> String {
+    hook_scaffold_sha256(SCAFFOLDED_PRE_COMMIT_HOOK)
+}
+
+fn hook_scaffold_sha256(scaffold: &str) -> String {
     use sha2::{Digest, Sha256};
     let marker = "# neurostrata-hook-sha256:";
-    let body = match SCAFFOLDED_PRE_PUSH_HOOK.rfind(marker) {
-        Some(idx) => &SCAFFOLDED_PRE_PUSH_HOOK[..idx],
-        None => SCAFFOLDED_PRE_PUSH_HOOK,
+    let body = match scaffold.rfind(marker) {
+        Some(idx) => &scaffold[..idx],
+        None => scaffold,
     };
     let mut hasher = Sha256::new();
     hasher.update(body.as_bytes());
@@ -8430,14 +8440,90 @@ pub(crate) fn is_ours_hook(content: &str) -> bool {
     content.contains("NeuroStrata task gate") || content.contains("NeuroStrata pre-commit hook")
 }
 
-/// True when `content` is a NeuroStrata hook whose embedded hash matches the
-/// current scaffold (i.e. not stale).
-pub(crate) fn is_current_hook(content: &str) -> bool {
-    if !is_ours_hook(content) {
+/// Extracts the sha256 from a `# neurostrata-hook-sha256: <sha>` marker line
+/// present in hook content, if any.
+fn hook_marker_sha(content: &str) -> Option<String> {
+    let prefix = "# neurostrata-hook-sha256: ";
+    content.lines().find_map(|line| {
+        let line = line.trim();
+        line.strip_prefix(prefix).map(|s| s.trim().to_string())
+    })
+}
+
+/// Whether `content` carries a NeuroStrata marker from a strictly newer
+/// binary version that must not be downgraded (MEDIUM 4822961583). A
+/// placeholder marker (all-zero, wrong length, or malformed) denotes a stale
+/// hook to rewrite, never a newer version to preserve.
+///
+/// Only an explicit `(vX.Y.Z)` version tag strictly greater than the running
+/// binary proves "newer". Pre-versioned scaffolds stamped a real 64-hex sha
+/// with no version tag at all, so an unversioned differing hash is an older
+/// hook that must be refreshed (#439); a same-version marker is refreshed too.
+pub(crate) fn hook_is_newer_version(content: &str) -> bool {
+    let Some(sha) = hook_marker_sha(content) else {
+        return false;
+    };
+    if is_placeholder_sha(&sha) || sha == hook_sha256() || sha == pre_commit_hook_sha256() {
         return false;
     }
-    let marker = format!("# neurostrata-hook-sha256: {}", hook_sha256());
-    content.contains(&marker)
+    // No version tag (or one not newer than this binary) is stale: refresh it.
+    hook_version_tuple(content).is_some_and(|hook_ver| hook_ver > current_pkg_version_tuple())
+}
+
+/// Parse an explicit `(vX.Y.Z)` version tag from the hook header.
+fn hook_version_tuple(content: &str) -> Option<(u64, u64, u64)> {
+    for line in content.lines().take(30) {
+        if let Some(start) = line.find("(v") {
+            let rest = &line[start + 2..];
+            let Some(end) = rest.find(')') else {
+                continue;
+            };
+            let ver = &rest[..end];
+            if let Some(tuple) = parse_version_tuple(ver) {
+                return Some(tuple);
+            }
+        }
+    }
+    None
+}
+
+fn current_pkg_version_tuple() -> (u64, u64, u64) {
+    parse_version_tuple(env!("CARGO_PKG_VERSION")).unwrap_or((0, 0, 0))
+}
+
+fn parse_version_tuple(ver: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = ver.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch_raw = parts.next()?;
+    let patch_digits: String = patch_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if patch_digits.is_empty() {
+        return None;
+    }
+    let patch = patch_digits.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Whether a marker sha is a placeholder rather than a real scaffold hash.
+/// Real scaffold hashes are always 64 hex chars; an all-zero, wrong-length, or
+/// malformed value marks a stale/legacy hook, not a newer binary version.
+fn is_placeholder_sha(sha: &str) -> bool {
+    sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) || sha.bytes().all(|b| b == b'0')
+}
+
+/// True when `content` is a NeuroStrata hook whose embedded hash matches the
+/// current scaffold (i.e. not stale). A hook is current when it carries the
+/// current pre-push (task gate) sha OR the current pre-commit sha. Checking
+/// both shas — rather than dispatching on which marker *text* the content
+/// happens to mention — avoids misclassifying a locally edited pre-commit hook
+/// that merely references the task gate as stale (MEDIUM 4822961577).
+pub(crate) fn is_current_hook(content: &str) -> bool {
+    let pre_push_marker = format!("# neurostrata-hook-sha256: {}", hook_sha256());
+    let pre_commit_marker = format!("# neurostrata-hook-sha256: {}", pre_commit_hook_sha256());
+    content.contains(&pre_push_marker) || content.contains(&pre_commit_marker)
 }
 
 /// The scaffolded `pre-commit` hook: records the module-query ledger and
@@ -8786,6 +8872,7 @@ fi
 # receipts are written post-dispatch by the graph/ontology tools themselves.
 
 exit 0
+# neurostrata-hook-sha256: ef76fa1ea69010c6a307895207edbd7f73429aafdedae3eac407ed9a9164a36f
 "#;
 
 /// The scaffolded `scripts/install-hooks.sh`: tracks the hook in the repo
@@ -8943,6 +9030,77 @@ fn hook_hygiene_reading_env(
     }
 }
 
+/// Pick a backup path that never overwrites an earlier backup: `<hook>.bak`
+/// when free, otherwise the lowest unused `<hook>.bak.N` for N >= 1 (#439).
+fn next_hook_backup_path(hook: &std::path::Path) -> std::path::PathBuf {
+    let base = {
+        let mut name = hook.as_os_str().to_owned();
+        name.push(".bak");
+        std::path::PathBuf::from(name)
+    };
+    if !base.exists() {
+        return base;
+    }
+    let mut n = 1u32;
+    loop {
+        let mut name = hook.as_os_str().to_owned();
+        name.push(format!(".bak.{n}"));
+        let candidate = std::path::PathBuf::from(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Replaces a stale NeuroStrata hook at `target` with `scaffold` content,
+/// after re-reading the target to catch concurrent updates (MEDIUM 4822961536).
+/// If the file changed between the initial detection and this point, the newer
+/// content is preserved and the scaffold is NOT written. Also skips the rewrite
+/// if the hook carries a marker from a newer binary version (MEDIUM 4822961583).
+///
+/// On success returns the backup path actually written. Backups never
+/// overwrite an earlier one: the first is `<hook>.bak`, then `<hook>.bak.N`.
+fn replace_stale_hook(
+    target: &std::path::Path,
+    expected_stale: &str,
+    scaffold: &str,
+) -> Option<std::path::PathBuf> {
+    // Step 1: re-read the target to catch concurrent updates before touching backup.
+    let current = match std::fs::read_to_string(target) {
+        Ok(c) => c,
+        Err(_) => {
+            // target may have been removed between detection and read
+            return None;
+        }
+    };
+    // Step 2: if the file changed, is already current, or is a newer-version hook,
+    // preserve it and do NOT overwrite target or clobber a backup.
+    if current != expected_stale || is_current_hook(&current) || hook_is_newer_version(&current) {
+        if hook_is_newer_version(&current) {
+            tracing::warn!(
+                "stale hook at {} carries a newer-version marker; preserving it",
+                target.display()
+            );
+        }
+        return None;
+    }
+    // Step 3: backup the current (known-stale) content under a fresh name.
+    let backup_path = next_hook_backup_path(target);
+    if std::fs::copy(target, &backup_path).is_err() {
+        tracing::warn!("failed to back up stale hook at {}", target.display());
+        return None;
+    }
+    // Step 4: write the scaffold.
+    if std::fs::write(target, scaffold).is_ok() {
+        set_executable(target);
+        Some(backup_path)
+    } else {
+        tracing::warn!("failed to write scaffold to {}", target.display());
+        None
+    }
+}
+
 /// The git hook and tracked hook-script part of [`hook_hygiene`].
 fn hook_hygiene_files(root: &std::path::Path) -> String {
     let hooks_dir = git_hooks_dir(root);
@@ -8951,21 +9109,49 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
             tracing::warn!("failed to create hooks dir {}: {e}", hooks_dir.display());
         }
     }
-    // Auto-install / refresh pre-commit hook if missing or stale.
+    let version = env!("CARGO_PKG_VERSION");
+    let mut statuses: Vec<String> = Vec::new();
+
+    // Pre-commit hook is NOT auto-installed (HIGH 4822961511): an untrusted repo
+    // could ship a malicious check-staged-quality.sh that executes on commit.
+    // Users must explicitly run `neurostrata-mcp hooks install` to opt in.
+    // We still scaffold the tracked script at scripts/hooks/pre-commit so it is
+    // reviewable and installable by the explicit command.
     let pre_commit_target = hooks_dir.join("pre-commit");
-    if !pre_commit_target.exists() {
-        if std::fs::write(&pre_commit_target, SCAFFOLDED_PRE_COMMIT_HOOK).is_ok() {
-            set_executable(&pre_commit_target);
-        }
-    } else if let Ok(pc_content) = std::fs::read_to_string(&pre_commit_target) {
-        if pc_content.contains("NeuroStrata pre-commit hook")
-            && pc_content != SCAFFOLDED_PRE_COMMIT_HOOK
-            && std::fs::copy(&pre_commit_target, hooks_dir.join("pre-commit.bak")).is_ok()
-            && std::fs::write(&pre_commit_target, SCAFFOLDED_PRE_COMMIT_HOOK).is_ok()
-        {
-            set_executable(&pre_commit_target);
+    if pre_commit_target.exists() {
+        if let Ok(pc_content) = std::fs::read_to_string(&pre_commit_target) {
+            if pc_content.contains("NeuroStrata pre-commit hook") && !is_current_hook(&pc_content) {
+                // NEW: if the hook carries a marker from a newer/different binary version,
+                // do not downgrade it (MEDIUM 4822961583). Leave it alone with a warning.
+                if hook_is_newer_version(&pc_content) {
+                    statuses.push(format!(
+                        "HOOKS WARNING: newer-version pre-commit hook at {}; leaving it alone",
+                        pre_commit_target.display()
+                    ));
+                } else {
+                    // stale but from our own version: backup + recheck + replace.
+                    if let Some(bak) = replace_stale_hook(
+                        &pre_commit_target,
+                        &pc_content,
+                        &SCAFFOLDED_PRE_COMMIT_HOOK,
+                    ) {
+                        statuses.push(format!(
+                            "HOOKS: updated pre-commit (stale -> v{}); previous hook saved as {}",
+                            version,
+                            bak.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("pre-commit.bak")
+                        ));
+                    } else {
+                        statuses.push(format!(
+                            "HOOKS: skipped pre-commit rewrite (concurrent update or newer version)",
+                        ));
+                    }
+                }
+            }
         }
     }
+
     // Tracked hook artifacts live in scripts/. Create the tree explicitly so
     // a fresh project without scripts/ gets the whole set a live hook needs.
     // Seed only when absent: an older binary must never clobber a newer
@@ -8985,39 +9171,52 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
             set_executable(&path);
         }
     }
+
     let target = hooks_dir.join("pre-push");
-    let version = env!("CARGO_PKG_VERSION");
     if !target.exists() {
         if std::fs::write(&target, SCAFFOLDED_PRE_PUSH_HOOK).is_ok() {
             set_executable(&target);
-            return format!("HOOKS: auto-installed pre-push (v{})", version);
+            statuses.push(format!("HOOKS: auto-installed pre-push (v{})", version));
         }
-        return String::new();
+        return statuses.join("\n");
     }
     let content = match std::fs::read_to_string(&target) {
         Ok(c) => c,
-        Err(_) => return String::new(),
+        Err(_) => return statuses.join("\n"),
     };
     if is_ours_hook(&content) {
         if is_current_hook(&content) {
-            return String::new();
+            return statuses.join("\n");
         }
-        // stale: back up + rewrite. A failed backup must not destroy the
-        // hook content -- rewriting without the .bak loses the only copy.
-        if let Err(e) = std::fs::copy(&target, hooks_dir.join("pre-push.bak")) {
-            tracing::warn!("failed to back up foreign pre-push hook: {e}");
-            return String::new();
+        if hook_is_newer_version(&content) {
+            statuses.push(format!(
+                "HOOKS WARNING: newer-version pre-push hook at {}; leaving it alone",
+                target.display()
+            ));
+            return statuses.join("\n");
         }
-        if std::fs::write(&target, SCAFFOLDED_PRE_PUSH_HOOK).is_ok() {
-            set_executable(&target);
-            return format!("HOOKS: updated pre-push (stale -> v{})", version);
+        // stale: backup + recheck + rewrite. A failed backup must not destroy
+        // the hook content -- rewriting without a backup loses the only copy.
+        if let Some(bak) = replace_stale_hook(&target, &content, &SCAFFOLDED_PRE_PUSH_HOOK) {
+            statuses.push(format!(
+                "HOOKS: updated pre-push (stale -> v{}); previous hook saved as {}",
+                version,
+                bak.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("pre-push.bak")
+            ));
+        } else {
+            statuses.push(format!(
+                "HOOKS: skipped pre-push rewrite (concurrent update or newer version)",
+            ));
         }
-        return String::new();
+        return statuses.join("\n");
     }
-    format!(
+    statuses.push(format!(
         "HOOKS WARNING: foreign pre-push hook at {}; inspect or run 'neurostrata-mcp hooks install --force'",
         target.display()
-    )
+    ));
+    statuses.join("\n")
 }
 
 #[cfg(unix)]
@@ -10516,6 +10715,187 @@ mod tests {
                 .unwrap()
                 .contains("local sentinel"),
             "hook_hygiene must not overwrite an existing tracked artifact"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #439: a locally-edited pre-commit hook (current hash marker preserved)
+    /// must survive hook hygiene so session-start snapshot does not clobber it.
+    /// A stale-hash (old scaffold) hook is rewritten and the rewrite is reported.
+    #[cfg(unix)]
+    #[test]
+    fn hook_hygiene_preserves_local_pre_commit_edit_but_updates_stale_hash() {
+        let root = std::env::temp_dir().join(format!("ns-hook-precommit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+
+        let target = root.join(".git/hooks/pre-commit");
+
+        // Local edit: keep the current hash marker so the hook is "current",
+        // but change the body (a user customization).
+        let marker = format!("# neurostrata-hook-sha256: {}", pre_commit_hook_sha256());
+        let locally_edited = format!(
+            "#!/bin/bash\n# NeuroStrata pre-commit hook (local tweak)\necho local\n{}\n",
+            marker
+        );
+        std::fs::write(&target, &locally_edited).unwrap();
+
+        let status = hook_hygiene(&root);
+        let after = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            after, locally_edited,
+            "local pre-commit edit with current hash marker must not be clobbered"
+        );
+        assert!(
+            !status.contains("updated pre-commit"),
+            "current (locally edited) pre-commit hook must not be reported as updated: {status}"
+        );
+        assert!(
+            !root.join(".git/hooks/pre-commit.bak").exists(),
+            "no backup when no rewrite happened"
+        );
+
+        // Stale hook: ours but old/missing hash marker -> rewritten + reported.
+        let stale = "#!/bin/bash\n# NeuroStrata pre-commit hook\n# old version\necho old\n# neurostrata-hook-sha256: 00000000000000000000000000000000\nexit 0\n";
+        std::fs::write(&target, stale).unwrap();
+        // remove any tracked script so seed-only doesn't confuse; not needed.
+        let status = hook_hygiene(&root);
+        let after = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            after, SCAFFOLDED_PRE_COMMIT_HOOK,
+            "stale pre-commit hook must be rewritten to current scaffold"
+        );
+        assert!(
+            status.contains("HOOKS: updated pre-commit (stale -> v"),
+            "stale pre-commit rewrite must be reported: {status}"
+        );
+        let bak = std::fs::read_to_string(root.join(".git/hooks/pre-commit.bak")).unwrap();
+        assert_eq!(bak, stale, "backup must preserve the stale hook content");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #439: a second stale-hook replacement must never overwrite the first
+    /// backup. It picks the lowest unused `<hook>.bak.N` and reports it.
+    #[cfg(unix)]
+    #[test]
+    fn hook_hygiene_keeps_previous_pre_commit_backups() {
+        let root =
+            std::env::temp_dir().join(format!("ns-hook-precommit-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+
+        let target = root.join(".git/hooks/pre-commit");
+        let first = "#!/bin/bash\n# NeuroStrata pre-commit hook\n# old version one\necho one\n# neurostrata-hook-sha256: 00000000000000000000000000000000\nexit 0\n";
+        std::fs::write(&target, first).unwrap();
+        let status = hook_hygiene(&root);
+        assert!(
+            status.contains("HOOKS: updated pre-commit (stale -> v"),
+            "first stale rewrite must be reported: {status}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/hooks/pre-commit.bak")).unwrap(),
+            first,
+            "first backup is the plain .bak"
+        );
+        assert!(
+            !root.join(".git/hooks/pre-commit.bak.1").exists(),
+            "no indexed backup before a second replacement"
+        );
+
+        let second = format!(
+            "#!/bin/bash\n# NeuroStrata pre-commit hook\n# old version two\necho two\n# neurostrata-hook-sha256: {}\nexit 0\n",
+            "1".repeat(64)
+        );
+        std::fs::write(&target, &second).unwrap();
+        let status = hook_hygiene(&root);
+        assert!(
+            status.contains("pre-commit.bak.1"),
+            "the action message must name the actual backup file: {status}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/hooks/pre-commit.bak")).unwrap(),
+            first,
+            "the first backup must not be overwritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/hooks/pre-commit.bak.1")).unwrap(),
+            second,
+            "the second backup lands in the next unused index"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 4822961583: an older-version hook with a real 64-hex sha must be treated
+    /// as stale (upgradable), while a newer-version hook is preserved. A hook
+    /// with no version tag at all is a pre-versioned scaffold and is stale too:
+    /// only a strictly newer explicit version proves "do not downgrade" (#439).
+    #[test]
+    fn hook_is_newer_version_respects_semver_order() {
+        let real_sha = "a".repeat(64);
+        let older = format!(
+            "#!/bin/bash\n# NeuroStrata task gate (v1.18.0)\n# neurostrata-hook-sha256: {real_sha}\nexit 0\n"
+        );
+        assert!(
+            !hook_is_newer_version(&older),
+            "older-version hook with real sha must be treated as stale/upgradable"
+        );
+
+        let newer = format!(
+            "#!/bin/bash\n# NeuroStrata task gate (v99.0.0)\n# neurostrata-hook-sha256: {real_sha}\nexit 0\n"
+        );
+        assert!(
+            hook_is_newer_version(&newer),
+            "newer-version hook with real sha must be preserved"
+        );
+
+        let current = format!(
+            "#!/bin/bash\n# NeuroStrata task gate (v{})\n# neurostrata-hook-sha256: {real_sha}\nexit 0\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(
+            !hook_is_newer_version(&current),
+            "same-version hook is not newer: it must be refreshed, not preserved"
+        );
+
+        let no_version = format!(
+            "#!/bin/bash\n# NeuroStrata task gate\n# neurostrata-hook-sha256: {real_sha}\nexit 0\n"
+        );
+        assert!(
+            !hook_is_newer_version(&no_version),
+            "unversioned hook is a pre-versioned scaffold: stale, never newer"
+        );
+    }
+
+    /// 4822961577: a customized pre-commit hook that mentions "NeuroStrata task gate"
+    /// but carries the valid pre-commit sha marker is current and must be preserved.
+    #[cfg(unix)]
+    #[test]
+    fn hook_hygiene_preserves_custom_pre_commit_with_task_gate_text_and_current_sha() {
+        let root =
+            std::env::temp_dir().join(format!("ns-hook-precommit-taskgate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+
+        let target = root.join(".git/hooks/pre-commit");
+        let marker = format!("# neurostrata-hook-sha256: {}", pre_commit_hook_sha256());
+        let customized = format!(
+            "#!/bin/bash\n# NeuroStrata pre-commit hook\n# local note: mentions NeuroStrata task gate for compatibility\n{marker}\nexit 0\n"
+        );
+        std::fs::write(&target, &customized).unwrap();
+
+        assert!(is_current_hook(&customized));
+        let status = hook_hygiene(&root);
+        let after = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            after, customized,
+            "customized pre-commit hook with current pre-commit sha must be preserved"
+        );
+        assert!(!status.contains("updated pre-commit"), "status: {status}");
+        assert!(
+            !root.join(".git/hooks/pre-commit.bak").exists(),
+            "no backup when no rewrite happened"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
