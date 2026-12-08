@@ -398,6 +398,12 @@ const GIT_DRAIN_GRACE: Duration = Duration::from_secs(1);
 /// worst-path budget (1s bound + 0.1s term grace + 0.9s reap grace + 2x1s drain).
 const GIT_TERM_GRACE: Duration = Duration::from_millis(100);
 
+/// How long a forced `taskkill /T` tree walk is given to finish before the
+/// direct-child kill lands on Windows. Bounded so a stalled taskkill can
+/// never hold the caller past the Git timeout that triggered the kill.
+#[cfg(windows)]
+const TASKKILL_GRACE: Duration = Duration::from_millis(100);
+
 /// The per-call bound for mesh git subprocesses. `NEUROSTRATA_GIT_TIMEOUT_SECS`
 /// is read per call (never cached), so a value set in the process's
 /// environment takes effect on the next git call; like every environment
@@ -450,10 +456,13 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
 
     let mut child_stdout = child.stdout.take().expect("stdout is piped");
     let mut child_stderr = child.stderr.take().expect("stderr is piped");
-    // Nonblocking pipes + a cancel flag bound the reader threads' lifetime:
-    // a blocking read_to_end cannot be interrupted when a descendant holds
-    // the pipe open, so without this the drain grace expiring would leave
-    // both readers (and their descriptors) behind forever.
+    // Nonblocking pipe reads + a cancel flag bound the reader threads'
+    // lifetime: a blocking read cannot be interrupted when a descendant
+    // holds the pipe open, so without this the drain grace expiring would
+    // leave both readers (and their descriptors) behind forever. On unix
+    // that is O_NONBLOCK on the descriptor; Windows anonymous pipes have no
+    // nonblocking mode, so the readers peek with PeekNamedPipe instead (see
+    // read_pipe_chunk).
     #[cfg(unix)]
     {
         set_nonblocking(&child_stdout);
@@ -475,7 +484,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
             if stdout_cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break StreamEnd::Cancelled;
             }
-            match child_stdout.read(&mut chunk) {
+            match read_pipe_chunk(&mut child_stdout, &mut chunk) {
                 Ok(0) => break StreamEnd::Eof,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(GIT_POLL_INTERVAL)
@@ -507,7 +516,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
             if stderr_cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break StreamEnd::Cancelled;
             }
-            match child_stderr.read(&mut chunk) {
+            match read_pipe_chunk(&mut child_stderr, &mut chunk) {
                 Ok(0) => break StreamEnd::Eof,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(GIT_POLL_INTERVAL)
@@ -616,6 +625,65 @@ fn set_nonblocking<Fd: std::os::fd::AsRawFd>(fd: &Fd) {
     }
 }
 
+/// Read one chunk from a pipe: on unix the descriptor is nonblocking, so an
+/// empty pipe reports `WouldBlock` and the reader loop re-checks its cancel
+/// flag. Windows anonymous pipes have no nonblocking mode, hence the peek.
+#[cfg(not(windows))]
+fn read_pipe_chunk<R: Read>(pipe: &mut R, chunk: &mut [u8]) -> std::io::Result<usize> {
+    pipe.read(chunk)
+}
+
+/// Windows variant: `PeekNamedPipe` reports how many bytes are buffered
+/// without blocking, so an empty pipe with its writer still open maps to
+/// `WouldBlock` (exactly like a nonblocking unix read) and the reader loop
+/// stays cancellable. Only a peekable pipe with bytes ready is read; that
+/// read cannot block. A failed peek means the pipe is broken or closed, so a
+/// plain read returns the pending EOF (`Ok(0)`) or the underlying error.
+#[cfg(windows)]
+fn read_pipe_chunk<R: Read + std::os::windows::io::AsRawHandle>(
+    pipe: &mut R,
+    chunk: &mut [u8],
+) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    let mut available: u32 = 0;
+    // SAFETY: PeekNamedPipe on the pipe's own read handle with a null buffer
+    // (only the availability count is requested); the handle outlives the
+    // call and nothing is written through the null pointers.
+    let peeked = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    };
+    if peeked == 0 {
+        return pipe.read(chunk);
+    }
+    if available == 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+    }
+    pipe.read(chunk)
+}
+
+/// `BOOL PeekNamedPipe(HANDLE, LPVOID, DWORD, LPDWORD, LPDWORD, LPDWORD)`
+/// from kernel32: with a null buffer it copies nothing but reports the
+/// buffered byte count without blocking on an empty pipe.
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn PeekNamedPipe(
+        named_pipe: *mut std::ffi::c_void,
+        buffer: *mut std::ffi::c_void,
+        buffer_size: u32,
+        bytes_read: *mut u32,
+        total_bytes_avail: *mut u32,
+        bytes_left_this_message: *mut u32,
+    ) -> i32;
+}
+
 /// Politely terminate the child (and its process group on unix) so git can
 /// clean up its own lock files before a forced kill lands (#489).
 fn terminate_child(child: &mut std::process::Child) {
@@ -669,18 +737,28 @@ fn kill_child(child: &mut std::process::Child) {
     {
         // TerminateProcess (child.kill) does not reach helper processes that
         // inherited the pipes, so they keep running and keep the reader
-        // threads blocked. Kill the whole tree best-effort, then terminate
-        // the direct child (#483). Fire and forget: waiting on `taskkill`'s
-        // status can itself block past the Git timeout when the helper stalls
-        // (#4823145868).
+        // threads blocked. Kill the whole tree first, waiting only a short
+        // bounded time for taskkill to walk the tree while the child's
+        // process record still exists: killing the direct child first can
+        // race the walk and strand descendants (#4823145893). The wait is
+        // strictly bounded: a stalled taskkill must never hold the caller
+        // past the Git timeout that triggered this kill (#4823145868).
         let pid = child.id().to_string();
-        let _ = std::process::Command::new("taskkill")
+        if let Ok(mut killer) = std::process::Command::new("taskkill")
             .args(["/F", "/T", "/PID", &pid])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .ok();
+        {
+            let started = Instant::now();
+            while started.elapsed() < TASKKILL_GRACE {
+                match killer.try_wait() {
+                    Ok(None) => std::thread::sleep(GIT_POLL_INTERVAL),
+                    _ => break,
+                }
+            }
+        }
     }
     let _ = child.kill();
 }
