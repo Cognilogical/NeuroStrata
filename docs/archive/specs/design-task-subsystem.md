@@ -462,8 +462,10 @@ A claim is one structured object at `metadata.task.claim`, written by
 holder's calls do not renew it. Holder checks do not apply to it until it is
 claimed again.
 
-**Callers with no session id** (absent, empty or `"unknown"`) write the old
-fields only, as before. Their claim is judged by the same liveness as any
+**Callers with no session id** write the old fields only, as before:
+`task_claim` still refuses an absent or empty `session_id` and treats
+`"unknown"` as none; `task_update` and `task_complete` treat absent, empty
+and `"unknown"` as none. Their claim is judged by the same liveness as any
 other (a claim object's `seen_at`), and a claim object already on the row
 stays as the record of earlier holders; a live one is ended as taken over.
 
