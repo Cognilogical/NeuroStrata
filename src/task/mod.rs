@@ -8267,6 +8267,17 @@ pub async fn handle_task_complete(
             if gate::is_retired(&payload.metadata, now_ts)
                 || crate::store::ladybug::is_retired_at(&payload.metadata, now_ts)
             {
+                let successor = payload
+                    .metadata
+                    .get("superseded_by")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(succ) = successor {
+                    return Err(format!(
+                        "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction (superseded by '{}'; link the active successor instead).",
+                        effective_link_id, succ
+                    ));
+                }
                 return Err(format!(
                     "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction.",
                     effective_link_id
@@ -8505,6 +8516,11 @@ pub async fn handle_task_complete(
             {
                 for ec in exact_candidates {
                     let now_ts = chrono::Utc::now().timestamp();
+                    // J-12: content-dedupe intentionally SKIPS retired rows and mints a
+                    // fresh active memory (caller provided new content to complete the
+                    // task now). This differs from explicit link_memory_id (J-8), which
+                    // hard-blocks and names the superseded_by successor so the caller
+                    // can deliberately relink to the active row they asked for.
                     if gate::is_retired(&ec.payload.metadata, now_ts)
                         || crate::store::ladybug::is_retired_at(&ec.payload.metadata, now_ts)
                     {
@@ -9064,6 +9080,133 @@ pub async fn handle_task_complete(
     // atomic completion commit so any concurrent ingest or rule write that
     // landed while building the completion batch cannot bypass AC4.
     precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+
+    // P2-1: AC4 recheck must hold under the write lock at commit time. Assert
+    // existence/activity of every referenced non-task target row as ExpectedHead
+    // guards in the same commit_action_batch so a concurrent retire/delete cannot
+    // slip between precheck and commit.
+    {
+        let mut ac4_targets: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+            std::collections::BTreeMap::new();
+        for w in &batch_writes {
+            for edge in crate::store::ladybug::edge_specs(&w.payload.metadata) {
+                if edge.target_id != id {
+                    ac4_targets
+                        .entry(edge.target_id)
+                        .or_default()
+                        .push(w.payload.metadata.clone());
+                }
+            }
+        }
+        for edge in &batch_edges {
+            if edge.target != id {
+                let src_meta = batch_writes
+                    .iter()
+                    .find(|w| w.id == edge.source)
+                    .map(|w| w.payload.metadata.clone())
+                    .unwrap_or_else(|| json!({}));
+                ac4_targets
+                    .entry(edge.target.clone())
+                    .or_default()
+                    .push(src_meta);
+            }
+        }
+        // Rows this same batch creates (stub file nodes for declared targets)
+        // do not exist in the store yet; they are validated as staged writes,
+        // not as pre-existing heads. A staged id may be qualified while the
+        // declaration is not, so resolve the declaration the same way upsert
+        // does before deciding it is staged.
+        let live_memories = store.list(&namespace, None, None).await.map_err(|e| {
+            format!(
+                "ERROR: could not list namespace '{}' for AC4 commit precheck: {}",
+                namespace, e
+            )
+        })?;
+        let mut all_known_ids: std::collections::BTreeSet<&str> =
+            live_memories.iter().map(|m| m.id.as_str()).collect();
+        for w in &batch_writes {
+            all_known_ids.insert(w.id.as_str());
+        }
+        let known = crate::store::ladybug::KnownIds::new(all_known_ids.into_iter());
+        let staged_ids: std::collections::BTreeSet<&str> =
+            batch_writes.iter().map(|w| w.id.as_str()).collect();
+        let staged_known = crate::store::ladybug::KnownIds::new(staged_ids.iter().copied());
+        for (target, source_metas) in ac4_targets {
+            if target.is_empty() || target == id {
+                continue;
+            }
+            let staged = staged_ids.contains(target.as_str())
+                || staged_known
+                    .resolve(&target)
+                    .is_some_and(|resolved| staged_ids.contains(resolved.as_str()));
+            match store.get(&namespace, &target).await {
+                Ok(Some((_, p))) => {
+                    let now_ts = chrono::Utc::now().timestamp();
+                    if gate::is_retired(&p.metadata, now_ts)
+                        || crate::store::ladybug::is_retired_at(&p.metadata, now_ts)
+                    {
+                        return Err(format!(
+                            "BLOCKED (AC4): completion target '{}' is retired/superseded at commit time; re-run completion after fixing targets.",
+                            target
+                        ));
+                    }
+                    // ActiveRow CAS compares integer metadata.task.updated_at only;
+                    // use RowFingerprint when task.updated_at is absent or non-integer
+                    // so non-task targets and RFC3339-timestamped rows still validate.
+                    if let Some(expected_updated) = p
+                        .metadata
+                        .get("task")
+                        .and_then(|t| t.get("updated_at"))
+                        .and_then(Value::as_i64)
+                    {
+                        expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                            row_id: target.clone(),
+                            twin_id: None,
+                            expected_twin_version: None,
+                            expected_task_status: None,
+                            expected_updated_at: Some(expected_updated),
+                        });
+                    } else {
+                        expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                            row_id: target.clone(),
+                            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                                Some(&p),
+                                0,
+                            ),
+                        });
+                    }
+                }
+                Ok(None) => {
+                    if staged {
+                        continue;
+                    }
+                    // Only reject missing targets that classify_target considers
+                    // resolvable/declared; orphaned targets remain non-blocking
+                    // per classify_unmatched.
+                    let is_resolvable_declared = source_metas.iter().any(|meta| {
+                        matches!(
+                            crate::diagnostic::classify::classify_target(
+                                &known, &namespace, meta, &target
+                            ),
+                            crate::diagnostic::classify::TargetClass::Declared(_)
+                        )
+                    });
+                    if is_resolvable_declared {
+                        return Err(format!(
+                            "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
+                            target
+                        ));
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "ERROR: could not verify AC4 target '{}' at commit time: {}",
+                        target, e
+                    ));
+                }
+            }
+        }
+    }
 
     let batch = crate::rdf::action::ActionWriteSet {
         expected_heads,
@@ -22729,6 +22872,61 @@ exit 0
             status_of(&store, "MyProj", &id_inline).await,
             Status::InProgress
         );
+    }
+
+    /// J-6/J-12: content dedupe skips a retired duplicate and mints a fresh
+    /// active memory instead of reusing (or blocking on) the retired row.
+    #[tokio::test]
+    async fn task_complete_content_dedupe_skips_a_retired_duplicate_and_writes_a_fresh_active_memory(
+    ) {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        // A duplicate with the same canonical identity, retired by the kernel's
+        // tombstone marker. The store's own retirement filter does not read
+        // `retired`, so the handler's dedupe loop is the leg that must skip it.
+        let retired_id = put_decision(
+            &store,
+            "fact",
+            "the lesson of this work",
+            json!({ "retired": true }),
+        )
+        .await;
+
+        let reply = complete_with_lesson(&store, &id).await;
+        let extracted = reply["extracted_memory_ids"]
+            .as_array()
+            .expect("extracted ids");
+        assert_eq!(extracted.len(), 1, "{reply}");
+        let fresh_id = extracted[0].as_str().expect("fresh id").to_string();
+        assert_ne!(fresh_id, retired_id, "dedupe must not reuse a retired row");
+
+        let now = chrono::Utc::now().timestamp();
+        let (_, fresh) = store.get("MyProj", &fresh_id).await.unwrap().unwrap();
+        assert!(
+            !gate::is_retired(&fresh.metadata, now)
+                && !crate::store::ladybug::is_retired_at(&fresh.metadata, now),
+            "the fresh memory must be active: {:?}",
+            fresh.metadata
+        );
+        let (_, retired) = store.get("MyProj", &retired_id).await.unwrap().unwrap();
+        assert!(
+            gate::is_retired(&retired.metadata, now),
+            "the duplicate stays retired: {:?}",
+            retired.metadata
+        );
+
+        // Exactly one live fact carries the lesson: the skip did not resurrect
+        // the retired row.
+        let facts = store.list("MyProj", None, Some("fact")).await.unwrap();
+        let live: Vec<&str> = facts
+            .iter()
+            .filter(|m| m.payload.content == "the lesson of this work")
+            .filter(|m| !gate::is_retired(&m.payload.metadata, now))
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(live, vec![fresh_id.as_str()]);
     }
 
     /// Writes a decision row with the given metadata; returns its id.

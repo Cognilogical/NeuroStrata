@@ -10321,7 +10321,7 @@ impl<'a> KnownIds<'a> {
         if let Some((namespace, rest)) =
             declared.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
         {
-            if !namespace.contains('/') {
+            if !namespace.contains('/') && !declared.starts_with('/') {
                 if let Some((scoped_ns, _, bare)) =
                     crate::parser::ingest::split_scoped_id(&declared)
                 {
@@ -10400,14 +10400,20 @@ pub fn edge_specs(metadata: &serde_json::Value) -> Vec<EdgeSpec> {
     parse_edge_specs(&payload).0
 }
 
-/// Whether a row's edges bind only literal ids (`exact_edge_targets`, set on
-/// vault notes): the declared id, then its own-namespace-stripped alias, never
-/// a node that generation resolution would pick.
+/// Whether a row's edges bind only literal ids (`exact_edge_targets`) AND the
+/// row carries verified vault/system provenance (`vault_source == true`).
+/// Provenance is required so caller-supplied metadata cannot opt out of AC4
+/// resolution; only trusted vault-sync rows get exact-target semantics.
 pub fn has_exact_edge_targets(metadata: &serde_json::Value) -> bool {
-    metadata
+    let exact = metadata
         .get("exact_edge_targets")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let vault = metadata
+        .get("vault_source")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    exact && vault
 }
 
 /// Source coordinates shared by every declaration on one row.
@@ -34648,6 +34654,7 @@ eurostrata\src\daemon.rs",
                         json!({
                             "governs": [target],
                             "exact_edge_targets": exact,
+                            "vault_source": exact,
                             "valid_from": 1_700_000_000,
                         }),
                     ),
@@ -34765,8 +34772,9 @@ eurostrata\src\daemon.rs",
     /// A qualified declaration names one path in one namespace. When that
     /// file was moved or deleted, a different file whose path ends the same
     /// way is not what the rule meant, so the declaration stays unresolved.
+    /// Also confirms legacy absolute/Windows declarations still resolve by suffix.
     #[test]
-    fn known_ids_never_resolve_a_qualified_declaration_by_suffix() {
+    fn qualified_declaration_does_not_resolve_by_suffix_but_legacy_absolute_paths_do() {
         let known = KnownIds::new(["ns::3::src/x.rs"]);
         assert_eq!(known.resolve("ns::missing/src/x.rs"), None);
         assert_eq!(known.resolve("ns::2::missing/src/x.rs"), None);
@@ -60569,6 +60577,7 @@ mod store_migration {
         vault_payload.memory_type = "rule".to_string();
         vault_payload.metadata = json!({
             "exact_edge_targets": true,
+            "vault_source": true,
             "related_to": ["orphan", "alpha::live-target"],
         });
         store

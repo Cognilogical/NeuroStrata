@@ -4017,11 +4017,11 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
                 match known.resolve(&edge.target_id) {
                     // A plain `ns::path` target that resolves to that same
                     // path is the stored form, not a declaration that still
-                    // needs resolving -- unless the row is exact-target.
+                    // needs resolving.
                     Some(ref resolved)
                         if crate::parser::ingest::is_stored_plain_target(
                             ns,
-                            exact_row,
+                            false,
                             &edge.target_id,
                             resolved,
                         ) => {}
