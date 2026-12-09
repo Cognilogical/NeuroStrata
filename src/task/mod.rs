@@ -6942,12 +6942,21 @@ pub async fn handle_task_update(
                 new_claim = true;
                 let session = caller_session.clone().expect("checked above");
                 // The resolution note is the unblock's reason; the claim then
-                // starts from Open, where the machine can accept it.
+                // starts from Open, where the machine can accept it. Release any
+                // retained claim from the session that blocked the task so the
+                // resuming caller can take ownership immediately.
                 if from_blocked {
                     task = match apply(&task, Status::Open, &ctx) {
                         Ok(moved) => moved,
                         Err(e) => return format!("ERROR: {}", e),
                     };
+                    claim::clear_holder(
+                        task_obj_mut(&mut task.payload),
+                        claim::EndReason::Released,
+                        &machine::timestamp(),
+                        None,
+                        true,
+                    );
                 }
                 let scope = judged_scope(&args, &store, &namespace, "task_update");
                 let holder = claim::Holder {
@@ -8772,9 +8781,25 @@ pub async fn handle_task_complete(
     // The commit already succeeded, so a listing failure (or a row the
     // listing has not caught up with yet) must not be reported as a failed
     // completion: fall back to the payload this call committed.
+    let fallback_memories = || {
+        let mut rows = memories.clone();
+        rows.retain(|m| m.id != id && !batch.writes.iter().any(|w| w.id == m.id));
+        for w in &batch.writes {
+            if w.id != id {
+                rows.push(committed_completion_row(&w.id, &w.payload));
+            }
+        }
+        rows.push(committed_completion_row(&id, &completed.payload));
+        rows
+    };
     memories = match list_now().await {
         Ok(fresh) if fresh.iter().any(|m| m.id == id) => fresh,
         Ok(mut fresh) => {
+            for w in &batch.writes {
+                if w.id != id && !fresh.iter().any(|m| m.id == w.id) {
+                    fresh.push(committed_completion_row(&w.id, &w.payload));
+                }
+            }
             fresh.push(committed_completion_row(&id, &completed.payload));
             fresh
         }
@@ -8784,7 +8809,7 @@ pub async fn handle_task_complete(
                 id,
                 e
             );
-            vec![committed_completion_row(&id, &completed.payload)]
+            fallback_memories()
         }
     };
 

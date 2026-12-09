@@ -829,6 +829,7 @@ mod tests {
             ended: None,
             history: vec![],
             legacy: false,
+            corrupt_downgraded: false,
         };
         claim::write_claim(&mut task, &c, Some("agent"));
         let vector = StubEmbedder.embed(id).await.unwrap();
