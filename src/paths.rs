@@ -217,13 +217,38 @@ fn relative_parts(raw: &str) -> Vec<String> {
 /// `root` prefixes `path` component by component, the path keeps its own
 /// components, so on Linux and macOS a `\` inside a file name stays part of
 /// that name. Otherwise (a root spelled `repo/src/..`) the part comes from
-/// [`relative_lexical`].
+/// [`relative_lexical`] on Windows, and off Windows from the host's own
+/// components with `.` and `..` collapsed, since [`relative_lexical`] reads
+/// `\` as a separator on every host.
 pub fn below_root<'a>(path: &'a Path, root: &Path) -> Option<std::borrow::Cow<'a, Path>> {
     let rel = relative_lexical(&path.to_string_lossy(), &root.to_string_lossy())?;
-    Some(match path.strip_prefix(root) {
-        Ok(rest) => std::borrow::Cow::Borrowed(rest),
-        Err(_) => std::borrow::Cow::Owned(PathBuf::from(rel)),
-    })
+    if let Ok(rest) = path.strip_prefix(root) {
+        return Some(std::borrow::Cow::Borrowed(rest));
+    }
+    if cfg!(windows) {
+        return Some(std::borrow::Cow::Owned(PathBuf::from(rel)));
+    }
+    collapse_host_components(path)
+        .strip_prefix(collapse_host_components(root))
+        .ok()
+        .map(|rest| std::borrow::Cow::Owned(rest.to_path_buf()))
+}
+
+/// `path` with `.` dropped and `..` collapsed where it can be, by the host's
+/// own components; leading `..` are kept.
+fn collapse_host_components(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(parts.last(), Some(Component::Normal(_))) => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.iter().collect()
 }
 
 /// The host's own form of an absolute path, or `None` when this host would
@@ -3053,5 +3078,23 @@ mod tests {
     fn below_root_keeps_a_backslash_inside_a_unix_file_name() {
         let below = below_root(Path::new(r"/r/src/vendor\module.rs"), Path::new("/r")).unwrap();
         assert_eq!(below.components().count(), 2);
+    }
+
+    /// The same holds when the root is spelled with `..`, absolute or
+    /// relative, where the root no longer prefixes the path as written.
+    #[cfg(not(windows))]
+    #[test]
+    fn below_root_keeps_a_backslash_in_a_unix_name_under_a_dotdot_root() {
+        for (path, root) in [
+            (r"/r/src/a\target", "/r/src/.."),
+            (r"r/src/a\target", "r/src/.."),
+        ] {
+            let below = below_root(Path::new(path), Path::new(root)).unwrap();
+            assert_eq!(below.as_ref(), Path::new(r"src/a\target"), "{root}");
+        }
+        assert_eq!(
+            below_root(Path::new("r/x"), Path::new("r/src/..")).as_deref(),
+            Some(Path::new("x"))
+        );
     }
 }
