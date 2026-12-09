@@ -738,6 +738,16 @@ export declare function runWorkingSetToolCycle(input: {
     dehydrated: boolean;
     changed: boolean;
 }>;
+/**
+ * Decide what a hook appends for the working-set frame. Golden Rule text is
+ * sent whole at session start and again only when the rule lines themselves
+ * change; every other changed frame omits the rules section.
+ */
+export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
+    changed: boolean;
+}, options?: {
+    sessionStart?: boolean;
+}): Promise<string>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 export declare function isCodeExecTool(name: string): boolean;

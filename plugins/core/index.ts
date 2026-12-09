@@ -6417,6 +6417,33 @@ export async function runWorkingSetToolCycle(input: {
   }
 }
 
+/**
+ * Decide what a hook appends for the working-set frame. Golden Rule text is
+ * sent whole at session start and again only when the rule lines themselves
+ * change; every other changed frame omits the rules section.
+ */
+export async function workingSetInjection(
+  scope: WorkingSetScope,
+  cycle: { changed: boolean },
+  options?: { sessionStart?: boolean }
+): Promise<string> {
+  const active = wsScope(scope)
+  if (!active) return ''
+  if (!options?.sessionStart && !cycle.changed) return ''
+  const state = await loadWorkingSet(active)
+  const parent = wsActiveParent(active)
+  const full = renderWorkingSetFrame(state, parent)
+  if (
+    !options?.sessionStart &&
+    full.goldenFingerprint === state.golden_injected_fingerprint
+  )
+    return renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text
+  state.golden_injected_fingerprint = full.goldenFingerprint
+  if (options?.sessionStart) state.last_injected_fingerprint = full.fingerprint
+  await persistWorkingSet(active, state)
+  return full.text
+}
+
 // Tool output (stdout / file contents) is not user or assistant speech: intent
 // markers such as TODO:/defer found there are code or log noise, not a task
 // obligation. Never post intake candidates from read-only inspection tools.
