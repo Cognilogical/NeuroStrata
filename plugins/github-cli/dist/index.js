@@ -5900,11 +5900,17 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     // The caller's worktree, so the daemon reads that checkout's generation
     // and credits its task, as task_claim's `worktree` does.
     const projectRoot = opts?.projectRoot ?? effectiveProjectRoot(config);
+    // A stateless call still names the host session, so the lookup credits
+    // its claimed task; the daemon neither reads nor records its ledger.
+    const creditOnly = !sessionId && opts?.sessionId
+        ? { session_id: opts.sessionId, stateless: true }
+        : {};
     const call = {
         namespace,
         trigger: 'file_touch',
         project_root: projectRoot,
-        ...session
+        ...session,
+        ...creditOnly
     };
     const requestId = randomUUID();
     const retryKey = giveBackKey(namespace, session);

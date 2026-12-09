@@ -217,10 +217,18 @@ describe('audit W1 follow-ups on openclaw (#326)', () => {
           error() {}
         }
       })
+      // The host names its session on a task tool event.
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'host-1',
+        tool_name: 'neurostrata_task_update',
+        tool_input: { id: 't1', status: 'in_progress' }
+      })
       await wrap({ type: 'write', path: '/tmp/oc-b.rs', content: 'x' })
       const touch = plans.find((a) => (a.files ?? []).length > 0)
       assert.ok(touch, 'a file touch was sent')
-      assert.equal(touch.session_id, undefined, JSON.stringify(touch))
+      assert.equal(touch.stateless, true, JSON.stringify(touch))
+      assert.equal(touch.session_id, 'host-1', JSON.stringify(touch))
       assert.ok(
         warned.some((m) => m.includes('File-touch prefetch failed')),
         JSON.stringify(warned)

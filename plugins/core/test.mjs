@@ -2151,7 +2151,9 @@ describe('file touch through context_plan', () => {
         sessionId: 's1'
       })
       const touch = calls.find((a) => (a.files ?? []).length > 0)
-      assert.equal(touch.session_id, undefined, JSON.stringify(touch))
+      // Stateless for the ledger, still naming the session for credit.
+      assert.equal(touch.stateless, true, JSON.stringify(touch))
+      assert.equal(touch.session_id, 's1', JSON.stringify(touch))
     } finally {
       server.close()
       resetModuleState()

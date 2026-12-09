@@ -1350,6 +1350,7 @@ async fn _with_watch(
                                 "forget_delivered": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: delivery_key values the agent never got (the guard denied the call); they are sent again. With `epoch`, only while that epoch lasts." },
                                 "epoch": { "type": "integer", "description": "file_touch only: the epoch a forget_delivered reply was planned in." },
                                 "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds." },
+                                "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
@@ -3211,11 +3212,16 @@ async fn file_touch_plan(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
-    let scope = text_arg("session_id").map(|session_id| SessionScope {
-        namespace: namespace.to_string(),
-        session_id: session_id.to_string(),
-        agent_id: text_arg("agent_id").map(String::from),
-    });
+    // A stateless call names its session only to credit the lookup: the
+    // ledger is neither read nor written.
+    let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
+    let scope = text_arg("session_id")
+        .filter(|_| !stateless)
+        .map(|session_id| SessionScope {
+            namespace: namespace.to_string(),
+            session_id: session_id.to_string(),
+            agent_id: text_arg("agent_id").map(String::from),
+        });
     let mut epoch = None;
     if let Some(scope) = &scope {
         if let Some(Value::Array(keys)) = arguments.get("forget_delivered") {
@@ -33228,6 +33234,36 @@ mod context_plan_tests {
         let settled = serde_json::json!({"session_id": "s2", "settled": ["e-s2"]});
         let after = touch(&store, &ledger, &["src/one.rs"], settled).await;
         assert!(touched_ids(&after, 0, "memories").is_empty(), "{after}");
+    }
+
+    /// A stateless call with a session credits that session's lookup but
+    /// leaves nothing out and records nothing.
+    #[tokio::test]
+    async fn file_touch_stateless_records_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let claimed = serde_json::json!({"task": {"status": "in_progress", "session_id": "s1"}});
+        seed_typed(&store, "task-1", vec![0.1f32; 4], "task", claimed, "task").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let call = serde_json::json!({"session_id": "s1", "stateless": true});
+        for _ in 0..2 {
+            let reply = touch(&store, &ledger, &["src/one.rs"], call.clone()).await;
+            assert_eq!(
+                touched_ids(&reply, 0, "memories"),
+                vec!["rule:a"],
+                "{reply}"
+            );
+            assert!(reply.get("already_delivered").is_none(), "{reply}");
+        }
+        assert_eq!(ledger.epoch(&touch_scope("s1")), 0);
+        let (_, task) = store.get("ns", "task-1").await.unwrap().unwrap();
+        assert_eq!(
+            task.metadata["task"]["graph_queries_count"],
+            serde_json::json!(2),
+            "the session's task is credited: {}",
+            task.metadata
+        );
     }
 
     /// What the agent never got is sent again: the keys of a call the guard
