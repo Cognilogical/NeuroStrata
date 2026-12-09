@@ -3071,6 +3071,14 @@ async fn handle_http_session_event(
         let namespace = crate::server::resolve_namespace(&state.vector_store, raw).await;
         crate::task::session_events::begin_recall_epoch(&event, &namespace, &state.delivered);
     }
+    // A session the plugin does not report on (a child, another folder):
+    // its recall epoch starts over and nothing else is applied.
+    if req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true) {
+        return (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({"ok": true, "recall_only": true})),
+        );
+    }
     let reply =
         crate::task::session_events::handle_session_event(event, state.vector_store.clone()).await;
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
@@ -5403,6 +5411,55 @@ mod tests {
             watch: watch_service,
             delivered: crate::context::delivered::DeliveredLedger::default(),
         }
+    }
+
+    /// A lifecycle report through the daemon's route empties the very ledger
+    /// the /mcp file touch reads, for the session and its subagents, and
+    /// leaves another session alone.
+    #[tokio::test]
+    async fn a_session_event_resets_the_ledger_file_touch_reads() {
+        use crate::context::delivered::{EpochStart, SessionScope};
+        use axum::response::IntoResponse;
+        let root = scratch_root("session-event-ledger");
+        std::fs::create_dir_all(&root).unwrap();
+        let state = caller_path_state(&root, vec![]).await;
+        let scope = |session: &str, agent: Option<&str>| SessionScope {
+            namespace: "ns".into(),
+            session_id: session.into(),
+            agent_id: agent.map(String::from),
+        };
+        let key = vec!["m1#abc".to_string()];
+        for s in [
+            scope("s1", None),
+            scope("s1", Some("a1")),
+            scope("s2", None),
+        ] {
+            state.delivered.begin_epoch(&s, EpochStart::Resume);
+            state.delivered.mark_delivered(&s, &key);
+        }
+        let body = serde_json::json!({
+            "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
+            "kind": "compact", "reason": "auto"
+        });
+        let _ = handle_http_session_event(State(state.clone()), Json(body))
+            .await
+            .into_response();
+        assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
+        assert!(!state
+            .delivered
+            .is_delivered(&scope("s1", Some("a1")), "m1#abc"));
+        assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+        // A recall-only report resets the epoch and applies nothing else.
+        state.delivered.mark_delivered(&scope("s2", None), &key);
+        let only = serde_json::json!({
+            "namespace": "ns", "session_id": "s2", "folder": "/elsewhere",
+            "kind": "compact", "recall_only": true
+        });
+        let reply = handle_http_session_event(State(state.clone()), Json(only))
+            .await
+            .into_response();
+        assert_eq!(reply.status(), axum::http::StatusCode::OK);
+        assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }
 
     /// F-10 wiring pin: `auth_middleware` creates the memory guard for
