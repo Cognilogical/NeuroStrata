@@ -817,6 +817,9 @@ export declare function prefetchMemoriesForFiles(namespace: string, filePaths: s
     cliHook?: boolean;
     /** A harness that reports no context reset: every call is stateless. */
     stateless?: boolean;
+    /** The guard may still deny the call (a mutating tool): what it sends
+     *  keeps no other touch from sending it until it is confirmed. */
+    pending?: boolean;
 }): Promise<FileRecall[]>;
 /**
  * [`prefetchMemoriesForFiles`] for one file: its snippets, confirmed as

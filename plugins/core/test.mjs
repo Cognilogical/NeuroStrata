@@ -455,10 +455,17 @@ function mockLedgerReply(ledger, args, bodyFor) {
   }
   ledger.set(args.session_id, st)
   for (const k of args.forget_delivered ?? []) st.delivered.delete(k)
+  st.pending ??= new Map()
   for (const r of [args.forget_request ?? []].flat()) {
     const keys = st.recorded.get(r)
     if (keys) for (const k of keys) st.delivered.delete(k)
     else st.givenUp.add(r)
+    st.pending.delete(r)
+  }
+  // A pending call's keys count once it is settled.
+  for (const r of args.settled ?? []) {
+    for (const k of st.pending.get(r) ?? []) st.delivered.add(k)
+    st.pending.delete(r)
   }
   const files = (args.files ?? []).map((path) => {
     const body = bodyFor(path)
@@ -469,7 +476,8 @@ function mockLedgerReply(ledger, args, bodyFor) {
   })
   const sent = files.flatMap((f) => f.memories.map((m) => m.delivery_key))
   if (!st.givenUp.has(args.request_id)) {
-    for (const k of sent) st.delivered.add(k)
+    if (args.pending && args.request_id) st.pending.set(args.request_id, sent)
+    else for (const k of sent) st.delivered.add(k)
     if (args.request_id) st.recorded.set(args.request_id, sent)
   }
   return { files, epoch: 1 }
@@ -2026,6 +2034,50 @@ describe('file touch through context_plan', () => {
     })
     return { server, calls }
   }
+
+  it('a re-read sends nothing; a pending edit does not hold back a concurrent read', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [read] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(counters.contextPlanArgs[0].pending, undefined)
+      confirmPrefetchDelivery('pref-ns', read.path, read.request)
+      const [again] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        { sessionId: 's1', pending: true }
+      )
+      assert.deepEqual(again.snippets, [], 'a read then an edit: sent once')
+      // Another session: a pending edit, and a read before its verdict.
+      const [edit] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        { sessionId: 's2', pending: true }
+      )
+      assert.equal(counters.contextPlanArgs.at(-1).pending, true)
+      assert.ok(edit.snippets.length > 0)
+      const [concurrent] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        { sessionId: 's2' }
+      )
+      assert.ok(concurrent.snippets.length > 0, 'the read still gets the rule')
+      confirmPrefetchDelivery('pref-ns', concurrent.path, concurrent.request)
+      // The edit is allowed: settled with the next touch, then held.
+      confirmPrefetchDelivery('pref-ns', edit.path, edit.request)
+      const [next] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        { sessionId: 's2' }
+      )
+      assert.deepEqual(counters.contextPlanArgs.at(-1).settled, [edit.request])
+      assert.deepEqual(next.snippets, [])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 
   it('resends a give-back the daemon did not take with the next touch', async () => {
     let up = false

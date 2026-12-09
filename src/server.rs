@@ -1349,6 +1349,8 @@ async fn _with_watch(
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
                                 "forget_delivered": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: delivery_key values the agent never got (the guard denied the call); they are sent again. With `epoch`, only while that epoch lasts." },
                                 "epoch": { "type": "integer", "description": "file_touch only: the epoch a forget_delivered reply was planned in." },
+                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
                             },
@@ -3234,6 +3236,12 @@ async fn file_touch_plan(
         for request in given_back.into_iter().filter(|r| !r.is_empty()) {
             delivered.forget_request(scope, request);
         }
+        // Pending calls the guard allowed: their keys now count.
+        if let Some(Value::Array(settled)) = arguments.get("settled") {
+            for request in settled.iter().filter_map(Value::as_str) {
+                delivered.settle(scope, request);
+            }
+        }
         // A new epoch begins with the session's lifecycle report
         // (POST /session/event); here the epoch is kept, or a session's
         // first one opened.
@@ -3431,7 +3439,15 @@ async fn file_touch_plan(
     if let (Some(scope), Some(epoch)) = (&scope, epoch) {
         // A caller that gives up waiting names this request in
         // forget_request, so a reply that never arrived is not recorded.
-        delivered.mark_delivered_for(scope, Some(epoch), text_arg("request_id"), &sent);
+        // A call the guard may still deny (pending) holds its keys back
+        // from suppressing other calls until it is settled.
+        let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
+        match text_arg("request_id") {
+            Some(request) if pending => {
+                delivered.mark_pending_for(scope, Some(epoch), request, &sent)
+            }
+            request => delivered.mark_delivered_for(scope, Some(epoch), request, &sent),
+        }
         reply["already_delivered"] = serde_json::json!(already_delivered);
         reply["epoch"] = serde_json::json!(epoch);
     }
@@ -33188,6 +33204,30 @@ mod context_plan_tests {
             serde_json::json!(["rule:a"]),
             "{held}"
         );
+    }
+
+    /// A pending call (the guard may deny it) does not keep a read from
+    /// getting the rule; once settled, its rule counts as delivered.
+    #[tokio::test]
+    async fn file_touch_holds_a_pending_call_until_settled() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let edit = |s: &str| serde_json::json!({"session_id": s, "request_id": format!("e-{s}"), "pending": true});
+        touch(&store, &ledger, &["src/one.rs"], edit("s1")).await;
+        let read = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_eq!(touched_ids(&read, 0, "memories"), vec!["rule:a"], "{read}");
+        touch(&store, &ledger, &["src/one.rs"], edit("s2")).await;
+        let settled = serde_json::json!({"session_id": "s2", "settled": ["e-s2"]});
+        let after = touch(&store, &ledger, &["src/one.rs"], settled).await;
+        assert!(touched_ids(&after, 0, "memories").is_empty(), "{after}");
     }
 
     /// What the agent never got is sent again: the keys of a call the guard

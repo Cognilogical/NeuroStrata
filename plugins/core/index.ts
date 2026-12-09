@@ -6870,8 +6870,16 @@ type TouchSession = { session_id?: string; agent_id?: string }
  */
 const pendingPrefetchDeliveries = new Map<
   string,
-  { session: TouchSession; keys: string[]; epoch?: number }
+  { session: TouchSession; keys: string[]; epoch?: number; pending?: boolean }
 >()
+
+/**
+ * Pending touches (a mutating call the guard may deny) the guard allowed,
+ * by giveBackKey: sent as `settled` with the session's next file touch, so
+ * what they showed counts as delivered from then on. Bounded; a hook
+ * process that exits first leaves the daemon's settle window to do it.
+ */
+const settledPending = new Map<string, string[]>()
 
 /**
  * Give-backs (forget_request) the daemon did not take, by
@@ -7187,6 +7195,9 @@ export async function prefetchMemoriesForFiles(
     cliHook?: boolean
     /** A harness that reports no context reset: every call is stateless. */
     stateless?: boolean
+    /** The guard may still deny the call (a mutating tool): what it sends
+     *  keeps no other touch from sending it until it is confirmed. */
+    pending?: boolean
   }
 ): Promise<FileRecall[]> {
   const files = [...new Set(filePaths.map((f) => f.trim()))].filter(Boolean)
@@ -7218,6 +7229,8 @@ export async function prefetchMemoriesForFiles(
   const requestId = randomUUID()
   const retryKey = giveBackKey(namespace, session)
   const retry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : []
+  const settled = sessionId ? (settledPending.get(retryKey) ?? []) : []
+  const pending = Boolean(sessionId && opts?.pending)
   let body: Record<string, unknown>
   try {
     body = asRecord(
@@ -7226,11 +7239,14 @@ export async function prefetchMemoriesForFiles(
           ...call,
           files,
           request_id: requestId,
-          ...(retry.length > 0 ? { forget_request: retry } : {})
+          ...(pending ? { pending: true } : {}),
+          ...(retry.length > 0 ? { forget_request: retry } : {}),
+          ...(settled.length > 0 ? { settled } : {})
         })
       )
     )
     if (retry.length > 0) failedGiveBacks.delete(retryKey)
+    if (settled.length > 0) settledPending.delete(retryKey)
     // A daemon older than file_touch answers as the old planner: look each
     // file up as a plain memories_for_file call, at most the daemon's cap.
     // One file gets the budget it got on its own; several share it, with
@@ -7317,7 +7333,8 @@ export async function prefetchMemoriesForFiles(
       pendingPrefetchDeliveries.set(`${namespace}:${requestId}:${path}`, {
         session,
         keys,
-        ...(typeof body.epoch === 'number' ? { epoch: body.epoch } : {})
+        ...(typeof body.epoch === 'number' ? { epoch: body.epoch } : {}),
+        ...(pending ? { pending: true } : {})
       })
     const snippets = parseRawFileRecallEntries(JSON.stringify(entry), path).map(
       (e) => e.snippet
@@ -7385,7 +7402,15 @@ export function confirmPrefetchDelivery(
 ): void {
   const normalized = filePath.trim()
   if (!normalized) return
-  pendingPrefetchDeliveries.delete(`${namespace}:${request}:${normalized}`)
+  const key = `${namespace}:${request}:${normalized}`
+  const entry = pendingPrefetchDeliveries.get(key)
+  pendingPrefetchDeliveries.delete(key)
+  // A pending touch the guard allowed is settled with the next touch.
+  if (entry?.pending && request) {
+    const k = giveBackKey(namespace, entry.session)
+    const kept = [...(settledPending.get(k) ?? []), request]
+    settledPending.set(k, [...new Set(kept)].slice(-FAILED_GIVE_BACKS_MAX))
+  }
 }
 
 /**
@@ -9069,6 +9094,8 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     recalls = await prefetchMemoriesForFiles(config.namespace, files, {
       recordLedgerDir: config.projectRoot,
       projectRoot: config.projectRoot,
+      // The guard may yet deny a mutating call.
+      pending: isMutatingTool(toolName),
       sessionId:
         asString(input?.session_id) ??
         asString(input?.sessionID) ??
@@ -9476,11 +9503,11 @@ export async function handleHookEvent(
       const files = extractFilePaths(toolInput, undefined, toolInputRaw).map(
         (f) => absoluteToolPath(f, asString(event.cwd) ?? process.cwd())
       )
-      recalls = await prefetchMemoriesForFiles(
-        config.namespace,
-        files,
-        touchSession
-      )
+      // The guard may yet deny a mutating call.
+      recalls = await prefetchMemoriesForFiles(config.namespace, files, {
+        ...touchSession,
+        pending: isMutatingTool(toolNameRaw)
+      })
     }
     const recallBlock = formatFileTouchRecallBlocks(recalls) || undefined
     const agentContext =

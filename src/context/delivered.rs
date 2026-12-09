@@ -45,10 +45,11 @@ pub fn delivery_key(id: &str, content: &str) -> String {
     format!("{id}#{}", &digest[..12])
 }
 
-/// A named request's keys do not keep other requests from sending them
-/// until this long after it recorded them: the caller may still give them
-/// back (the guard denied the call), and a request that left a rule out in
-/// the meantime would have lost it. A second copy is the cheaper failure.
+/// A pending request's keys (a call the guard may still deny) do not keep
+/// other requests from sending them until the caller settles it, or at the
+/// latest this long after it recorded them: a request that left a rule out
+/// meanwhile would have lost it once the guard denied the call. A second
+/// copy is the cheaper failure.
 pub const SETTLE_AFTER: Duration = Duration::from_secs(60);
 
 /// How long a caller can still give a request back; a give-back that waited
@@ -62,7 +63,9 @@ const MAX_REQUESTS: usize = 4096;
 /// A request a caller named: what it recorded, or that the caller gave up
 /// on it before it finished.
 enum Request {
-    Recorded(Vec<String>),
+    /// Its keys, and whether it is still pending (its caller may yet give
+    /// it back because the guard denied the call).
+    Recorded(Vec<String>, bool),
     GivenUp,
 }
 
@@ -95,7 +98,7 @@ impl ScopeState {
 
     /// Drops a request past retention: what it recorded stays, settled.
     fn drop_request(&mut self, request: &str) {
-        let Some((Request::Recorded(keys), _)) = self.requests.remove(request) else {
+        let Some((Request::Recorded(keys, _), _)) = self.requests.remove(request) else {
             return;
         };
         let held = Some(request.to_string());
@@ -140,7 +143,7 @@ impl ScopeState {
             holders.iter().any(|h| match h {
                 None => true,
                 Some(r) => match self.requests.get(r) {
-                    Some((Request::Recorded(_), at)) => at.elapsed() >= settle,
+                    Some((Request::Recorded(_, pending), at)) => !pending || at.elapsed() >= settle,
                     _ => true,
                 },
             })
@@ -341,6 +344,39 @@ impl DeliveredLedger {
         request: Option<&str>,
         keys: &[String],
     ) {
+        self.record(scope, epoch, request, false, keys);
+    }
+
+    /// [`Self::mark_delivered_for`] for a call the guard may still deny:
+    /// its keys keep no other request from sending them until
+    /// [`Self::settle`] or [`SETTLE_AFTER`].
+    pub fn mark_pending_for(
+        &self,
+        scope: &SessionScope,
+        epoch: Option<u64>,
+        request: &str,
+        keys: &[String],
+    ) {
+        self.record(scope, epoch, Some(request), true, keys);
+    }
+
+    /// The guard allowed a pending request: its keys now count.
+    pub fn settle(&self, scope: &SessionScope, request: &str) {
+        if let Some(state) = self.lock().scopes.get_mut(scope) {
+            if let Some((Request::Recorded(_, pending), _)) = state.requests.get_mut(request) {
+                *pending = false;
+            }
+        }
+    }
+
+    fn record(
+        &self,
+        scope: &SessionScope,
+        epoch: Option<u64>,
+        request: Option<&str>,
+        pending: bool,
+        keys: &[String],
+    ) {
         let mut inner = self.lock();
         let state = inner.touch(scope);
         if epoch.is_some_and(|e| e != state.epoch) {
@@ -354,13 +390,13 @@ impl DeliveredLedger {
                 }
                 // A replayed request id: its earlier record is taken back
                 // first, so one give-back covers it.
-                Some((Request::Recorded(old), _)) => {
+                Some((Request::Recorded(old, _), _)) => {
                     let old = old.clone();
                     state.give_back(request, &old);
                 }
                 None => {}
             }
-            state.remember(request, Request::Recorded(keys.to_vec()));
+            state.remember(request, Request::Recorded(keys.to_vec(), pending));
         }
         let holder = request.map(String::from);
         for k in keys {
@@ -379,7 +415,7 @@ impl DeliveredLedger {
         let mut inner = self.lock();
         let state = inner.touch(scope);
         match state.requests.get(request) {
-            Some((Request::Recorded(keys), _)) => {
+            Some((Request::Recorded(keys, _), _)) => {
                 let keys = keys.clone();
                 state.give_back(request, &keys);
                 state.remember(request, Request::GivenUp);
@@ -549,23 +585,25 @@ mod tests {
         assert_eq!(ledger.epoch(&s), 0);
     }
 
-    /// A request still unsettled (its caller may give it back) does not keep
-    /// another request from sending the same rule; one give-back then leaves
-    /// the other request's record in place.
+    /// A pending request (the guard may deny it) does not keep another
+    /// request from sending the same rule; one give-back then leaves the
+    /// other request's record in place.
     #[test]
-    fn an_unsettled_request_does_not_suppress_another() {
+    fn a_pending_request_does_not_suppress_another() {
         let l = DeliveredLedger::new(8);
         let s = scope("s1", None);
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.mark_delivered_for(&s, Some(e), Some("edit"), &keys("r#a"));
+        l.mark_pending_for(&s, Some(e), "edit", &keys("r#a"));
         assert!(!l.is_delivered(&s, "r#a"), "an edit the guard may deny");
         l.mark_delivered_for(&s, Some(e), Some("read"), &keys("r#a"));
+        assert!(l.is_delivered(&s, "r#a"), "a read counts at once");
         l.forget_request(&s, "edit");
+        assert!(l.is_delivered(&s, "r#a"), "the read still holds it");
         let settled =
             DeliveredLedger::with_timing(8, SESSION_IDLE_EXPIRY, Duration::ZERO, REQUEST_RETENTION);
         let e = settled.begin_epoch(&s, EpochStart::Startup);
-        settled.mark_delivered_for(&s, Some(e), Some("edit"), &keys("r#a"));
-        settled.mark_delivered_for(&s, Some(e), Some("read"), &keys("r#a"));
+        settled.mark_pending_for(&s, Some(e), "edit", &keys("r#a"));
+        settled.mark_pending_for(&s, Some(e), "read", &keys("r#a"));
         settled.forget_request(&s, "edit");
         assert!(settled.is_delivered(&s, "r#a"), "the read still holds it");
         settled.forget_request(&s, "read");
@@ -652,5 +690,20 @@ mod tests {
         assert!(!l.is_delivered(&main, "r#a"));
         assert!(!l.is_delivered(&sub, "r#a"));
         assert!(l.is_delivered(&other, "r#a"));
+    }
+
+    /// A read counts at once; a pending edit counts once its caller settles
+    /// it, or after the settle window.
+    #[test]
+    fn a_read_counts_at_once_and_a_pending_edit_once_settled() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        l.mark_delivered_for(&s, Some(e), Some("read"), &keys("r#a"));
+        assert!(l.is_delivered(&s, "r#a"));
+        l.mark_pending_for(&s, Some(e), "edit", &keys("r#b"));
+        assert!(!l.is_delivered(&s, "r#b"));
+        l.settle(&s, "edit");
+        assert!(l.is_delivered(&s, "r#b"));
     }
 }
