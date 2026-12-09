@@ -1159,7 +1159,7 @@ fn generate_rust_truth_table() -> Vec<String> {
         }
     }
 
-    // DERIVATION_STEP: 60 rows (30 rules x 2: min, min-1). >= min is valid.
+    // DERIVATION_STEP: 72 rows (36 rules x 2: min, min-1). >= min is valid.
     for &rule in formal_kernel::KernelOwl2RlRuleId::ALL.iter() {
         let pc_ok = rule.min_premise_count();
         let pc_bad = pc_ok.saturating_sub(1);
@@ -1567,8 +1567,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     let rust_lines = generate_rust_truth_table();
     assert_eq!(
         rust_lines.len(),
-        4019,
-        "expected 4019 canonical lines (1297 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 10 new OWL-RL DERIVATION_STEP rows + 16 HANDOVER)"
+        4031,
+        "expected 4031 canonical lines (1297 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 16 HANDOVER)"
     );
 
     // Section-count verification: 64 TASK_FSM + 16 LIFECYCLE + 128 MESH_MERGE
@@ -1723,8 +1723,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("DERIVATION_STEP").unwrap_or(&0),
-        60,
-        "expected 60 DERIVATION_STEP rows"
+        72,
+        "expected 72 DERIVATION_STEP rows"
     );
     assert_eq!(
         *section_counts.get("CERT_CHAIN").unwrap_or(&0),

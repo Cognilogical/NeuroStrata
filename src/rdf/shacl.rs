@@ -123,6 +123,362 @@ const TOPOLOGY_KEYS: [&str; 5] = [
     "reason",
 ];
 
+/// Metadata keys with a dedicated projection in
+/// `project_memory_payload_to_turtle`. The generic projection must not
+/// duplicate them or re-interpret their structured values.
+const FIXED_METADATA_KEYS: [&str; 20] = [
+    "domain",
+    "mentions",
+    "facets",
+    "feedback_score",
+    "generated_by",
+    "verified_by",
+    "epistemic_tier",
+    "trigger",
+    "valid_to",
+    "last_performed_at",
+    "stale_after",
+    "not_definition",
+    "enforcement",
+    "source",
+    "performance_count",
+    "remaining_fires",
+    "task",
+    "topology",
+    "attempt",
+    "attachments",
+];
+
+/// Whether a custom metadata key can be projected as a prefixed-name local
+/// part without Turtle escaping. Conservative on purpose: exotic keys stay out
+/// of the graph instead of producing unparseable Turtle.
+fn is_iri_safe_metadata_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn ttl_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+fn emit_str(triples: &mut Vec<String>, pred: &str, value: &str) {
+    triples.push(format!("ns:focus ns:{} {} .", pred, ttl_string(value)));
+}
+fn emit_i64(triples: &mut Vec<String>, pred: &str, value: i64) {
+    triples.push(format!("ns:focus ns:{} \"{}\"^^xsd:integer .", pred, value));
+}
+fn emit_f64(triples: &mut Vec<String>, pred: &str, value: f64) {
+    if value.is_finite() {
+        triples.push(format!(
+            "ns:focus ns:{} \"{:.6}\"^^xsd:decimal .",
+            pred, value
+        ));
+    }
+}
+fn emit_bool(triples: &mut Vec<String>, pred: &str, value: bool) {
+    triples.push(format!(
+        "ns:focus ns:{} \"{}\"^^xsd:boolean .",
+        pred,
+        if value { "true" } else { "false" }
+    ));
+}
+
+pub fn normalize_ontobug_field(raw_field: &str) -> String {
+    let f = raw_field
+        .rsplit(['#', '/', ':'])
+        .next()
+        .unwrap_or(raw_field);
+    match f {
+        "content" => "content".to_string(),
+        "user_id" => "user_id".to_string(),
+        "memory_type" => "memory_type".to_string(),
+        "location" => "location".to_string(),
+        "location_lines" => "location_lines".to_string(),
+        "source" => "metadata.source".to_string(),
+        "enforcement" => "metadata.enforcement".to_string(),
+        "trigger" => "metadata.trigger".to_string(),
+        "performance_count" => "metadata.performance_count".to_string(),
+        "remaining_fires" => "metadata.remaining_fires".to_string(),
+        "valid_to" => "metadata.valid_to".to_string(),
+        "last_performed_at" => "metadata.last_performed_at".to_string(),
+        "feedback_score" => "metadata.feedback_score".to_string(),
+        "epistemic_tier" => "metadata.epistemic_tier".to_string(),
+        "generated_by" => "metadata.generated_by".to_string(),
+        "verified_by" => "metadata.verified_by".to_string(),
+        "domain" => "metadata.domain".to_string(),
+        "mentions" => "metadata.mentions".to_string(),
+        "facets" => "metadata.facets".to_string(),
+        "stale_after" => "metadata.stale_after".to_string(),
+        "not_definition" => "metadata.not_definition".to_string(),
+        "task" => "metadata.task".to_string(),
+        "status" => "metadata.task.status".to_string(),
+        "topology" => "metadata.topology".to_string(),
+        "component" => "metadata.topology.component".to_string(),
+        "target_system" => "metadata.topology.target_system".to_string(),
+        "channel" => "metadata.topology.channel".to_string(),
+        "credential_boundary" => "metadata.topology.credential_boundary".to_string(),
+        "reason" => "metadata.topology.reason".to_string(),
+        "attempt" => "metadata.attempt".to_string(),
+        "metadata" => "metadata".to_string(),
+        _ => raw_field.to_string(),
+    }
+}
+
+/// Merge W3C SHACL findings into the hand-rolled violation list.
+///
+/// The Rust checks mirror the shipped shapes, so a W3C finding is only
+/// appended when neither its normalized field nor its message is already
+/// reported: raw-IRI field names must never appear as duplicates next to the
+/// legacy violation that restates them.
+fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Vec<ShaclViolation>) {
+    for v in violations {
+        let field = normalize_ontobug_field(&v.field);
+        if !out.iter().any(|e| e.field == field || e.why == v.why) {
+            out.push(ShaclViolation { field, why: v.why });
+        }
+    }
+}
+
+/// Deterministically project a MemoryPayload into Turtle using the NeuroStrata vocab
+/// (ns: = https://neurostrata.org/vocab#). Emits only fields consumed by embedded/custom SHACL shapes.
+pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
+    let mut triples: Vec<String> = Vec::new();
+    triples.push("@prefix ns: <https://neurostrata.org/vocab#> .".to_string());
+    triples.push("@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .".to_string());
+    triples.push("@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .".to_string());
+
+    let structural = is_structural(payload.memory_type.as_str());
+    if !structural || !payload.content.trim().is_empty() {
+        triples.push("ns:focus a ns:Memory .".to_string());
+    }
+    if payload.memory_type.eq_ignore_ascii_case("rule") {
+        triples.push("ns:focus a ns:Rule .".to_string());
+    }
+    if payload.memory_type.eq_ignore_ascii_case("fact") {
+        triples.push("ns:focus a ns:Fact .".to_string());
+    }
+    if payload.memory_type.eq_ignore_ascii_case("procedure") {
+        triples.push("ns:focus a ns:Procedure .".to_string());
+    }
+    if payload.memory_type.eq_ignore_ascii_case("task") {
+        triples.push("ns:focus a ns:Task .".to_string());
+    }
+    let has_attempt = payload
+        .metadata
+        .get("attempt")
+        .map(|v| v.is_object())
+        .unwrap_or(false);
+    if payload.memory_type.eq_ignore_ascii_case("attempt") || has_attempt {
+        triples.push("ns:focus a ns:Attempt .".to_string());
+    }
+
+    if !payload.content.trim().is_empty() {
+        emit_str(&mut triples, "content", &payload.content);
+    }
+    if !payload.user_id.trim().is_empty() {
+        emit_str(&mut triples, "user_id", &payload.user_id);
+    }
+    if !payload.memory_type.trim().is_empty() {
+        emit_str(&mut triples, "memory_type", &payload.memory_type);
+    }
+    if !payload.location.trim().is_empty() {
+        emit_str(&mut triples, "location", &payload.location);
+    }
+    if !payload.location_lines.trim().is_empty() {
+        emit_str(&mut triples, "location_lines", &payload.location_lines);
+    }
+
+    if let Some(meta) = payload.metadata.as_object() {
+        triples.push("ns:focus ns:metadata ns:meta .".to_string());
+        if let Some(domain) = meta.get("domain") {
+            match domain {
+                Value::String(s) => emit_str(&mut triples, "domain", s),
+                Value::Array(arr) => {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            emit_str(&mut triples, "domain", s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(arr) = meta.get("mentions").and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    emit_str(&mut triples, "mentions", s);
+                }
+            }
+        }
+        if let Some(arr) = meta.get("facets").and_then(|v| v.as_array()) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    emit_str(&mut triples, "facets", s);
+                }
+            }
+        }
+        if let Some(n) = meta.get("feedback_score").and_then(|v| v.as_f64()) {
+            emit_f64(&mut triples, "feedback_score", n);
+        }
+        for key in [
+            "generated_by",
+            "verified_by",
+            "epistemic_tier",
+            "trigger",
+            "valid_to",
+            "last_performed_at",
+        ] {
+            if let Some(s) = meta.get(key).and_then(|v| v.as_str()) {
+                emit_str(&mut triples, key, s);
+            }
+        }
+        if let Some(sa) = meta.get("stale_after") {
+            if let Some(s) = sa.as_str() {
+                emit_str(&mut triples, "stale_after", s);
+            } else if let Some(i) = sa.as_i64() {
+                emit_i64(&mut triples, "stale_after", i);
+            } else if let Some(u) = sa.as_u64() {
+                triples.push(format!("ns:focus ns:stale_after \"{}\"^^xsd:integer .", u));
+            }
+        }
+        if let Some(nd) = meta.get("not_definition") {
+            match nd {
+                Value::String(s) => emit_str(&mut triples, "not_definition", s),
+                Value::Bool(b) => emit_bool(&mut triples, "not_definition", *b),
+                Value::Array(_) | Value::Object(_) => {
+                    triples.push("ns:focus ns:not_definition ns:notdef .".to_string());
+                }
+                _ => {}
+            }
+        }
+        if let Some(s) = meta.get("enforcement").and_then(|v| v.as_str()) {
+            emit_str(&mut triples, "enforcement", s);
+        }
+        if crate::traits::has_source(&payload.metadata) {
+            let src = meta
+                .get("source")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "structured-source".to_string());
+            emit_str(&mut triples, "source", &src);
+        }
+        if let Some(i) = meta.get("performance_count").and_then(|v| v.as_i64()) {
+            emit_i64(&mut triples, "performance_count", i);
+        }
+        if let Some(i) = meta.get("remaining_fires").and_then(|v| v.as_i64()) {
+            emit_i64(&mut triples, "remaining_fires", i);
+        }
+
+        if let Some(task) = meta.get("task").and_then(|v| v.as_object()) {
+            triples.push("ns:focus ns:task ns:task_node .".to_string());
+            if let Some(st) = task.get("status").and_then(|v| v.as_str()) {
+                triples.push(format!("ns:task_node ns:status {} .", ttl_string(st)));
+            }
+        }
+        if let Some(topo) = meta.get("topology").and_then(|v| v.as_object()) {
+            triples.push("ns:focus ns:topology ns:topology_node .".to_string());
+            triples.push("ns:topology_node a ns:Topology .".to_string());
+            for key in [
+                "component",
+                "target_system",
+                "channel",
+                "credential_boundary",
+                "reason",
+            ] {
+                if let Some(s) = topo
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    triples.push(format!("ns:topology_node ns:{} {} .", key, ttl_string(s)));
+                }
+            }
+        }
+        if let Some(_attempt) = meta.get("attempt").and_then(|v| v.as_object()) {
+            triples.push("ns:focus ns:attempt ns:attempt_node .".to_string());
+            triples.push("ns:attempt_node a ns:Attempt .".to_string());
+        }
+        if let Some(atts) = meta.get("attachments").and_then(|v| v.as_array()) {
+            for (i, a) in atts.iter().enumerate() {
+                let Some(o) = a.as_object() else {
+                    continue;
+                };
+                let node = format!("ns:att_{}", i);
+                triples.push(format!("ns:focus ns:attachment {} .", node));
+                triples.push(format!("{} a ns:Attachment .", node));
+                for (k, pred) in [
+                    ("id", "attachmentId"),
+                    ("mime", "attachmentMime"),
+                    ("digest", "attachmentDigest"),
+                    ("uri", "attachmentUri"),
+                    ("alt_text", "attachmentAltText"),
+                ] {
+                    if let Some(s) = o.get(k).and_then(|v| v.as_str()) {
+                        triples.push(format!("{} ns:{} {} .", node, pred, ttl_string(s)));
+                    }
+                }
+                for (k, pred) in [
+                    ("size_bytes", "attachmentSizeBytes"),
+                    ("width", "attachmentWidth"),
+                    ("height", "attachmentHeight"),
+                ] {
+                    if let Some(n) = o.get(k).and_then(|v| v.as_i64()) {
+                        triples.push(format!("{} ns:{} \"{}\"^^xsd:integer .", node, pred, n));
+                    } else if let Some(n) = o.get(k).and_then(|v| v.as_u64()) {
+                        triples.push(format!("{} ns:{} \"{}\"^^xsd:integer .", node, pred, n));
+                    }
+                }
+            }
+        }
+
+        // Custom metadata: project every remaining key whose name is a safe
+        // prefixed-name local part and whose value is a scalar or a string
+        // array, so operator-defined SHACL shapes can constrain fields the
+        // fixed list above does not know about (e.g. ns:criticality).
+        for (key, value) in meta {
+            if FIXED_METADATA_KEYS.contains(&key.as_str()) || !is_iri_safe_metadata_key(key) {
+                continue;
+            }
+            match value {
+                Value::String(s) => emit_str(&mut triples, key, s),
+                Value::Bool(b) => emit_bool(&mut triples, key, *b),
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        emit_i64(&mut triples, key, i);
+                    } else if let Some(u) = n.as_u64() {
+                        triples.push(format!("ns:focus ns:{} \"{}\"^^xsd:integer .", key, u));
+                    } else if let Some(f) = n.as_f64() {
+                        emit_f64(&mut triples, key, f);
+                    }
+                }
+                Value::Array(arr) => {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            emit_str(&mut triples, key, s);
+                        }
+                    }
+                }
+                Value::Null | Value::Object(_) => {}
+            }
+        }
+    }
+
+    triples.join("\n") + "\n"
+}
 pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
     // Embedded .ttl SHACL schemas must parse cleanly. A decode error here
     // means the shipped schemas drifted — surface it as a violation instead
@@ -607,6 +963,22 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
         });
     }
 
+    // W3C SHACL (embedded shapes) over projected Turtle. Fail closed on runtime error.
+    if payload.metadata.is_object() || payload.metadata.is_null() {
+        let data_ttl = project_memory_payload_to_turtle(payload);
+        for (name, shape_ttl) in embedded_ttl_shapes() {
+            match validate_rdf_with_ontobug(&data_ttl, shape_ttl) {
+                Ok(violations) => merge_w3c_violations(&mut out, violations),
+                Err(e) => {
+                    out.push(ShaclViolation {
+                        field: "shacl.runtime".to_string(),
+                        why: format!("W3C SHACL validation failed for {name}: {e}"),
+                    });
+                }
+            }
+        }
+    }
+
     out
 }
 
@@ -944,5 +1316,178 @@ mod tests {
         for metadata in shapes {
             let _ = validate_memory(&payload_with_metadata(metadata));
         }
+    }
+
+    #[test]
+    fn project_memory_payload_to_turtle_emits_required_core_fields() {
+        let payload = MemoryPayload {
+            content: "c".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "src/lib.rs".to_string(),
+            location_lines: "1-2".to_string(),
+            metadata: json!({
+                "domain": ["architecture"],
+                "mentions": ["src/lib.rs"],
+                "facets": ["design"],
+                "feedback_score": 0.5,
+                "topology": {
+                    "component": "daemon",
+                    "target_system": "ladybug",
+                    "channel": "unix",
+                    "credential_boundary": "local",
+                    "reason": "test"
+                }
+            }),
+        };
+        let ttl = project_memory_payload_to_turtle(&payload);
+        for needle in [
+            "@prefix ns:",
+            "ns:focus a ns:Memory",
+            "ns:content",
+            "ns:user_id",
+            "ns:memory_type",
+            "ns:location",
+            "ns:location_lines",
+            "ns:metadata",
+            "ns:topology",
+            "ns:component",
+            "ns:target_system",
+            "ns:channel",
+            "ns:credential_boundary",
+            "ns:reason",
+        ] {
+            assert!(ttl.contains(needle), "projection missing {needle}: {ttl}");
+        }
+    }
+
+    #[test]
+    fn custom_shacl_shape_validates_extra_metadata_field_like_criticality() {
+        let shapes = r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:CriticalityShape a sh:NodeShape ;
+    sh:targetClass ns:Memory ;
+    sh:property [
+        sh:path ns:criticality ;
+        sh:in ( "low" "medium" "high" )
+    ] .
+"#;
+        let good = payload_with_metadata(json!({
+            "criticality": "high",
+            "retry_budget": 3,
+            "escalate": true,
+            "custom_tags": ["a", "b"],
+            "not a key": "ignored",
+        }));
+        let ttl = project_memory_payload_to_turtle(&good);
+        for needle in [
+            "ns:criticality \"high\"",
+            "ns:retry_budget \"3\"^^xsd:integer",
+            "ns:escalate \"true\"^^xsd:boolean",
+            "ns:custom_tags \"a\"",
+            "ns:custom_tags \"b\"",
+        ] {
+            assert!(ttl.contains(needle), "projection missing {needle}: {ttl}");
+        }
+        assert!(
+            !ttl.contains("not a key"),
+            "unsafe metadata key must not be projected: {ttl}"
+        );
+        let violations =
+            validate_rdf_with_ontobug(&ttl, shapes).expect("custom shape must parse and validate");
+        assert!(
+            violations.is_empty(),
+            "valid criticality rejected: {violations:?}"
+        );
+
+        let bad = payload_with_metadata(json!({"criticality": "urgent"}));
+        let ttl = project_memory_payload_to_turtle(&bad);
+        let violations =
+            validate_rdf_with_ontobug(&ttl, shapes).expect("custom shape must parse and validate");
+        assert!(
+            !violations.is_empty(),
+            "custom shape must reject an out-of-enum criticality: {ttl}"
+        );
+    }
+
+    #[test]
+    fn project_memory_payload_to_turtle_emits_rule_and_fact_types() {
+        let rule = MemoryPayload {
+            content: "r".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({"source": "owner"}),
+        };
+        let ttl = project_memory_payload_to_turtle(&rule);
+        assert!(ttl.contains("ns:focus a ns:Rule"), "{ttl}");
+        assert!(ttl.contains("ns:source"), "{ttl}");
+        let fact = MemoryPayload {
+            memory_type: "fact".to_string(),
+            ..rule
+        };
+        let ttl = project_memory_payload_to_turtle(&fact);
+        assert!(ttl.contains("ns:focus a ns:Fact"), "{ttl}");
+    }
+
+    #[test]
+    fn validate_memory_runs_w3c_shacl_and_keeps_legacy_messages() {
+        let mut payload = payload_with_metadata(json!({"feedback_score": 2.0}));
+        let v = validate_memory(&payload);
+        assert!(
+            v.iter().any(|x| x.field == "metadata.feedback_score"
+                && x.why.contains("feedback_score must be in [-1, 1]")),
+            "{v:?}"
+        );
+        payload.content = "   ".to_string();
+        let v = validate_memory(&payload);
+        assert!(
+            v.iter()
+                .any(|x| x.field == "content" && x.why.contains("content must be non-empty")),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn validate_memory_w3c_catches_shape_violation_missing_rule_source() {
+        let mut payload = payload_with_metadata(json!({}));
+        payload.memory_type = "rule".to_string();
+        let v = validate_memory(&payload);
+        assert!(
+            v.iter()
+                .any(|x| x.why.contains("source is required for a rule")
+                    || x.field.contains("source")),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn validate_memory_w3c_catches_invalid_enforcement_enum() {
+        let mut payload = payload_with_metadata(json!({"source": "owner", "enforcement": "MAYBE"}));
+        payload.memory_type = "rule".to_string();
+        let v = validate_memory(&payload);
+        assert!(
+            v.iter().any(|x| x
+                .why
+                .contains("enforcement must be ENFORCED, PARTIAL, or NOT_ENFORCED")),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn validate_memory_valid_rule_payload_has_no_false_positive_source_error() {
+        let mut payload =
+            payload_with_metadata(json!({"source": "owner", "enforcement": "ENFORCED"}));
+        payload.memory_type = "rule".to_string();
+        let v = validate_memory(&payload);
+        assert!(
+            !v.iter()
+                .any(|x| x.field.contains("source") || x.field.contains("enforcement")),
+            "{v:?}"
+        );
     }
 }

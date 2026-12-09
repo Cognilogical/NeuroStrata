@@ -125,6 +125,26 @@ impl JsonRpcResponse<Value> {
     }
 }
 
+tokio::task_local! {
+    static REQUEST_AUTHENTICATED_PRINCIPAL: String;
+}
+
+pub(crate) fn current_authenticated_principal() -> String {
+    REQUEST_AUTHENTICATED_PRINCIPAL
+        .try_with(|p| p.clone())
+        .unwrap_or_else(|_| crate::rebac::current_authenticated_principal())
+}
+
+pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>) -> String {
+    let auth = current_authenticated_principal();
+    crate::rebac::resolve_principal(
+        &auth,
+        client_requested_principal
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty()),
+    )
+}
+
 pub async fn process_mcp_request_with_watch(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -144,6 +164,32 @@ pub async fn process_mcp_request_with_watch(
         watch,
     )
     .await
+}
+
+pub async fn process_mcp_request_with_watch_and_principal(
+    request: JsonRpcRequest,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    ingests: Arc<crate::ingest_jobs::IngestJobs>,
+    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    bus: Arc<crate::events::ThalamicBus>,
+    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    authenticated_principal: String,
+) -> Value {
+    REQUEST_AUTHENTICATED_PRINCIPAL
+        .scope(authenticated_principal, async move {
+            _with_watch(
+                request,
+                emb,
+                store,
+                ingests,
+                deduplication_checker,
+                bus,
+                watch,
+            )
+            .await
+        })
+        .await
 }
 
 // Compatibility wrapper retained for existing callers and tests; the daemon
@@ -358,7 +404,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_search_memory",
-                        "description": "Search the project's long-term memory and knowledge base for domain facts, rules, entities, procedures, and structural anchors.",
+                        "description": "Search the project's long-term memory and knowledge base for domain facts, rules, entities, procedures, and structural anchors. Default 'hybrid' mode fuses exact LadybugDB vector distance scan (array_distance cosine distance), code-aware Tantivy BM25 lexical ranking, symbol/path grades, and bounded 1-2 hop graph expansion via Reciprocal Rank Fusion (RRF).",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -367,7 +413,7 @@ async fn _with_watch(
                                 "include_tasks": { "type": "boolean", "description": "Include memory_type 'task' rows in the results. They are excluded by default so task titles do not pollute rule recall." },
                                 "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain filter. A slug, or a list of slugs. Normalized to lowercase-kebab. A filter that matches nothing is skipped rather than emptying the results, and the report says which happened." },
                                 "exact": { "type": "boolean", "description": "Run a deterministic exact-name pre-pass before the vector scan. Default true." },
-                                "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses HNSW embeddings, code-aware Tantivy BM25, symbol grades, and graph expansion via Reciprocal Rank Fusion; 'vector' uses embeddings with lexical blend; 'lexical' uses the disk-backed Tantivy full-text engine; 'lexical-inhouse' uses the deterministic in-memory lexical engine." },
+                                "mode": { "type": "string", "enum": ["hybrid", "vector", "lexical", "lexical-inhouse"], "description": "Search track. 'hybrid' (default) fuses exact vector distance scan (array_distance, no ANN/HNSW index), code-aware Tantivy BM25, symbol grades, and 1-2 hop graph expansion via Reciprocal Rank Fusion; 'vector' uses embedding distance with lexical blend; 'lexical' uses disk-backed Tantivy full-text; 'lexical-inhouse' uses deterministic in-memory lexical engine." },
                                 "principal": { "type": "string", "description": "Resolved authenticated principal for row-level visible_to checks. The local surface defaults to 'admin'." },
                                 "facets": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter results by epistemic facet (e.g. failed-attempt, enforced-rule, architecture-decision)." },
                                 "domains": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Filter by domain slug(s) (OR)." },
@@ -556,7 +602,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. The reply lists the memories tied to the task in task_decisions, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -575,7 +621,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked), a note appended to history (the Breath prompt lands here), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on).",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked), a note appended to history (the Breath prompt lands here), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -596,7 +642,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped in the future is skipped), newest first, at most 5, each whole with task_id, title, task_status (a done task's ruling is kept and marked done) and at. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -5400,6 +5446,10 @@ pub(crate) async fn embed_dedup_and_upsert(
         }
     }
 
+    // Pair features for the top duplicate, captured with the observation so
+    // the trainer never has to re-derive them from payload hashes.
+    let mut top_pair_features: Option<[f32; 6]> = None;
+
     // Raw-distance candidates (model judgment path).
     if let Some(checker) = dedup {
         let limit = checker.config.max_candidates.max(1);
@@ -5450,6 +5500,15 @@ pub(crate) async fn embed_dedup_and_upsert(
                 if let Some(duplicates) = checker.check_duplicates(payload, &search_results).await {
                     if !duplicates.is_empty() {
                         let dup = &duplicates[0];
+                        if let Some(candidate) = search_results
+                            .iter()
+                            .find(|c| c.id == dup.existing_memory_id)
+                        {
+                            top_pair_features =
+                                Some(crate::judgment::laya_onnx::compute_pair_features(
+                                    payload, candidate, None,
+                                ));
+                        }
                         let raw_dist = filtered
                             .iter()
                             .find(|c| c.id == dup.existing_memory_id)
@@ -5605,6 +5664,7 @@ pub(crate) async fn embed_dedup_and_upsert(
                     result_memory_id: Some(new_id.clone()),
                     input_payload_hash,
                     candidates: std::mem::take(&mut observed_candidates),
+                    pair_features: top_pair_features,
                     embedder_id: emb.embedder_id().to_string(),
                     embedder_dimensions: emb.dimensions(),
                     selected_provider,
@@ -8117,10 +8177,7 @@ async fn handle_ingest_bounded(
     // ReBAC namespace write gate. The MCP path has no separate authenticated
     // channel; "admin" is the harness principal and an explicit client
     // principal is resolved through the same path as the taxonomy surface.
-    let effective = crate::rebac::resolve_principal(
-        "admin",
-        arguments.get("principal").and_then(|v| v.as_str()),
-    );
+    let effective = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
     if !crate::rebac::can_write_namespace(lb, &namespace, Some(&effective)) {
         return json!({
             "ok": false,
@@ -8399,6 +8456,8 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                     initial_fires,
                     valid_to,
                     rehearsal_script,
+                    None,
+                    &Default::default(),
                 );
                 // Honor profile parameter: mesh = canonical N-Quads wire format; local = full MemoryPayload JSON.
                 let result_obj: serde_json::Value = match profile {
@@ -8756,6 +8815,8 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 initial_fires,
                 valid_to,
                 rehearsal_script,
+                None,
+                &Default::default(),
             );
             let created_by_str = payload.user_id.clone();
             let superseded_uuid = superseded_by.and_then(|s| Uuid::parse_str(s).ok());
@@ -8801,6 +8862,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 signer_did: None,
                 public_key: None,
                 signature: None,
+                signature_scheme: None,
                 patch: None,
             };
             let rdf_block = RdfBlock {
@@ -9206,7 +9268,7 @@ pub(crate) async fn handle_twin_set(
     // ReBAC write gate: a caller that names a principal must actually be
     // permitted to write memory of the target row's ownership/visibility.
     if let Some(req_principal) = arguments.get("principal").and_then(|v| v.as_str()) {
-        let resolved = crate::rebac::resolve_principal(req_principal, Some(req_principal));
+        let resolved = resolve_request_principal(Some(req_principal));
         if !crate::rebac::can_write_memory(&resolved, &base_payload.user_id, &base_payload.metadata)
         {
             return serde_json::json!({"ok":false,"error":"access denied by ReBAC policy"})
@@ -9649,13 +9711,21 @@ pub(crate) async fn handle_storage_status(store: Arc<dyn VectorStore>) -> String
 }
 
 pub(crate) async fn handle_graphql_query(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
+    handle_graphql_query_with_auth(arguments, &current_authenticated_principal(), store).await
+}
+
+pub(crate) async fn handle_graphql_query_with_auth(
+    arguments: &Value,
+    authenticated_principal: &str,
+    store: Arc<dyn VectorStore>,
+) -> String {
     let Some(query) = arguments.get("query").and_then(|v| v.as_str()) else {
         return serde_json::json!({"data":null,"errors":[{"message":"query required"}]})
             .to_string();
     };
     let variables = arguments.get("variables");
     let principal = crate::rebac::resolve_principal(
-        "admin",
+        authenticated_principal,
         arguments.get("principal").and_then(|v| v.as_str()),
     );
     let ns_raw = arguments
@@ -9729,7 +9799,7 @@ pub(crate) async fn handle_action(
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    handle_action_with_auth(arguments, "admin", emb, store).await
+    handle_action_with_auth(arguments, &current_authenticated_principal(), emb, store).await
 }
 
 pub(crate) async fn handle_action_with_auth(
@@ -9974,7 +10044,7 @@ pub(crate) async fn handle_scenario(
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    handle_scenario_with_auth(arguments, "admin", emb, store).await
+    handle_scenario_with_auth(arguments, &current_authenticated_principal(), emb, store).await
 }
 
 pub(crate) async fn handle_scenario_with_auth(
@@ -10504,7 +10574,7 @@ pub(crate) async fn handle_scenario_with_auth(
 }
 
 pub(crate) async fn handle_object_view(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    handle_object_view_with_auth(arguments, "admin", store).await
+    handle_object_view_with_auth(arguments, &current_authenticated_principal(), store).await
 }
 
 pub(crate) async fn handle_object_view_with_auth(
@@ -10615,7 +10685,13 @@ pub(crate) async fn handle_locate(
     embedder: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    handle_locate_with_auth(arguments, Some("admin"), Some(&embedder), store).await
+    handle_locate_with_auth(
+        arguments,
+        Some(&current_authenticated_principal()),
+        Some(&embedder),
+        store,
+    )
+    .await
 }
 
 pub(crate) async fn handle_locate_with_auth(
@@ -10692,7 +10768,7 @@ pub(crate) async fn handle_locate_with_auth(
 }
 
 pub(crate) async fn handle_diff_tour(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    handle_diff_tour_with_auth(arguments, Some("admin"), store).await
+    handle_diff_tour_with_auth(arguments, Some(&current_authenticated_principal()), store).await
 }
 
 pub(crate) async fn handle_diff_tour_with_auth(
@@ -10761,7 +10837,7 @@ pub(crate) async fn handle_diff_tour_with_auth(
 }
 
 pub(crate) async fn handle_insights(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    handle_insights_with_auth(arguments, Some("admin"), store).await
+    handle_insights_with_auth(arguments, Some(&current_authenticated_principal()), store).await
 }
 
 pub(crate) async fn handle_insights_with_auth(
@@ -13509,7 +13585,8 @@ async fn handle_search_memory(
         // substitute worst-case lexical distance 1.0; lexical-only rows
         // substitute worst-case vector distance 1.0.
         // In 'hybrid' mode on LadybugStore, search_hybrid_with_domain already fused
-        // HNSW + Tantivy + symbol + graph expansion via RRF.
+        // exact vector distance scan (array_distance) + Tantivy + symbol + graph
+        // expansion via RRF.
         if search_mode == "vector" || !is_ladybug_store {
             let lexical_outcome = store
                 .search_lexical(
@@ -25174,6 +25251,53 @@ mod tests {
                 && snapshot_desc.contains("8")
                 && snapshot_desc.contains("process-local"),
             "snapshot description must explicitly contain 120, 8, and process-local semantics"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_memory_schema_does_not_claim_hnsw() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_search_memory")
+            .expect("search_memory tool is listed");
+        let description = tool["description"].as_str().unwrap_or("");
+        assert!(
+            description.contains("array_distance"),
+            "description must name the exact vector distance scan: {description}"
+        );
+        assert!(
+            description.contains("exact LadybugDB vector distance scan"),
+            "{description}"
+        );
+        assert!(
+            !description.contains("HNSW"),
+            "top-level description must not claim HNSW: {description}"
+        );
+        let mode_desc = tool["inputSchema"]["properties"]["mode"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(mode_desc.contains("array_distance"), "{mode_desc}");
+        assert!(
+            mode_desc.contains("no ANN/HNSW index"),
+            "mode description must state there is no ANN/HNSW index: {mode_desc}"
+        );
+        assert!(
+            !mode_desc.contains("fuses HNSW"),
+            "HNSW must not be an active claim: {mode_desc}"
         );
     }
 

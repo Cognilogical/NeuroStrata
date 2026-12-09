@@ -33,13 +33,19 @@ done
 # turns `index.ts` into CRLF so `sourcesContent` inside adapter `*.map` files
 # embeds `\r\n`; the Windows runner therefore checks `.js` and `.d.ts` only while
 # the Ubuntu leg guards the full 28-file set including `*.map`.
+# NOTE (#645): the POSIX CI leg (ubuntu-latest) is the required sourcemap guard of record.
 status=0
 map_exclude=()
-case "$(uname -s 2>/dev/null || echo unknown)" in
-  MINGW*|MSYS*|CYGWIN*|Windows_NT)
-    map_exclude=(':!plugins/*/dist/*.map' ':!plugins/*/dist/**/*.map')
+mode="posix-full"
+case "${OS:-}:$(uname -s 2>/dev/null || echo unknown)" in
+  # #646: Windows shells report MINGW*/MSYS*/CYGWIN* via uname; OS=Windows_NT is an env var.
+  Windows_NT:*|*:MINGW*|*:MSYS*|*:CYGWIN*)
+    # Exclude adapter sourcemaps only; core map stays checked when present.
+    map_exclude=(':!plugins/claude/dist/*.map' ':!plugins/codex/dist/*.map' ':!plugins/github-cli/dist/*.map' ':!plugins/hermes/dist/*.map' ':!plugins/openclaw/dist/*.map' ':!plugins/opencode/dist/*.map')
+    mode="windows-adapter-maps-excluded"
     ;;
 esac
+echo "check-plugin-dist-drift: mode=${mode}"
 
 drift=$(git diff --name-only -- 'plugins/*/dist' 'plugins/*/dist/**' "${map_exclude[@]}" || true)
 if [ -n "$drift" ]; then

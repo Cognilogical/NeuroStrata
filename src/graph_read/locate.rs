@@ -628,7 +628,7 @@ pub async fn execute_locate(
     };
 
     let principal = resolve_principal(
-        trusted_principal.unwrap_or("admin"),
+        trusted_principal.unwrap_or(&crate::rebac::current_authenticated_principal()),
         request.principal.as_deref(),
     );
 
@@ -1667,5 +1667,63 @@ mod tests {
             "one dispatch across {} paths must count once, got {count}",
             paths.len()
         );
+    }
+
+    /// §2.7: a non-admin authenticated caller cannot become admin by putting
+    /// `principal: "admin"` in the request; the admin-owned row stays hidden.
+    #[tokio::test]
+    async fn locate_non_admin_cannot_impersonate_admin_via_request_principal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "LocatePrincipalNs";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                "sym-admin-owned",
+                vec![0.1; 384],
+                MemoryPayload {
+                    content: "functions check_principal in src/priv.rs\nlines 1-9\n\nfn check_principal() {}".to_string(),
+                    location: "src/priv.rs".to_string(),
+                    location_lines: "1-9".to_string(),
+                    memory_type: "code_ast".to_string(),
+                    metadata: json!({
+                        "domain": "code_ast",
+                        "symbol": "check_principal",
+                        "symbol_kind": "functions",
+                        "visible_to": ["admin"],
+                    }),
+                    user_id: "admin".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let project_dir = tempfile::tempdir().expect("project_dir");
+        std::fs::create_dir_all(project_dir.path().join(".NeuroStrata")).unwrap();
+        let req = LocateRequest {
+            namespace: ns.to_string(),
+            query: "check_principal".to_string(),
+            path_prefix: None,
+            symbols_only: None,
+            max_locations: Some(8),
+            max_bytes: Some(6144),
+            project_root: Some(project_dir.path().to_string_lossy().to_string()),
+            principal: Some("admin".to_string()),
+        };
+
+        let impersonated = execute_locate(&store, None, &req, Some("bob"))
+            .await
+            .expect("locate");
+        assert!(
+            impersonated.locations.is_empty(),
+            "bob must not see admin-owned rows via the request principal field"
+        );
+        let as_admin = execute_locate(&store, None, &req, Some("admin"))
+            .await
+            .expect("locate");
+        assert!(!as_admin.locations.is_empty(), "admin sees the row");
     }
 }
