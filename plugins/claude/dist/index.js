@@ -1913,7 +1913,11 @@ export const SESSION_EVENT_PENDING_MAX = 10;
 export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000;
 /** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
 export function sessionEventEndpoint(endpoint) {
-    const base = endpoint.replace(/\/+$/, '');
+    // A loop, not /\/+$/: that regex backtracks quadratically on many slashes.
+    let end = endpoint.length;
+    while (end > 0 && endpoint[end - 1] === '/')
+        end--;
+    const base = endpoint.slice(0, end);
     return base.endsWith('/mcp')
         ? `${base.slice(0, -'/mcp'.length)}/session/event`
         : `${base}/session/event`;
