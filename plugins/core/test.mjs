@@ -12104,6 +12104,34 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
     }
   })
 
+  it('at the cap, an end and the start that replaces it outlast later compactions', () => {
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - 30000)
+      queuePendingSessionEvent(
+        root,
+        { ...report('start', 'ses-b'), replaces: 'ses-a' },
+        now - 29000
+      )
+      for (let i = 0; i < 9; i++)
+        queuePendingSessionEvent(root, report('compact', 'ses-b'), now - 20000 + i)
+      const kinds = pendingOf(root).map((e) => e.body.kind)
+      assert.equal(kinds.length, 10)
+      assert.deepEqual(kinds.slice(0, 2), ['end', 'start'], `${kinds}`)
+      // With nothing else left to drop, the oldest goes.
+      for (let i = 0; i < 10; i++)
+        queuePendingSessionEvent(root, report('end', `ses-${i}`), now - 10000 + i)
+      const sessions = pendingOf(root).map((e) => e.body.session_id)
+      assert.deepEqual(
+        sessions,
+        Array.from({ length: 10 }, (_, i) => `ses-${i}`)
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('a report the daemon failed stays, the ones it took leave', async () => {
     const d = await daemon(200)
     const root = folder()

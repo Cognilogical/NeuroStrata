@@ -2268,11 +2268,22 @@ interface PendingSessionEvent {
   transcript_path?: string
 }
 
+/** A report no other pending report depends on: a compaction, or a start
+ *  that replaces nothing. An end, and a start that takes its claims over,
+ *  only work as a pair. */
+function expendablePendingEvent(e: PendingSessionEvent): boolean {
+  return (
+    e.body.kind === 'compact' || (e.body.kind === 'start' && !e.body.replaces)
+  )
+}
+
 /** The pending reports still worth sending, oldest first: a report queued
- *  again after a failure must not go out after one queued meanwhile. */
+ *  again after a failure must not go out after one queued meanwhile. Past
+ *  SESSION_EVENT_PENDING_MAX the oldest expendable report goes first, so an
+ *  end is not dropped while the start that replaces it stays. */
 function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
   if (!Array.isArray(raw)) return []
-  return raw
+  const live = raw
     .filter(
       (e): e is PendingSessionEvent =>
         typeof e === 'object' &&
@@ -2286,7 +2297,11 @@ function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
     )
     .filter((e) => now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
     .sort((a, b) => a.at - b.at)
-    .slice(-SESSION_EVENT_PENDING_MAX)
+  while (live.length > SESSION_EVENT_PENDING_MAX) {
+    const i = live.findIndex(expendablePendingEvent)
+    live.splice(i === -1 ? 0 : i, 1)
+  }
+  return live
 }
 
 function sessionStatePath(projectRoot: string): string {
