@@ -2216,8 +2216,14 @@ export class NeuroStrataMCPClient {
         return extractToolNames(response.result);
     }
     async post(body, timeoutMs = this.timeoutMs) {
+        // J-19: guard invalid timeout overrides (0/negative/NaN/Infinity).
+        const effectiveTimeoutMs = typeof timeoutMs === 'number' &&
+            Number.isFinite(timeoutMs) &&
+            timeoutMs > 0
+            ? timeoutMs
+            : this.timeoutMs;
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
         try {
             const response = await fetch(this.endpoint, {
                 method: 'POST',
@@ -2231,7 +2237,7 @@ export class NeuroStrataMCPClient {
         }
         catch (err) {
             if (err instanceof Error && err.name === 'AbortError')
-                throw new Error(`request timed out after ${timeoutMs}ms`);
+                throw new Error(`request timed out after ${effectiveTimeoutMs}ms`);
             throw err;
         }
         finally {
@@ -4163,7 +4169,8 @@ function wsHandoffLine(activeSession) {
     const note = wsNormalizedText(asString(activeSession.handoff_note) ?? '').trim();
     if (note === '')
         return '';
-    return `[NeuroStrata Handoff] ${wsTruncateUtf8(note, WORKING_SET_SUMMARY_MAX_BYTES)}\n`;
+    // J-9: escape frame tokens like other frame lines.
+    return `[NeuroStrata Handoff] ${wsEscapeFrameToken(wsTruncateUtf8(note, WORKING_SET_SUMMARY_MAX_BYTES))}\n`;
 }
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(state, activeSession) {
@@ -4291,19 +4298,29 @@ export function renderWorkingSetFrame(state, activeSession) {
             const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
             goldenLines.push(manifest);
             // Rules the frame could not hold still arrive: each call renders the
-            // window after the last one. The rotation cursor advances on every tool
-            // cycle (turn_seq alone stalls when tool cycles are not turns), so later
-            // tool calls show the rules this one left out.
-            const availableBytes = WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest);
+            // window after the last one. rule_window_seq advances once per tool
+            // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
+            // turn_seq alone would stall), keeping the renderer pure.
+            const availableBytes = WORKING_SET_MAX_FRAME_BYTES -
+                baseBytes -
+                Buffer.byteLength(manifest) -
+                workingLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0);
             const start = golden.length > 0
                 ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
                 : 0;
             const rotated = [...golden.slice(start), ...golden.slice(0, start)];
             let deferredUsed = 0;
             for (const node of rotated) {
-                const line = wsGoldenProjection(node, wsTruncateUtf8(node.summary, WORKING_SET_SUMMARY_MAX_BYTES));
+                // J-11: try a shorter projection instead of breaking on first oversize.
+                let summaryBudget = WORKING_SET_SUMMARY_MAX_BYTES;
+                let line = wsGoldenProjection(node, wsTruncateUtf8(node.summary, summaryBudget));
+                while (deferredUsed + Buffer.byteLength(line) > availableBytes &&
+                    summaryBudget > 0) {
+                    summaryBudget = Math.floor(summaryBudget / 2);
+                    line = wsGoldenProjection(node, wsTruncateUtf8(node.summary, summaryBudget));
+                }
                 if (deferredUsed + Buffer.byteLength(line) > availableBytes)
-                    break;
+                    continue;
                 goldenLines.push(line);
                 deferredUsed += Buffer.byteLength(line);
             }
@@ -4346,14 +4363,21 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
     const projections = rules.map((rule) => wsGoldenProjection({ id: rule.id }, wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)));
     let body = handoff + projections.join('');
     if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
+        // J-5/J-14/J-18(b): keep manifest ahead of/with a truncated handoff.
         const idsHash = wsSha(rules
             .map((rule) => rule.id)
             .sort()
             .join('\n'));
-        body = `${handoff}[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
+        const manifest = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
+        let handoffLine = handoff;
+        body = manifest + handoffLine;
         while (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES &&
-            body.length > 0)
-            body = wsTruncateUtf8(body, Buffer.byteLength(body) - 1);
+            handoffLine.length > 0) {
+            handoffLine = wsTruncateUtf8(handoffLine, Math.max(0, Buffer.byteLength(handoffLine) - 1));
+            body = manifest + handoffLine;
+        }
+        if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES)
+            body = manifest;
     }
     const text = open + body + close;
     return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) };
@@ -4754,8 +4778,11 @@ function sessionOwnClaim(parent, sessionId) {
     const taskId = asString(entry.task_id);
     return taskId ? { taskId, status: asString(entry.status) } : undefined;
 }
+function isSyntheticFallbackEventId(eventId) {
+    return typeof eventId === 'string' && eventId.includes(':fallback:');
+}
 function wsRememberEvent(state, eventId) {
-    if (!eventId || !wsText(eventId, 256))
+    if (!eventId || !wsText(eventId, 256) || isSyntheticFallbackEventId(eventId))
         return true;
     if (state.recent_event_ids.includes(eventId))
         return false;
@@ -5114,6 +5141,7 @@ export async function runWorkingSetToolCycle(input) {
     const beforeInjected = current.last_injected_fingerprint;
     if (input.eventId &&
         wsText(input.eventId, 256) &&
+        !isSyntheticFallbackEventId(input.eventId) &&
         current.recent_event_ids.includes(input.eventId)) {
         const rendered = renderWorkingSetFrame(current, wsActiveParent(scope));
         return {

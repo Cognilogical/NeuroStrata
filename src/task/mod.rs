@@ -533,12 +533,17 @@ pub fn pack_golden_rules(
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut dropped = 0usize;
-    for rule in golden_rules {
+    for (idx, rule) in golden_rules.iter().enumerate() {
         let content = rule.payload.content.replace('\n', " ");
         let room = max_bytes.saturating_sub(used);
         // Charge the joining newline up front: every consumer renders one
         // line per entry, so a line that exactly fills the raw room would
         // still overrun the budget by its separator.
+        // J-8: once no room remains for even a minimal line, stop scanning.
+        if room <= 1 {
+            dropped += golden_rules.len().saturating_sub(idx);
+            break;
+        }
         let fits = |line: &str| line.len() + 1 <= room;
         let whole = render(rule, &content);
         let line = if fits(&whole) {
@@ -558,6 +563,11 @@ pub fn pack_golden_rules(
     (lines, dropped)
 }
 
+fn golden_rules_dropped_notice(dropped: usize) -> String {
+    // J-21: one canonical notice text across snapshot and session-start surfaces.
+    format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
+}
+
 /// The named session-start sections within one byte budget: `handoff_note`
 /// first, then `golden_rules` (whole rules while they fit, the rest by first
 /// sentence). This is the `active_session.json` pair a plugin injects.
@@ -570,9 +580,16 @@ pub fn session_start_sections(
         .map(|note| truncate_bytes(&note, SESSION_START_HANDOFF_MAX_BYTES))
         .filter(|note| !note.is_empty());
     let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
+    let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
+    // J-13: reserve room for a possible dropped notice so it is never silently lost.
+    let reserve = if golden_rules.is_empty() {
+        0
+    } else {
+        golden_rules_dropped_notice(golden_rules.len()).len() + 1
+    };
     let (mut golden, mut dropped) = pack_golden_rules(
         golden_rules,
-        SESSION_START_SECTION_MAX_BYTES.saturating_sub(used),
+        budget.saturating_sub(reserve),
         |r, snippet| format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet),
     );
     if dropped > 0 {
@@ -581,7 +598,7 @@ pub fn session_start_sections(
         // they were delivered.
         let mut used = used + golden.iter().map(|line| line.len() + 1).sum::<usize>();
         loop {
-            let notice = format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)");
+            let notice = golden_rules_dropped_notice(dropped);
             if used + notice.len() + 1 <= SESSION_START_SECTION_MAX_BYTES {
                 golden.push(notice);
                 break;
@@ -717,14 +734,53 @@ mod session_start_section_tests {
                 .is_some_and(|last| last.contains("more Golden Rules")),
             "dropped rules are named, not silently lost: {golden:?}"
         );
+        // J-13/J-21: the notice is the canonical text with the exact count.
+        let last = golden.last().expect("a last line");
+        let dropped: usize = last
+            .trim_start_matches("(+")
+            .split_whitespace()
+            .next()
+            .expect("a dropped count")
+            .parse()
+            .expect("a numeric dropped count");
+        assert_eq!(last, &golden_rules_dropped_notice(dropped));
     }
 
     #[test]
     fn format_golden_rules_section_reports_rules_left_out() {
-        let rules = [rule("a", &"x".repeat(4050)), rule("b", &"y".repeat(300))];
+        let rules = [rule("a", &"x".repeat(3850)), rule("b", &"y".repeat(2000))];
         let section = format_golden_rules_section(&rules);
         assert!(section.contains("`a`: "), "{section}");
         assert!(section.contains("more Golden Rules"), "{section}");
+    }
+
+    #[test]
+    fn format_golden_rules_section_keeps_header_and_notice_inside_the_budget() {
+        // J-3: the header and the dropped-rules notice are charged to the same
+        // 4096-byte budget as the rule lines.
+        let rules: Vec<SearchResult> = (0..80)
+            .map(|i| rule(&format!("r{i:02}"), &"word ".repeat(300)))
+            .collect();
+        let section = format_golden_rules_section(&rules);
+        assert!(
+            section.len() <= SESSION_START_SECTION_MAX_BYTES,
+            "section is {} bytes, over the {} budget",
+            section.len(),
+            SESSION_START_SECTION_MAX_BYTES
+        );
+        // J-13/J-21: the canonical notice names the exact dropped count.
+        let last = section.rsplit('\n').next().expect("a last line");
+        let dropped: usize = last
+            .trim_start_matches("  - (+")
+            .split_whitespace()
+            .next()
+            .expect("a dropped count")
+            .parse()
+            .expect("a numeric dropped count");
+        assert_eq!(
+            last,
+            format!("  - {}", golden_rules_dropped_notice(dropped))
+        );
     }
 
     #[test]
@@ -776,9 +832,50 @@ mod session_start_section_tests {
         ]));
         assert_eq!(latest_task_note(&blank_latest), None);
 
-        // A task with no history array yields None.
+        // #636: non-string note values are skipped (not coerced/panicked).
+        let non_string_notes = task_with_history(json!([
+            { "status": "open", "note": "real note" },
+            { "status": "in_progress", "note": 123 },
+            { "status": "in_progress", "note": true },
+            { "status": "in_progress", "note": {"a": 1} },
+            { "status": "in_progress", "note": ["x"] }
+        ]));
+        assert_eq!(
+            latest_task_note(&non_string_notes).as_deref(),
+            Some("real note")
+        );
+
+        // #644: non-object entries are skipped and scan order is positional
+        // (reverse array order), not timestamp order.
+        let positional_scan = task_with_history(json!([
+            { "status": "open", "at": "2026-06-03T00:00:00Z", "note": "older position" },
+            "raw",
+            42,
+            null,
+            { "status": "in_progress", "at": "2026-01-01T00:00:00Z", "note": "newer position despite older timestamp" }
+        ]));
+        assert_eq!(
+            latest_task_note(&positional_scan).as_deref(),
+            Some("newer position despite older timestamp")
+        );
+
+        // #638: A task with an empty history array yields None.
         let no_history = task_with_history(json!([]));
         assert_eq!(latest_task_note(&no_history), None);
+
+        // #638: missing task key and non-array history both yield None.
+        let missing_task = MemoryPayload {
+            content: "task work".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        assert_eq!(latest_task_note(&missing_task), None);
+        let non_array_history = task_with_history(json!("not-an-array"));
+        assert_eq!(latest_task_note(&non_array_history), None);
     }
 }
 
@@ -1521,28 +1618,31 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     if golden_rules.is_empty() {
         return String::new();
     }
-    let mut out = String::from("### Golden Rules (Global & Pinned — ALWAYS ENFORCED):");
-    let (lines, dropped) = pack_golden_rules(
-        golden_rules,
-        SESSION_START_SECTION_MAX_BYTES,
-        |r, snippet| {
-            format!(
-                "  - [{}] `{}`: {}",
-                r.payload.memory_type,
-                r.id,
-                snippet.replace('\n', " ")
-            )
-        },
-    );
+    let header = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
+    // J-3: the header and a possible dropped notice share the rule budget.
+    // Reserve the notice for the worst case (every rule dropped) so it can
+    // never be appended past the limit or silently lost (J-13, J-21).
+    let notice_reserve = golden_rules_dropped_notice(golden_rules.len()).len() + 5;
+    let budget = SESSION_START_SECTION_MAX_BYTES
+        .saturating_sub(header.len())
+        .saturating_sub(notice_reserve);
+    let (lines, dropped) = pack_golden_rules(golden_rules, budget, |r, snippet| {
+        format!(
+            "  - [{}] `{}`: {}",
+            r.payload.memory_type,
+            r.id,
+            snippet.replace('\n', " ")
+        )
+    });
+    let mut out = String::from(header);
     for line in lines {
         out.push('\n');
         out.push_str(&line);
     }
     if dropped > 0 {
-        out.push_str(&format!(
-            "\n  - (+{dropped} more Golden Rules: call neurostrata_get_snapshot)"
-        ));
+        out.push_str(&format!("\n  - {}", golden_rules_dropped_notice(dropped)));
     }
+    debug_assert!(out.len() <= SESSION_START_SECTION_MAX_BYTES);
     out
 }
 
@@ -8027,6 +8127,17 @@ pub async fn handle_task_complete(
             if gate::is_retired(&payload.metadata, now_ts)
                 || crate::store::ladybug::is_retired_at(&payload.metadata, now_ts)
             {
+                let successor = payload
+                    .metadata
+                    .get("superseded_by")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(succ) = successor {
+                    return Err(format!(
+                        "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction (superseded by '{}'; link the active successor instead).",
+                        effective_link_id, succ
+                    ));
+                }
                 return Err(format!(
                     "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction.",
                     effective_link_id
@@ -8265,6 +8376,11 @@ pub async fn handle_task_complete(
             {
                 for ec in exact_candidates {
                     let now_ts = chrono::Utc::now().timestamp();
+                    // J-12: content-dedupe intentionally SKIPS retired rows and mints a
+                    // fresh active memory (caller provided new content to complete the
+                    // task now). This differs from explicit link_memory_id (J-8), which
+                    // hard-blocks and names the superseded_by successor so the caller
+                    // can deliberately relink to the active row they asked for.
                     if gate::is_retired(&ec.payload.metadata, now_ts)
                         || crate::store::ladybug::is_retired_at(&ec.payload.metadata, now_ts)
                     {
@@ -8824,6 +8940,133 @@ pub async fn handle_task_complete(
     // atomic completion commit so any concurrent ingest or rule write that
     // landed while building the completion batch cannot bypass AC4.
     precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+
+    // P2-1: AC4 recheck must hold under the write lock at commit time. Assert
+    // existence/activity of every referenced non-task target row as ExpectedHead
+    // guards in the same commit_action_batch so a concurrent retire/delete cannot
+    // slip between precheck and commit.
+    {
+        let mut ac4_targets: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+            std::collections::BTreeMap::new();
+        for w in &batch_writes {
+            for edge in crate::store::ladybug::edge_specs(&w.payload.metadata) {
+                if edge.target_id != id {
+                    ac4_targets
+                        .entry(edge.target_id)
+                        .or_default()
+                        .push(w.payload.metadata.clone());
+                }
+            }
+        }
+        for edge in &batch_edges {
+            if edge.target != id {
+                let src_meta = batch_writes
+                    .iter()
+                    .find(|w| w.id == edge.source)
+                    .map(|w| w.payload.metadata.clone())
+                    .unwrap_or_else(|| json!({}));
+                ac4_targets
+                    .entry(edge.target.clone())
+                    .or_default()
+                    .push(src_meta);
+            }
+        }
+        // Rows this same batch creates (stub file nodes for declared targets)
+        // do not exist in the store yet; they are validated as staged writes,
+        // not as pre-existing heads. A staged id may be qualified while the
+        // declaration is not, so resolve the declaration the same way upsert
+        // does before deciding it is staged.
+        let live_memories = store.list(&namespace, None, None).await.map_err(|e| {
+            format!(
+                "ERROR: could not list namespace '{}' for AC4 commit precheck: {}",
+                namespace, e
+            )
+        })?;
+        let mut all_known_ids: std::collections::BTreeSet<&str> =
+            live_memories.iter().map(|m| m.id.as_str()).collect();
+        for w in &batch_writes {
+            all_known_ids.insert(w.id.as_str());
+        }
+        let known = crate::store::ladybug::KnownIds::new(all_known_ids.into_iter());
+        let staged_ids: std::collections::BTreeSet<&str> =
+            batch_writes.iter().map(|w| w.id.as_str()).collect();
+        let staged_known = crate::store::ladybug::KnownIds::new(staged_ids.iter().copied());
+        for (target, source_metas) in ac4_targets {
+            if target.is_empty() || target == id {
+                continue;
+            }
+            let staged = staged_ids.contains(target.as_str())
+                || staged_known
+                    .resolve(&target)
+                    .is_some_and(|resolved| staged_ids.contains(resolved.as_str()));
+            match store.get(&namespace, &target).await {
+                Ok(Some((_, p))) => {
+                    let now_ts = chrono::Utc::now().timestamp();
+                    if gate::is_retired(&p.metadata, now_ts)
+                        || crate::store::ladybug::is_retired_at(&p.metadata, now_ts)
+                    {
+                        return Err(format!(
+                            "BLOCKED (AC4): completion target '{}' is retired/superseded at commit time; re-run completion after fixing targets.",
+                            target
+                        ));
+                    }
+                    // ActiveRow CAS compares integer metadata.task.updated_at only;
+                    // use RowFingerprint when task.updated_at is absent or non-integer
+                    // so non-task targets and RFC3339-timestamped rows still validate.
+                    if let Some(expected_updated) = p
+                        .metadata
+                        .get("task")
+                        .and_then(|t| t.get("updated_at"))
+                        .and_then(Value::as_i64)
+                    {
+                        expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                            row_id: target.clone(),
+                            twin_id: None,
+                            expected_twin_version: None,
+                            expected_task_status: None,
+                            expected_updated_at: Some(expected_updated),
+                        });
+                    } else {
+                        expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                            row_id: target.clone(),
+                            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                                Some(&p),
+                                0,
+                            ),
+                        });
+                    }
+                }
+                Ok(None) => {
+                    if staged {
+                        continue;
+                    }
+                    // Only reject missing targets that classify_target considers
+                    // resolvable/declared; orphaned targets remain non-blocking
+                    // per classify_unmatched.
+                    let is_resolvable_declared = source_metas.iter().any(|meta| {
+                        matches!(
+                            crate::diagnostic::classify::classify_target(
+                                &known, &namespace, meta, &target
+                            ),
+                            crate::diagnostic::classify::TargetClass::Declared(_)
+                        )
+                    });
+                    if is_resolvable_declared {
+                        return Err(format!(
+                            "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
+                            target
+                        ));
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "ERROR: could not verify AC4 target '{}' at commit time: {}",
+                        target, e
+                    ));
+                }
+            }
+        }
+    }
 
     let batch = crate::rdf::action::ActionWriteSet {
         expected_heads,
@@ -19506,6 +19749,78 @@ exit 0
         );
     }
 
+    // #634: whitespace-only trailing note must also drop the stale persisted handoff.
+    #[test]
+    fn persist_session_file_removes_stale_handoff_note_when_latest_note_is_whitespace_only() {
+        let root = git_checkout();
+        let task_with_note = MemoryPayload {
+            content: "first task".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses_1",
+                    "updated_at": "2026-06-01T00:00:00Z",
+                    "history": [
+                        { "status": "in_progress", "note": "previous task handoff" }
+                    ]
+                }
+            }),
+        };
+        persist_session_file_dropping_stale(
+            root.path(),
+            "MyProj",
+            &[],
+            Some(("MyProj-t1", &task_with_note)),
+            &[],
+            None,
+            &session_home_dirs(),
+        );
+        assert_eq!(
+            stored_session(root.path()).get("handoff_note"),
+            Some(&json!("previous task handoff"))
+        );
+
+        let task_whitespace_note = MemoryPayload {
+            content: "second task".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses_1",
+                    "updated_at": "2026-06-02T00:00:00Z",
+                    "history": [
+                        { "status": "open" },
+                        { "status": "in_progress", "note": "   \t\n  " }
+                    ]
+                }
+            }),
+        };
+        persist_session_file_dropping_stale(
+            root.path(),
+            "MyProj",
+            &[],
+            Some(("MyProj-t2", &task_whitespace_note)),
+            &[],
+            None,
+            &session_home_dirs(),
+        );
+        let after_second = stored_session(root.path());
+        assert_eq!(
+            after_second.get("handoff_note"),
+            None,
+            "whitespace-only latest note must not keep a stale handoff_note"
+        );
+    }
+
     /// A same-session reclaim that lands between the cleanup's row read and
     /// its write keeps its claim: the stamps carry millisecond resolution,
     /// so a reclaim inside the same second still reads as newer than the
@@ -20580,37 +20895,6 @@ exit 0
         );
     }
 
-    /// Captures WARN events so a test can prove an error was surfaced rather
-    /// than swallowed by the blocking task boundary.
-    #[derive(Clone, Default)]
-    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = CapturedLogs;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    impl CapturedLogs {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
-        }
-    }
-
     /// Clears the phase seam even when an assertion fails.
     struct ClearPhaseHookGuard;
 
@@ -20657,13 +20941,10 @@ exit 0
         })));
         let _guard = ClearPhaseHookGuard;
 
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        // Proves the write-phase error is surfaced, not swallowed by the
+        // blocking task boundary.
+        let logs = crate::util::CapturedLogs::default();
+        let _subscriber = tracing::dispatcher::set_default(&logs.warn_dispatch());
         clear_finished_task_from_session_file(&store, "MyProj", &id, &[dir.path().to_path_buf()])
             .await;
         drop(_subscriber);
@@ -22101,6 +22382,61 @@ exit 0
             status_of(&store, "MyProj", &id_inline).await,
             Status::InProgress
         );
+    }
+
+    /// J-6/J-12: content dedupe skips a retired duplicate and mints a fresh
+    /// active memory instead of reusing (or blocking on) the retired row.
+    #[tokio::test]
+    async fn task_complete_content_dedupe_skips_a_retired_duplicate_and_writes_a_fresh_active_memory(
+    ) {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        // A duplicate with the same canonical identity, retired by the kernel's
+        // tombstone marker. The store's own retirement filter does not read
+        // `retired`, so the handler's dedupe loop is the leg that must skip it.
+        let retired_id = put_decision(
+            &store,
+            "fact",
+            "the lesson of this work",
+            json!({ "retired": true }),
+        )
+        .await;
+
+        let reply = complete_with_lesson(&store, &id).await;
+        let extracted = reply["extracted_memory_ids"]
+            .as_array()
+            .expect("extracted ids");
+        assert_eq!(extracted.len(), 1, "{reply}");
+        let fresh_id = extracted[0].as_str().expect("fresh id").to_string();
+        assert_ne!(fresh_id, retired_id, "dedupe must not reuse a retired row");
+
+        let now = chrono::Utc::now().timestamp();
+        let (_, fresh) = store.get("MyProj", &fresh_id).await.unwrap().unwrap();
+        assert!(
+            !gate::is_retired(&fresh.metadata, now)
+                && !crate::store::ladybug::is_retired_at(&fresh.metadata, now),
+            "the fresh memory must be active: {:?}",
+            fresh.metadata
+        );
+        let (_, retired) = store.get("MyProj", &retired_id).await.unwrap().unwrap();
+        assert!(
+            gate::is_retired(&retired.metadata, now),
+            "the duplicate stays retired: {:?}",
+            retired.metadata
+        );
+
+        // Exactly one live fact carries the lesson: the skip did not resurrect
+        // the retired row.
+        let facts = store.list("MyProj", None, Some("fact")).await.unwrap();
+        let live: Vec<&str> = facts
+            .iter()
+            .filter(|m| m.payload.content == "the lesson of this work")
+            .filter(|m| !gate::is_retired(&m.payload.metadata, now))
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(live, vec![fresh_id.as_str()]);
     }
 
     /// Writes a decision row with the given metadata; returns its id.

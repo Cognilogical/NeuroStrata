@@ -140,6 +140,10 @@ pub struct ApplyReport {
     /// full-record verification and are counted apart from
     /// `verified_signed`.
     pub rdf_only_verified: usize,
+    /// Records whose Ed25519 signature verified over the v1 canonical-JSON
+    /// payload, which excludes the ordering metadata and the scheme stamp.
+    /// Their ordering fields were disregarded before apply.
+    pub legacy_v1_verified: usize,
     /// Records accepted without a signature (warn-first Phase 1).
     pub unsigned_accepted: usize,
     /// Records rejected due to an invalid Ed25519 signature or DID/pubkey mismatch.
@@ -346,6 +350,7 @@ fn format_apply_report(mesh_id: &str, report: &ApplyReport) -> String {
     }
     if report.verified_signed > 0
         || report.rdf_only_verified > 0
+        || report.legacy_v1_verified > 0
         || report.signature_rejected > 0
         || report.unauthorized_signer > 0
     {
@@ -355,6 +360,9 @@ fn format_apply_report(mesh_id: &str, report: &ApplyReport) -> String {
         ));
         if report.rdf_only_verified > 0 {
             out.push_str(&format!(", rdf-only-signed {}", report.rdf_only_verified));
+        }
+        if report.legacy_v1_verified > 0 {
+            out.push_str(&format!(", legacy-v1-signed {}", report.legacy_v1_verified));
         }
     }
     let head_len = report.head.len().min(7);
@@ -439,6 +447,7 @@ pub async fn apply_changed(
         combinations: Vec::new(),
         verified_signed: 0,
         rdf_only_verified: 0,
+        legacy_v1_verified: 0,
         unsigned_accepted: 0,
         signature_rejected: 0,
         unauthorized_signer: 0,
@@ -1109,6 +1118,15 @@ fn pre_apply_gate(
             report.rdf_only_verified += 1;
             SignatureDisposition::VerifiedRdfOnly
         }
+        SignatureDisposition::VerifiedLegacyV1 => {
+            report.legacy_v1_verified += 1;
+            // The v1 payload never covered these fields, so they are hints at
+            // best: disregard them before apply rather than letting an
+            // unauthenticated generation or watermark steer ordering.
+            record.bus_generation = None;
+            record.applied_origins.clear();
+            SignatureDisposition::VerifiedLegacyV1
+        }
         SignatureDisposition::Unsigned => {
             report.unsigned_accepted += 1;
             SignatureDisposition::Unsigned
@@ -1350,6 +1368,7 @@ pub fn classify_merge_parity_tag(
         signature: None,
         signer_did: None,
         public_key: None,
+        signature_scheme: None,
         patch: None,
     };
     let local_superseded_by = if local_state == LifecycleState::Superseded {
@@ -2384,6 +2403,8 @@ fn preserved_edit_record(
         None,
         None,
         None,
+        None,
+        &Default::default(),
     );
     MeshRecord {
         schema_version: MESH_RECORD_SCHEMA_VERSION.to_string(),
@@ -2416,6 +2437,7 @@ fn preserved_edit_record(
         signature: None,
         signer_did: None,
         public_key: None,
+        signature_scheme: None,
         patch: None,
     }
 }
@@ -2426,6 +2448,12 @@ pub enum SignatureDisposition {
     /// The signature verified over the canonical-JSON payload, which
     /// covers the whole record.
     Verified,
+    /// The signature verified over the v1 canonical-JSON payload, which
+    /// excludes the ordering metadata (`bus_generation`, `applied_origins`)
+    /// and the scheme stamp. Legacy records only: the excluded fields are
+    /// unauthenticated hints and are disregarded before apply, so they can
+    /// never override a v2-authenticated watermark.
+    VerifiedLegacyV1,
     /// The signature verified ONLY over the RDF payload (the legacy
     /// signing scheme): it covers the stored quads plus `update_id` and
     /// epoch, and nothing else — the RDF block is a lossy projection of
@@ -2502,44 +2530,55 @@ pub fn verify_record_signature(
             None
         }
     };
-    // A v1 signature covers the payload without the ordering metadata. Offer
-    // that stripped payload only while the record carries neither field: once
-    // either is present, accepting the legacy payload would bless exactly the
-    // bytes v1 never covered.
-    let payload_json_legacy =
-        if record.bus_generation.is_none() && record.applied_origins.is_empty() {
-            match super::worker::legacy_signing_value(record)
-                .and_then(|v| crate::did::canonical_signing_bytes(&v))
-            {
-                Ok(bytes) => Some(bytes),
-                Err(e) => {
-                    tracing::warn!(
-                        "[neurostrata:mesh] legacy signing bytes unavailable for {}: {e}",
-                        record.id
-                    );
-                    None
-                }
+    // A v1 signature covers the payload without the ordering metadata and
+    // without the scheme stamp. Offer that stripped payload only for records
+    // NOT stamped v2: on a v2 record the stripped payload is exactly what a
+    // downgrade attack would present, so it is never accepted (J2). The
+    // outcome is labelled VerifiedLegacyV1: the fields v1 never covered are
+    // unauthenticated hints, not verified data.
+    let is_v2 = record.signature_scheme
+        == Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2);
+    let payload_json_legacy = if is_v2 {
+        None
+    } else {
+        match super::worker::legacy_signing_value(record)
+            .and_then(|v| crate::did::canonical_signing_bytes(&v))
+        {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                tracing::warn!(
+                    "[neurostrata:mesh] legacy signing bytes unavailable for {}: {e}",
+                    record.id
+                );
+                None
             }
-        } else {
-            None
-        };
+        }
+    };
 
-    // The two payload branches are tracked separately: they do not cover
+    // The payload branches are tracked separately: they do not cover
     // the same bytes. The canonical-JSON payload covers the whole record
     // (the RDF block included, as one of its fields); the RDF payload
     // covers only the stored quads plus `update_id` and epoch — a lossy
     // projection. OR-ing them into one outcome would let an RDF-only
     // signature earn full-record trust for JSON fields it never covered.
-    let verified_rdf = payload_rdf
+    // A v2-stamped record accepts ONLY the full canonical-JSON payload:
+    // neither the stripped v1 payload nor the RDF payload authenticates the
+    // ordering metadata a v2 signature promises.
+    let verified_rdf = !is_v2
+        && payload_rdf
+            .as_ref()
+            .map(|p| crate::did::verify(p, &pub_bytes, &sig_bytes))
+            .unwrap_or(false);
+    let verified_json = payload_json
         .as_ref()
         .map(|p| crate::did::verify(p, &pub_bytes, &sig_bytes))
         .unwrap_or(false);
-    let verified_json = [payload_json.as_ref(), payload_json_legacy.as_ref()]
-        .into_iter()
-        .flatten()
-        .any(|p| crate::did::verify(p, &pub_bytes, &sig_bytes));
+    let verified_json_legacy = payload_json_legacy
+        .as_ref()
+        .map(|p| crate::did::verify(p, &pub_bytes, &sig_bytes))
+        .unwrap_or(false);
 
-    if !verified_rdf && !verified_json {
+    if !verified_rdf && !verified_json && !verified_json_legacy {
         return SignatureDisposition::Invalid("Ed25519 signature verification failed".to_string());
     }
 
@@ -2553,11 +2592,34 @@ pub fn verify_record_signature(
         ));
     }
 
-    // If both branches somehow verify, the JSON branch wins: it is the
-    // one that covers the full record.
+    // Full-record JSON wins; then the legacy v1 JSON payload; only then the
+    // lossy RDF projection.
     if verified_json {
         SignatureDisposition::Verified
+    } else if verified_json_legacy {
+        SignatureDisposition::VerifiedLegacyV1
     } else {
+        // An RDF-only signature covers the stored quads and nothing else.
+        // Ordering metadata is only trustworthy when those quads actually
+        // contain the ordering triples derived from the record: otherwise the
+        // tampered generation/watermark would ride along under a valid
+        // signature, so the record is refused instead of applied.
+        let ordering_authenticated = record
+            .rdf
+            .as_ref()
+            .map(|rdf| {
+                crate::rdf::dataset_canonical::rdf_authenticates_ordering(record, &rdf.quads)
+            })
+            .unwrap_or_else(|| {
+                record.bus_generation.is_none() && record.applied_origins.is_empty()
+            });
+        if !ordering_authenticated {
+            return SignatureDisposition::Invalid(
+                "RDF-only signature does not authenticate the record's ordering metadata \
+                 (bus_generation/applied_origins)"
+                    .to_string(),
+            );
+        }
         SignatureDisposition::VerifiedRdfOnly
     }
 }
@@ -3093,7 +3155,14 @@ mod tests {
     /// record tree; the bundle is its only carrier, and it must land in the
     /// store exactly like a committed `.json` record would.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn bundle_only_record_is_imported_and_applied_into_the_store() {
+        // Git-spawning fixtures must hold the crate-wide env lock: a
+        // concurrent test may otherwise set a 1s git timeout or a git shim on
+        // PATH for the whole process while this one runs.
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (_base, mesh) = mesh_with_commit("bundle-only");
         let id = Uuid::new_v4();
         let value = simple_rule(id, "shares via bundle only");
@@ -5210,6 +5279,7 @@ mod tests {
                 combinations: Vec::new(),
                 verified_signed: 0,
                 rdf_only_verified,
+                legacy_v1_verified: 0,
                 unsigned_accepted: 0,
                 signature_rejected: 0,
                 unauthorized_signer: 0,
@@ -6120,6 +6190,7 @@ mod tests {
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         }
     }
@@ -6706,6 +6777,7 @@ mod tests {
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
 
@@ -6846,6 +6918,7 @@ mod tests {
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
 
@@ -6952,6 +7025,7 @@ mod tests {
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
 
@@ -7604,9 +7678,10 @@ mod tests {
         let elapsed = started.elapsed();
         let msg = format!("{err:#}");
 
-        // Worst legitimate path through the shared funnel: 1s configured
-        // bound + 0.1s term grace + 1s reap grace + 2 x 1s per-stream drain
-        // grace = 4.1s; 7s leaves scheduling margin under load (#4823145909).
+        // Worst legitimate path through the shared funnel: the configured 1s
+        // bound plus `GIT_WORST_CASE_OVERHEAD_MS` (term grace, reap bound,
+        // both streams' EOF wait + rendezvous) = 4.6s; 7s leaves scheduling
+        // margin under load (#4823145909).
         assert!(
             elapsed < Duration::from_millis(7000),
             "the bound must fire fast, took {elapsed:?}"
@@ -7684,16 +7759,20 @@ mod tests {
         let head = current_head(mesh.root()).unwrap().unwrap();
         // Pin cursor to current head so changed_paths uses diff (not ls-files).
         write_cursor(mesh.root(), &mesh_id, &head).unwrap();
-        // Add a new commit after cursor so apply_changed has work to do.
+        // Add a new commit after cursor so apply_changed has work to do. The
+        // pending record travels ONLY inside a tracked bundle: the retry below
+        // proves the bundle route recovered it, so a regression that dropped
+        // bundle-only records would leave nothing to apply and fail the test.
         let id = Uuid::new_v4();
-        let rec = simple_rule(id, "cursor pin record");
-        commit_record_json(
-            &mesh,
-            "probe",
-            "memories",
-            &id.to_string(),
-            &serde_json::to_string(&rec).unwrap(),
-        );
+        let rec: MeshRecord = serde_json::from_value(simple_rule(id, "cursor pin record")).unwrap();
+        crate::synaptic_mesh::worker::write_compressed_bundle(
+            &mesh.root().join("bundles"),
+            "pending",
+            &[rec],
+        )
+        .expect("pending bundle writes");
+        mesh.commit_all("pending bundle", "node-peer-1").unwrap();
+        force_track_bundle(&mesh, "bundles/pending.bundle.zst");
 
         let pid_file = base.join("git.pid");
         let shim = GitShim::install("cursor-pin-ls", &pid_file);

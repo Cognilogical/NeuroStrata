@@ -1509,10 +1509,10 @@ impl OntologyIndex {
             return crate::rdf::shacl::validate_memory(payload);
         }
 
-        // Evaluate each matching shape against payload metadata
-        let mut violations = Vec::new();
-        let memory_type = payload.memory_type.clone();
+        // Start with hardcoded + embedded W3C coverage and existing messages.
+        let mut out = crate::rdf::shacl::validate_memory(payload);
 
+        let memory_type = payload.memory_type.clone();
         for shape in &self.shacl_shapes {
             // Match shape to memory_type via targetClass (ns:Rule, ns:Procedure, ns:Task, etc.)
             let shape_match = shape.target_class.as_deref().map_or(false, |tc| {
@@ -1527,7 +1527,6 @@ impl OntologyIndex {
                 continue; // shape not applicable to this memory type
             }
 
-            // Evaluate Memory target shapes (Memory) and matching type shapes
             if shape
                 .target_class
                 .as_deref()
@@ -1536,12 +1535,37 @@ impl OntologyIndex {
             {
                 for (path, _) in &shape.property_constraints {
                     let path_violations = self.validate_path(payload, path, shape);
-                    violations.extend(path_violations);
+                    for v in path_violations {
+                        if !out.iter().any(|e| e.field == v.field && e.why == v.why) {
+                            out.push(v);
+                        }
+                    }
                 }
             }
         }
 
-        violations
+        // Also run W3C SHACL over custom shapes when a shapes TTL is present.
+        let data_ttl = crate::rdf::shacl::project_memory_payload_to_turtle(payload);
+        if let Some(shapes_ttl) = &self.shapes_ttl {
+            match crate::rdf::shacl::validate_rdf_with_ontobug(&data_ttl, shapes_ttl) {
+                Ok(w3c) => {
+                    for v in w3c {
+                        let field = crate::rdf::shacl::normalize_ontobug_field(&v.field);
+                        let why = v.why.clone();
+                        if !out.iter().any(|e| e.field == field && e.why == why) {
+                            out.push(crate::rdf::shacl::ShaclViolation { field, why });
+                        }
+                    }
+                }
+                Err(e) => {
+                    out.push(crate::rdf::shacl::ShaclViolation {
+                        field: "shacl.runtime".to_string(),
+                        why: format!("W3C SHACL validation failed for custom shapes: {e}"),
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Strict post-image validation combining hardcoded SHACL, custom loaded SHACL shapes,
@@ -3115,6 +3139,35 @@ mod plan_tests {
             serde_json::to_string(&a).unwrap(),
             serde_json::to_string(&b).unwrap(),
             "shuffled report inputs must serialize byte-identically"
+        );
+    }
+
+    #[test]
+    fn shacl_validate_runs_w3c_for_custom_shapes() {
+        let mut idx = OntologyIndex::from_entries(Vec::new());
+        idx.load_shacl_shapes(
+            r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:CustomRuleSourceShape a sh:NodeShape ;
+    sh:targetClass ns:Rule ;
+    sh:property [ sh:path ns:source ; sh:minCount 1 ; sh:message "custom source required" ] .
+"#,
+        )
+        .expect("shapes load");
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: serde_json::json!({"enforcement": "ENFORCED"}),
+        };
+        let v = idx.shacl_validate(&payload);
+        assert!(
+            v.iter().any(|x| x.field == "metadata.source"),
+            "custom W3C shape must flag the missing source: {v:?}"
         );
     }
 }

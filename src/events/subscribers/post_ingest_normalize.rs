@@ -301,6 +301,7 @@ mod tests {
 
         let mut exact = serde_json::json!({
             "exact_edge_targets": true,
+            "vault_source": true,
             "related_to": ["ns::7::notes/a.md"],
         });
         assert!(!normalize_payload_metadata(&known, "ns", &mut exact));
@@ -314,6 +315,7 @@ mod tests {
         let known = crate::store::ladybug::KnownIds::new(["ns::2::notes/a.md"]);
         let original = serde_json::json!({
             "exact_edge_targets": true,
+            "vault_source": true,
             "related_to": ["notes/a.md", "ns::7::notes/a.md"],
             "governs": ["notes/a.md"],
         });

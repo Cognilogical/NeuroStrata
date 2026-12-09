@@ -51,6 +51,15 @@ pub async fn normalize_and_precheck_namespace(
         Ok(None) => {}
         Err(e) => tracing::warn!("task_complete_precheck classify_unmatched blocked: {e}"),
     }
+    // J-10: surface raw declared targets in diagnostics (what was stored) so
+    // precheck/doctor consumers can see source ids, not only resolved ids.
+    if !summary.raw_declared_targets.is_empty() {
+        tracing::debug!(
+            "ac4 precheck raw declared targets ({}): {:?}",
+            summary.raw_declared_targets.len(),
+            summary.raw_declared_targets
+        );
+    }
     task_complete_precheck(&summary.declared_targets)
 }
 

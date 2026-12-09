@@ -72,83 +72,47 @@ pub const SKIPPED_DIRS: &[&str] = &[
 /// path eligible? Skipped directories and database/transient store artifacts
 /// are rejected; only paths inside the registered root survive.
 pub fn is_ingest_eligible_path(path: &Path, root: &Path) -> bool {
-    if !is_within(path, root) {
+    eligible_path(path, root, || is_regular_file(path))
+}
+
+/// Is this path a regular file, as the ingest walk sees it?
+/// `symlink_metadata`: the walk never ingests a symlink, so a link named
+/// `build` that points at a file must not count as a file either.
+pub fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// The same check for a path the watcher knows was a file before it went
+/// away: a removal the backend labelled as a file, or a rename's old path
+/// whose destination is a regular file. The path is gone, so the filesystem
+/// cannot say what it was; the event can. A deleted file named `build` is then judged as a file, while
+/// a removal of unknown kind keeps the gone-path-is-a-folder rule.
+pub fn is_ingest_eligible_removed_file(path: &Path, root: &Path) -> bool {
+    eligible_path(path, root, || true)
+}
+
+fn eligible_path(path: &Path, root: &Path, is_file: impl FnOnce() -> bool) -> bool {
+    // Only the part below the root counts: a project that itself sits under
+    // a folder named `build` or `target` is still ingested. A path outside
+    // the root, or one whose `..` climbs out of it, has no such part.
+    let Some(below) = crate::paths::below_root(path, root) else {
         return false;
-    }
-    if path_is_in_skipped_dir(path) {
+    };
+    if path_is_in_skipped_dir(&below, is_file) {
         return false;
     }
     !is_store_artifact(path)
 }
 
-/// Lexical root containment that copes with relative roots (CLI-style) as well
-/// as absolute ones, without touching the filesystem. Component-aware: interior
-/// `.`/`..` are resolved, and a path whose `..` escapes its root is rejected.
-fn is_within(path: &Path, root: &Path) -> bool {
-    let Some(path_norm) = normalize_lexical(path) else {
-        return false;
-    };
-    let Some(root_norm) = normalize_lexical(root) else {
-        return false;
-    };
-
-    if root_norm.is_empty() || root_norm == "." {
-        // A relative, empty, or "." root never authorizes absolute paths.
-        // `has_root`, not `is_absolute`: on Windows `\tmp\x` has no drive, so
-        // it is not absolute, but it is still not relative to the root.
-        return !path.has_root() && !path_norm.is_empty();
-    }
-    if path.is_absolute() != root.is_absolute() {
-        // A relative root does not authorize absolute paths.
-        return false;
-    }
-    path_norm == root_norm || path_norm.starts_with(&format!("{}/", root_norm))
-}
-
-/// Component-aware lexical normalization: resolves interior `.` and `..`,
-/// returns `None` when a `..` escapes the start of the path.
-fn normalize_lexical(path: &Path) -> Option<String> {
-    let s = path.to_string_lossy().replace('\\', "/");
-    let absolute = s.starts_with('/');
-    let mut parts: Vec<String> = Vec::new();
-    for comp in s.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            if absolute {
-                if parts.pop().is_none() {
-                    // `..` past the root is an escape.
-                    return None;
-                }
-            } else {
-                match parts.last() {
-                    Some(top) if top != ".." => {
-                        parts.pop();
-                    }
-                    _ => parts.push("..".to_string()),
-                }
-            }
-        } else {
-            parts.push(comp.to_string());
-        }
-    }
-    let joined = if absolute {
-        format!("/{}", parts.join("/"))
-    } else {
-        parts.join("/")
-    };
-    Some(joined)
-}
-
-fn path_is_in_skipped_dir(path: &Path) -> bool {
+/// `is_file` is asked only when the last component matches a skipped name.
+fn path_is_in_skipped_dir(path: &Path, is_file: impl FnOnce() -> bool) -> bool {
     // Compare whole components with the host's own separators. A Unix filename
     // may legitimately contain backslashes (`src\vendor\module.rs` is one file,
     // not a path inside `vendor`), while `Path` on Windows already exposes both
     // `\` and `/` as components. Components also cover the case where the path
     // IS the skipped directory (a watched/ingested `.../target` node), which a
     // `/name/` substring test misses. Windows filesystems are case-insensitive.
-    path.components().any(|component| {
+    let is_skipped = |component: std::path::Component| {
         let std::path::Component::Normal(name) = component else {
             return false;
         };
@@ -160,7 +124,18 @@ fn path_is_in_skipped_dir(path: &Path) -> bool {
                 &*name == *skip_dir
             }
         })
-    })
+    };
+    let mut components = path.components();
+    // The skip list names folders: a file called `build` or `out` is kept. A
+    // path that is gone (a watcher remove event) still counts as a folder, so
+    // deleting `target/` does not start an ingest.
+    // Hidden names (`.env`, `.git`, `.venv`) keep the folder rule even as
+    // files: the walk skips hidden entries, so an event for one could only
+    // start an ingest that never adds it.
+    let last_is_skipped = components.next_back().is_some_and(|last| {
+        is_skipped(last) && (last.as_os_str().to_string_lossy().starts_with('.') || !is_file())
+    });
+    last_is_skipped || components.any(is_skipped)
 }
 
 fn is_store_artifact(path: &Path) -> bool {
@@ -8204,6 +8179,43 @@ use super::x;"#;
         ));
     }
 
+    /// A project inside a folder named like a skipped one (`build`, `target`)
+    /// is ingested: only folders below the root are matched.
+    #[test]
+    fn eligibility_ignores_skipped_names_above_the_root() {
+        for root in ["/home/u/build/proj", "/work/target/app", "/srv/vendor/x"] {
+            let root = std::path::Path::new(root);
+            assert!(
+                is_ingest_eligible_path(&root.join("src").join("lib.rs"), root),
+                "{}",
+                root.display()
+            );
+            assert!(
+                !is_ingest_eligible_path(&root.join("target").join("x.rs"), root),
+                "{}",
+                root.display()
+            );
+            assert!(
+                !is_ingest_eligible_path(&root.join("node_modules").join("a.js"), root),
+                "{}",
+                root.display()
+            );
+        }
+        // A trailing slash on the root and a `.` in the path: Path components
+        // drop both.
+        let root = std::path::Path::new("/home/u/build/proj/");
+        assert!(is_ingest_eligible_path(
+            std::path::Path::new("/home/u/build/./proj/src/lib.rs"),
+            root
+        ));
+        // A root itself named like a skipped folder: main rejected this.
+        let root = std::path::Path::new("/x/target");
+        assert!(is_ingest_eligible_path(
+            &root.join("src").join("lib.rs"),
+            root
+        ));
+    }
+
     #[test]
     fn eligibility_rejects_paths_outside_root() {
         let root = std::path::Path::new("/tmp/fresh-root");
@@ -8354,6 +8366,97 @@ use super::x;"#;
         );
         std::fs::remove_dir_all(&tmp).ok();
         std::fs::remove_dir_all(&db).ok();
+    }
+
+    /// The skip list names folders. A file that happens to be called `build`,
+    /// `out` or `env` is ingested; a folder of that name is still skipped.
+    #[tokio::test]
+    async fn a_file_named_like_a_skipped_folder_is_ingested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("src").join("lib.rs"), "pub fn a() {}").unwrap();
+        std::fs::write(root.join("scripts").join("build"), "#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("env"), "#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("build").join("gen.rs"), "pub fn g() {}").unwrap();
+
+        assert!(is_ingest_eligible_path(
+            &root.join("scripts").join("build"),
+            root
+        ));
+        assert!(is_ingest_eligible_path(&root.join("env"), root));
+        assert!(!is_ingest_eligible_path(&root.join("build"), root));
+        assert!(!is_ingest_eligible_path(
+            &root.join("build").join("gen.rs"),
+            root
+        ));
+
+        let schema = ParserSchema::load(include_str!("../schema.json")).expect("schema parses");
+        let report = dry_run_directory(root, &schema, "estimate").await.unwrap();
+        assert!(report.contains("Files: 3\n"), "{report}");
+    }
+
+    /// Hidden skipped names stay skipped even as files: the walk never yields
+    /// hidden entries, so `.env` or a worktree's `.git` file must not wake
+    /// the watcher for an ingest that cannot add them.
+    #[test]
+    fn a_hidden_file_named_like_a_skipped_folder_stays_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join(".git"), "gitdir: ../main/.git\n").unwrap();
+        assert!(!is_ingest_eligible_path(&root.join(".env"), root));
+        assert!(!is_ingest_eligible_path(&root.join(".git"), root));
+    }
+
+    /// A deleted path cannot be checked on disk. Labelled by the watcher as a
+    /// removed file, `scripts/build` is eligible; unlabelled it still counts
+    /// as a folder. Hidden names stay skipped either way.
+    #[test]
+    fn a_removed_file_named_like_a_skipped_folder_is_eligible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let gone = root.join("scripts").join("build");
+        assert!(is_ingest_eligible_removed_file(&gone, root));
+        assert!(!is_ingest_eligible_path(&gone, root));
+        assert!(!is_ingest_eligible_removed_file(&root.join(".env"), root));
+        assert!(!is_ingest_eligible_removed_file(
+            &root.join("target").join("x.rs"),
+            root
+        ));
+    }
+
+    /// A symlink is never ingested, so a link named like a skipped folder
+    /// does not count as a file even when it points at one.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_named_like_a_skipped_folder_stays_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("real.sh"), "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(root.join("real.sh"), root.join("build")).unwrap();
+        assert!(!is_ingest_eligible_path(&root.join("build"), root));
+    }
+
+    /// A root spelled with `..` still matches skipped folders only below
+    /// itself: a `build` folder above the root does not reject its files.
+    #[test]
+    fn a_root_spelled_with_dotdot_matches_skipped_folders_below_it_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("build").join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("target")).unwrap();
+        let root = repo.join("src").join("..");
+        assert!(is_ingest_eligible_path(
+            &repo.join("src").join("lib.rs"),
+            &root
+        ));
+        assert!(!is_ingest_eligible_path(
+            &repo.join("target").join("x.rs"),
+            &root
+        ));
     }
 
     /// Review on #386: `\server\share\repo\x` (rooted, no drive) is not

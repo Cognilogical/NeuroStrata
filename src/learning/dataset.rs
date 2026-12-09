@@ -599,6 +599,7 @@ mod tests {
                 provider_confidence: Some(0.9),
                 shadow_prediction: None,
             }],
+            pair_features: None,
             embedder_id: "e".to_string(),
             embedder_dimensions: 4,
             selected_provider: "auto".to_string(),
