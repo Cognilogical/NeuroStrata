@@ -1939,14 +1939,64 @@ export function renderHandoffs(handoffs) {
     });
     if (lines.length === 0)
         return '';
-    return `[NeuroStrata Handoffs] where earlier work stopped:\n${lines.join('\n')}`;
+    return `${SESSION_HANDOFFS_OPEN} where earlier work stopped:\n${lines.join('\n')}`;
+}
+const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]';
+/** The handoffs a start reply named that no start frame showed, rendered,
+ *  by session id: OpenCode has no start frame, and a start sent again from
+ *  the pending queue is answered after its frame went out. */
+const startHandoffsToShow = new Map();
+/** Keeps the handoffs a delivered start named until its session is shown
+ *  them. */
+function rememberStartHandoffs(body, result) {
+    if (body.kind !== 'start' || !result.ok)
+        return;
+    const text = renderHandoffs(result.handoffs);
+    if (text)
+        startHandoffsToShow.set(body.session_id, text);
+}
+/** The handoffs a session has not been shown yet, given once. */
+function takeStartHandoffs(sessionId) {
+    if (!sessionId)
+        return undefined;
+    const text = startHandoffsToShow.get(sessionId);
+    startHandoffsToShow.delete(sessionId);
+    return text;
+}
+/** OpenCode: puts the handoffs a session's start named into its context, as
+ *  one system block kept in place on every call until the session compacts
+ *  or ends (OpenCode builds the context for each model call). */
+function injectStartHandoffs(event, sessionId) {
+    const text = sessionId ? startHandoffsToShow.get(sessionId) : undefined;
+    if (!text || !event || typeof event !== 'object')
+        return;
+    if (Array.isArray(event.system)) {
+        upsertWorkingSetSystemPrefix(event.system, text, SESSION_HANDOFFS_OPEN);
+    }
+    else if (typeof event.additionalContext === 'string' &&
+        !event.additionalContext.includes(SESSION_HANDOFFS_OPEN)) {
+        event.additionalContext = event.additionalContext
+            ? `${event.additionalContext}\n${text}`
+            : text;
+    }
+    else if (event.additionalContext === undefined) {
+        event.additionalContext = text;
+    }
+}
+/** A report no other pending report depends on: a compaction, or a start
+ *  that replaces nothing. An end, and a start that takes its claims over,
+ *  only work as a pair. */
+function expendablePendingEvent(e) {
+    return (e.body.kind === 'compact' || (e.body.kind === 'start' && !e.body.replaces));
 }
 /** The pending reports still worth sending, oldest first: a report queued
- *  again after a failure must not go out after one queued meanwhile. */
+ *  again after a failure must not go out after one queued meanwhile. Past
+ *  SESSION_EVENT_PENDING_MAX the oldest expendable report goes first, so an
+ *  end is not dropped while the start that replaces it stays. */
 function livePendingEvents(raw, now) {
     if (!Array.isArray(raw))
         return [];
-    return raw
+    const live = raw
         .filter((e) => typeof e === 'object' &&
         e !== null &&
         typeof e.at === 'number' &&
@@ -1954,8 +2004,12 @@ function livePendingEvents(raw, now) {
         e.body !== null)
         .map((e, i) => typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` })
         .filter((e) => now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
-        .sort((a, b) => a.at - b.at)
-        .slice(-SESSION_EVENT_PENDING_MAX);
+        .sort((a, b) => a.at - b.at);
+    while (live.length > SESSION_EVENT_PENDING_MAX) {
+        const i = live.findIndex(expendablePendingEvent);
+        live.splice(i === -1 ? 0 : i, 1);
+    }
+    return live;
 }
 function sessionStatePath(projectRoot) {
     return join(projectRoot, '.NeuroStrata', 'active_session.json');
@@ -2142,6 +2196,7 @@ export class NeuroStrataMCPClient {
                 return false;
             }
             dropPendingSessionEvent(projectRoot, e.id, now);
+            rememberStartHandoffs(e.body, result);
         }
         return true;
     }
@@ -4448,12 +4503,12 @@ export function projectWorkingSetMessages(messages, state, options) {
     };
 }
 /** Replace or append the immutable-prefix system part in place. */
-export function upsertWorkingSetSystemPrefix(system, tier0Text) {
+export function upsertWorkingSetSystemPrefix(system, tier0Text, marker = WORKING_SET_TIER0_OPEN) {
     if (!Array.isArray(system))
         return false;
     let index = -1;
     for (let i = 0; i < system.length; i++) {
-        if (wsPartText(system[i]).includes(WORKING_SET_TIER0_OPEN)) {
+        if (wsPartText(system[i]).includes(marker)) {
             index = i;
             break;
         }
@@ -6515,6 +6570,7 @@ export function resetState() {
 }
 export function resetClientForTesting() {
     mcpClient = undefined;
+    startHandoffsToShow.clear();
     resetState();
 }
 export function getTrackingState(worktree) {
@@ -6758,6 +6814,7 @@ export function resetAllSessionEpochs() {
  */
 export async function sessionContextHandler(event, config) {
     const sessionId = asString(event?.sessionID ?? event?.session_id);
+    injectStartHandoffs(event, sessionId);
     const scope = workingSetHookScope(config, sessionId);
     if (!scope || !event || typeof event !== 'object')
         return;
@@ -7623,8 +7680,13 @@ export async function handleHookEvent(event) {
     if (hookEventName === 'PreToolUse') {
         // The agent's own NeuroStrata call goes straight to the daemon, so a
         // pending lifecycle report (a handover first of all) is sent before it.
-        if (toolNameRaw.startsWith('neurostrata_'))
+        // A start sent from the queue was answered after its frame went out:
+        // this call's reply shows the handoffs it named.
+        let startHandoffs;
+        if (toolNameRaw.startsWith('neurostrata_')) {
             await mcpClient.flushSessionEvents(effectiveProjectRoot(config));
+            startHandoffs = takeStartHandoffs(asString(event.session_id) ?? asString(event.sessionID));
+        }
         // task_claim / get_snapshot get the session's project folder as
         // `worktree`; the allow below carries the changed input.
         addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config));
@@ -7718,6 +7780,7 @@ export async function handleHookEvent(event) {
                 }
             }
         }
+        const agentContext = [recallBlock, startHandoffs].filter(Boolean).join('\n\n') || undefined;
         // A denial never delivers the recall block, so the prefetch dedup state
         // has to be rolled back: an allowed retry must still see the governing
         // rules. The block is attached to the denial as well, so the agent reads
@@ -7731,7 +7794,7 @@ export async function handleHookEvent(event) {
                     hookEventName: 'PreToolUse',
                     permissionDecision: 'deny',
                     permissionDecisionReason: reason,
-                    ...(recallBlock ? { additionalContext: recallBlock } : {})
+                    ...(agentContext ? { additionalContext: agentContext } : {})
                 }
             };
         };
@@ -7816,7 +7879,7 @@ export async function handleHookEvent(event) {
                 hookEventName: 'PreToolUse',
                 permissionDecision: 'allow',
                 updatedInput: toolInput,
-                ...(recallBlock ? { additionalContext: recallBlock } : {})
+                ...(agentContext ? { additionalContext: agentContext } : {})
             }
         };
     }
@@ -8146,8 +8209,13 @@ export async function watchOpenCodeSessions(stream, folder) {
     try {
         for await (const event of events) {
             const body = openCodeSessionReport(event, folder, notOurs);
-            if (body && mcpClient)
-                await mcpClient.sendSessionEvent(body, folder);
+            if (!body || !mcpClient)
+                continue;
+            const result = await mcpClient.sendSessionEvent(body, folder);
+            // After a compaction or an end the handoffs are history.
+            if (body.kind !== 'start')
+                startHandoffsToShow.delete(body.session_id);
+            rememberStartHandoffs(body, result);
         }
     }
     catch {

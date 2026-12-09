@@ -666,7 +666,7 @@ export declare function projectWorkingSetMessages(messages: unknown[], state: Wo
     foldedCount: number;
 };
 /** Replace or append the immutable-prefix system part in place. */
-export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string): boolean;
+export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string, marker?: string): boolean;
 /** Attach or update the volatile delta on the tail without touching prefix. */
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
