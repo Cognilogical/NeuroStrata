@@ -1368,7 +1368,8 @@ test('opencode reports compaction and deletion of a session it did not see start
               type: 'session.compaction.ended',
               data: { sessionID: 'ses_r', reason: 'auto', location: here }
             },
-            // Another folder's session is still not ours.
+            // Another folder's session is still not ours: only its recall
+            // epoch starts over.
             {
               type: 'session.compaction.ended',
               data: { sessionID: 'ses_x', location: { directory: tmpdir() } }
@@ -1377,12 +1378,18 @@ test('opencode reports compaction and deletion of a session it did not see start
           ])
       }
     })
-    await settle(daemon.reports, 2)
+    await settle(daemon.reports, 3)
     assert.deepEqual(
-      daemon.reports.map((r) => [r.kind, r.session_id, r.reason]),
+      daemon.reports.map((r) => [
+        r.kind,
+        r.session_id,
+        r.reason,
+        r.recall_only
+      ]),
       [
-        ['compact', 'ses_r', 'auto'],
-        ['end', 'ses_r', 'deleted']
+        ['compact', 'ses_r', 'auto', undefined],
+        ['compact', 'ses_x', undefined, true],
+        ['end', 'ses_r', 'deleted', undefined]
       ]
     )
   } finally {

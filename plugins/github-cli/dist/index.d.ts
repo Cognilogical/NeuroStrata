@@ -253,7 +253,14 @@ export interface SessionEventBody {
     replaces?: string;
     replaced_ended?: boolean;
     excerpt?: string;
+    /** Only the daemon's recall epoch starts over; nothing else is applied. */
+    recall_only?: boolean;
 }
+/** A report that starts the session's recall epoch over on the daemon. */
+export declare function sessionEventResetsRecall(body: {
+    kind?: string;
+    reason?: string;
+}): boolean;
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
 /** Reports kept for a retry, oldest dropped first. */
@@ -294,6 +301,8 @@ export declare class NeuroStrataMCPClient {
     /** Project folder whose pending lifecycle reports go out before the next
      *  call; set once a report could not be delivered. */
     private pendingRoot;
+    /** Lifecycle reports that empty the context, sent but not answered yet. */
+    private resetReportsInFlight;
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
      *  rather than an opaque throw. Cleared on every callTool. */
@@ -312,6 +321,14 @@ export declare class NeuroStrataMCPClient {
      * older daemon without the route gives `{ok: false, status: 404}`.
      */
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
+    /**
+     * Whether the daemon may not know yet that the context was emptied: a
+     * report is still queued after a retry, or one that empties the context
+     * is in flight. A file touch is then sent stateless, so nothing is held
+     * back on the strength of the old epoch.
+     */
+    recallEpochUnsure(): Promise<boolean>;
+    private postSessionEventOnce;
     /**
      * Sends a lifecycle report after any earlier ones still pending for
      * `projectRoot`, keeping order. A report the daemon did not answer is
@@ -798,6 +815,8 @@ export declare function prefetchMemoriesForFiles(namespace: string, filePaths: s
     /** A CLI hook runs in a new process per event: without a session id its
      *  call is stateless, as a plain memories_for_file lookup is. */
     cliHook?: boolean;
+    /** A harness that reports no context reset: every call is stateless. */
+    stateless?: boolean;
 }): Promise<FileRecall[]>;
 /**
  * [`prefetchMemoriesForFiles`] for one file: its snippets, confirmed as

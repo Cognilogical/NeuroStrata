@@ -480,7 +480,10 @@ function createHermesShim() {
           recalls = await prefetchMemoriesForFiles(
             config.namespace,
             [filePath],
-            { projectRoot: sessionProjectDir }
+            // Hermes reports no compaction or clear, so the daemon could
+            // not tell when a rule left the context: every touch is sent
+            // stateless and shows all its rules.
+            { projectRoot: sessionProjectDir, stateless: true }
           )
           const snippets = recalls.flatMap((r) => r.snippets)
           if (snippets.length > 0) {

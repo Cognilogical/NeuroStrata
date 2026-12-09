@@ -455,10 +455,10 @@ function mockLedgerReply(ledger, args, bodyFor) {
   }
   ledger.set(args.session_id, st)
   for (const k of args.forget_delivered ?? []) st.delivered.delete(k)
-  if (args.forget_request) {
-    const keys = st.recorded.get(args.forget_request)
+  for (const r of [args.forget_request ?? []].flat()) {
+    const keys = st.recorded.get(r)
     if (keys) for (const k of keys) st.delivered.delete(k)
-    else st.givenUp.add(args.forget_request)
+    else st.givenUp.add(r)
   }
   const files = (args.files ?? []).map((path) => {
     const body = bodyFor(path)
@@ -1782,7 +1782,8 @@ describe('file touch through context_plan', () => {
       const back = counters.contextPlanArgs[2]
       assert.deepEqual(back.files, [])
       assert.equal(back.session_id, 's1')
-      assert.deepEqual(back.forget_delivered, ['mem-rule-1#abc'])
+      // By request: only what the denied call recorded is taken back.
+      assert.deepEqual(back.forget_request, [first.request])
       // Already given back: nothing more is sent.
       await restorePrefetchDelivery('pref-ns', 'src/foo.ts', first.request)
       await restorePrefetchDelivery('pref-ns', 'src/foo.ts', second?.request)
@@ -1954,11 +1955,155 @@ describe('file touch through context_plan', () => {
       assert.deepEqual(out, [])
       const sent = calls[touch]
       const back = calls[touch + 1]
-      assert.equal(back.forget_request, sent.request_id)
+      assert.deepEqual(back.forget_request, [sent.request_id])
       assert.equal(back.session_id, 's1')
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  /** A daemon whose replies `reply(args)` gives; null answers with an error. */
+  async function scriptedDaemon(reply, directory) {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        if (req.url.endsWith('/session/event')) {
+          res.writeHead(503)
+          res.end()
+          return
+        }
+        const payload = JSON.parse(raw)
+        if (payload.method === 'tools/list') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: { tools: [{ name: 'neurostrata_context_plan' }] }
+            })
+          )
+          return
+        }
+        const args = payload.params?.arguments ?? {}
+        calls.push(args)
+        const body = reply(args)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify(
+            body === null
+              ? {
+                  jsonrpc: '2.0',
+                  id: payload.id ?? 0,
+                  error: { code: -32000, message: 'busy' }
+                }
+              : {
+                  jsonrpc: '2.0',
+                  id: payload.id ?? 0,
+                  result: {
+                    content: [{ type: 'text', text: JSON.stringify(body) }]
+                  }
+                }
+          )
+        )
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    resetClientForTesting()
+    await initialize({
+      ...(directory ? { directory } : {}),
+      config: {
+        namespace: 'pref-ns',
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    return { server, calls }
+  }
+
+  it('resends a give-back the daemon did not take with the next touch', async () => {
+    let up = false
+    const { server, calls } = await scriptedDaemon((args) =>
+      up ? { files: (args.files ?? []).map((path) => ({ path })) } : null
+    )
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      const lost = calls[0].request_id
+      assert.ok(lost)
+      up = true
+      await prefetchMemoriesForFiles('pref-ns', ['src/b.ts'], {
+        sessionId: 's1'
+      })
+      const next = calls.at(-1)
+      assert.deepEqual(next.files, ['src/b.ts'])
+      assert.ok([next.forget_request].flat().includes(lost), JSON.stringify(next))
+      // Taken: not sent again.
+      await prefetchMemoriesForFiles('pref-ns', ['src/c.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(calls.at(-1).forget_request, undefined)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('names a file whose lookup failed', async () => {
+    const { server } = await scriptedDaemon((args) => ({
+      files: (args.files ?? []).map((path) => ({
+        path,
+        memories: [],
+        not_shown: [],
+        error: 'store unavailable'
+      }))
+    }))
+    try {
+      const [recall] = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      assert.match(
+        formatFileTouchRecallBlocks([recall]),
+        /lookup failed for src\/a\.ts: store unavailable/
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('sends a touch stateless while a context reset is not reported yet', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-unsure-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    // A compaction report the daemon has not taken (it answers 503).
+    queuePendingSessionEvent(root, {
+      namespace: 'pref-ns',
+      session_id: 's1',
+      folder: root,
+      kind: 'compact'
+    })
+    const { server, calls } = await scriptedDaemon(
+      (args) => ({ files: (args.files ?? []).map((path) => ({ path })) }),
+      root
+    )
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      const touch = calls.find((a) => (a.files ?? []).length > 0)
+      assert.equal(touch.session_id, undefined, JSON.stringify(touch))
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
     }
   })
 

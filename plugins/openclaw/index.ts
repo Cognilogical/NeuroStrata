@@ -520,11 +520,18 @@ function createOpenClawShim() {
         recalls = await prefetchMemoriesForFiles(
           config.namespace,
           [op.path],
-          { projectRoot: sessionProjectDir }
+          // OpenClaw reports no compaction or clear, so the daemon could
+          // not tell when a rule left the context: every touch is sent
+          // stateless and shows all its rules.
+          { projectRoot: sessionProjectDir, stateless: true }
         )
         const snippets = recalls.flatMap((r) => r.snippets)
         if (snippets.length > 0) {
-          await requireCtx().conversation?.injectSystemMessage?.(
+          const conversation = requireCtx().conversation
+          // Nothing reached the agent without the inject method: given back.
+          if (typeof conversation?.injectSystemMessage !== 'function')
+            throw new Error('conversation.injectSystemMessage is unavailable')
+          await conversation.injectSystemMessage(
             `[NeuroStrata] Governing memories for ${op.path}:\n${snippets.join('\n')}`
           )
         }

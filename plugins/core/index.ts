@@ -2200,6 +2200,20 @@ export interface SessionEventBody {
   replaces?: string
   replaced_ended?: boolean
   excerpt?: string
+  /** Only the daemon's recall epoch starts over; nothing else is applied. */
+  recall_only?: boolean
+}
+
+/** A report that starts the session's recall epoch over on the daemon. */
+export function sessionEventResetsRecall(body: {
+  kind?: string
+  reason?: string
+}): boolean {
+  if (body.kind === 'compact') return true
+  return (
+    body.kind === 'start' &&
+    ['startup', 'clear', 'compact'].includes(body.reason ?? '')
+  )
 }
 
 /** A hook must finish within the harness budget even when the daemon hangs. */
@@ -2443,6 +2457,8 @@ export class NeuroStrataMCPClient {
   /** Project folder whose pending lifecycle reports go out before the next
    *  call; set once a report could not be delivered. */
   private pendingRoot: string | null = null
+  /** Lifecycle reports that empty the context, sent but not answered yet. */
+  private resetReportsInFlight = 0
   /** Daemon memory advisory captured on the last errored tool call, drained by
    *  the plugin's execute.after handler so the agent sees it as a suffix line
    *  rather than an opaque throw. Cleared on every callTool. */
@@ -2509,6 +2525,30 @@ export class NeuroStrataMCPClient {
    * older daemon without the route gives `{ok: false, status: 404}`.
    */
   async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
+    const resets = sessionEventResetsRecall(body)
+    if (resets) this.resetReportsInFlight++
+    try {
+      return await this.postSessionEventOnce(body)
+    } finally {
+      if (resets) this.resetReportsInFlight--
+    }
+  }
+
+  /**
+   * Whether the daemon may not know yet that the context was emptied: a
+   * report is still queued after a retry, or one that empties the context
+   * is in flight. A file touch is then sent stateless, so nothing is held
+   * back on the strength of the old epoch.
+   */
+  async recallEpochUnsure(): Promise<boolean> {
+    if (this.pendingRoot !== null)
+      await this.flushSessionEvents(this.pendingRoot)
+    return this.pendingRoot !== null || this.resetReportsInFlight > 0
+  }
+
+  private async postSessionEventOnce(
+    body: SessionEventBody
+  ): Promise<SessionEventResult> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS)
     try {
@@ -6830,8 +6870,50 @@ type TouchSession = { session_id?: string; agent_id?: string }
  */
 const pendingPrefetchDeliveries = new Map<
   string,
-  { session: TouchSession; keys: string[] }
+  { session: TouchSession; keys: string[]; epoch?: number }
 >()
+
+/**
+ * Give-backs (forget_request) the daemon did not take, by
+ * `namespace\u0000session json`: resent with that session's next file touch,
+ * so a brief outage does not leave a rule marked as sent. Bounded.
+ */
+const failedGiveBacks = new Map<string, string[]>()
+const FAILED_GIVE_BACKS_MAX = 64
+
+function giveBackKey(namespace: string, session: TouchSession): string {
+  return `${namespace}\u0000${JSON.stringify(session)}`
+}
+
+function keepFailedGiveBack(
+  namespace: string,
+  session: TouchSession,
+  requests: string[]
+): void {
+  const key = giveBackKey(namespace, session)
+  const kept = [...(failedGiveBacks.get(key) ?? []), ...requests]
+  failedGiveBacks.set(key, [...new Set(kept)].slice(-FAILED_GIVE_BACKS_MAX))
+}
+
+/** Gives `requests` back; on failure they are kept for the next call. */
+async function giveBackRequests(
+  namespace: string,
+  session: TouchSession,
+  requests: string[]
+): Promise<void> {
+  if (!mcpClient || requests.length === 0 || !session.session_id) return
+  try {
+    await mcpClient.callTool('neurostrata_context_plan', {
+      namespace,
+      trigger: 'file_touch',
+      files: [],
+      ...session,
+      forget_request: requests
+    })
+  } catch {
+    keepFailedGiveBack(namespace, session, requests)
+  }
+}
 
 /**
  * `namespace:path` of files the OpenCode before-handler looked up for a call
@@ -7103,12 +7185,21 @@ export async function prefetchMemoriesForFiles(
     /** A CLI hook runs in a new process per event: without a session id its
      *  call is stateless, as a plain memories_for_file lookup is. */
     cliHook?: boolean
+    /** A harness that reports no context reset: every call is stateless. */
+    stateless?: boolean
   }
 ): Promise<FileRecall[]> {
   const files = [...new Set(filePaths.map((f) => f.trim()))].filter(Boolean)
   if (files.length === 0 || !mcpClient) return []
+  // While the daemon may not have the context reset yet, the call is
+  // stateless: everything is sent, nothing is recorded.
+  const unsure = await mcpClient
+    .recallEpochUnsure?.()
+    .catch(() => true)
   const sessionId =
-    opts?.sessionId || (opts?.cliHook ? undefined : PROCESS_SESSION_ID)
+    unsure || opts?.stateless
+      ? undefined
+    : opts?.sessionId || (opts?.cliHook ? undefined : PROCESS_SESSION_ID)
   const session: TouchSession = sessionId
     ? {
         session_id: sessionId,
@@ -7125,6 +7216,8 @@ export async function prefetchMemoriesForFiles(
     ...session
   }
   const requestId = randomUUID()
+  const retryKey = giveBackKey(namespace, session)
+  const retry = sessionId ? (failedGiveBacks.get(retryKey) ?? []) : []
   let body: Record<string, unknown>
   try {
     body = asRecord(
@@ -7132,10 +7225,12 @@ export async function prefetchMemoriesForFiles(
         await mcpClient.callTool('neurostrata_context_plan', {
           ...call,
           files,
-          request_id: requestId
+          request_id: requestId,
+          ...(retry.length > 0 ? { forget_request: retry } : {})
         })
       )
     )
+    if (retry.length > 0) failedGiveBacks.delete(retryKey)
     // A daemon older than file_touch answers as the old planner: look each
     // file up as a plain memories_for_file call, at most the daemon's cap.
     // One file gets the budget it got on its own; several share it, with
@@ -7180,17 +7275,10 @@ export async function prefetchMemoriesForFiles(
   } catch {
     // A stateless call recorded nothing to give back.
     if (!sessionId || !mcpClient) return []
-    // Awaited, briefly: a CLI hook process may exit right after.
+    // Awaited, briefly: a CLI hook process may exit right after. One that
+    // fails is kept and resent with this session's next file touch.
     await Promise.race([
-      mcpClient
-        .callTool('neurostrata_context_plan', {
-          ...call,
-          files: [],
-          forget_request: requestId
-        })
-        .catch(() => {
-          // Fail-soft: the memories stay marked as sent for this epoch.
-        }),
+      giveBackRequests(namespace, session, [...retry, requestId]),
       new Promise((resolve) => setTimeout(resolve, 1000).unref())
     ])
     return []
@@ -7228,15 +7316,23 @@ export async function prefetchMemoriesForFiles(
     if (keys.length > 0)
       pendingPrefetchDeliveries.set(`${namespace}:${requestId}:${path}`, {
         session,
-        keys
+        keys,
+        ...(typeof body.epoch === 'number' ? { epoch: body.epoch } : {})
       })
+    const snippets = parseRawFileRecallEntries(JSON.stringify(entry), path).map(
+      (e) => e.snippet
+    )
+    // A lookup that failed is named: it is not a file with nothing found.
+    const error = asString(entry.error)
+    if (error)
+      snippets.push(
+        `[NeuroStrata] Governing-memory lookup failed for ${path}: ${error.slice(0, 200)}. Call neurostrata_memories_for_file for it.`
+      )
     out.push({
       path,
       request: requestId,
       label: asString(entry.resolved_path) ?? path,
-      snippets: parseRawFileRecallEntries(JSON.stringify(entry), path).map(
-        (e) => e.snippet
-      )
+      snippets
     })
   }
   // What the daemon left out (files past its cap, pointers past the
@@ -7309,13 +7405,20 @@ export async function restorePrefetchDelivery(
   pendingPrefetchDeliveries.delete(key)
   if (!mcpClient || pending.keys.length === 0 || !pending.session.session_id)
     return
+  // By request: only what that call recorded, in the epoch it was planned
+  // in, is taken back; another call's record of the same rule stays.
+  if (request) {
+    await giveBackRequests(namespace, pending.session, [request])
+    return
+  }
   await mcpClient
     .callTool('neurostrata_context_plan', {
       namespace,
       trigger: 'file_touch',
       files: [],
       ...pending.session,
-      forget_delivered: pending.keys
+      forget_delivered: pending.keys,
+      ...(pending.epoch !== undefined ? { epoch: pending.epoch } : {})
     })
     .catch(() => {
       // Fail-soft: the memories stay marked as sent for this epoch.
@@ -9860,11 +9963,15 @@ export function openCodeSessionReport(
       notOurs.delete(session)
       return { ...base, kind: 'start' }
     case 'session.compaction.ended': {
-      if (elsewhere || notOurs.has(session)) return undefined
       const reason = asString(data.reason)
-      return reason
+      const report: SessionEventBody = reason
         ? { ...base, kind: 'compact', reason }
         : { ...base, kind: 'compact' }
+      // Not ours (a child, another folder): only its recall epoch starts
+      // over, since its file touches were recorded under its own id.
+      if (elsewhere || notOurs.has(session))
+        return { ...report, recall_only: true }
+      return report
     }
     case 'session.deleted':
       if (elsewhere || notOurs.delete(session)) return undefined
