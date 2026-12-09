@@ -2254,7 +2254,53 @@ export function renderHandoffs(handoffs: SessionHandoff[] | undefined): string {
       return `- ${h.task_id ?? '?'}${title}: ${h.note}`
     })
   if (lines.length === 0) return ''
-  return `[NeuroStrata Handoffs] where earlier work stopped:\n${lines.join('\n')}`
+  return `${SESSION_HANDOFFS_OPEN} where earlier work stopped:\n${lines.join('\n')}`
+}
+
+const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
+
+/** The handoffs a start reply named that no start frame showed, rendered,
+ *  by session id: OpenCode has no start frame, and a start sent again from
+ *  the pending queue is answered after its frame went out. */
+const startHandoffsToShow = new Map<string, string>()
+
+/** Keeps the handoffs a delivered start named until its session is shown
+ *  them. */
+function rememberStartHandoffs(
+  body: SessionEventBody,
+  result: SessionEventResult
+): void {
+  if (body.kind !== 'start' || !result.ok) return
+  const text = renderHandoffs(result.handoffs)
+  if (text) startHandoffsToShow.set(body.session_id, text)
+}
+
+/** The handoffs a session has not been shown yet, given once. */
+function takeStartHandoffs(sessionId: string | undefined): string | undefined {
+  if (!sessionId) return undefined
+  const text = startHandoffsToShow.get(sessionId)
+  startHandoffsToShow.delete(sessionId)
+  return text
+}
+
+/** OpenCode: puts the handoffs a session's start named into its context, as
+ *  one system block kept in place on every call until the session compacts
+ *  or ends (OpenCode builds the context for each model call). */
+function injectStartHandoffs(event: any, sessionId: string | undefined): void {
+  const text = sessionId ? startHandoffsToShow.get(sessionId) : undefined
+  if (!text || !event || typeof event !== 'object') return
+  if (Array.isArray(event.system)) {
+    upsertWorkingSetSystemPrefix(event.system, text, SESSION_HANDOFFS_OPEN)
+  } else if (
+    typeof event.additionalContext === 'string' &&
+    !event.additionalContext.includes(SESSION_HANDOFFS_OPEN)
+  ) {
+    event.additionalContext = event.additionalContext
+      ? `${event.additionalContext}\n${text}`
+      : text
+  } else if (event.additionalContext === undefined) {
+    event.additionalContext = text
+  }
 }
 
 interface PendingSessionEvent {
@@ -2539,6 +2585,7 @@ export class NeuroStrataMCPClient {
         return false
       }
       dropPendingSessionEvent(projectRoot, e.id, now)
+      rememberStartHandoffs(e.body, result)
     }
     return true
   }
@@ -5509,12 +5556,13 @@ export function projectWorkingSetMessages(
 /** Replace or append the immutable-prefix system part in place. */
 export function upsertWorkingSetSystemPrefix(
   system: unknown[],
-  tier0Text: string
+  tier0Text: string,
+  marker: string = WORKING_SET_TIER0_OPEN
 ): boolean {
   if (!Array.isArray(system)) return false
   let index = -1
   for (let i = 0; i < system.length; i++) {
-    if (wsPartText(system[i]).includes(WORKING_SET_TIER0_OPEN)) {
+    if (wsPartText(system[i]).includes(marker)) {
       index = i
       break
     }
@@ -7931,6 +7979,7 @@ export function resetState(): void {
 
 export function resetClientForTesting(): void {
   mcpClient = undefined
+  startHandoffsToShow.clear()
   resetState()
 }
 
@@ -8225,6 +8274,7 @@ export async function sessionContextHandler(
   config: ResolvedConfig
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
+  injectStartHandoffs(event, sessionId)
   const scope = workingSetHookScope(config, sessionId)
   if (!scope || !event || typeof event !== 'object') return
   const loaded = wsReadParent(scope)
@@ -9262,8 +9312,15 @@ export async function handleHookEvent(
   if (hookEventName === 'PreToolUse') {
     // The agent's own NeuroStrata call goes straight to the daemon, so a
     // pending lifecycle report (a handover first of all) is sent before it.
-    if (toolNameRaw.startsWith('neurostrata_'))
+    // A start sent from the queue was answered after its frame went out:
+    // this call's reply shows the handoffs it named.
+    let startHandoffs: string | undefined
+    if (toolNameRaw.startsWith('neurostrata_')) {
       await mcpClient.flushSessionEvents(effectiveProjectRoot(config))
+      startHandoffs = takeStartHandoffs(
+        asString(event.session_id) ?? asString(event.sessionID)
+      )
+    }
     // task_claim / get_snapshot get the session's project folder as
     // `worktree`; the allow below carries the changed input.
     addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config))
@@ -9387,6 +9444,8 @@ export async function handleHookEvent(
         }
       }
     }
+    const agentContext =
+      [recallBlock, startHandoffs].filter(Boolean).join('\n\n') || undefined
 
     // A denial never delivers the recall block, so the prefetch dedup state
     // has to be rolled back: an allowed retry must still see the governing
@@ -9405,7 +9464,7 @@ export async function handleHookEvent(
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
           permissionDecisionReason: reason,
-          ...(recallBlock ? { additionalContext: recallBlock } : {})
+          ...(agentContext ? { additionalContext: agentContext } : {})
         }
       }
     }
@@ -9506,7 +9565,7 @@ export async function handleHookEvent(
         hookEventName: 'PreToolUse',
         permissionDecision: 'allow',
         updatedInput: toolInput,
-        ...(recallBlock ? { additionalContext: recallBlock } : {})
+        ...(agentContext ? { additionalContext: agentContext } : {})
       }
     }
   }
@@ -9889,7 +9948,11 @@ export async function watchOpenCodeSessions(
   try {
     for await (const event of events) {
       const body = openCodeSessionReport(event, folder, notOurs)
-      if (body && mcpClient) await mcpClient.sendSessionEvent(body, folder)
+      if (!body || !mcpClient) continue
+      const result = await mcpClient.sendSessionEvent(body, folder)
+      // After a compaction or an end the handoffs are history.
+      if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
+      rememberStartHandoffs(body, result)
     }
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.

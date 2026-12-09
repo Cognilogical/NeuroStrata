@@ -1303,6 +1303,72 @@ test('opencode /new reports a start that replaces nothing', async () => {
   }
 })
 
+test('an opencode session sees the handoffs its start reply names', async () => {
+  const note = 'handoff (end, 2026-12-08T10:00:00Z): status in_progress.'
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const start =
+        req.url === '/session/event' && JSON.parse(body).kind === 'start'
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        req.url === '/session/event'
+          ? JSON.stringify({
+              ok: true,
+              did: [],
+              skipped: null,
+              handoffs: start ? [{ task_id: 'task-h', note }] : []
+            })
+          : JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+  const root = canonicalTempDir('ns-opencode-handoffs-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    const sessionHooks = new Map()
+    let started = false
+    await plugin.setup({
+      directory: root,
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: { endpoint, namespace: 'LifecycleNs', bearerToken: 't' },
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'session.created',
+              data: { sessionID: 'ses_h', location: here }
+            }
+            started = true
+          }
+        })
+      }
+    })
+    for (let i = 0; i < 100 && !started; i++)
+      await new Promise((r) => setTimeout(r, 20))
+    const event = { sessionID: 'ses_h', system: [], messages: [] }
+    await sessionHooks.get('context')(event)
+    const system = JSON.stringify(event.system)
+    assert.match(system, /\[NeuroStrata Handoffs\]/)
+    assert.ok(system.includes('task-h') && system.includes(note), system)
+    // Another session's context carries none of them.
+    const other = { sessionID: 'ses_o', system: [], messages: [] }
+    await sessionHooks.get('context')(other)
+    assert.ok(!JSON.stringify(other.system).includes('task-h'))
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('opencode reports compaction and deletion of a session it did not see start', async () => {
   const daemon = await lifecycleDaemon()
   const root = canonicalTempDir('ns-opencode-resumed-')

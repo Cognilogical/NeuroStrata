@@ -11863,6 +11863,68 @@ describe('session start, end and compaction reports', () => {
     }
   })
 
+  it('a start sent again later shows its handoffs on the next NeuroStrata call', async () => {
+    const note = 'handoff (clear, 2026-12-08T10:00:00Z): status in_progress.'
+    const state = { status: 503 }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        if (req.url !== '/session/event') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }))
+          return
+        }
+        const start = JSON.parse(text).kind === 'start'
+        res.writeHead(state.status, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            ok: state.status === 200,
+            did: [],
+            skipped: null,
+            handoffs: start ? [{ task_id: 'task-h', note }] : []
+          })
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const root = await project(`http://127.0.0.1:${server.address().port}/mcp`)
+    try {
+      const started = await reportSessionStart(
+        { session_id: 'ses-b', source: 'clear' },
+        {}
+      )
+      assert.equal(started.ok, false, 'the daemon was away at the start')
+      state.status = 200
+      const call = (session) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+          session_id: session,
+          tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+        })
+      const other = await call('ses-o')
+      assert.ok(
+        !(other.hookSpecificOutput?.additionalContext ?? '').includes('task-h'),
+        'another session is not shown them'
+      )
+      const first = await call('ses-b')
+      const shown = first.hookSpecificOutput?.additionalContext ?? ''
+      assert.match(shown, /\[NeuroStrata Handoffs\]/)
+      assert.ok(shown.includes(note), shown)
+      const again = await call('ses-b')
+      assert.ok(
+        !(again.hookSpecificOutput?.additionalContext ?? '').includes('task-h'),
+        'shown once'
+      )
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('compaction keeps the session and reports compact', async () => {
     const d = await recordingDaemon()
     const root = await project(d.endpoint)
