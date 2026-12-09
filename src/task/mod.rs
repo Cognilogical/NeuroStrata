@@ -1443,6 +1443,9 @@ async fn add_task_decisions(
 const RELATED_RULINGS_DAYS: i64 = 14;
 /// How many notes `related_rulings` lists at most.
 const RELATED_RULINGS_MAX: usize = 5;
+/// How far past now a note's stamp may lie and still count (clock skew); a
+/// later stamp would sort first and hold a slot until the clock caught up.
+const RELATED_RULINGS_SKEW_SECS: i64 = 300;
 
 /// The ids a task row names as its container (`contained_by`, one id or a list).
 fn task_parents(payload: &MemoryPayload) -> Vec<&str> {
@@ -1489,7 +1492,8 @@ fn history_entry_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
 
 /// `related_rulings` for `task_claim` and `task_get`: notes that
 /// [`crate::task::intent::detect_ruling_signals`] flags, written in the last
-/// [`RELATED_RULINGS_DAYS`] days on other tasks that share a label or a
+/// [`RELATED_RULINGS_DAYS`] days (a note stamped more than
+/// [`RELATED_RULINGS_SKEW_SECS`] past now is skipped) on other tasks that share a label or a
 /// parent with `task_id`, or are its parent or child. Retired and archived
 /// task rows are skipped: archiving withdraws the row. A done task's notes
 /// stay: finishing the work does not withdraw a ruling made during it, and
@@ -1513,6 +1517,7 @@ async fn related_rulings(
     let parents = task_parents(&this.payload);
     let now = chrono::Utc::now();
     let since = now - chrono::Duration::days(RELATED_RULINGS_DAYS);
+    let until = now + chrono::Duration::seconds(RELATED_RULINGS_SKEW_SECS);
     let mut found: Vec<(chrono::DateTime<chrono::Utc>, Value)> = Vec::new();
     for row in &rows {
         if row.id == task_id
@@ -1543,7 +1548,10 @@ async fn related_rulings(
             let Some(at) = history_entry_time(entry) else {
                 continue;
             };
-            if at < since || crate::task::intent::detect_ruling_signals(note).is_empty() {
+            if at < since
+                || at > until
+                || crate::task::intent::detect_ruling_signals(note).is_empty()
+            {
                 continue;
             }
             found.push((
@@ -17020,14 +17028,15 @@ exit 0
         );
     }
 
-    /// Only the last 14 days count, and at most five notes come back, newest
-    /// first.
+    /// Only the last 14 days count, a note stamped in the future does not,
+    /// and at most five notes come back, newest first.
     #[tokio::test]
     async fn related_rulings_are_recent_newest_first_and_capped() {
         let store = store_with_namespace("MyProj").await;
         let a = create_related_task(&store, "task a", json!({ "labels": ["y"] })).await;
         let b = create_related_task(&store, "task b", json!({ "labels": ["y"] })).await;
         add_dated_note(&store, &a, "Owner: old ruling, decided long ago", 15).await;
+        add_dated_note(&store, &a, "Owner: future ruling, decided tomorrow", -1).await;
         let empty: Value = serde_json::from_str(
             &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store.clone()).await,
         )
