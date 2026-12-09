@@ -8,5 +8,8 @@
   },
   "devDependencies": {
     "prettier": "3.4.2"
+  },
+  "engines": {
+    "node": ">=22.0.0"
   }
 }
