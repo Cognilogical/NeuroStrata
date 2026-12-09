@@ -6,7 +6,8 @@
 //! Constraints met:
 //! - Core module, no feature gate; GlinerEngine bundle loaded on demand
 //! - All candidates `review_only = true`, never auto-promoted
-//! - Deterministic extraction: capitalised multi-word phrases only
+//! - Deterministic extraction with exact character offsets and provenance
+//! - Real ONNX span decoding; unrecognized shapes fall back to the heuristic
 //! - Local-first ONNX bundle loading with SHA-256 verification
 
 use std::path::Path;
@@ -19,6 +20,13 @@ use ort::value::TensorRef;
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
+/// Default span-confidence threshold for decoded ONNX outputs.
+const GLINER_DEFAULT_THRESHOLD: f32 = 0.5;
+
+fn default_extractor() -> String {
+    "heuristic-capitalized".to_string()
+}
+
 /// A review-only GLiNER-style entity candidate emitted from text.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GlinerCandidate {
@@ -26,6 +34,15 @@ pub struct GlinerCandidate {
     pub label: String,
     pub score: f32,
     pub review_only: bool,
+    /// Provenance of extraction path.
+    #[serde(default = "default_extractor")]
+    pub extractor: String,
+    /// Character start offset in the original input text.
+    #[serde(default)]
+    pub start_offset: usize,
+    /// Character end offset (exclusive) in the original input text.
+    #[serde(default)]
+    pub end_offset: usize,
 }
 
 /// Check if a character is punctuation that terminates a phrase.
@@ -63,7 +80,47 @@ fn strip_punct(word: &str) -> String {
 
 /// Whether a raw token ends with punctuation (should end phrase after this word).
 fn ends_with_punct(raw: &str) -> bool {
-    raw.chars().last().map(|c| is_punct(c)).unwrap_or(false)
+    raw.chars().last().map(is_punct).unwrap_or(false)
+}
+
+/// Byte spans `(start, end, raw)` of whitespace-delimited tokens, in order.
+fn token_spans(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = start.take() {
+                out.push((s, i, &text[s..i]));
+            }
+        } else if start.is_none() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        out.push((s, text.len(), &text[s..]));
+    }
+    out
+}
+
+/// Trimmed span of one raw token: `(start, end, stripped_text)` in original
+/// byte coordinates, or `None` when the token is punctuation-only.
+fn trimmed_span(raw_start: usize, raw: &str) -> Option<(usize, usize, String)> {
+    let stripped = strip_punct(raw);
+    if stripped.is_empty() {
+        return None;
+    }
+    let lead: usize = raw
+        .chars()
+        .take_while(|c| is_punct(*c))
+        .map(char::len_utf8)
+        .sum();
+    let trail: usize = raw
+        .chars()
+        .rev()
+        .take_while(|c| is_punct(*c))
+        .map(char::len_utf8)
+        .sum();
+    Some((raw_start + lead, raw_start + raw.len() - trail, stripped))
 }
 
 /// Extract capitalised entity-candidate phrases from text.
@@ -74,20 +131,19 @@ fn ends_with_punct(raw: &str) -> bool {
 ///   - punctuation-only token
 ///   - word ending with punctuation (phrase includes that word, then stops)
 ///   - end of input
-/// All candidates are review-only (`review_only = true`).
+/// All candidates are review-only (`review_only = true`) and carry exact
+/// character offsets into the original text plus extractor provenance.
 pub fn extract_candidates(text: &str) -> Vec<GlinerCandidate> {
     let mut candidates = Vec::new();
-    let words: Vec<&str> = text.split_whitespace().collect();
+    let tokens = token_spans(text);
     let mut i = 0;
 
-    while i < words.len() {
-        let raw = words[i];
-        let word = strip_punct(raw);
-
-        if word.is_empty() {
+    while i < tokens.len() {
+        let (raw_start, _, raw) = tokens[i];
+        let Some((word_start, word_end, word)) = trimmed_span(raw_start, raw) else {
             i += 1;
             continue;
-        }
+        };
 
         // Capitalised if first char is ASCII uppercase.
         let is_cap = word
@@ -101,54 +157,48 @@ pub fn extract_candidates(text: &str) -> Vec<GlinerCandidate> {
         }
 
         // Build a multi-word phrase of consecutive capitalised words.
-        let mut phrase = word.clone();
+        let mut phrase = word;
+        let mut start_offset = word_start;
+        let mut end_offset = word_end;
         let mut j = i + 1;
 
         // If first word ends with punctuation, phrase ends here.
-        if ends_with_punct(raw) {
-            i = j; // advance past this word
-            candidates.push(GlinerCandidate {
-                text: phrase,
-                label: "ENTITY".to_string(),
-                score: 1.0,
-                review_only: true,
-            });
-            continue;
-        }
+        if !ends_with_punct(raw) {
+            while j < tokens.len() {
+                let (next_raw_start, _, next_raw) = tokens[j];
 
-        while j < words.len() {
-            let next_raw = words[j];
+                // Stop if next token is entirely punctuation.
+                if next_raw.chars().all(is_punct) {
+                    break;
+                }
 
-            // Stop if next token is entirely punctuation
-            if next_raw.chars().all(|c| is_punct(c)) {
-                break;
-            }
+                let Some((_next_start, next_end, next)) = trimmed_span(next_raw_start, next_raw)
+                else {
+                    j += 1;
+                    continue;
+                };
 
-            let next = strip_punct(next_raw);
-            if next.is_empty() {
+                let next_is_cap = next
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false);
+                if !next_is_cap {
+                    break;
+                }
+
+                phrase.push(' ');
+                phrase.push_str(&next);
+                end_offset = next_end;
+
+                // If this word ends with punctuation, include it but end phrase.
+                if ends_with_punct(next_raw) {
+                    j += 1;
+                    break;
+                }
+
                 j += 1;
-                continue;
             }
-
-            let next_is_cap = next
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_uppercase())
-                .unwrap_or(false);
-            if !next_is_cap {
-                break;
-            }
-
-            phrase.push(' ');
-            phrase.push_str(&next);
-
-            // If this word ends with punctuation, include it but end phrase.
-            if ends_with_punct(next_raw) {
-                j += 1; // consume this word
-                break;
-            }
-
-            j += 1;
         }
 
         candidates.push(GlinerCandidate {
@@ -156,6 +206,9 @@ pub fn extract_candidates(text: &str) -> Vec<GlinerCandidate> {
             label: "ENTITY".to_string(),
             score: 1.0,
             review_only: true,
+            extractor: default_extractor(),
+            start_offset,
+            end_offset,
         });
 
         i = j;
@@ -176,9 +229,184 @@ pub fn verify_bundle_sha256(bundle_dir: &Path, expected_model_sha256: &str) -> R
     Ok(actual.eq_ignore_ascii_case(expected_model_sha256))
 }
 
+/// Convert an ORT tensor shape (deref'd `[i64]`) to concrete `usize` dims.
+/// Negative/unknown dims clamp to 0 so decoders can reject them explicitly.
+fn tensor_shape_to_vec(shape: &[i64]) -> Vec<usize> {
+    shape.iter().map(|d| (*d).max(0) as usize).collect()
+}
+
+/// One span decoded from ONNX logits.
+#[derive(Debug, Clone, PartialEq)]
+struct DecodedSpan {
+    start_token: usize,
+    /// Inclusive token index.
+    end_token: usize,
+    label_idx: usize,
+    score: f32,
+}
+
+/// Deterministic greedy non-maximum suppression over decoded spans.
+fn greedy_nms(mut spans: Vec<DecodedSpan>, max_overlapping: usize) -> Vec<DecodedSpan> {
+    spans.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.start_token.cmp(&b.start_token))
+            .then(a.end_token.cmp(&b.end_token))
+            .then(a.label_idx.cmp(&b.label_idx))
+    });
+    let mut kept: Vec<DecodedSpan> = Vec::new();
+    'outer: for s in spans {
+        let mut overlaps = 0usize;
+        for k in &kept {
+            let overlap = s.start_token <= k.end_token && k.start_token <= s.end_token;
+            if overlap {
+                overlaps += 1;
+                if overlaps >= max_overlapping {
+                    continue 'outer;
+                }
+                // Same span text range with different label: keep higher score
+                // only (already sorted).
+                if s.start_token == k.start_token && s.end_token == k.end_token {
+                    continue 'outer;
+                }
+            }
+        }
+        kept.push(s);
+    }
+    kept
+}
+
+/// Decode ONNX logits into spans for the layouts GLiNER-style models emit.
+/// Returns `None` when the shape is not one of the supported layouts.
+fn decode_gliner_outputs(
+    shape: &[usize],
+    data: &[f32],
+    num_tokens: usize,
+    num_labels: usize,
+    threshold: f32,
+) -> Option<Vec<DecodedSpan>> {
+    match shape {
+        // [1, num_tokens, num_labels] token classification / BIO-like logits
+        [1, t, l] if *t == num_tokens && *l == num_labels && num_labels > 0 => {
+            let mut spans = Vec::new();
+            let mut active: Option<(usize, usize, f32, usize)> = None; // (label, start, sum, count)
+            for tok in 0..num_tokens {
+                let base = tok * num_labels;
+                let mut best_label = 0usize;
+                let mut best_logit = f32::NEG_INFINITY;
+                for li in 0..num_labels {
+                    let v = data.get(base + li).copied().unwrap_or(f32::NEG_INFINITY);
+                    if v > best_logit {
+                        best_logit = v;
+                        best_label = li;
+                    }
+                }
+                let score = sigmoid(best_logit);
+                let is_entity = score >= threshold && !(num_labels == 1 && best_logit < 0.0);
+                match (is_entity, active) {
+                    (true, Some((al, st, sum, cnt))) if al == best_label => {
+                        active = Some((al, st, sum + score, cnt + 1));
+                    }
+                    (true, Some((al, st, sum, cnt))) => {
+                        spans.push(DecodedSpan {
+                            start_token: st,
+                            end_token: tok - 1,
+                            label_idx: al,
+                            score: sum / cnt as f32,
+                        });
+                        active = Some((best_label, tok, score, 1));
+                    }
+                    (true, None) => active = Some((best_label, tok, score, 1)),
+                    (false, Some((al, st, sum, cnt))) => {
+                        spans.push(DecodedSpan {
+                            start_token: st,
+                            end_token: tok - 1,
+                            label_idx: al,
+                            score: sum / cnt as f32,
+                        });
+                        active = None;
+                    }
+                    (false, None) => {}
+                }
+            }
+            if let Some((al, st, sum, cnt)) = active {
+                spans.push(DecodedSpan {
+                    start_token: st,
+                    end_token: num_tokens - 1,
+                    label_idx: al,
+                    score: sum / cnt as f32,
+                });
+            }
+            Some(spans)
+        }
+        // [1, num_spans, num_labels] span classification
+        [1, s, l] if *l == num_labels && num_labels > 0 => {
+            let spans_count = *s;
+            // Infer span enumeration over token windows in row-major (start, width) order.
+            let mut spans = Vec::new();
+            let mut idx = 0usize;
+            'search: for start in 0..num_tokens {
+                for end in start..num_tokens {
+                    if idx >= spans_count {
+                        break 'search;
+                    }
+                    let base = idx * num_labels;
+                    for li in 0..num_labels {
+                        let score =
+                            sigmoid(data.get(base + li).copied().unwrap_or(f32::NEG_INFINITY));
+                        if score >= threshold {
+                            spans.push(DecodedSpan {
+                                start_token: start,
+                                end_token: end,
+                                label_idx: li,
+                                score,
+                            });
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+            if idx != spans_count {
+                return None; // shape/count mismatch
+            }
+            Some(spans)
+        }
+        // [1, num_tokens, max_width, num_labels] span matrix
+        [1, t, w, l] if *t == num_tokens && *l == num_labels && num_labels > 0 => {
+            let max_width = *w;
+            let mut spans = Vec::new();
+            for start in 0..num_tokens {
+                for width in 0..max_width {
+                    let end = start + width;
+                    if end >= num_tokens {
+                        continue;
+                    }
+                    let base = ((start * max_width) + width) * num_labels;
+                    for li in 0..num_labels {
+                        let score =
+                            sigmoid(data.get(base + li).copied().unwrap_or(f32::NEG_INFINITY));
+                        if score >= threshold {
+                            spans.push(DecodedSpan {
+                                start_token: start,
+                                end_token: end,
+                                label_idx: li,
+                                score,
+                            });
+                        }
+                    }
+                }
+            }
+            Some(spans)
+        }
+        _ => None,
+    }
+}
+
 /// Local-first GLiNER engine wrapping an optional ONNX session + tokenizer.
 /// Loads from a bundle directory containing `model.onnx` and `tokenizer.json`.
-/// Falls back to deterministic `extract_candidates` when ONNX artifacts absent.
+/// Falls back to deterministic `extract_candidates` when ONNX artifacts absent
+/// or the model output shape is unrecognized.
 pub struct GlinerEngine {
     session: Option<Mutex<Session>>,
     tokenizer: Option<Tokenizer>,
@@ -265,36 +493,92 @@ impl GlinerEngine {
             labels
         };
 
-        // Try ONNX path if both session and tokenizer loaded
+        // Try ONNX path if both session and tokenizer loaded.
         if let (Some(lock), Some(tokenizer)) = (&self.session, &self.tokenizer) {
             if let Ok(mut session) = lock.lock() {
                 if let Ok(encoding) = tokenizer.encode(text, true) {
                     let ids: Vec<i64> = encoding.get_ids().iter().map(|&x| x as i64).collect();
+                    let offsets = encoding.get_offsets();
+                    let num_tokens = ids.len();
                     if !ids.is_empty() {
                         if let Ok(array) = Array2::<i64>::from_shape_vec((1, ids.len()), ids) {
                             if let Ok(input_tensor) = TensorRef::from_array_view(&array) {
                                 if let Ok(outputs) = session.run(ort::inputs![input_tensor]) {
-                                    // Inspect the output tensor: span confidence
-                                    // scores come from the model output, labels
-                                    // assigned from `labels` — never discarded.
-                                    let tensor_scores: Option<Vec<f32>> =
+                                    let tensor: Option<(Vec<usize>, Vec<f32>)> =
                                         outputs.iter().next().and_then(|(_name, value)| {
-                                            let (_, data) =
+                                            let (shape, data) =
                                                 value.try_extract_tensor::<f32>().ok()?;
-                                            Some(data.to_vec())
+                                            Some((tensor_shape_to_vec(&shape), data.to_vec()))
                                         });
-                                    if let Some(scores) = tensor_scores.filter(|s| !s.is_empty()) {
-                                        let mut cands = extract_candidates(text);
-                                        for (i, cand) in cands.iter_mut().enumerate() {
-                                            let raw = scores[i % scores.len()];
-                                            cand.label =
-                                                active_labels[i % active_labels.len()].to_string();
-                                            cand.score = sigmoid(raw);
+                                    if let Some((shape_vec, data)) = tensor {
+                                        match decode_gliner_outputs(
+                                            &shape_vec,
+                                            &data,
+                                            num_tokens,
+                                            active_labels.len(),
+                                            GLINER_DEFAULT_THRESHOLD,
+                                        ) {
+                                            Some(spans) if !spans.is_empty() => {
+                                                let spans = greedy_nms(spans, 1);
+                                                let mut candidates: Vec<GlinerCandidate> =
+                                                    Vec::new();
+                                                for span in spans {
+                                                    let (s0, _) = offsets
+                                                        .get(span.start_token)
+                                                        .copied()
+                                                        .unwrap_or((0, 0));
+                                                    let (_, e1) = offsets
+                                                        .get(span.end_token)
+                                                        .copied()
+                                                        .unwrap_or((s0, s0));
+                                                    if e1 <= s0 || e1 > text.len() {
+                                                        continue;
+                                                    }
+                                                    let span_text = text[s0..e1].trim();
+                                                    if span_text.is_empty() {
+                                                        continue;
+                                                    }
+                                                    candidates.push(GlinerCandidate {
+                                                        text: span_text.to_string(),
+                                                        label: active_labels
+                                                            .get(span.label_idx)
+                                                            .copied()
+                                                            .unwrap_or("ENTITY")
+                                                            .to_string(),
+                                                        score: span.score.clamp(0.0, 1.0),
+                                                        review_only: true,
+                                                        extractor: "gliner-onnx".to_string(),
+                                                        start_offset: s0,
+                                                        end_offset: e1,
+                                                    });
+                                                }
+                                                candidates.sort_by(|a, b| {
+                                                    a.start_offset
+                                                        .cmp(&b.start_offset)
+                                                        .then(b.end_offset.cmp(&a.end_offset))
+                                                        .then(
+                                                            b.score
+                                                                .partial_cmp(&a.score)
+                                                                .unwrap_or(
+                                                                    std::cmp::Ordering::Equal,
+                                                                ),
+                                                        )
+                                                });
+                                                candidates.dedup_by(|a, b| {
+                                                    a.start_offset == b.start_offset
+                                                        && a.end_offset == b.end_offset
+                                                        && a.label == b.label
+                                                        && a.text == b.text
+                                                });
+                                                if !candidates.is_empty() {
+                                                    return candidates;
+                                                }
+                                            }
+                                            Some(_) => {}
+                                            None => {
+                                                tracing::warn!(shape=?shape_vec, num_tokens, num_labels=active_labels.len(), "GLiNER ONNX output shape unrecognized; falling back to heuristic extractor");
+                                            }
                                         }
-                                        for c in &mut cands {
-                                            c.review_only = true;
-                                        }
-                                        return cands;
                                     }
                                 }
                             }
@@ -304,10 +588,14 @@ impl GlinerEngine {
             }
         }
 
-        // Fallback: deterministic capitalised-phrase extraction
+        // Fallback: deterministic capitalised-phrase extraction.
         let mut cands = extract_candidates(text);
-        for c in &mut cands {
-            c.review_only = true;
+        if !active_labels.is_empty() {
+            for (i, c) in cands.iter_mut().enumerate() {
+                c.label = active_labels[i % active_labels.len()].to_string();
+                c.extractor = default_extractor();
+                c.review_only = true;
+            }
         }
         cands
     }
@@ -315,6 +603,9 @@ impl GlinerEngine {
 
 /// Sigmoid over a raw model score, bounding confidences to `[0, 1]`.
 fn sigmoid(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
     1.0 / (1.0 + (-x).exp())
 }
 
@@ -409,6 +700,25 @@ mod tests {
         assert!(texts.iter().all(|t| !t.ends_with('.')));
     }
 
+    #[test]
+    fn extract_candidates_returns_offsets_and_provenance() {
+        let text = "Alice Smith met Bob Jones in Paris.";
+        let c = extract_candidates(text);
+        assert_eq!(c.len(), 3, "expected Alice Smith, Bob Jones, Paris: {c:?}");
+        for cand in &c {
+            assert_eq!(cand.extractor, "heuristic-capitalized");
+            assert!(cand.review_only);
+            assert_eq!(cand.score, 1.0);
+            assert_eq!(
+                &text[cand.start_offset..cand.end_offset],
+                cand.text,
+                "offsets must slice back to the candidate text"
+            );
+        }
+        let texts: Vec<&str> = c.iter().map(|x| x.text.as_str()).collect();
+        assert_eq!(texts, vec!["Alice Smith", "Bob Jones", "Paris"]);
+    }
+
     // New tests for verify_bundle_sha256
 
     #[test]
@@ -450,8 +760,27 @@ mod tests {
 
         assert!(!cands.is_empty());
         assert!(cands.iter().all(|c| c.review_only));
+        assert!(cands.iter().all(|c| c.extractor == "heuristic-capitalized"));
         let texts: Vec<String> = cands.iter().map(|c| c.text.clone()).collect();
         assert!(texts.iter().any(|t| t == "New York City"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heuristic_fallback_has_no_modulo_scores() {
+        let dir = make_temp_dir("no-modulo");
+        let engine = GlinerEngine::load(&dir).unwrap();
+
+        let text = "Alice Smith met Bob Jones in Paris.";
+        let cands = engine.extract(text, &["A", "B", "C"]);
+        assert!(!cands.is_empty());
+        for c in &cands {
+            assert_eq!(c.extractor, "heuristic-capitalized");
+            assert_eq!(c.score, 1.0, "heuristic scores are deterministic 1.0");
+            assert!(c.review_only);
+        }
+        // No fake sigmoid cycling: every heuristic candidate keeps score 1.0.
+        assert!(cands.iter().all(|c| c.score == 1.0));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -488,6 +817,379 @@ mod tests {
 
         assert!(!cands.is_empty());
         assert!(cands.iter().all(|c| c.review_only));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_gliner_outputs_token_shape() {
+        // [1,4,2]: tokens 1-2 favor label 1, others confidently background.
+        let logits = [
+            -5.0f32, -5.0, // token 0
+            -5.0, 5.0, // token 1
+            -5.0, 5.0, // token 2
+            -5.0, -5.0, // token 3
+        ];
+        let spans = decode_gliner_outputs(&[1, 4, 2], &logits, 4, 2, 0.5).unwrap();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].start_token, 1);
+        assert_eq!(spans[0].end_token, 2);
+        assert_eq!(spans[0].label_idx, 1);
+    }
+
+    #[test]
+    fn decode_gliner_outputs_span_matrix_shape() {
+        // [1,3,2,1]: t=3 tokens, max_width=2, one label. High cell at
+        // start=1,width=1 => end token 2.
+        let mut logits = vec![-5.0f32; 6];
+        logits[(1 * 2) + 1] = 5.0;
+        let spans = decode_gliner_outputs(&[1, 3, 2, 1], &logits, 3, 1, 0.5).unwrap();
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].start_token, 1);
+        assert_eq!(spans[0].end_token, 2);
+    }
+
+    #[test]
+    fn decode_gliner_outputs_rejects_unrecognized_shape() {
+        let data = vec![0.0f32; 12];
+        assert!(decode_gliner_outputs(&[1, 4, 3], &data, 4, 2, 0.5).is_none());
+        assert!(decode_gliner_outputs(&[2, 3], &data, 4, 2, 0.5).is_none());
+        // Span-classification shape whose span count exceeds the token windows.
+        assert!(decode_gliner_outputs(&[1, 20, 2], &data, 3, 2, 0.5).is_none());
+    }
+
+    #[test]
+    fn greedy_nms_removes_overlaps_deterministically() {
+        let spans = vec![
+            DecodedSpan {
+                start_token: 1,
+                end_token: 2,
+                label_idx: 0,
+                score: 0.9,
+            },
+            DecodedSpan {
+                start_token: 1,
+                end_token: 2,
+                label_idx: 1,
+                score: 0.8,
+            },
+            DecodedSpan {
+                start_token: 2,
+                end_token: 3,
+                label_idx: 0,
+                score: 0.7,
+            },
+            DecodedSpan {
+                start_token: 5,
+                end_token: 6,
+                label_idx: 0,
+                score: 0.6,
+            },
+        ];
+        let kept = greedy_nms(spans, 1);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!((kept[0].start_token, kept[0].end_token), (1, 2));
+        assert_eq!(
+            kept[0].label_idx, 0,
+            "highest score wins the duplicate range"
+        );
+        assert_eq!((kept[1].start_token, kept[1].end_token), (5, 6));
+
+        // Idempotent / order-independent: reversed input yields the same kept set.
+        let mut reversed = kept.clone();
+        reversed.reverse();
+        let again = greedy_nms(reversed, 1);
+        assert_eq!(again, kept);
+    }
+
+    // ── ONNX token-logits fixture ────────────────────────────────────────────
+    //
+    // Hand-rolled protobuf so the test proves the real session path without a
+    // committed binary fixture. Graph:
+    //   input_ids[1,seq] int64
+    //     -> Cast(float) -> Reshape[1,seq,1]
+    //     -> Mul([1,1,labels]) -> Add([1,1,labels]) -> logits[1,seq,labels]
+    // where label 0 carries a large negative weight/bias and label 1 carries
+    // id-1, so only tokens whose id is >= 2 decode as label 1 entities.
+
+    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_key(out: &mut Vec<u8>, field: u32, wire: u32) {
+        pb_varint(out, ((field << 3) | wire) as u64);
+    }
+
+    fn pb_int(out: &mut Vec<u8>, field: u32, v: i64) {
+        pb_key(out, field, 0);
+        pb_varint(out, v as u64);
+    }
+
+    fn pb_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+        pb_key(out, field, 2);
+        pb_varint(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+
+    fn pb_str(out: &mut Vec<u8>, field: u32, s: &str) {
+        pb_bytes(out, field, s.as_bytes());
+    }
+
+    fn pb_msg(out: &mut Vec<u8>, field: u32, msg: &[u8]) {
+        pb_bytes(out, field, msg);
+    }
+
+    fn tensor_f32(name: &str, dims: &[i64], data: &[f32]) -> Vec<u8> {
+        let mut t = Vec::new();
+        let mut packed = Vec::new();
+        for d in dims {
+            pb_varint(&mut packed, *d as u64);
+        }
+        pb_bytes(&mut t, 1, &packed);
+        pb_int(&mut t, 2, 1); // FLOAT
+        pb_str(&mut t, 8, name);
+        let mut raw = Vec::new();
+        for f in data {
+            raw.extend_from_slice(&f.to_le_bytes());
+        }
+        pb_bytes(&mut t, 9, &raw);
+        t
+    }
+
+    fn tensor_i64(name: &str, dims: &[i64], data: &[i64]) -> Vec<u8> {
+        let mut t = Vec::new();
+        let mut packed = Vec::new();
+        for d in dims {
+            pb_varint(&mut packed, *d as u64);
+        }
+        pb_bytes(&mut t, 1, &packed);
+        pb_int(&mut t, 2, 7); // INT64
+        pb_str(&mut t, 8, name);
+        let mut raw = Vec::new();
+        for v in data {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        pb_bytes(&mut t, 9, &raw);
+        t
+    }
+
+    fn value_info(name: &str, dtype: i64, dims: &[Option<i64>]) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for d in dims {
+            let mut dim = Vec::new();
+            match d {
+                Some(v) => pb_int(&mut dim, 1, *v),
+                None => pb_str(&mut dim, 2, "seq"),
+            }
+            pb_msg(&mut shape, 1, &dim);
+        }
+        let mut tensor = Vec::new();
+        pb_int(&mut tensor, 1, dtype);
+        pb_msg(&mut tensor, 2, &shape);
+        let mut ty = Vec::new();
+        pb_msg(&mut ty, 1, &tensor);
+        let mut vi = Vec::new();
+        pb_str(&mut vi, 1, name);
+        pb_msg(&mut vi, 2, &ty);
+        vi
+    }
+
+    fn attr_int(name: &str, v: i64) -> Vec<u8> {
+        let mut a = Vec::new();
+        pb_str(&mut a, 1, name);
+        pb_int(&mut a, 3, v);
+        pb_int(&mut a, 20, 2); // AttributeProto.AttributeType.INT
+        a
+    }
+
+    fn onnx_node(
+        op_type: &str,
+        inputs: &[&str],
+        outputs: &[&str],
+        name: &str,
+        attrs: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut n = Vec::new();
+        for i in inputs {
+            pb_str(&mut n, 1, i);
+        }
+        for o in outputs {
+            pb_str(&mut n, 2, o);
+        }
+        pb_str(&mut n, 3, name);
+        pb_str(&mut n, 4, op_type);
+        for a in attrs {
+            pb_msg(&mut n, 5, a);
+        }
+        n
+    }
+
+    fn build_token_logits_onnx(num_labels: i64) -> Vec<u8> {
+        let weights: Vec<f32> = (0..num_labels)
+            .map(|l| if l == 0 { -10.0 } else { 1.0 })
+            .collect();
+        let bias: Vec<f32> = (0..num_labels)
+            .map(|l| if l == 0 { -5.0 } else { -1.0 })
+            .collect();
+        let idx0 = tensor_i64("idx0", &[1], &[0]);
+        let idx1 = tensor_i64("idx1", &[1], &[1]);
+        let one_dim = tensor_i64("one_dim", &[1], &[1]);
+        let w = tensor_f32("label_weights", &[1, 1, num_labels], &weights);
+        let b = tensor_f32("label_bias", &[1, 1, num_labels], &bias);
+
+        let nodes = vec![
+            onnx_node(
+                "Cast",
+                &["input_ids"],
+                &["ids_f"],
+                "cast_ids",
+                &[attr_int("to", 1)],
+            ),
+            onnx_node("Shape", &["input_ids"], &["shape2"], "shape_ids", &[]),
+            onnx_node("Gather", &["shape2", "idx0"], &["dim0"], "gather0", &[]),
+            onnx_node("Gather", &["shape2", "idx1"], &["dim1"], "gather1", &[]),
+            onnx_node(
+                "Concat",
+                &["dim0", "dim1", "one_dim"],
+                &["target"],
+                "concat_target",
+                &[attr_int("axis", 0)],
+            ),
+            onnx_node(
+                "Reshape",
+                &["ids_f", "target"],
+                &["ids3"],
+                "reshape_ids",
+                &[],
+            ),
+            onnx_node(
+                "Mul",
+                &["ids3", "label_weights"],
+                &["weighted"],
+                "mul_weights",
+                &[],
+            ),
+            onnx_node(
+                "Add",
+                &["weighted", "label_bias"],
+                &["logits"],
+                "add_bias",
+                &[],
+            ),
+        ];
+
+        let mut graph = Vec::new();
+        for n in &nodes {
+            pb_msg(&mut graph, 1, n);
+        }
+        pb_str(&mut graph, 2, "gliner_token_logits");
+        for init in [&idx0, &idx1, &one_dim, &w, &b] {
+            pb_msg(&mut graph, 5, init);
+        }
+        pb_msg(
+            &mut graph,
+            11,
+            &value_info("input_ids", 7, &[Some(1), None]),
+        );
+        pb_msg(
+            &mut graph,
+            12,
+            &value_info("logits", 1, &[Some(1), None, Some(num_labels)]),
+        );
+
+        let mut opset = Vec::new();
+        pb_int(&mut opset, 2, 13);
+
+        let mut model = Vec::new();
+        pb_int(&mut model, 1, 7); // ir_version
+        pb_str(&mut model, 2, "neurostrata-test");
+        pb_msg(&mut model, 8, &opset);
+        pb_msg(&mut model, 7, &graph);
+        model
+    }
+
+    fn write_tokenizer(dir: &Path) {
+        let tokenizer = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "Alice": 0,
+                    "met": 0,
+                    "Bob": 2,
+                    "Jones": 2,
+                    "Paris": 0,
+                    "<unk>": 0
+                },
+                "unk_token": "<unk>"
+            }
+        });
+        fs::write(
+            dir.join("tokenizer.json"),
+            serde_json::to_vec(&tokenizer).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn extract_uses_onnx_spans_when_shape_valid() {
+        let dir = make_temp_dir("onnx-spans");
+        fs::write(dir.join("model.onnx"), build_token_logits_onnx(2)).unwrap();
+        write_tokenizer(&dir);
+
+        let engine = GlinerEngine::load(&dir).expect("bundle loads");
+        assert!(engine.session.is_some(), "fixture must load a session");
+        assert!(engine.tokenizer.is_some(), "fixture must load a tokenizer");
+
+        let text = "Alice met Bob";
+        let cands = engine.extract(text, &["LABEL_A", "LABEL_B"]);
+        assert_eq!(cands.len(), 1, "{cands:?}");
+        assert_eq!(cands[0].extractor, "gliner-onnx");
+        assert_eq!(cands[0].text, "Bob");
+        assert_eq!(cands[0].label, "LABEL_B");
+        assert_eq!((cands[0].start_offset, cands[0].end_offset), (10, 13));
+        assert_eq!(&text[cands[0].start_offset..cands[0].end_offset], "Bob");
+        assert!(cands[0].review_only);
+        assert!(cands[0].score > 0.7 && cands[0].score < 0.75);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_falls_back_on_unrecognized_shape() {
+        let dir = make_temp_dir("onnx-bad-shape");
+        // Model emits 3 labels but the caller asks for 2 -> decoder rejects.
+        fs::write(dir.join("model.onnx"), build_token_logits_onnx(3)).unwrap();
+        write_tokenizer(&dir);
+
+        let engine = GlinerEngine::load(&dir).expect("bundle loads");
+        let text = "Alice met Bob";
+        let cands = engine.extract(text, &["LABEL_A", "LABEL_B"]);
+        assert!(cands.iter().all(|c| c.extractor == "heuristic-capitalized"));
+        let heuristic = extract_candidates(text);
+        assert_eq!(cands.len(), heuristic.len());
+        for (a, b) in cands.iter().zip(heuristic.iter()) {
+            assert_eq!(
+                (a.start_offset, a.end_offset),
+                (b.start_offset, b.end_offset)
+            );
+            assert_eq!(a.text, b.text);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

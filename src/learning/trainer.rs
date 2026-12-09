@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::judgment::laya_onnx::{LocalTrainingRuntime, ModelVersion};
 
+/// Legacy compact stub graph (128 bytes, `builtin-graph` marker) kept only for
+/// tests that explicitly exercise stub detection. Production training must
+/// never write these bytes: `build_calibrated_linear_onnx` emits the real
+/// calibrated linear graph.
 pub fn builtin_onnx_model_bytes() -> Vec<u8> {
     vec![
         0x08, 0x07, 0x3a, 0x7b, 0x0a, 0x1a, 0x0a, 0x05, 0x69, 0x6e, 0x70, 0x75, 0x74, 0x0a, 0x01,
@@ -21,6 +25,345 @@ pub fn builtin_onnx_model_bytes() -> Vec<u8> {
         0x6f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x12, 0x0e, 0x0a, 0x0c, 0x08, 0x01, 0x12, 0x08, 0x0a,
         0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x02, 0x42, 0x04, 0x0a, 0x00, 0x10, 0x0d,
     ]
+}
+
+/// Canonical name of the 6-feature pairwise schema shared with
+/// `judgment::laya_onnx`. A calibration file that declares any other schema is
+/// not interpretable and is refused by the loader.
+pub const LAYA_PAIR_FEATURE_SCHEMA_V1: &str = "laya_pair_v1";
+
+/// Feature names in schema order; the trainer writes them into
+/// `calibration.json` so a consumer never has to guess the vector layout.
+pub const LAYA_PAIR_FEATURE_NAMES: [&str; 6] = [
+    "vector_similarity",
+    "unigram_jaccard",
+    "char_trigram_jaccard",
+    "token_containment",
+    "length_ratio",
+    "structural_match",
+];
+
+/// One labeled training row: either a real 6-feature pair vector or the legacy
+/// scalar score (mapped deterministically by `legacy_score_to_features`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairTrainingExample {
+    #[serde(default)]
+    pub features: Option<[f32; 6]>,
+    /// Legacy scalar score (vector similarity or old pair score).
+    #[serde(default)]
+    pub score: Option<f32>,
+    pub label: bool,
+}
+
+/// Fitted linear scorer over the 6-feature pair vector.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinearModel {
+    pub weights: [f32; 6],
+    pub bias: f32,
+}
+
+/// Deterministic mapping of a legacy scalar score into the 6-feature space.
+/// The old score was a similarity proxy (vector distance complement or
+/// Jaccard-ish token overlap), so every similarity feature tracks it and the
+/// length feature is neutral-positive. Documented, finite, and RNG-free.
+pub fn legacy_score_to_features(score: f32) -> [f32; 6] {
+    let s = if score.is_finite() {
+        score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    [s, s, s * 0.8, s * 0.8, (0.5 + s * 0.5).clamp(0.0, 1.0), 0.0]
+}
+
+/// The 6 features a training example contributes; legacy rows are mapped.
+pub fn example_to_features(ex: &PairTrainingExample) -> [f32; 6] {
+    ex.features
+        .unwrap_or_else(|| legacy_score_to_features(ex.score.unwrap_or(0.0)))
+}
+
+/// Parse one JSONL row into a training example. Accepts the canonical
+/// `features`/`score`/`label` keys and the legacy `logit`/`is_duplicate`/
+/// `decision`/`outcome`/DecisionObservation shapes so old datasets keep
+/// training instead of silently shrinking to zero pairs.
+pub fn parse_pair_training_example(value: &serde_json::Value) -> Option<PairTrainingExample> {
+    let label = value
+        .get("label")
+        .and_then(|v| v.as_bool())
+        .or_else(|| value.get("is_duplicate").and_then(|v| v.as_bool()))
+        .or_else(|| {
+            value
+                .get("decision")
+                .and_then(|v| v.as_str())
+                .or_else(|| value.get("outcome").and_then(|v| v.as_str()))
+                .and_then(duplicate_label_from_wording)
+        })?;
+    let features = value
+        .get("features")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            if arr.len() != 6 {
+                return None;
+            }
+            let mut out = [0.0f32; 6];
+            for (i, x) in arr.iter().enumerate() {
+                out[i] = x.as_f64()? as f32;
+                if !out[i].is_finite() {
+                    return None;
+                }
+            }
+            Some(out)
+        });
+    let score = value
+        .get("score")
+        .and_then(|v| v.as_f64())
+        .or_else(|| value.get("logit").and_then(|v| v.as_f64()))
+        .or_else(|| value.get("similarity_score").and_then(|v| v.as_f64()))
+        .or_else(|| similarity_from_observation_row(value))
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite());
+    if features.is_none() && score.is_none() {
+        return None;
+    }
+    Some(PairTrainingExample {
+        features,
+        score,
+        label,
+    })
+}
+
+/// Read every parseable labeled example from a JSONL file, in file order.
+pub fn read_training_examples(path: &Path) -> Vec<PairTrainingExample> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            if path.exists() {
+                tracing::warn!("unreadable training JSONL at {}: {e}", path.display());
+            }
+            return Vec::new();
+        }
+    };
+    let mut examples = Vec::new();
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v) => {
+                if let Some(ex) = parse_pair_training_example(&v) {
+                    examples.push(ex);
+                }
+            }
+            Err(e) => tracing::warn!("malformed JSON line in {}: {e}", path.display()),
+        }
+    }
+    examples
+}
+
+/// Deterministic L2-regularized logistic regression by full-batch gradient
+/// descent. No RNG: identical examples always produce identical weights.
+/// Non-finite weights are reset to zero so a degenerate row cannot poison the
+/// whole model.
+pub fn fit_logistic_regression(
+    examples: &[([f32; 6], bool)],
+    epochs: usize,
+    lr: f32,
+    l2: f32,
+) -> LinearModel {
+    let mut w = [0.0f32; 6];
+    let mut b = 0.0f32;
+    let n = examples.len().max(1) as f32;
+    for _ in 0..epochs {
+        let mut gw = [0.0f32; 6];
+        let mut gb = 0.0f32;
+        for (x, label) in examples {
+            let y = if *label { 1.0f32 } else { 0.0f32 };
+            let mut z = b;
+            for i in 0..6 {
+                z += w[i] * x[i];
+            }
+            let p = 1.0 / (1.0 + (-z).exp());
+            let err = p - y;
+            for i in 0..6 {
+                gw[i] += err * x[i];
+            }
+            gb += err;
+        }
+        for i in 0..6 {
+            let grad = (gw[i] / n) + l2 * w[i];
+            w[i] -= lr * grad;
+            if !w[i].is_finite() {
+                w[i] = 0.0;
+            }
+        }
+        b -= lr * (gb / n);
+        if !b.is_finite() {
+            b = 0.0;
+        }
+    }
+    LinearModel {
+        weights: w,
+        bias: b,
+    }
+}
+
+// ── Hand-rolled ONNX protobuf encoding ────────────────────────────────────────
+//
+// The calibrated linear graph is a single `Gemm` node:
+//   output[1,1] = input[1,6] * W[6,1] + B[1]
+// Encoding protobuf primitives directly keeps the ONNX dependency surface at
+// zero (no `prost`/`onnx` crate) while producing a real, ORT-loadable graph.
+
+fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_key(out: &mut Vec<u8>, field: u32, wire: u32) {
+    pb_varint(out, ((field << 3) | wire) as u64);
+}
+
+fn pb_int(out: &mut Vec<u8>, field: u32, v: i64) {
+    pb_key(out, field, 0);
+    pb_varint(out, v as u64);
+}
+
+fn pb_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+    pb_key(out, field, 2);
+    pb_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn pb_str(out: &mut Vec<u8>, field: u32, s: &str) {
+    pb_bytes(out, field, s.as_bytes());
+}
+
+fn pb_msg(out: &mut Vec<u8>, field: u32, msg: &[u8]) {
+    pb_bytes(out, field, msg);
+}
+
+/// TensorProto with float raw_data (field 9), dims packed (field 1).
+fn onnx_tensor_proto(name: &str, dims: &[i64], data: &[f32]) -> Vec<u8> {
+    let mut t = Vec::new();
+    let mut packed_dims = Vec::new();
+    for d in dims {
+        pb_varint(&mut packed_dims, *d as u64);
+    }
+    pb_bytes(&mut t, 1, &packed_dims);
+    pb_int(&mut t, 2, 1); // TensorProto.DataType.FLOAT
+    pb_str(&mut t, 8, name);
+    let mut raw = Vec::with_capacity(data.len() * 4);
+    for f in data {
+        raw.extend_from_slice(&f.to_le_bytes());
+    }
+    pb_bytes(&mut t, 9, &raw);
+    t
+}
+
+/// ValueInfoProto for a float tensor with concrete dimensions.
+fn onnx_value_info(name: &str, dims: &[i64]) -> Vec<u8> {
+    let mut shape = Vec::new();
+    for d in dims {
+        let mut dim = Vec::new();
+        pb_int(&mut dim, 1, *d);
+        pb_msg(&mut shape, 1, &dim);
+    }
+    let mut tensor = Vec::new();
+    pb_int(&mut tensor, 1, 1); // TensorProto.DataType.FLOAT
+    pb_msg(&mut tensor, 2, &shape);
+    let mut ty = Vec::new();
+    pb_msg(&mut ty, 1, &tensor);
+    let mut vi = Vec::new();
+    pb_str(&mut vi, 1, name);
+    pb_msg(&mut vi, 2, &ty);
+    vi
+}
+
+/// Build real ONNX ModelProto bytes for `output = input * W + B`:
+/// input `[1,6]` float, output `[1,1]` float, opset 13, IR version 7.
+/// Deterministic for the same weights/bias; never the legacy stub matrix.
+///
+/// The model carries standard ONNX metadata (producer, doc string, feature
+/// schema/names) so the graph exceeds `LAYA_MAX_STUB_BYTES` honestly instead of
+/// tripping the compact-stub heuristic on size alone.
+pub fn build_calibrated_linear_onnx(weights: &[f32; 6], bias: f32) -> Vec<u8> {
+    build_linear_onnx(weights, bias)
+}
+
+/// Test-only 2-feature legacy graph (`input [1,2]`), used to prove the runtime
+/// still accepts pre-schema bundles.
+#[cfg(test)]
+pub fn build_legacy_two_feature_onnx(weights: [f32; 2], bias: f32) -> Vec<u8> {
+    build_linear_onnx(&weights, bias)
+}
+
+/// Width-generic linear graph: `output[1,1] = input[1,width] * W[width,1] + B[1]`.
+fn build_linear_onnx(weights: &[f32], bias: f32) -> Vec<u8> {
+    let width = weights.len() as i64;
+    let w_tensor = onnx_tensor_proto("W", &[width, 1], weights);
+    let b_tensor = onnx_tensor_proto("B", &[1], &[bias]);
+    let input_info = onnx_value_info("input", &[1, width]);
+    let output_info = onnx_value_info("output", &[1, 1]);
+
+    let mut node = Vec::new();
+    pb_str(&mut node, 1, "input");
+    pb_str(&mut node, 1, "W");
+    pb_str(&mut node, 1, "B");
+    pb_str(&mut node, 2, "output");
+    pb_str(&mut node, 3, "gemm");
+    pb_str(&mut node, 4, "Gemm");
+
+    let mut graph = Vec::new();
+    pb_msg(&mut graph, 1, &node);
+    pb_str(&mut graph, 2, "laya_pair_v1");
+    pb_msg(&mut graph, 5, &w_tensor);
+    pb_msg(&mut graph, 5, &b_tensor);
+    pb_msg(&mut graph, 11, &input_info);
+    pb_msg(&mut graph, 12, &output_info);
+
+    let mut opset = Vec::new();
+    pb_int(&mut opset, 2, 13);
+
+    let mut model = Vec::new();
+    pb_int(&mut model, 1, 7); // ir_version
+    pb_str(&mut model, 2, "neurostrata");
+    pb_str(&mut model, 3, "1.0.0"); // producer_version
+    pb_str(&mut model, 4, "ai.neurostrata"); // domain
+    pb_str(
+        &mut model,
+        6,
+        "NeuroStrata calibrated linear pair scorer over the laya_pair_v1 feature schema.",
+    );
+    pb_msg(&mut model, 8, &opset);
+    pb_msg(&mut model, 7, &graph);
+    pb_msg(
+        &mut model,
+        14,
+        &onnx_metadata_prop("feature_schema", LAYA_PAIR_FEATURE_SCHEMA_V1),
+    );
+    pb_msg(
+        &mut model,
+        14,
+        &onnx_metadata_prop("feature_names", &LAYA_PAIR_FEATURE_NAMES.join(",")),
+    );
+    model
+}
+
+/// MetadataPropsEntry `{key: 1, value: 2}` carried by ModelProto field 14.
+fn onnx_metadata_prop(key: &str, value: &str) -> Vec<u8> {
+    let mut entry = Vec::new();
+    pb_str(&mut entry, 1, key);
+    pb_str(&mut entry, 2, value);
+    entry
 }
 
 /// Training job state machine.
@@ -259,7 +602,7 @@ impl Trainer {
             // Prefer real labeled pairs from train.jsonl; fall back to sibling
             // dataset files written by build_dedup_dataset
             // (<learning-root>/dataset/<version>/{calibration,train}.jsonl), and only
-            // then to proxy pairs when no valid pairs exist anywhere.
+            // then to deterministic proxy examples when no valid pairs exist.
             let dataset_dir = self
                 .runtime
                 .model_cache
@@ -267,77 +610,125 @@ impl Trainer {
                 .and_then(|p| p.parent())
                 .map(|root| root.join("dataset").join(version));
             let train_jsonl = self.runtime.model_cache.join("train.jsonl");
-            let mut pairs = read_calibration_pairs(&train_jsonl);
-            if pairs.is_empty() {
+            let mut training_examples = read_training_examples(&train_jsonl);
+            if training_examples.is_empty() {
                 if let Some(dir) = &dataset_dir {
                     // Gold-adjudicated pairs first; fall back to the proxy
                     // calibration/train partitions when gold files are empty.
                     for fallback_file in
                         ["gold_calibration.jsonl", "calibration.jsonl", "train.jsonl"]
                     {
-                        pairs = read_calibration_pairs(&dir.join(fallback_file));
-                        if !pairs.is_empty() {
+                        training_examples = read_training_examples(&dir.join(fallback_file));
+                        if !training_examples.is_empty() {
                             break;
                         }
                     }
                 }
             }
-            let from_dataset = !pairs.is_empty();
-            let fallback_pairs: Vec<(f32, bool)> = vec![(0.8, true), (0.2, false)];
-            let effective_pairs = if from_dataset {
-                pairs.clone()
+            let from_dataset = !training_examples.is_empty();
+            let effective_examples: Vec<([f32; 6], bool)> = if from_dataset {
+                training_examples
+                    .iter()
+                    .map(|ex| (example_to_features(ex), ex.label))
+                    .collect()
             } else {
-                fallback_pairs.clone()
+                // Deterministic proxy rows used only when no dataset file
+                // exists; the manifest then records ProxyInternal so nobody
+                // mistakes them for gold-calibrated data.
+                vec![
+                    ([0.95, 0.95, 0.90, 0.95, 0.95, 1.0], true),
+                    ([0.85, 0.80, 0.75, 0.85, 0.90, 0.5], true),
+                    ([0.10, 0.05, 0.05, 0.10, 0.40, 0.0], false),
+                    ([0.30, 0.20, 0.15, 0.20, 0.60, 0.0], false),
+                ]
             };
-            // Held-out evaluation: when the dataset build produced eval.jsonl
-            // with usable pairs, evaluate on those rather than re-score the
-            // training pairs (H6: no train-on-eval leakage in the report).
-            let held_out_eval_pairs = dataset_dir.as_ref().and_then(|dir| {
-                // Gold partition first; fall back to proxy eval.jsonl when
-                // the gold eval file is absent or parses to zero pairs.
-                for fallback_file in ["gold_eval.jsonl", "eval.jsonl"] {
-                    let path = dir.join(fallback_file);
-                    if path.exists() {
-                        let eval_pairs = read_calibration_pairs(&path);
-                        if !eval_pairs.is_empty() {
-                            return Some(eval_pairs);
-                        }
-                    }
-                }
-                None
-            });
-            let (eval_pairs, suite_name) = match (held_out_eval_pairs, from_dataset) {
-                (Some(eval), _) => (eval, "dataset_eval".to_string()),
-                (None, true) => (effective_pairs.clone(), "dataset".to_string()),
-                (None, false) => (fallback_pairs, "proxy_internal".to_string()),
-            };
+            // Real deterministic logistic fit over the pairwise vector, then
+            // temperature on the model's own probabilities (not raw scores).
+            let model = fit_logistic_regression(&effective_examples, 200, 0.1, 1e-3);
+            let temp_pairs: Vec<(f32, bool)> = effective_examples
+                .iter()
+                .map(|(f, label)| {
+                    let z = model.bias
+                        + f.iter()
+                            .zip(model.weights.iter())
+                            .map(|(x, w)| x * w)
+                            .sum::<f32>();
+                    (1.0 / (1.0 + (-z).exp()), *label)
+                })
+                .collect();
             let fitted_temp =
-                crate::learning::calibration::TemperatureFitter::new().fit(&effective_pairs)?;
-            let model_path = self.runtime.model_cache.join("model.onnx");
-            let model_bytes: Vec<u8> = if model_path.exists() {
-                let len = std::fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0);
-                if len > 16 {
-                    std::fs::read(&model_path)?
-                } else {
-                    builtin_onnx_model_bytes()
-                }
-            } else {
-                builtin_onnx_model_bytes()
-            };
+                crate::learning::calibration::TemperatureFitter::new().fit(&temp_pairs)?;
+            let model_bytes = build_calibrated_linear_onnx(&model.weights, model.bias);
             std::fs::write(cand_dir.join("model.onnx"), &model_bytes)?;
             use sha2::{Digest, Sha256};
             let mut hasher = Sha256::new();
             hasher.update(&model_bytes);
             let model_sha256 = hex::encode(hasher.finalize());
+
+            let calibration = serde_json::json!({
+                "feature_schema": LAYA_PAIR_FEATURE_SCHEMA_V1,
+                "feature_names": LAYA_PAIR_FEATURE_NAMES,
+                "weights": model.weights.to_vec(),
+                "bias": model.bias,
+                "temperature": fitted_temp,
+                "pair_count": effective_examples.len(),
+                "source": "builtin_logistic_regression_v1",
+            });
+            std::fs::write(
+                cand_dir.join("calibration.json"),
+                serde_json::to_string_pretty(&calibration)?,
+            )?;
+
             let manifest = serde_json::json!({
                 "embedder_id": "laya",
                 "model_version": version,
                 "calibration_tier": if from_dataset { "DatasetCalibrated" } else { "ProxyInternal" },
                 "temperature": fitted_temp,
-                "pair_count": effective_pairs.len(),
+                "pair_count": effective_examples.len(),
                 "model_sha256": model_sha256,
+                "is_stub": false,
+                "trainer": "builtin_logistic_regression_v1",
+                "feature_schema": LAYA_PAIR_FEATURE_SCHEMA_V1,
             });
             std::fs::write(cand_dir.join("manifest.json"), manifest.to_string())?;
+
+            // Held-out evaluation: when the dataset build produced eval.jsonl
+            // with usable pairs, evaluate on those rather than re-score the
+            // training pairs (H6: no train-on-eval leakage in the report).
+            // Every held-out row is projected through the fitted model first so
+            // the report measures the deployed scoring path.
+            let held_out_eval_examples: Option<Vec<([f32; 6], bool)>> =
+                dataset_dir.as_ref().and_then(|dir| {
+                    for fallback_file in ["gold_eval.jsonl", "eval.jsonl"] {
+                        let path = dir.join(fallback_file);
+                        if path.exists() {
+                            let examples: Vec<([f32; 6], bool)> = read_training_examples(&path)
+                                .iter()
+                                .map(|ex| (example_to_features(ex), ex.label))
+                                .collect();
+                            if !examples.is_empty() {
+                                return Some(examples);
+                            }
+                        }
+                    }
+                    None
+                });
+            let (eval_examples, suite_name) = match (held_out_eval_examples, from_dataset) {
+                (Some(eval), _) => (eval, "dataset_eval".to_string()),
+                (None, true) => (effective_examples.clone(), "dataset".to_string()),
+                (None, false) => (effective_examples.clone(), "proxy_internal".to_string()),
+            };
+            let eval_pairs: Vec<(f32, bool)> = eval_examples
+                .iter()
+                .map(|(f, label)| {
+                    let z = model.bias
+                        + f.iter()
+                            .zip(model.weights.iter())
+                            .map(|(x, w)| x * w)
+                            .sum::<f32>();
+                    (1.0 / (1.0 + (-z).exp()), *label)
+                })
+                .collect();
 
             // Real evaluation with temperature-scaled metrics; written
             // alongside manifest.json so `learn train` (src/main.rs) reads a
@@ -508,67 +899,24 @@ fn similarity_from_observation_row(value: &serde_json::Value) -> Option<f64> {
     best_conf.or_else(|| best_dist.map(|d| (1.0 - d).clamp(0.0, 1.0)))
 }
 
-/// Reads labeled calibration pairs from a JSONL training file. Accepts
-/// `"logit"`/`"score"` numeric keys and `"label"`/`"is_duplicate"` boolean
-/// keys, plus `DecisionObservation` rows (score from the best candidate
-/// confidence/distance, label from the `decision` wording); lines that fail
-/// to parse or lack a valid pair are skipped.
+/// Reads labeled calibration pairs from a JSONL training file, projecting
+/// each row onto the 6-feature schema and reducing it to the scalar similarity
+/// proxy the temperature fitter and evaluator consume. Kept for existing call
+/// sites; the rich form is `read_training_examples`.
 ///
-/// Every pair is pushed as a probability in `(0, 1)` — never a logit —
+/// Every pair is pushed as a probability in `[0, 1]` — never a logit —
 /// because `TemperatureFitter::fit` and `evaluator::evaluate_pairs` both
 /// consume `(prob, label)` pairs and logit-scale values would be clamped
-/// to `1.0 - 1e-6` inside their `ln(p / (1 - p))` conversions.
-fn read_calibration_pairs(path: &std::path::Path) -> Vec<(f32, bool)> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => {
-            if path.exists() {
-                tracing::warn!("unreadable calibration JSONL at {}: {e}", path.display());
-            }
-            return Vec::new();
-        }
-    };
-    let mut pairs = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let value = match serde_json::from_str::<serde_json::Value>(line) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("malformed JSON line in {}: {e}", path.display());
-                continue;
-            }
-        };
-        let score_probability = value
-            .get("logit")
-            .and_then(|x| x.as_f64())
-            .or_else(|| value.get("score").and_then(|x| x.as_f64()))
-            .or_else(|| {
-                // DecisionObservation rows carry a similarity score in
-                // [0, 1] already; keep it on the probability scale.
-                value
-                    .get("similarity_score")
-                    .and_then(|x| x.as_f64())
-                    .or_else(|| similarity_from_observation_row(&value))
-            });
-        let label = value
-            .get("label")
-            .and_then(|x| x.as_bool())
-            .or_else(|| value.get("is_duplicate").and_then(|x| x.as_bool()))
-            .or_else(|| {
-                value
-                    .get("decision")
-                    .and_then(|x| x.as_str())
-                    .or_else(|| value.get("outcome").and_then(|x| x.as_str()))
-                    .and_then(duplicate_label_from_wording)
-            });
-        if let (Some(probability), Some(label)) = (score_probability, label) {
-            pairs.push((probability.clamp(1e-4, 1.0 - 1e-4) as f32, label));
-        }
-    }
-    pairs
+/// inside their `ln(p / (1 - p))` conversions.
+pub fn read_calibration_pairs(path: &std::path::Path) -> Vec<(f32, bool)> {
+    read_training_examples(path)
+        .into_iter()
+        .map(|ex| {
+            let f = example_to_features(&ex);
+            let score = (f[0] * 0.4 + f[1] * 0.3 + f[2] * 0.2 + f[3] * 0.1).clamp(0.0, 1.0);
+            (score, ex.label)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -920,5 +1268,136 @@ mod tests {
             .reason
             .as_ref()
             .is_some_and(|r| r.contains("laya-onnx-model-logit"))));
+    }
+
+    #[test]
+    fn fit_logistic_regression_separates_obvious_pairs() {
+        let examples = vec![
+            ([0.95, 0.90, 0.85, 0.95, 0.90, 1.0], true),
+            ([0.80, 0.75, 0.70, 0.80, 0.85, 0.5], true),
+            ([0.05, 0.02, 0.01, 0.05, 0.30, 0.0], false),
+            ([0.20, 0.10, 0.05, 0.15, 0.50, 0.0], false),
+        ];
+        let model = fit_logistic_regression(&examples, 200, 0.1, 1e-3);
+        let logit = |f: &[f32; 6]| {
+            model.bias
+                + f.iter()
+                    .zip(model.weights.iter())
+                    .map(|(x, w)| x * w)
+                    .sum::<f32>()
+        };
+        let pos = logit(&examples[0].0).min(logit(&examples[1].0));
+        let neg = logit(&examples[2].0).max(logit(&examples[3].0));
+        assert!(
+            pos > neg,
+            "positive logits ({pos}) must beat negative ({neg})"
+        );
+        // Determinism: same data, same weights.
+        let again = fit_logistic_regression(&examples, 200, 0.1, 1e-3);
+        assert_eq!(model.weights, again.weights);
+        assert_eq!(model.bias, again.bias);
+    }
+
+    #[test]
+    fn build_calibrated_linear_onnx_is_valid_and_deterministic() {
+        let weights = [0.5f32, -0.25, 0.1, 0.2, -0.3, 0.75];
+        let bias = -0.4f32;
+        let bytes = build_calibrated_linear_onnx(&weights, bias);
+        assert_eq!(
+            bytes,
+            build_calibrated_linear_onnx(&weights, bias),
+            "same weights/bias must produce identical bytes"
+        );
+        assert!(
+            bytes.len() > 256,
+            "real graph must exceed the stub size cap"
+        );
+        assert_ne!(
+            bytes,
+            builtin_onnx_model_bytes(),
+            "the legacy stub matrix must never be emitted"
+        );
+        let env = crate::embed::shared_ort_environment().expect("ORT environment");
+        let mut session = ort::session::Session::builder(env)
+            .expect("session builder")
+            .commit_from_memory(&bytes)
+            .expect("hand-assembled ONNX graph must load in ORT");
+        let input = ndarray::Array2::from_shape_vec((1, 6), vec![0.0f32; 6]).unwrap();
+        let value = ort::value::Value::from_array(input).unwrap();
+        let outputs = session.run(ort::inputs! {"input" => value}).unwrap();
+        let output = outputs.iter().next().unwrap().1;
+        let (_, data) = output.try_extract_tensor::<f32>().unwrap();
+        assert!(
+            (data[0] - bias).abs() < 1e-5,
+            "zero input must yield the bias, got {}",
+            data[0]
+        );
+    }
+
+    #[test]
+    fn read_training_examples_accepts_legacy_score_and_feature_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pairs.jsonl");
+        std::fs::write(
+            &path,
+            "{\"score\":0.9,\"label\":true}\n{\"features\":[0.1,0.2,0.3,0.4,0.5,0.6],\"label\":false}\n",
+        )
+        .unwrap();
+        let examples = read_training_examples(&path);
+        assert_eq!(examples.len(), 2);
+        assert_eq!(examples[0].score, Some(0.9));
+        assert!(examples[0].features.is_none());
+        assert!(examples[0].label);
+        assert_eq!(examples[1].features, Some([0.1, 0.2, 0.3, 0.4, 0.5, 0.6]));
+        assert!(!examples[1].label);
+    }
+
+    #[tokio::test]
+    async fn builtin_fallback_writes_real_calibrated_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&model_cache).unwrap();
+        let dataset = tmp.path().join("dataset").join("v3.0.0");
+        std::fs::create_dir_all(&dataset).unwrap();
+        std::fs::write(
+            dataset.join("train.jsonl"),
+            "{\"features\":[0.9,0.9,0.8,0.9,0.9,1.0],\"label\":true}\n{\"features\":[0.1,0.05,0.02,0.1,0.4,0.0],\"label\":false}\n",
+        )
+        .unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("/nonexistent/python"),
+            laya_train: PathBuf::from("/nonexistent/laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        t.train_candidate(&"v3.0.0".to_string()).await.unwrap();
+        let cand = model_cache.join("candidates").join("v3.0.0");
+        for artifact in [
+            "model.onnx",
+            "calibration.json",
+            "manifest.json",
+            "eval_report.json",
+        ] {
+            assert!(cand.join(artifact).exists(), "{artifact} must be written");
+        }
+        let model_bytes = std::fs::read(cand.join("model.onnx")).unwrap();
+        assert!(model_bytes.len() > 256);
+        assert_ne!(model_bytes, builtin_onnx_model_bytes());
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cand.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["is_stub"], false);
+        assert_eq!(manifest["feature_schema"], "laya_pair_v1");
+        assert_eq!(manifest["trainer"], "builtin_logistic_regression_v1");
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(&model_bytes);
+        assert_eq!(manifest["model_sha256"], hex::encode(hasher.finalize()));
+        let calibration: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cand.join("calibration.json")).unwrap())
+                .unwrap();
+        assert_eq!(calibration["weights"].as_array().unwrap().len(), 6);
+        assert!(calibration["bias"].as_f64().is_some());
+        let temperature = calibration["temperature"].as_f64().unwrap();
+        assert!(temperature > 0.0);
     }
 }
