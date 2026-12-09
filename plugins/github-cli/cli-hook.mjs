@@ -145,7 +145,8 @@ async function sessionStartReply(projectDir, event) {
     contextEventId(event)
   )
   const text = await mod.workingSetInjection(scope, cycle, {
-    sessionStart: true
+    sessionStart: true,
+    subagent: isSubagent(event)
   })
   if (text) output.additionalContext = text
   return output

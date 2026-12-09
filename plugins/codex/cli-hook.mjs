@@ -181,7 +181,8 @@ async function contextReply(scope, name) {
     contextEventId(currentEvent)
   )
   const text = await mod.workingSetInjection(scope, cycle, {
-    sessionStart: name === 'SessionStart'
+    sessionStart: name === 'SessionStart',
+    subagent: isSubagent(currentEvent)
   })
   if (text) {
     output.hookSpecificOutput.additionalContext = text

@@ -11677,12 +11677,65 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
+  it('golden: a subagent session start gets the rules and marks nothing', async () => {
+    const { root, scope, path } = setup('ns-gr-substart-')
+    try {
+      const mod = await import('./dist/index.js')
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const text = await mod.workingSetInjection(
+        scope,
+        { changed: false },
+        { sessionStart: true, subagent: true }
+      )
+      assert.match(text, /always claim first/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        after.golden_injected_fingerprint,
+        before.golden_injected_fingerprint
+      )
+      const main = await mod.workingSetInjection(scope, { changed: true })
+      assert.match(main, /always claim first/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an internal error falls back to the cycle frame', async () => {
+    const { root, scope } = setup('ns-gr-throw-')
+    try {
+      const mod = await import('./dist/index.js')
+      const cycle = {
+        changed: true,
+        frame: 'CYCLE FRAME',
+        get fingerprint() {
+          throw new Error('boom')
+        }
+      }
+      assert.equal(await mod.workingSetInjection(scope, cycle), 'CYCLE FRAME')
+      const quiet = {
+        changed: false,
+        frame: 'CYCLE FRAME',
+        get fingerprint() {
+          throw new Error('boom')
+        }
+      }
+      assert.equal(
+        await mod.workingSetInjection(scope, quiet, { sessionStart: true }),
+        'CYCLE FRAME'
+      )
+      assert.equal(await mod.workingSetInjection(scope, quiet), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('golden: marking rules sent keeps roots another writer added', async () => {
     const { root, scope, path } = setup('ns-gr-lock-')
     try {
       const mod = await import('./dist/index.js')
-      const orig = mod.loadWorkingSet
       // Another hook writes a root after this call's load, before its write.
+      // Deterministic: the call reads the session file synchronously before
+      // its first await, so the write below lands between load and persist.
       const extra = wsNode('file:late.ts', 'file', { path: 'late.ts' })
       const parent = JSON.parse(readFileSync(path, 'utf8'))
       parent.working_set.roots = [...parent.working_set.roots, extra]
@@ -11701,7 +11754,6 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         'late root survived'
       )
       assert.notEqual(saved.golden_injected_fingerprint, '0'.repeat(64))
-      void orig
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

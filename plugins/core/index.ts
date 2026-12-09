@@ -6424,16 +6424,33 @@ export async function runWorkingSetToolCycle(input: {
  *
  * A subagent shares its parent's session id, so it must never take the only
  * copy of a changed rule: with `subagent` it gets the full frame on a changed
- * cycle, records nothing, and gets '' otherwise.
+ * cycle or at its own session start, records nothing, and gets '' otherwise.
+ *
+ * It never throws: a Stop hook that fails blocks the turn end, so any error
+ * falls back to the cycle's own frame, rules included.
  */
 export async function workingSetInjection(
   scope: WorkingSetScope,
   cycle: { changed: boolean; frame?: string; fingerprint?: string },
   options?: { sessionStart?: boolean; subagent?: boolean }
 ): Promise<string> {
+  try {
+    return await workingSetInjectionInner(scope, cycle, options)
+  } catch {
+    const send = cycle.changed || !!options?.sessionStart
+    return send && typeof cycle.frame === 'string' ? cycle.frame : ''
+  }
+}
+
+async function workingSetInjectionInner(
+  scope: WorkingSetScope,
+  cycle: { changed: boolean; frame?: string; fingerprint?: string },
+  options?: { sessionStart?: boolean; subagent?: boolean }
+): Promise<string> {
   const active = wsScope(scope)
   if (!active) return ''
-  const sessionStart = !!options?.sessionStart && !options?.subagent
+  const subagent = !!options?.subagent
+  const sessionStart = !!options?.sessionStart
   if (!sessionStart && !cycle.changed) return ''
   const state = await loadWorkingSet(active)
   const parent = wsActiveParent(active)
@@ -6446,7 +6463,7 @@ export async function workingSetInjection(
     typeof cycle.fingerprint === 'string' && cycle.frame
       ? cycle.fingerprint
       : full.fingerprint
-  if (options?.subagent) return fullText
+  if (subagent) return fullText
   if (
     !sessionStart &&
     full.goldenFingerprint === state.golden_injected_fingerprint
