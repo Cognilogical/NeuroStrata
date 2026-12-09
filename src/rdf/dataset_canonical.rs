@@ -31,14 +31,12 @@ pub fn mesh_ordering_quad_lines(
         ));
     }
     for (generation, watermark) in applied_origins {
-        // The aggregate line stays first-class so a reader that predates
-        // per-origin attribution still finds exactly what it expects (it
-        // verifies by subset). The per-origin lines below bind the attribution
-        // itself: a payload without them cannot authenticate who delivered
-        // what, and a tampered origin watermark would go unnoticed.
+        // The aggregate line binds both `seq` and `at` so `newest_applied_time`
+        // cannot be steered by an unauthenticated aggregate timestamp, while
+        // the per-origin lines below bind each origin's attribution.
         lines.push(format!(
-            "<urn:neurostrata:memory:{}> <{}appliedOrigin> \"{}:{}\"^^<{}> <{}> .",
-            id, NS_PREFIX, generation, watermark.seq, str_dt, graph
+            "<urn:neurostrata:memory:{}> <{}appliedOrigin> \"{}:{}:{}\"^^<{}> <{}> .",
+            id, NS_PREFIX, generation, watermark.seq, watermark.at, str_dt, graph
         ));
         for (origin, delivered) in &watermark.origins {
             lines.push(format!(

@@ -809,11 +809,39 @@ enum PeekAction {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn peek_action(peeked: bool, available: u32) -> PeekAction {
-    // A failed peek is NOT proof the following read cannot block: the failure
-    // may be transient while the writer is still alive. Stay cancellable and
-    // let the cancel probe surface the pending EOF or error instead.
-    if !peeked || available == 0 {
+const WIN_ERROR_BROKEN_PIPE: i32 = 109;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_ERROR_NO_DATA: i32 = 232;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_ERROR_INVALID_HANDLE: i32 = 6;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_closed_pipe_os_error(raw_os_error: Option<i32>) -> bool {
+    matches!(
+        raw_os_error,
+        Some(
+            WIN_ERROR_BROKEN_PIPE
+                | WIN_ERROR_NO_DATA
+                | WIN_ERROR_PIPE_NOT_CONNECTED
+                | WIN_ERROR_INVALID_HANDLE
+        )
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn peek_action(peeked: bool, available: u32, raw_os_error: Option<i32>) -> PeekAction {
+    if !peeked {
+        if is_closed_pipe_os_error(raw_os_error) {
+            return PeekAction::Read;
+        }
+        // A transient failed peek is NOT proof the following read cannot block
+        // while the writer is still alive. Stay cancellable and let the cancel
+        // probe surface the pending EOF or error instead.
+        return PeekAction::WouldBlock;
+    }
+    if available == 0 {
         PeekAction::WouldBlock
     } else {
         PeekAction::Read
@@ -846,7 +874,12 @@ fn read_pipe_chunk<R: Read + std::os::windows::io::AsRawHandle>(
             std::ptr::null_mut(),
         )
     };
-    match peek_action(peeked != 0, available) {
+    let raw_os_error = if peeked == 0 {
+        std::io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
+    match peek_action(peeked != 0, available, raw_os_error) {
         PeekAction::WouldBlock => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
         PeekAction::Read => pipe.read(chunk),
     }
@@ -2303,14 +2336,27 @@ mod tests {
     fn windows_pipe_and_tree_kill_policies_stay_bounded() {
         use std::time::Duration;
 
-        assert_eq!(peek_action(true, 0), PeekAction::WouldBlock);
-        assert_eq!(peek_action(true, 4096), PeekAction::Read);
+        assert_eq!(peek_action(true, 0, None), PeekAction::WouldBlock);
+        assert_eq!(peek_action(true, 4096, None), PeekAction::Read);
         assert_eq!(
-            peek_action(false, 0),
+            peek_action(false, 0, None),
             PeekAction::WouldBlock,
-            "a failed peek must not authorize a possibly blocking read"
+            "a transient failed peek must not authorize a possibly blocking read"
         );
-        assert_eq!(peek_action(false, 4096), PeekAction::WouldBlock);
+        assert_eq!(peek_action(false, 4096, Some(997)), PeekAction::WouldBlock);
+        assert_eq!(
+            peek_action(false, 0, Some(WIN_ERROR_BROKEN_PIPE)),
+            PeekAction::Read,
+            "a broken/closed pipe must proceed to read so EOF is observed immediately"
+        );
+        assert_eq!(
+            peek_action(false, 0, Some(WIN_ERROR_NO_DATA)),
+            PeekAction::Read
+        );
+        assert_eq!(
+            peek_action(false, 0, Some(WIN_ERROR_PIPE_NOT_CONNECTED)),
+            PeekAction::Read
+        );
 
         let grace = Duration::from_millis(100);
         assert!(helper_wait_should_poll(Duration::ZERO, grace, Ok(None)));
