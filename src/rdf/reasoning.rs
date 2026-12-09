@@ -2012,11 +2012,10 @@ fn audit_cls_oo_with_stats(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<Derivat
         if arena.len() > max_arena {
             max_arena = arena.len();
         }
-        if fuel_exhausted {
-            // Completeness is fuel-limited for this axiom: fail closed rather
-            // than claiming an exhaustive search (J-P2-7).
-            continue;
-        }
+        // Sound positive witnesses discovered before fuel exhaustion are kept
+        // in `cand`; unexplored branches after `fuel_exhausted` simply emit no
+        // candidates (fail-closed for unreached members, J-P2-7).
+        let _ = fuel_exhausted;
     }
     (pick_minimal_step(Owl2RlRuleId::ClsOo, cand, t), max_arena)
 }
@@ -3990,15 +3989,16 @@ mod tests {
         // A proof found before exhaustion is still a sound positive witness
         // (truncation only hides alternatives, it cannot invalidate one): every
         // premise must be a real graph triple and the conclusion must be `target`.
-        if let Some(step) = step {
-            assert_eq!(step.rule, Owl2RlRuleId::ClsOo);
-            assert_eq!(step.conclusion, nt_triple(&target));
-            let base_nt: HashSet<String> = base.iter().map(nt_triple).collect();
-            assert!(
-                step.premises.iter().all(|p| base_nt.contains(p)),
-                "certified cls-oo proof must be grounded in graph triples"
-            );
-        }
+        let step = step.expect(
+            "early valid witness must be retained even when later expansion pairs exhaust fuel",
+        );
+        assert_eq!(step.rule, Owl2RlRuleId::ClsOo);
+        assert_eq!(step.conclusion, nt_triple(&target));
+        let base_nt: HashSet<String> = base.iter().map(nt_triple).collect();
+        assert!(
+            step.premises.iter().all(|p| base_nt.contains(p)),
+            "certified cls-oo proof must be grounded in graph triples"
+        );
         // Fail-closed on truncation: a member the walk cannot reach within the
         // fuel budget yields no proof. m19 is the last of 20 firsts, i.e. pair
         // 381+, beyond the 180-pair budget.
