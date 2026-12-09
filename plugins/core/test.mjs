@@ -7790,7 +7790,21 @@ describe('guard_validate cwd/worktree propagation + shell mutation exemption', (
       )
       const guard2 = counters.guardArgs.at(-1)
       assert.equal(guard2.cwd, process.cwd(), 'cwd defaults to project root')
-      assert.equal(guard2.worktree, process.cwd(), 'worktree defaults to cwd')
+      // The worktree is the checkout holding cwd, so the test passes from the
+      // repo root (CI) and from plugins/core (`npm test`) alike.
+      let checkout = process.cwd()
+      while (
+        !existsSync(join(checkout, '.git')) &&
+        dirname(checkout) !== checkout
+      ) {
+        checkout = dirname(checkout)
+      }
+      if (!existsSync(join(checkout, '.git'))) checkout = process.cwd()
+      assert.equal(
+        guard2.worktree,
+        realpathSync.native(checkout),
+        'worktree defaults to the checkout holding cwd'
+      )
     } finally {
       server.close()
       resetModuleState()

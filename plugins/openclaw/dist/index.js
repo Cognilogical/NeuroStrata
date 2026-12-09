@@ -2765,7 +2765,11 @@ function wsCanonicalProjectRoot(projectRoot) {
         return null;
     }
 }
-function wsProjectId(projectRoot) {
+/**
+ * The working set's project id: SHA-256 of the real root written with `/`,
+ * trailing slashes removed (a drive root `C:\` hashes as `C:`).
+ */
+export function wsProjectId(projectRoot) {
     const canonical = wsCanonicalProjectRoot(projectRoot);
     return canonical === null ? null : wsSha(canonical);
 }
@@ -4774,8 +4778,11 @@ function sessionOwnClaim(parent, sessionId) {
     const taskId = asString(entry.task_id);
     return taskId ? { taskId, status: asString(entry.status) } : undefined;
 }
+function isSyntheticFallbackEventId(eventId) {
+    return typeof eventId === 'string' && eventId.includes(':fallback:');
+}
 function wsRememberEvent(state, eventId) {
-    if (!eventId || !wsText(eventId, 256))
+    if (!eventId || !wsText(eventId, 256) || isSyntheticFallbackEventId(eventId))
         return true;
     if (state.recent_event_ids.includes(eventId))
         return false;
@@ -5134,6 +5141,7 @@ export async function runWorkingSetToolCycle(input) {
     const beforeInjected = current.last_injected_fingerprint;
     if (input.eventId &&
         wsText(input.eventId, 256) &&
+        !isSyntheticFallbackEventId(input.eventId) &&
         current.recent_event_ids.includes(input.eventId)) {
         const rendered = renderWorkingSetFrame(current, wsActiveParent(scope));
         return {
