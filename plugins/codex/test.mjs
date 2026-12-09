@@ -660,6 +660,46 @@ test('working-set GC PostToolUse records context without unsupported fields', ()
   }
 })
 
+test('Golden Rules go out once per session start, not on every tool call', () => {
+  const root = canonicalTempDir('ns-codex-gr-once-')
+  try {
+    writeCodexWorkingSetParent(root, 'claim before editing')
+    const session = () =>
+      runCodexReply(
+        { hook_event_name: 'SessionStart', session_id: 'ses-codex-gc', cwd: root },
+        root
+      ).reply
+    const touch = (id, file) =>
+      runCodexReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-codex-gc',
+          tool_name: 'Read',
+          tool_use_id: id,
+          tool_input: { file_path: file },
+          tool_response: 'ok',
+          cwd: root
+        },
+        root
+      ).reply
+    assert.match(
+      session().hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+    for (const r of [touch('t1', 'src/a.ts'), touch('t2', 'src/b.ts')]) {
+      const ctx = r.hookSpecificOutput.additionalContext ?? ''
+      assert.ok(!ctx.includes('claim before editing'))
+    }
+    assert.match(
+      session().hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes', () => {
   const root = canonicalTempDir('ns-codex-ws-context-')
   try {

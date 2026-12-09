@@ -174,8 +174,9 @@ async function contextReply(scope, name) {
     scope,
     contextEventId(currentEvent)
   )
-  if (cycle.changed && cycle.frame) {
-    output.hookSpecificOutput.additionalContext = cycle.frame
+  const text = await mod.workingSetInjection(scope, cycle, { sessionStart: name === 'SessionStart' })
+  if (text) {
+    output.hookSpecificOutput.additionalContext = text
   }
   return output
 }
@@ -202,8 +203,9 @@ async function postToolUseReply(projectDir, event) {
       event.tool_response?.isError === true,
     advanceTurn: false
   })
-  if (cycle.changed && cycle.frame) {
-    output.hookSpecificOutput.additionalContext = cycle.frame
+  const text = await mod.workingSetInjection(scope, cycle)
+  if (text) {
+    output.hookSpecificOutput.additionalContext = text
   }
   return output
 }

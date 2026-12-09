@@ -894,6 +894,64 @@ test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', 
   }
 })
 
+test('Golden Rules go out once per session start, not on every tool call', () => {
+  const root = canonicalTempDir('ns-claude-gr-once-')
+  try {
+    writeClaudeWorkingSetParent(root, 'claim before editing')
+    const start = runClaudeReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-claude-gc',
+        source: 'startup',
+        cwd: root
+      },
+      root
+    )
+    assert.match(
+      start.hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+    const touch = (id, file) =>
+      runClaudeReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-claude-gc',
+          tool_name: 'Read',
+          tool_use_id: id,
+          tool_input: { file_path: file },
+          tool_response: 'ok',
+          cwd: root
+        },
+        root
+      )
+    const a = touch('t1', 'src/a.ts')
+    const b = touch('t2', 'src/b.ts')
+    for (const r of [a, b]) {
+      const ctx = r.hookSpecificOutput.additionalContext ?? ''
+      assert.ok(!ctx.includes('claim before editing'))
+    }
+    const compact = runClaudeReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-claude-gc',
+        source: 'compact',
+        cwd: root
+      },
+      root
+    )
+    assert.match(
+      compact.hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+    writeClaudeWorkingSetParent(root, 'changed claude rule')
+    const c = touch('t3', 'src/c.ts')
+    assert.match(c.hookSpecificOutput.additionalContext, /changed claude rule/)
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC SessionStart and Stop emit native shapes', () => {
   const root = canonicalTempDir('ns-claude-ws-boundary-')
   try {

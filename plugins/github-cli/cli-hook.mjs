@@ -138,7 +138,8 @@ async function sessionStartReply(projectDir, event) {
     scope,
     contextEventId(event)
   )
-  if (cycle.changed && cycle.frame) output.additionalContext = cycle.frame
+  const text = await mod.workingSetInjection(scope, cycle, { sessionStart: true })
+  if (text) output.additionalContext = text
   return output
 }
 
@@ -167,8 +168,9 @@ async function postToolUseReply(projectDir, event) {
       textResultForLlm: cycle.replacementText
     }
   }
-  if (cycle.changed && cycle.frame) {
-    output.additionalContext = cycle.frame
+  const text = await mod.workingSetInjection(scope, cycle)
+  if (text) {
+    output.additionalContext = text
   }
   return output
 }

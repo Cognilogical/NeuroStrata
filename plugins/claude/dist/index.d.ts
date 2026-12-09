@@ -557,6 +557,9 @@ export interface WorkingSetState {
     used_frame_bytes: number;
     frame_fingerprint: string;
     last_injected_fingerprint: string;
+    /** sha of the Golden Rule lines last sent to the agent (empty fingerprint
+     *  when never sent); lets later frames omit an unchanged rules block. */
+    golden_injected_fingerprint: string;
     roots: WorkingSetNode[];
     young_gen: WorkingSetNode[];
     evicted_stubs: WorkingSetStub[];
@@ -639,10 +642,13 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
     digest?: ToolOutputDigest;
 }>;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
-export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>): {
+export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
+    omitGoldenRules?: boolean;
+}): {
     text: string;
     usedBytes: number;
     fingerprint: string;
+    goldenFingerprint: string;
 };
 /** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
 export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {
@@ -732,6 +738,16 @@ export declare function runWorkingSetToolCycle(input: {
     dehydrated: boolean;
     changed: boolean;
 }>;
+/**
+ * Decide what a hook appends for the working-set frame. Golden Rule text is
+ * sent whole at session start and again only when the rule lines themselves
+ * change; every other changed frame omits the rules section.
+ */
+export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
+    changed: boolean;
+}, options?: {
+    sessionStart?: boolean;
+}): Promise<string>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 export declare function isCodeExecTool(name: string): boolean;
