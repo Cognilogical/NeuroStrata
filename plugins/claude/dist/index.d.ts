@@ -697,6 +697,7 @@ export declare function wsSyncBridges(state: WorkingSetState, parent: Record<str
 export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string): Promise<{
     frame: string;
     fingerprint: string;
+    goldenFingerprint?: string;
     changed: boolean;
     duplicateEvent?: boolean;
 }>;
@@ -704,6 +705,7 @@ export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, e
 export declare function runWorkingSetContextCycle(scopeInput: WorkingSetScope, eventId?: string): Promise<{
     frame: string;
     fingerprint: string;
+    goldenFingerprint?: string;
     changed: boolean;
 }>;
 /** Pre-turn activation: mark anchors, spread edges, and persist L1 state. */
@@ -715,6 +717,7 @@ export declare function runWorkingSetPromptCycle(input: {
 }): Promise<{
     frame: string;
     fingerprint: string;
+    goldenFingerprint?: string;
     changed: boolean;
     activatedIds: string[];
 }>;
@@ -735,6 +738,7 @@ export declare function runWorkingSetToolCycle(input: {
     replacementText: string | null;
     frame: string;
     fingerprint: string;
+    goldenFingerprint?: string;
     dehydrated: boolean;
     changed: boolean;
 }>;
@@ -756,6 +760,7 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     changed: boolean;
     frame?: string;
     fingerprint?: string;
+    goldenFingerprint?: string;
 }, options?: {
     sessionStart?: boolean;
     subagent?: boolean;

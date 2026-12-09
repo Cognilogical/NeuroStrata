@@ -11703,6 +11703,36 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
+  it('golden: marks the rules of the frame it sent, not a newer render', async () => {
+    const { root, scope, path } = setup('ns-gr-race-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      // A cycle rendered before the rule edit landed: old rules, new frame.
+      const stale = {
+        changed: true,
+        frame: '[NeuroStrata Working Set] STALE always claim first\n',
+        fingerprint: 'a'.repeat(64),
+        goldenFingerprint: 'b'.repeat(64)
+      }
+      const sent = await mod.workingSetInjection(scope, stale)
+      assert.match(sent, /STALE/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, 'b'.repeat(64))
+      const next = await mod.workingSetInjection(scope, { changed: false })
+      assert.match(next, /never skip the gate/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('golden: a subagent session start gets the rules and marks nothing', async () => {
     const { root, scope, path } = setup('ns-gr-substart-')
     try {
@@ -11794,7 +11824,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         {
           changed: false,
           frame: '[NeuroStrata Working Set] CYCLE-FRAME\n',
-          fingerprint: 'f'.repeat(64)
+          fingerprint: 'f'.repeat(64),
+          goldenFingerprint: 'e'.repeat(64)
         },
         { sessionStart: true }
       )
@@ -11830,18 +11861,22 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         summary: 's'.repeat(512)
       })
     )
-    const { root, scope } = setup('ns-gr-rotate-', rules)
+    const { root, scope, path } = setup('ns-gr-rotate-', rules)
     try {
       const mod = await import('./dist/index.js')
       const lineOf = (text) =>
         text.split('\n').find((line) => line.startsWith('  - rule:rot-'))
-      const first = await toolCycle(scope, 'rot-1')
-      const a = await mod.workingSetInjection(scope, first)
-      const second = await toolCycle(scope, 'rot-2')
-      const b = await mod.workingSetInjection(scope, second)
-      assert.ok(lineOf(a), a)
-      assert.ok(lineOf(b), b)
-      assert.notEqual(lineOf(a), lineOf(b))
+      const seen = new Set()
+      for (let i = 0; i < 10 && seen.size < 5; i++) {
+        const cycle = await toolCycle(scope, `rot-${i}`)
+        const text = await mod.workingSetInjection(scope, cycle)
+        const line = lineOf(text)
+        assert.ok(line, text)
+        seen.add(line.match(/rule:rot-(\d)/)[1])
+        const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+        assert.equal(saved.golden_injected_fingerprint, cycle.goldenFingerprint)
+      }
+      assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

@@ -4911,6 +4911,7 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId) {
         return {
             frame: rendered.text,
             fingerprint: rendered.fingerprint,
+            goldenFingerprint: rendered.goldenFingerprint,
             changed: false,
             duplicateEvent: true
         };
@@ -4925,6 +4926,7 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId) {
         return {
             frame: rendered.text,
             fingerprint: rendered.fingerprint,
+            goldenFingerprint: rendered.goldenFingerprint,
             changed: false
         };
     }
@@ -4940,7 +4942,12 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId) {
         rememberWorkingSetInjection(scope, final.fingerprint);
     }
     await persistWorkingSet(scope, final.state);
-    return { frame: final.frame, fingerprint: final.fingerprint, changed };
+    return {
+        frame: final.frame,
+        fingerprint: final.fingerprint,
+        goldenFingerprint: final.goldenFingerprint,
+        changed
+    };
 }
 async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {
     const scope = wsScope(scopeInput);
@@ -4957,12 +4964,18 @@ async function runWorkingSetContextCycleInternal(scopeInput, markInjected) {
         return {
             frame: final.frame,
             fingerprint: final.fingerprint,
+            goldenFingerprint: final.goldenFingerprint,
             changed: false
         };
     if (markInjected)
         final.state.last_injected_fingerprint = final.fingerprint;
     await persistWorkingSet(scope, final.state);
-    return { frame: final.frame, fingerprint: final.fingerprint, changed: true };
+    return {
+        frame: final.frame,
+        fingerprint: final.fingerprint,
+        goldenFingerprint: final.goldenFingerprint,
+        changed: true
+    };
 }
 /** Render current state without advancing turns or marking touches. */
 export async function runWorkingSetContextCycle(scopeInput, eventId) {
@@ -5073,6 +5086,7 @@ export async function runWorkingSetPromptCycle(input) {
     return {
         frame: final.frame,
         fingerprint: final.fingerprint,
+        goldenFingerprint: final.goldenFingerprint,
         changed,
         activatedIds: activation.activatedIds
     };
@@ -5165,6 +5179,7 @@ export async function runWorkingSetToolCycle(input) {
             replacementText: null,
             frame: rendered.text,
             fingerprint: rendered.fingerprint,
+            goldenFingerprint: rendered.goldenFingerprint,
             dehydrated: false,
             changed: false
         };
@@ -5216,6 +5231,7 @@ export async function runWorkingSetToolCycle(input) {
         replacementText,
         frame: final.frame,
         fingerprint: final.fingerprint,
+        goldenFingerprint: final.goldenFingerprint,
         dehydrated,
         changed
     };
@@ -5254,25 +5270,26 @@ async function workingSetInjectionInner(scope, cycle, options) {
     const state = await loadWorkingSet(active);
     const parent = wsActiveParent(active);
     const full = renderWorkingSetFrame(state, parent);
+    // Send the cycle's own frame only with the rules fingerprint of that very
+    // text, so what is marked sent is always what was sent.
+    const useCycle = typeof cycle.frame === 'string' &&
+        cycle.frame !== '' &&
+        typeof cycle.fingerprint === 'string' &&
+        typeof cycle.goldenFingerprint === 'string';
+    const fullText = useCycle ? cycle.frame : full.text;
+    const fullFingerprint = useCycle ? cycle.fingerprint : full.fingerprint;
+    const golden = useCycle ? cycle.goldenFingerprint : full.goldenFingerprint;
     // A subagent's cycle can take the frame change that carried a new rule; the
     // main agent still owes that rule, so an unchanged cycle sends it then.
     if (!sessionStart &&
         !cycle.changed &&
-        (full.goldenFingerprint === state.golden_injected_fingerprint ||
-            full.goldenFingerprint === wsSha('')))
+        (golden === state.golden_injected_fingerprint || golden === wsSha('')))
         return '';
-    const fullText = typeof cycle.frame === 'string' && cycle.frame !== ''
-        ? cycle.frame
-        : full.text;
-    const fullFingerprint = typeof cycle.fingerprint === 'string' && cycle.frame
-        ? cycle.fingerprint
-        : full.fingerprint;
     if (subagent)
         return fullText;
-    if (!sessionStart &&
-        full.goldenFingerprint === state.golden_injected_fingerprint)
+    if (!sessionStart && golden === state.golden_injected_fingerprint)
         return renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text;
-    await persistInjectionMarks(active, full.goldenFingerprint, sessionStart ? fullFingerprint : null, state);
+    await persistInjectionMarks(active, golden, sessionStart ? fullFingerprint : null, state);
     return fullText;
 }
 /**
@@ -5283,6 +5300,7 @@ async function persistInjectionMarks(scope, golden, last, fallback) {
     const active = wsScope(scope);
     if (active === null || isHomeWithoutGit(active.projectRoot))
         return;
+    // Synchronous: the write is done before this returns.
     mutateSessionFileLocked(active.projectRoot, join(active.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
         const parent = current ?? {};
         const base = (parent.working_set ?? fallback);
