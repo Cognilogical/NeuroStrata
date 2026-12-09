@@ -488,7 +488,7 @@ test('parseFileMemoryHits reads hits and memories arrays', () => {
   assert.equal(noId[0].id, 'm3')
 })
 
-test('prefetchMemoriesForFile: one file_touch call; the daemon dedups per session', async () => {
+test('prefetchMemoriesForFile: one file_touch call; stateless without a session', async () => {
   const { server, url, counters } = await createMockDaemonServer()
   try {
     await plugin.setup({
@@ -509,7 +509,7 @@ test('prefetchMemoriesForFile: one file_touch call; the daemon dedups per sessio
     assert.equal(counters.memoriesForFile, 1)
     assert.equal(counters.fileTouchArgs.trigger, 'file_touch')
     assert.deepEqual(counters.fileTouchArgs.files, ['src/foo.rs'])
-    assert.ok(counters.fileTouchArgs.session_id)
+    assert.equal(counters.fileTouchArgs.session_id, undefined, 'stateless')
     assert.deepEqual(await prefetchMemoriesForFile('prefetch-ns', '   '), [])
     assert.equal(counters.memoriesForFile, 1, 'a blank path sends nothing')
   } finally {

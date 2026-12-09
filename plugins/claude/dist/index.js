@@ -5608,10 +5608,6 @@ function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, pro
 /** Whether OpenCode's event stream reports this plugin's session
  *  lifecycle (compaction included). */
 let openCodeSessionStream = false;
-/** The session a file touch is sent under when an in-process harness has
- *  none: the daemon then sends each memory once per plugin process, until
- *  resetState() starts a new one. */
-let PROCESS_SESSION_ID = `process:${randomUUID()}`;
 /**
  * What a file touch recorded as sent and has not been delivered yet, by
  * `namespace:request:path`: per call, so an overlapping touch of the same path
@@ -5883,14 +5879,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     const files = [...new Set(filePaths.map((f) => f.trim()))].filter(Boolean);
     if (files.length === 0 || !mcpClient)
         return [];
-    // While the daemon may not have the context reset yet, the call is
-    // stateless: everything is sent, nothing is recorded.
+    // While the daemon may not have the context reset yet, or without a
+    // session no lifecycle report can reset, the call is stateless:
+    // everything is sent, nothing is recorded.
     const unsure = await mcpClient
         .recallEpochUnsure?.()
         .catch(() => true);
-    const sessionId = unsure || opts?.stateless
-        ? undefined
-        : opts?.sessionId || (opts?.cliHook ? undefined : PROCESS_SESSION_ID);
+    const sessionId = unsure || opts?.stateless ? undefined : opts?.sessionId || undefined;
     const session = sessionId
         ? {
             session_id: sessionId,
@@ -6606,7 +6601,6 @@ export function resetState() {
     beforeHandledTouches.clear();
     openCodeSessionStream = false;
     resetAllSessionEpochs();
-    PROCESS_SESSION_ID = `process:${randomUUID()}`;
 }
 export function resetClientForTesting() {
     mcpClient = undefined;
@@ -7715,7 +7709,6 @@ export async function handleHookEvent(event) {
     const toolInput = firstRecord(toolInputRaw);
     const touchSession = {
         sessionId: asString(event.session_id) ?? asString(event.sessionId),
-        cliHook: true,
         agentId: asString(event.agent_id) ?? asString(event.agentId)
     };
     if (hookEventName === 'PreToolUse') {

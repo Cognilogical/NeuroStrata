@@ -6854,11 +6854,6 @@ function memoriesForFileText(
  *  lifecycle (compaction included). */
 let openCodeSessionStream = false
 
-/** The session a file touch is sent under when an in-process harness has
- *  none: the daemon then sends each memory once per plugin process, until
- *  resetState() starts a new one. */
-let PROCESS_SESSION_ID = `process:${randomUUID()}`
-
 /** The session fields of a file-touch call; empty for a stateless one. */
 type TouchSession = { session_id?: string; agent_id?: string }
 
@@ -7190,9 +7185,6 @@ export async function prefetchMemoriesForFiles(
     projectRoot?: string
     sessionId?: string | null
     agentId?: string | null
-    /** A CLI hook runs in a new process per event: without a session id its
-     *  call is stateless, as a plain memories_for_file lookup is. */
-    cliHook?: boolean
     /** A harness that reports no context reset: every call is stateless. */
     stateless?: boolean
     /** The guard may still deny the call (a mutating tool): what it sends
@@ -7202,15 +7194,14 @@ export async function prefetchMemoriesForFiles(
 ): Promise<FileRecall[]> {
   const files = [...new Set(filePaths.map((f) => f.trim()))].filter(Boolean)
   if (files.length === 0 || !mcpClient) return []
-  // While the daemon may not have the context reset yet, the call is
-  // stateless: everything is sent, nothing is recorded.
+  // While the daemon may not have the context reset yet, or without a
+  // session no lifecycle report can reset, the call is stateless:
+  // everything is sent, nothing is recorded.
   const unsure = await mcpClient
     .recallEpochUnsure?.()
     .catch(() => true)
   const sessionId =
-    unsure || opts?.stateless
-      ? undefined
-    : opts?.sessionId || (opts?.cliHook ? undefined : PROCESS_SESSION_ID)
+    unsure || opts?.stateless ? undefined : opts?.sessionId || undefined
   const session: TouchSession = sessionId
     ? {
         session_id: sessionId,
@@ -8071,7 +8062,6 @@ export function resetState(): void {
   beforeHandledTouches.clear()
   openCodeSessionStream = false
   resetAllSessionEpochs()
-  PROCESS_SESSION_ID = `process:${randomUUID()}`
 }
 
 export function resetClientForTesting(): void {
@@ -9410,7 +9400,6 @@ export async function handleHookEvent(
   const toolInput = firstRecord(toolInputRaw)
   const touchSession = {
     sessionId: asString(event.session_id) ?? asString(event.sessionId),
-    cliHook: true,
     agentId: asString(event.agent_id) ?? asString(event.agentId)
   }
 

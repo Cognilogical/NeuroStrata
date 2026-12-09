@@ -812,9 +812,6 @@ export declare function prefetchMemoriesForFiles(namespace: string, filePaths: s
     projectRoot?: string;
     sessionId?: string | null;
     agentId?: string | null;
-    /** A CLI hook runs in a new process per event: without a session id its
-     *  call is stateless, as a plain memories_for_file lookup is. */
-    cliHook?: boolean;
     /** A harness that reports no context reset: every call is stateless. */
     stateless?: boolean;
     /** The guard may still deny the call (a mutating tool): what it sends

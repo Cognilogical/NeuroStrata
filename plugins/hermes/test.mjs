@@ -441,7 +441,7 @@ test('parseFileMemoryHits reads hits and memories arrays', () => {
   assert.equal(noId[0].id, 'm3')
 })
 
-test('prefetchMemoriesForFile: one file_touch call; the daemon dedups per session', async () => {
+test('prefetchMemoriesForFile: one file_touch call; stateless without a session', async () => {
   const { server, url, counters } = await createMockDaemonServer()
   try {
     await plugin.setup({
@@ -462,17 +462,10 @@ test('prefetchMemoriesForFile: one file_touch call; the daemon dedups per sessio
     assert.equal(counters.memoriesForFile, 1)
     assert.equal(counters.fileTouchArgs.trigger, 'file_touch')
     assert.deepEqual(counters.fileTouchArgs.files, ['src/foo.rs'])
-    assert.ok(counters.fileTouchArgs.session_id)
+    // No lifecycle report could reset a ledger for it: nothing is recorded.
+    assert.equal(counters.fileTouchArgs.session_id, undefined)
     assert.deepEqual(await prefetchMemoriesForFile('prefetch-ns', '   '), [])
     assert.equal(counters.memoriesForFile, 1, 'a blank path sends nothing')
-    // Re-initializing resets state, so the daemon sees a new session.
-    const before = counters.fileTouchArgs.session_id
-    await plugin.setup({
-      config: { namespace: 'prefetch-ns', endpoint: url, bearerToken: 'mock-token', strictMode: false, requestTimeoutMs: 500 },
-      tool: { hook: async () => {} }
-    })
-    await prefetchMemoriesForFile('prefetch-ns', 'src/foo.rs')
-    assert.notEqual(counters.fileTouchArgs.session_id, before)
   } finally {
     server.close()
   }

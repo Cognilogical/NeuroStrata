@@ -1825,9 +1825,11 @@ describe('file touch through context_plan', () => {
           ['src/bar.ts', 1]
         ]
       )
-      // A caller without a session gets the plugin process's own.
+      // Without a session no lifecycle report could reset a ledger: the
+      // touch is stateless.
       await prefetchMemoriesForFile('pref-ns', 'src/foo.ts')
-      assert.match(counters.contextPlanArgs[1].session_id, /^process:/)
+      assert.equal(counters.contextPlanArgs[1].session_id, undefined)
+      assert.equal(counters.contextPlanArgs[1].stateless, undefined)
       assert.deepEqual(await prefetchMemoriesForFile('pref-ns', '   '), [])
       assert.equal(counters.contextPlanArgs.length, 2, 'a blank path sends nothing')
     } finally {
