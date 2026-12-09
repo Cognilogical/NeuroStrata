@@ -506,6 +506,8 @@ export interface ActiveSessionState {
     [key: string]: unknown;
 }
 export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promise<WorkingSetNode | WorkingSetStub | null>;
+/** The working set's project id: SHA-256 of the root, real and written with `/`. */
+export declare function wsProjectId(projectRoot: string): string | null;
 /** Mirrors the first-match Rust/Lean working-set decision table exactly. */
 export declare function evaluateWorkingSetEviction(input: {
     tier: WorkingSetTier;

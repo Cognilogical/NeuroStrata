@@ -3076,7 +3076,8 @@ function wsCanonicalProjectRoot(projectRoot: string): string | null {
     return null
   }
 }
-function wsProjectId(projectRoot: string): string | null {
+/** The working set's project id: SHA-256 of the root, real and written with `/`. */
+export function wsProjectId(projectRoot: string): string | null {
   const canonical = wsCanonicalProjectRoot(projectRoot)
   return canonical === null ? null : wsSha(canonical)
 }
