@@ -3299,6 +3299,7 @@ async fn file_touch_plan(
                     "neurostrata_memories_for_file",
                     path,
                     project_root,
+                    text_arg("session_id"),
                 )
                 .await;
                 for hit in &retrieval.hits {
