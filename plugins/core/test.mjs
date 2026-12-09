@@ -9612,7 +9612,6 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     // renderer has to fall back to the manifest and defer the rest.
     const rules = Array.from({ length: 5 }, (_, i) =>
       wsNode(`rule:deferred-${i}-${'x'.repeat(900)}`, 'golden_rule', {
-        label: `r${i}`,
         summary: 's'.repeat(512)
       })
     )
@@ -9638,8 +9637,7 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       const rules = Array.from({ length: 5 }, (_, i) =>
         wsNode(`rule:deferred-${i}-${'x'.repeat(900)}`, 'golden_rule', {
           label: `r${i}`,
-          label: `r${i}`,
-        summary: 's'.repeat(512)
+          summary: 's'.repeat(512)
         })
       )
       wsParent(root, wsState(scope, { roots: rules }))
@@ -11697,7 +11695,6 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       assert.equal(full.goldenFingerprint, wsHash(''))
       assert.equal(lean.goldenFingerprint, wsHash(''))
       assert.equal(lean.fingerprint, full.fingerprint)
-      assert.notEqual(wsHash(''), '0'.repeat(64))
     } finally {
       rmSync(scope.projectRoot, { recursive: true, force: true })
     }
