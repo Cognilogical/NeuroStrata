@@ -20592,37 +20592,6 @@ exit 0
         );
     }
 
-    /// Captures WARN events so a test can prove an error was surfaced rather
-    /// than swallowed by the blocking task boundary.
-    #[derive(Clone, Default)]
-    struct CapturedLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogs {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = CapturedLogs;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    impl CapturedLogs {
-        fn text(&self) -> String {
-            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
-        }
-    }
-
     /// Clears the phase seam even when an assertion fails.
     struct ClearPhaseHookGuard;
 
@@ -20669,13 +20638,10 @@ exit 0
         })));
         let _guard = ClearPhaseHookGuard;
 
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .finish();
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+        // Proves the write-phase error is surfaced, not swallowed by the
+        // blocking task boundary.
+        let logs = crate::util::CapturedLogs::default();
+        let _subscriber = tracing::dispatcher::set_default(&logs.warn_dispatch());
         clear_finished_task_from_session_file(&store, "MyProj", &id, &[dir.path().to_path_buf()])
             .await;
         drop(_subscriber);
