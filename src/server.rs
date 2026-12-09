@@ -125,6 +125,26 @@ impl JsonRpcResponse<Value> {
     }
 }
 
+tokio::task_local! {
+    static REQUEST_AUTHENTICATED_PRINCIPAL: String;
+}
+
+pub(crate) fn current_authenticated_principal() -> String {
+    REQUEST_AUTHENTICATED_PRINCIPAL
+        .try_with(|p| p.clone())
+        .unwrap_or_else(|_| crate::rebac::current_authenticated_principal())
+}
+
+pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>) -> String {
+    let auth = current_authenticated_principal();
+    crate::rebac::resolve_principal(
+        &auth,
+        client_requested_principal
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty()),
+    )
+}
+
 pub async fn process_mcp_request_with_watch(
     request: JsonRpcRequest,
     emb: Arc<dyn Embedder>,
@@ -144,6 +164,32 @@ pub async fn process_mcp_request_with_watch(
         watch,
     )
     .await
+}
+
+pub async fn process_mcp_request_with_watch_and_principal(
+    request: JsonRpcRequest,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    ingests: Arc<crate::ingest_jobs::IngestJobs>,
+    deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
+    bus: Arc<crate::events::ThalamicBus>,
+    watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    authenticated_principal: String,
+) -> Value {
+    REQUEST_AUTHENTICATED_PRINCIPAL
+        .scope(authenticated_principal, async move {
+            _with_watch(
+                request,
+                emb,
+                store,
+                ingests,
+                deduplication_checker,
+                bus,
+                watch,
+            )
+            .await
+        })
+        .await
 }
 
 // Compatibility wrapper retained for existing callers and tests; the daemon
@@ -8131,10 +8177,7 @@ async fn handle_ingest_bounded(
     // ReBAC namespace write gate. The MCP path has no separate authenticated
     // channel; "admin" is the harness principal and an explicit client
     // principal is resolved through the same path as the taxonomy surface.
-    let effective = crate::rebac::resolve_principal(
-        "admin",
-        arguments.get("principal").and_then(|v| v.as_str()),
-    );
+    let effective = resolve_request_principal(arguments.get("principal").and_then(|v| v.as_str()));
     if !crate::rebac::can_write_namespace(lb, &namespace, Some(&effective)) {
         return json!({
             "ok": false,
@@ -9225,7 +9268,7 @@ pub(crate) async fn handle_twin_set(
     // ReBAC write gate: a caller that names a principal must actually be
     // permitted to write memory of the target row's ownership/visibility.
     if let Some(req_principal) = arguments.get("principal").and_then(|v| v.as_str()) {
-        let resolved = crate::rebac::resolve_principal(req_principal, Some(req_principal));
+        let resolved = resolve_request_principal(Some(req_principal));
         if !crate::rebac::can_write_memory(&resolved, &base_payload.user_id, &base_payload.metadata)
         {
             return serde_json::json!({"ok":false,"error":"access denied by ReBAC policy"})
@@ -9668,13 +9711,21 @@ pub(crate) async fn handle_storage_status(store: Arc<dyn VectorStore>) -> String
 }
 
 pub(crate) async fn handle_graphql_query(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
+    handle_graphql_query_with_auth(arguments, &current_authenticated_principal(), store).await
+}
+
+pub(crate) async fn handle_graphql_query_with_auth(
+    arguments: &Value,
+    authenticated_principal: &str,
+    store: Arc<dyn VectorStore>,
+) -> String {
     let Some(query) = arguments.get("query").and_then(|v| v.as_str()) else {
         return serde_json::json!({"data":null,"errors":[{"message":"query required"}]})
             .to_string();
     };
     let variables = arguments.get("variables");
     let principal = crate::rebac::resolve_principal(
-        "admin",
+        authenticated_principal,
         arguments.get("principal").and_then(|v| v.as_str()),
     );
     let ns_raw = arguments
@@ -9748,7 +9799,7 @@ pub(crate) async fn handle_action(
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    handle_action_with_auth(arguments, "admin", emb, store).await
+    handle_action_with_auth(arguments, &current_authenticated_principal(), emb, store).await
 }
 
 pub(crate) async fn handle_action_with_auth(
@@ -9993,7 +10044,7 @@ pub(crate) async fn handle_scenario(
     emb: Arc<dyn crate::traits::Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    handle_scenario_with_auth(arguments, "admin", emb, store).await
+    handle_scenario_with_auth(arguments, &current_authenticated_principal(), emb, store).await
 }
 
 pub(crate) async fn handle_scenario_with_auth(
@@ -10523,7 +10574,7 @@ pub(crate) async fn handle_scenario_with_auth(
 }
 
 pub(crate) async fn handle_object_view(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    handle_object_view_with_auth(arguments, "admin", store).await
+    handle_object_view_with_auth(arguments, &current_authenticated_principal(), store).await
 }
 
 pub(crate) async fn handle_object_view_with_auth(
@@ -10634,7 +10685,13 @@ pub(crate) async fn handle_locate(
     embedder: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
 ) -> String {
-    handle_locate_with_auth(arguments, Some("admin"), Some(&embedder), store).await
+    handle_locate_with_auth(
+        arguments,
+        Some(&current_authenticated_principal()),
+        Some(&embedder),
+        store,
+    )
+    .await
 }
 
 pub(crate) async fn handle_locate_with_auth(
@@ -10711,7 +10768,7 @@ pub(crate) async fn handle_locate_with_auth(
 }
 
 pub(crate) async fn handle_diff_tour(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    handle_diff_tour_with_auth(arguments, Some("admin"), store).await
+    handle_diff_tour_with_auth(arguments, Some(&current_authenticated_principal()), store).await
 }
 
 pub(crate) async fn handle_diff_tour_with_auth(
@@ -10780,7 +10837,7 @@ pub(crate) async fn handle_diff_tour_with_auth(
 }
 
 pub(crate) async fn handle_insights(arguments: &Value, store: Arc<dyn VectorStore>) -> String {
-    handle_insights_with_auth(arguments, Some("admin"), store).await
+    handle_insights_with_auth(arguments, Some(&current_authenticated_principal()), store).await
 }
 
 pub(crate) async fn handle_insights_with_auth(

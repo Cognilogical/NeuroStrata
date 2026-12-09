@@ -49,6 +49,70 @@ pub fn check(predicate: &str, user: &str, resource: &str) -> bool {
     predicate == user || predicate == resource || user == "admin"
 }
 
+/// Returns the process/request-authenticated principal for this runtime.
+/// Precedence:
+/// 1. NEUROSTRATA_PRINCIPAL env var, trimmed, non-empty => exact value.
+/// 2. Config.default_principal (from ~/.config/neurostrata/config.json), trimmed, non-empty => exact value (fail-soft on missing/invalid file).
+/// 3. If NEUROSTRATA_STRICT_REBAC is set (non-empty and not "0"/"false") and NEUROSTRATA_PRINCIPAL is unset/empty, return "anonymous"
+///    (a principal that has no implicit admin bypass and no wildcard grant unless explicitly ACL'd).
+/// 4. "admin" ONLY when NEUROSTRATA_STRICT_REBAC is not set (local single-user stdio default).
+///
+/// Note: `src/rebac.rs` is compiled standalone into `tests/shacl_validation_test.rs` via `#[path = "../src/rebac.rs"]`,
+/// so `src/rebac.rs` MUST NOT depend on `crate::config` (which is not included in `tests/shacl_validation_test.rs`).
+pub fn current_authenticated_principal() -> String {
+    if let Ok(v) = std::env::var("NEUROSTRATA_PRINCIPAL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(cfg_principal) = read_default_principal_from_config_json() {
+        return cfg_principal;
+    }
+    let strict = std::env::var("NEUROSTRATA_STRICT_REBAC")
+        .ok()
+        .map(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(false);
+    if strict {
+        "anonymous".to_string()
+    } else {
+        "admin".to_string()
+    }
+}
+
+fn read_default_principal_from_config_json() -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)?;
+    let path = home.join(".config").join("neurostrata").join("config.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("default_principal")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// MCP/HTTP request principal resolution. Preserves existing resolve_principal semantics
+/// but binds the authenticated side to current_authenticated_principal() by default.
+/// - authenticated admin may delegate to client_requested_principal (existing behavior).
+/// - authenticated non-admin cannot escalate; client_requested_principal is ignored.
+/// - client_requested_principal is trimmed before emptiness check; the returned delegated
+///   value is the trimmed value (this intentionally tightens whitespace handling; see 2.3).
+pub fn resolve_mcp_principal(client_requested_principal: Option<&str>) -> String {
+    let auth = current_authenticated_principal();
+    resolve_principal(
+        &auth,
+        client_requested_principal
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty()),
+    )
+}
+
 /// §5.3 — principal resolution; admin honors client claim, others ignored.
 pub fn resolve_principal(
     authenticated_principal: &str,
@@ -56,7 +120,8 @@ pub fn resolve_principal(
 ) -> String {
     if authenticated_principal == "admin" {
         client_requested_principal
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .unwrap_or("admin")
             .to_string()
     } else {
@@ -385,9 +450,67 @@ mod tests {
     #[test]
     fn resolve_principal_admin_honors() {
         assert_eq!(resolve_principal("admin", Some("eve")), "eve");
-        assert_eq!(resolve_principal("admin", Some("  eve  ")), "  eve  "); // filter trims empty only, not whitespace
+        assert_eq!(resolve_principal("admin", Some("  eve  ")), "eve"); // trimmed
         assert_eq!(resolve_principal("admin", Some("")), "admin");
         assert_eq!(resolve_principal("admin", None), "admin");
+        assert_eq!(resolve_principal("admin", Some("   ")), "admin");
+    }
+
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+        fn unset(key: &'static str) -> Self {
+            let prev = std::env::var(key).ok();
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(v) = &self.prev {
+                std::env::set_var(self.key, v);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    #[test]
+    fn current_authenticated_principal_trims_and_ignores_empty() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "  alice  ");
+        let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        assert_eq!(current_authenticated_principal(), "alice");
+    }
+
+    #[test]
+    fn resolve_mcp_principal_uses_env_principal() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        {
+            let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+            let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            assert_eq!(resolve_mcp_principal(Some("admin")), "alice");
+            assert_eq!(resolve_mcp_principal(None), "alice");
+        }
+        {
+            let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+            let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+            assert_eq!(resolve_mcp_principal(None), "anonymous");
+        }
+        {
+            let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+            let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            assert_eq!(resolve_mcp_principal(None), "admin");
+        }
     }
 
     // §5.6 / §5.7 backward compatibility — visible_to absent → allowed.

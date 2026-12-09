@@ -715,3 +715,15 @@ fn test_shacl_violation_structure() {
         assert!(!violation.why.is_empty());
     }
 }
+
+#[test]
+fn w3c_shacl_rule_source_violation_is_reported() {
+    let payload = create_rule_payload_no_source();
+    let violations = validate_memory(&payload);
+    assert!(
+        violations.iter().any(
+            |v| v.field == "metadata.source" && v.why.contains("source is required for a rule")
+        ),
+        "rule without source must be reported through the public validate_memory: {violations:?}"
+    );
+}
