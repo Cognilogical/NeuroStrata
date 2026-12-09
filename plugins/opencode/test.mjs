@@ -33,7 +33,8 @@ import plugin, {
   buildSubagentContextHeader,
   injectSubagentPrompt,
   WORKING_SET_FRAME_OPEN,
-  WORKING_SET_FRAME_CLOSE
+  WORKING_SET_FRAME_CLOSE,
+  wsProjectId
 } from './dist/index.js'
 
 function resetModuleState() {
@@ -999,14 +1000,13 @@ test('hook runner injects the working-set context at SessionStart', async () => 
 
 test('hook runner rotates the deferred Golden Rules window on PostToolUse', async () => {
   const { spawnSync } = await import('node:child_process')
-  const { createHash } = await import('node:crypto')
   const { fileURLToPath } = await import('node:url')
   const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
   const root = canonicalTempDir('ns-oc-cli-tool-')
   try {
     writeMarker(root, 'gc-opencode')
     mkdirSync(join(root, '.NeuroStrata'), { recursive: true })
-    const projectId = createHash('sha256').update(root, 'utf8').digest('hex')
+    const projectId = wsProjectId(root)
     const mkRule = (i) => {
       const id = `rule:deferred-${i}-${'x'.repeat(900)}`
       const summary = 's'.repeat(512)
