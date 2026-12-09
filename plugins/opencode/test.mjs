@@ -1165,3 +1165,252 @@ test('OpenCode V2 context projects tier 0 into system and tier 2 into message ta
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+// ── Session lifecycle reports (session ownership plan 4) ────────────────
+async function lifecycleDaemon() {
+  const reports = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      if (req.url === '/session/event') reports.push(JSON.parse(body))
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        req.url === '/session/event'
+          ? JSON.stringify({ ok: true, did: [], skipped: null })
+          : JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  return {
+    reports,
+    endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+    close: () => server.close()
+  }
+}
+
+/** An event stream like OpenCode's `ctx.event.subscribe()`: an async
+ *  iterable that yields the given events, then ends. */
+function stream(events) {
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const e of events) yield e
+    }
+  }
+}
+
+async function settle(reports, count) {
+  for (let i = 0; i < 100 && reports.length < count; i++)
+    await new Promise((r) => setTimeout(r, 20))
+}
+
+test('opencode subscribes in initialize and maps end and compaction', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-lifecycle-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: () =>
+          stream([
+            {
+              type: 'session.created',
+              location: here,
+              data: { sessionID: 'ses_a', location: here }
+            },
+            // Another folder's session and a subagent's child are not ours.
+            {
+              type: 'session.created',
+              data: { sessionID: 'ses_x', location: { directory: tmpdir() } }
+            },
+            {
+              type: 'session.created',
+              data: { sessionID: 'ses_c', parentID: 'ses_a', location: here }
+            },
+            {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_a', reason: 'manual', location: here }
+            },
+            { type: 'session.deleted', data: { sessionID: 'ses_x' } },
+            { type: 'session.deleted', data: { sessionID: 'ses_a' } }
+          ])
+      }
+    })
+    await settle(daemon.reports, 3)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.reason]),
+      [
+        ['start', 'ses_a', undefined],
+        ['compact', 'ses_a', 'manual'],
+        ['end', 'ses_a', 'deleted']
+      ]
+    )
+    assert.ok(daemon.reports.every((r) => r.folder === root))
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode /new reports a start that replaces nothing', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-new-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: () =>
+          stream([
+            {
+              type: 'session.created',
+              data: { sessionID: 'ses_a', location: here }
+            },
+            {
+              type: 'session.created',
+              data: { sessionID: 'ses_b', location: here }
+            }
+          ])
+      }
+    })
+    await settle(daemon.reports, 2)
+    assert.equal(daemon.reports.length, 2)
+    for (const r of daemon.reports) {
+      assert.equal(r.kind, 'start')
+      assert.equal(r.replaces, undefined)
+    }
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('an opencode session sees the handoffs its start reply names', async () => {
+  const note = 'handoff (end, 2026-12-08T10:00:00Z): status in_progress.'
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const start =
+        req.url === '/session/event' && JSON.parse(body).kind === 'start'
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        req.url === '/session/event'
+          ? JSON.stringify({
+              ok: true,
+              did: [],
+              skipped: null,
+              handoffs: start ? [{ task_id: 'task-h', note }] : []
+            })
+          : JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+  const root = canonicalTempDir('ns-opencode-handoffs-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    const sessionHooks = new Map()
+    let started = false
+    await plugin.setup({
+      directory: root,
+      session: { hook: (name, fn) => sessionHooks.set(name, fn) },
+      tool: { hook() {} },
+      config: { endpoint, namespace: 'LifecycleNs', bearerToken: 't' },
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {
+            yield {
+              type: 'session.created',
+              data: { sessionID: 'ses_h', location: here }
+            }
+            started = true
+          }
+        })
+      }
+    })
+    for (let i = 0; i < 100 && !started; i++)
+      await new Promise((r) => setTimeout(r, 20))
+    const event = { sessionID: 'ses_h', system: [], messages: [] }
+    await sessionHooks.get('context')(event)
+    const system = JSON.stringify(event.system)
+    assert.match(system, /\[NeuroStrata Handoffs\]/)
+    assert.ok(system.includes('task-h') && system.includes(note), system)
+    // Another session's context carries none of them.
+    const other = { sessionID: 'ses_o', system: [], messages: [] }
+    await sessionHooks.get('context')(other)
+    assert.ok(!JSON.stringify(other.system).includes('task-h'))
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('opencode reports compaction and deletion of a session it did not see start', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-resumed-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        // A session resumed after the plugin subscribed: no session.created.
+        subscribe: () =>
+          stream([
+            {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_r', reason: 'auto', location: here }
+            },
+            // Another folder's session is still not ours.
+            {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_x', location: { directory: tmpdir() } }
+            },
+            { type: 'session.deleted', data: { sessionID: 'ses_r' } }
+          ])
+      }
+    })
+    await settle(daemon.reports, 2)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.reason]),
+      [
+        ['compact', 'ses_r', 'auto'],
+        ['end', 'ses_r', 'deleted']
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

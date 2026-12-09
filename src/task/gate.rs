@@ -386,18 +386,17 @@ pub fn task_status(result: &SearchResult) -> Status {
         .unwrap_or(Status::Open)
 }
 
-/// The worktree the task's claim stamped, if any.
-pub fn task_worktree(result: &SearchResult) -> Option<&str> {
-    super::claim::legacy_view_of(result.payload.metadata.get("task"))
-        .worktree
-        .filter(|s| !s.is_empty())
+/// The worktree the task's claim stamped, if any, also after its session's
+/// end ([`super::claim::scope_of`]).
+pub fn task_worktree(result: &SearchResult) -> Option<String> {
+    super::claim::scope_of(result.payload.metadata.get("task")).1
 }
 
 /// Whether the task's claim was stamped in the worktree at `root`. The claim
 /// stores a canonicalized path (`\\?\C:\...` on Windows) while callers send
 /// their plain root, so the two are compared as locations, not as strings.
 pub fn task_in_worktree(result: &SearchResult, root: &str) -> bool {
-    task_worktree(result).is_some_and(|w| crate::paths::same_location(w, root))
+    task_worktree(result).is_some_and(|w| crate::paths::same_location(&w, root))
 }
 
 /// The age of `metadata.task.<first parseable key>`, in seconds. Crate-visible
@@ -444,9 +443,8 @@ fn claim_blocks_scope(meta: Option<&Value>, scope: Option<&GateScope>) -> bool {
         .filter(|s| !s.is_empty());
     let caller_identifiable = caller_branch.is_some() || caller_worktree.is_some();
 
-    let fields = super::claim::legacy_view_of(meta);
-    let claim_branch = fields.branch.filter(|s| !s.is_empty());
-    let claim_worktree = fields.worktree.filter(|s| !s.is_empty());
+    let (claim_branch, claim_worktree) = super::claim::scope_of(meta);
+    let (claim_branch, claim_worktree) = (claim_branch.as_deref(), claim_worktree.as_deref());
     let claim_attributed = claim_branch.is_some() || claim_worktree.is_some();
 
     let branch_matches = claim_branch.is_some() && claim_branch == caller_branch;
@@ -1795,6 +1793,42 @@ mod tests {
             );
             assert_eq!(report.counts.in_progress, 1);
         }
+    }
+
+    #[test]
+    fn a_claim_ended_by_its_session_blocks_only_its_own_worktree() {
+        // The session's end leaves the task in progress and drops the
+        // compatibility copy; the claim record keeps where it was made.
+        let meta = json!({
+            "status": "in_progress",
+            "assignee": "agent-a",
+            "updated_at": iso(60),
+            "claim": {
+                "holder": { "session_id": "ses_a" },
+                "branch": "feature/a",
+                "worktree": "/repo/a",
+                "claimed_at": iso(600),
+                "seen_at": iso(120),
+                "ended": { "reason": "session_ended", "at": iso(60),
+                           "by": { "session_id": "ses_a" } }
+            }
+        });
+        let other = GateScope {
+            branch: Some("feature/b".to_string()),
+            worktree: Some("/repo/b".to_string()),
+        };
+        let own = GateScope {
+            branch: Some("feature/a".to_string()),
+            worktree: Some("/repo/a".to_string()),
+        };
+        let blocks = |scope: &GateScope| {
+            evaluate_scoped(&[task("ended", meta.clone())], NOW, Some(scope))
+                .violations
+                .iter()
+                .any(|v| v.kind == "in_progress")
+        };
+        assert!(!blocks(&other), "another worktree must not be blocked");
+        assert!(blocks(&own), "the claim's own worktree stays blocked");
     }
 
     #[test]
