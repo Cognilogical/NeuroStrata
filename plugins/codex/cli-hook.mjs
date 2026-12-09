@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { readFileSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -37,6 +38,42 @@ const writeStdout = (text) =>
 
 function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+// The Codex process this hook runs under: the first ancestor named codex,
+// at most four levels up (on Windows the hook runs through PowerShell). It
+// is the same across `/clear` and `/compact` and differs per session. One
+// child process walks the whole chain, so the lookup stays well inside the
+// hook's time budget.
+function codexProcessId() {
+  try {
+    if (process.platform === 'win32') {
+      const script =
+        `$p = ${process.ppid}; for ($i = 0; $i -lt 4; $i++) { ` +
+        `$x = Get-CimInstance Win32_Process -Filter "ProcessId=$p"; ` +
+        `if (-not $x) { break }; if ($x.Name -match 'codex') { $p; break }; ` +
+        `$p = $x.ParentProcessId }`
+      const out = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        { encoding: 'utf8', timeout: 1200, windowsHide: true }
+      ).trim()
+      return /^\d+$/.test(out) ? out : undefined
+    }
+    let pid = process.ppid
+    for (let level = 0; level < 4 && pid > 1; level++) {
+      const out = execFileSync('ps', ['-o', 'ppid=,comm=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: 300
+      }).trim()
+      const [parent, ...name] = out.split(/\s+/)
+      if (/codex/i.test(name.join(' '))) return String(pid)
+      pid = Number(parent)
+    }
+  } catch {
+    // No process id: the start replaces nothing, as on main.
+  }
+  return undefined
 }
 
 function eventName(event) {
@@ -235,6 +272,16 @@ async function main() {
   }
   const name = eventName(event)
   let out
+  // Codex names no earlier session on `/clear`; its own process, the same
+  // across `/clear` and different per session, is the key that pairs them.
+  const lifecycleEnv =
+    name === 'SessionStart'
+      ? { ...process.env, NEUROSTRATA_HARNESS_PID: codexProcessId() }
+      : process.env
+  const lifecycleText =
+    typeof mod.lifecycleHookStep === 'function'
+      ? await mod.lifecycleHookStep(name, event, lifecycleEnv).catch(() => '')
+      : ''
   if (name === 'PreToolUse') {
     out = await handler(event)
   } else if (name === 'SessionStart' || name === 'UserPromptSubmit') {
@@ -253,6 +300,13 @@ async function main() {
     }
   } else {
     out = noOpReply(name)
+  }
+  if (lifecycleText && name.toLowerCase() === 'sessionstart') {
+    const target = out.hookSpecificOutput ?? out
+    target.additionalContext = target.additionalContext
+      ? `${target.additionalContext}
+${lifecycleText}`
+      : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
 }
