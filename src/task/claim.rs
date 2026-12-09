@@ -83,9 +83,11 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
     let field = view.session_id.filter(|s| !s.is_empty());
     let mut history = Vec::new();
     if let Some(c) = task.get("claim").filter(|c| !c.is_null()) {
-        match serde_json::from_value::<Claim>(c.clone()) {
-            // An older daemon releases and claims through the old fields
-            // only, so the fields are newer than an object they contradict.
+        let object = serde_json::from_value::<Claim>(c.clone());
+        match object.map(|claim| ended_since(task, claim)) {
+            // An older daemon releases, completes and claims through the old
+            // fields only, so the fields and the task's moves are newer than
+            // an object they contradict.
             Ok(mut claim) => match field {
                 // No holder in the fields: a live object was released.
                 None => {
@@ -144,6 +146,45 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         history,
         legacy: true,
     })
+}
+
+/// `claim` ended at the first release or completion among the task's moves
+/// after it was claimed: this daemon ends a live object on both, so one
+/// found beside a live object was an older daemon's, which leaves the object
+/// as it was.
+fn ended_since(task: &Value, mut claim: Claim) -> Claim {
+    if claim.ended.is_some() {
+        return claim;
+    }
+    let secs = |t: &str| {
+        chrono::DateTime::parse_from_rfc3339(t)
+            .ok()
+            .map(|d| d.timestamp())
+    };
+    let since = claim
+        .claimed_at
+        .as_deref()
+        .or(claim.seen_at.as_deref())
+        .and_then(secs);
+    let moves = task.get("history").and_then(Value::as_array);
+    claim.ended = moves.into_iter().flatten().find_map(|m| {
+        let s = |k: &str| m.get(k).and_then(Value::as_str);
+        let reason = match (s("from")?, s("to")?) {
+            ("in_progress", "open") => EndReason::Released,
+            ("in_progress", "done") => EndReason::Completed,
+            _ => return None,
+        };
+        let at = s("at")?;
+        since
+            .is_none_or(|since| secs(at).is_some_and(|t| t > since))
+            .then(|| Ended {
+                reason,
+                at: at.into(),
+                by: None,
+                note: None,
+            })
+    });
+    claim
 }
 
 pub struct LegacyView<'a> {
@@ -806,6 +847,82 @@ mod tests {
         let read = read_claim(&Value::Object(done)).unwrap();
         assert!(!read.legacy);
         assert_eq!(read.ended.unwrap().reason, EndReason::Completed);
+    }
+
+    fn moved(task: &mut Map<String, Value>, from: &str, to: &str, ago: i64) {
+        let entry =
+            json!({"from": from, "to": to, "at": ts(ago), "by": "x", "session": "A", "note": ""});
+        let mut history = task
+            .get("history")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        history.push(entry);
+        task.insert("history".into(), Value::Array(history));
+        task.insert("status".into(), json!(to));
+        task.insert("updated_at".into(), json!(ts(ago)));
+    }
+
+    /// An older daemon released A's live claim and claimed it again for A
+    /// through the old fields: the object's clock is the old lease's, so the
+    /// fresh claim is judged by the task's update, as main judges it.
+    #[test]
+    fn an_older_daemons_release_and_reclaim_by_the_same_session_is_a_new_claim() {
+        use crate::formal_kernel::{
+            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+        };
+        let mut task = Map::new();
+        moved(&mut task, "open", "in_progress", 7200);
+        write_claim(&mut task, &claim(7200), Some("me"));
+        moved(&mut task, "in_progress", "open", 120);
+        moved(&mut task, "open", "in_progress", 60);
+        let read = read_claim(&Value::Object(task)).unwrap();
+        assert!(read.legacy, "{read:?}");
+        assert_eq!(read.holder, holder("A"));
+        assert_eq!(read.history.len(), 1, "{:?}", read.history);
+        assert_eq!(read.history[0].ended.reason, EndReason::Released);
+        assert_eq!(read.history[0].ended.at, ts(120));
+        let st = state(&read, Some(NOW - 60), NOW);
+        assert_eq!(
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                relation_of(Some(&read), Some("B")),
+                st
+            ),
+            KernelClaimDecision::RefuseLiveHolder
+        );
+    }
+
+    /// An older daemon finished A's live claim: the done row's claim ended as
+    /// completed then, so reopening it is a new claim.
+    #[test]
+    fn an_older_daemons_completion_ends_the_live_object() {
+        let mut task = Map::new();
+        moved(&mut task, "open", "in_progress", 7200);
+        write_claim(&mut task, &claim(7200), Some("me"));
+        moved(&mut task, "in_progress", "done", 30);
+        let row = Value::Object(task);
+        let read = read_claim(&row).unwrap();
+        assert!(!read.legacy);
+        let ended = read.ended.unwrap();
+        assert_eq!(ended.reason, EndReason::Completed);
+        assert_eq!(ended.at, ts(30));
+        assert!(is_unheld(Some(&row)));
+    }
+
+    /// The holder this daemon's own claim installed is not ended by the
+    /// release that came before it (a takeover releases, then claims).
+    #[test]
+    fn a_release_before_the_claim_does_not_end_it() {
+        let mut task = Map::new();
+        moved(&mut task, "open", "in_progress", 7200);
+        moved(&mut task, "in_progress", "open", 10);
+        moved(&mut task, "open", "in_progress", 10);
+        write_claim(&mut task, &claim(10), Some("me"));
+        let read = read_claim(&Value::Object(task)).unwrap();
+        assert!(!read.legacy);
+        assert!(read.ended.is_none());
+        assert!(read.history.is_empty());
     }
 
     #[test]

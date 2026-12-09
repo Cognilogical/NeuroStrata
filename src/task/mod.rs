@@ -5929,6 +5929,13 @@ pub(crate) async fn claim_into(
         KernelClaimDecision::ClaimFromOpen | KernelClaimDecision::DelegateToFsm => {}
     }
     *task = apply(task, Status::InProgress, &ctx).map_err(|e| format!("ERROR: {}", e))?;
+    // The claim is stamped with its own move, which a takeover's release
+    // precedes: read_claim takes a release after the claim for an older
+    // daemon's.
+    let at = task
+        .task_field("updated_at")
+        .and_then(Value::as_str)
+        .map_or(at, String::from);
     let (scope_root, scope) = scope.await?;
     let obj = task_obj_mut(&mut task.payload);
     if !real {
