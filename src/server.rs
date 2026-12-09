@@ -5400,6 +5400,10 @@ pub(crate) async fn embed_dedup_and_upsert(
         }
     }
 
+    // Pair features for the top duplicate, captured with the observation so
+    // the trainer never has to re-derive them from payload hashes.
+    let mut top_pair_features: Option<[f32; 6]> = None;
+
     // Raw-distance candidates (model judgment path).
     if let Some(checker) = dedup {
         let limit = checker.config.max_candidates.max(1);
@@ -5450,6 +5454,15 @@ pub(crate) async fn embed_dedup_and_upsert(
                 if let Some(duplicates) = checker.check_duplicates(payload, &search_results).await {
                     if !duplicates.is_empty() {
                         let dup = &duplicates[0];
+                        if let Some(candidate) = search_results
+                            .iter()
+                            .find(|c| c.id == dup.existing_memory_id)
+                        {
+                            top_pair_features =
+                                Some(crate::judgment::laya_onnx::compute_pair_features(
+                                    payload, candidate, None,
+                                ));
+                        }
                         let raw_dist = filtered
                             .iter()
                             .find(|c| c.id == dup.existing_memory_id)
@@ -5605,6 +5618,7 @@ pub(crate) async fn embed_dedup_and_upsert(
                     result_memory_id: Some(new_id.clone()),
                     input_payload_hash,
                     candidates: std::mem::take(&mut observed_candidates),
+                    pair_features: top_pair_features,
                     embedder_id: emb.embedder_id().to_string(),
                     embedder_dimensions: emb.dimensions(),
                     selected_provider,

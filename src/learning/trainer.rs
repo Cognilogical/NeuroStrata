@@ -64,15 +64,17 @@ pub struct LinearModel {
 
 /// Deterministic mapping of a legacy scalar score into the 6-feature space.
 /// The old score was a similarity proxy (vector distance complement or
-/// Jaccard-ish token overlap), so every similarity feature tracks it and the
-/// length feature is neutral-positive. Documented, finite, and RNG-free.
+/// Jaccard-ish token overlap) over one observed signal, so it lands on the
+/// similarity feature it measured and every unobserved feature is zero. The
+/// earlier correlated fan-out (`[s, s, s*0.8, ...]`) invented agreement the
+/// data never showed.
 pub fn legacy_score_to_features(score: f32) -> [f32; 6] {
     let s = if score.is_finite() {
         score.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    [s, s, s * 0.8, s * 0.8, (0.5 + s * 0.5).clamp(0.0, 1.0), 0.0]
+    [s, 0.0, 0.0, 0.0, 0.0, 0.0]
 }
 
 /// The 6 features a training example contributes; legacy rows are mapped.
@@ -97,10 +99,8 @@ pub fn parse_pair_training_example(value: &serde_json::Value) -> Option<PairTrai
                 .or_else(|| value.get("outcome").and_then(|v| v.as_str()))
                 .and_then(duplicate_label_from_wording)
         })?;
-    let features = value
-        .get("features")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| {
+    let parse_features = |key: &str| -> Option<[f32; 6]> {
+        value.get(key).and_then(|v| v.as_array()).and_then(|arr| {
             if arr.len() != 6 {
                 return None;
             }
@@ -112,7 +112,9 @@ pub fn parse_pair_training_example(value: &serde_json::Value) -> Option<PairTrai
                 }
             }
             Some(out)
-        });
+        })
+    };
+    let features = parse_features("features").or_else(|| parse_features("pair_features"));
     let score = value
         .get("score")
         .and_then(|v| v.as_f64())
@@ -626,6 +628,29 @@ impl Trainer {
                 }
             }
             let from_dataset = !training_examples.is_empty();
+            // Real 6-feature rows are the only evidence that can certify the
+            // full pair schema. Legacy scalar rows observe one feature; the
+            // mapping keeps that honest, and a scalar-only dataset stays
+            // proxy-tier (shadow-only).
+            let held_out_eval_raw: Option<Vec<PairTrainingExample>> =
+                dataset_dir.as_ref().and_then(|dir| {
+                    for fallback_file in ["gold_eval.jsonl", "eval.jsonl"] {
+                        let path = dir.join(fallback_file);
+                        if path.exists() {
+                            let examples = read_training_examples(&path);
+                            if !examples.is_empty() {
+                                return Some(examples);
+                            }
+                        }
+                    }
+                    None
+                });
+            let all_rows_have_real_features = from_dataset
+                && training_examples.iter().all(|ex| ex.features.is_some())
+                && held_out_eval_raw
+                    .as_ref()
+                    .map(|rows| rows.iter().all(|ex| ex.features.is_some()))
+                    .unwrap_or(true);
             let effective_examples: Vec<([f32; 6], bool)> = if from_dataset {
                 training_examples
                     .iter()
@@ -672,7 +697,13 @@ impl Trainer {
                 "bias": model.bias,
                 "temperature": fitted_temp,
                 "pair_count": effective_examples.len(),
-                "source": "builtin_logistic_regression_v1",
+                "source": if all_rows_have_real_features {
+                    "builtin_logistic_regression_v1"
+                } else if from_dataset {
+                    "builtin_scalar_similarity_proxy"
+                } else {
+                    "builtin_proxy_fixture"
+                },
             });
             std::fs::write(
                 cand_dir.join("calibration.json"),
@@ -682,7 +713,7 @@ impl Trainer {
             let manifest = serde_json::json!({
                 "embedder_id": "laya",
                 "model_version": version,
-                "calibration_tier": if from_dataset { "DatasetCalibrated" } else { "ProxyInternal" },
+                "calibration_tier": if all_rows_have_real_features { "DatasetCalibrated" } else { "ProxyInternal" },
                 "temperature": fitted_temp,
                 "pair_count": effective_examples.len(),
                 "model_sha256": model_sha256,
@@ -698,20 +729,10 @@ impl Trainer {
             // Every held-out row is projected through the fitted model first so
             // the report measures the deployed scoring path.
             let held_out_eval_examples: Option<Vec<([f32; 6], bool)>> =
-                dataset_dir.as_ref().and_then(|dir| {
-                    for fallback_file in ["gold_eval.jsonl", "eval.jsonl"] {
-                        let path = dir.join(fallback_file);
-                        if path.exists() {
-                            let examples: Vec<([f32; 6], bool)> = read_training_examples(&path)
-                                .iter()
-                                .map(|ex| (example_to_features(ex), ex.label))
-                                .collect();
-                            if !examples.is_empty() {
-                                return Some(examples);
-                            }
-                        }
-                    }
-                    None
+                held_out_eval_raw.as_ref().map(|rows| {
+                    rows.iter()
+                        .map(|ex| (example_to_features(ex), ex.label))
+                        .collect()
                 });
             let (eval_examples, suite_name) = match (held_out_eval_examples, from_dataset) {
                 (Some(eval), _) => (eval, "dataset_eval".to_string()),
@@ -1128,11 +1149,100 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(manifest["calibration_tier"], "DatasetCalibrated");
+        // Score-only rows observe just vector similarity, so the bundle is a
+        // scalar proxy: it must never claim full-schema calibration.
+        assert_eq!(manifest["calibration_tier"], "ProxyInternal");
         assert_eq!(manifest["pair_count"], 2);
         // Real fit: both pairs are well-separated from 0.5, so the optimizer
         // sharpens to the lower bound of the search range.
         assert!((manifest["temperature"].as_f64().unwrap() - 0.1).abs() < 1e-6);
+    }
+
+    /// A legacy scalar score observes only vector similarity. Projecting it
+    /// onto all six features invented correlations the data never showed and
+    /// promoted the result to DatasetCalibrated; the honest projection keeps
+    /// the scalar on feature 0, zeros the unobserved features, and stays
+    /// proxy-tier (shadow-only).
+    #[tokio::test]
+    async fn score_only_rows_train_a_scalar_model_and_stay_proxy_tier() {
+        let tmp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp_dir.path().join("train.jsonl"),
+            "{\"score\": 0.9, \"label\": true}\n{\"score\": 0.1, \"label\": false}\n",
+        )
+        .unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("python"),
+            laya_train: PathBuf::from("laya-train"), // relative => builtin path
+            model_cache: tmp_dir.path().to_path_buf(),
+        }));
+        t.train_candidate(&"v4.0.0".to_string())
+            .await
+            .expect("score-only rows still train a scalar model");
+        let cand = tmp_dir.path().join("candidates/v4.0.0");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cand.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest["calibration_tier"], "ProxyInternal",
+            "a scalar score cannot certify the full pair schema"
+        );
+        let calibration: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cand.join("calibration.json")).unwrap())
+                .unwrap();
+        let weights: Vec<f64> = calibration["weights"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_f64().unwrap())
+            .collect();
+        assert_eq!(weights.len(), 6);
+        assert!(
+            weights[0].abs() > 0.0,
+            "the observed similarity feature carries the fit: {weights:?}"
+        );
+        for (i, w) in weights.iter().enumerate().skip(1) {
+            assert_eq!(
+                *w, 0.0,
+                "unobserved feature {i} must carry no invented weight: {weights:?}"
+            );
+        }
+    }
+
+    /// Real training rows are not enough: a held-out eval row that only has a
+    /// scalar score means the report cannot measure the full schema, so the
+    /// bundle must stay proxy-tier too.
+    #[tokio::test]
+    async fn score_only_eval_rows_demote_real_feature_training_to_proxy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&model_cache).unwrap();
+        let dataset = tmp.path().join("dataset").join("v5.0.0");
+        std::fs::create_dir_all(&dataset).unwrap();
+        std::fs::write(
+            dataset.join("train.jsonl"),
+            "{\"features\":[0.9,0.9,0.8,0.9,0.9,1.0],\"label\":true}\n{\"features\":[0.1,0.05,0.02,0.1,0.4,0.0],\"label\":false}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dataset.join("eval.jsonl"),
+            "{\"score\":0.6,\"label\":true}\n",
+        )
+        .unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("/nonexistent/python"),
+            laya_train: PathBuf::from("/nonexistent/laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        t.train_candidate(&"v5.0.0".to_string()).await.unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(model_cache.join("candidates/v5.0.0/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest["calibration_tier"], "ProxyInternal",
+            "a scalar-only eval row cannot certify the full pair schema"
+        );
     }
 
     #[test]
@@ -1340,16 +1450,22 @@ mod tests {
         let path = tmp.path().join("pairs.jsonl");
         std::fs::write(
             &path,
-            "{\"score\":0.9,\"label\":true}\n{\"features\":[0.1,0.2,0.3,0.4,0.5,0.6],\"label\":false}\n",
+            "{\"score\":0.9,\"label\":true}\n{\"features\":[0.1,0.2,0.3,0.4,0.5,0.6],\"label\":false}\n{\"pair_features\":[0.7,0.1,0.0,0.2,0.3,0.4],\"label\":true}\n",
         )
         .unwrap();
         let examples = read_training_examples(&path);
-        assert_eq!(examples.len(), 2);
+        assert_eq!(examples.len(), 3);
         assert_eq!(examples[0].score, Some(0.9));
         assert!(examples[0].features.is_none());
         assert!(examples[0].label);
         assert_eq!(examples[1].features, Some([0.1, 0.2, 0.3, 0.4, 0.5, 0.6]));
         assert!(!examples[1].label);
+        assert_eq!(
+            examples[2].features,
+            Some([0.7, 0.1, 0.0, 0.2, 0.3, 0.4]),
+            "a recorded observation's pair_features are training features"
+        );
+        assert!(examples[2].label);
     }
 
     #[tokio::test]

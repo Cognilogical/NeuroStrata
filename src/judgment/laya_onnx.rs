@@ -362,9 +362,9 @@ impl LayaOnnxProvider {
 
     /// Whether this model may gate (block) a memory write, per the dedup
     /// policy: Gold tier + currently-active version + bare standalone add.
-    /// A stub bundle without explicit calibration never gates.
+    /// A stub bundle never gates, with or without explicit calibration.
     pub fn may_block(&self, active_version: Option<&str>, is_bare_standalone_add: bool) -> bool {
-        if self.is_stub_model && self.calibration.is_none() {
+        if self.is_stub_model {
             return false;
         }
         crate::judgment::policy::model_may_block(
@@ -1805,6 +1805,42 @@ mod tests {
         assert!(p.is_stub_model());
         assert_eq!(p.temperature(), 1.5, "calibration temperature wins");
         assert!(!p.may_block(Some("v1"), true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A calibrated stub is still a stub: it may score in shadow, but it must
+    /// never gate a write, even when its manifest claims Gold and the version
+    /// is active.
+    #[tokio::test]
+    async fn calibrated_stub_bundle_remains_shadow_and_never_blocks_writes() {
+        let dir = std::env::temp_dir().join(format!("ns-laya-stub-gold-{}", uuid::Uuid::new_v4()));
+        test_bundle(
+            &dir,
+            serde_json::json!({
+                "embedder_id": "laya",
+                "model_version": "v1",
+                "calibration_tier": "GoldShipped"
+            }),
+            b"stub",
+            Some(serde_json::json!({
+                "weights": [1.0, 0.5, 0.25, 0.25, 0.1, 0.1],
+                "bias": -0.2,
+                "temperature": 1.0
+            })),
+        );
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let p = LayaOnnxProvider::load(&dir, sem).expect("calibrated stub bundle loads");
+        assert!(p.is_stub_model());
+        assert!(p.has_calibration());
+        assert_eq!(
+            p.calibration_tier(),
+            crate::judgment::CalibrationTier::Gold,
+            "the manifest tier is Gold; the stub check is what must refuse gating"
+        );
+        assert!(
+            !p.may_block(Some("v1"), true),
+            "a stub model is shadow-only even when calibrated, Gold-tier and active"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

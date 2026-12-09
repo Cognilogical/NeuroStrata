@@ -123,6 +123,23 @@ fn trimmed_span(raw_start: usize, raw: &str) -> Option<(usize, usize, String)> {
     Some((raw_start + lead, raw_start + raw.len() - trail, stripped))
 }
 
+/// Map every byte position of `text` to its character (Unicode scalar) index.
+/// Positions inside a multibyte scalar map to that scalar's index; callers only
+/// index char boundaries (tokenizer and `char_indices` offsets are boundaries).
+fn char_index_by_byte(text: &str) -> Vec<usize> {
+    let mut map = vec![0usize; text.len() + 1];
+    let mut chars = 0usize;
+    for (byte, ch) in text.char_indices() {
+        map[byte] = chars;
+        for interior in byte + 1..byte + ch.len_utf8() {
+            map[interior] = chars;
+        }
+        chars += 1;
+    }
+    map[text.len()] = chars;
+    map
+}
+
 /// Extract capitalised entity-candidate phrases from text.
 ///
 /// Multi-word phrases: consecutive capitalised words (first char uppercase)
@@ -136,6 +153,7 @@ fn trimmed_span(raw_start: usize, raw: &str) -> Option<(usize, usize, String)> {
 pub fn extract_candidates(text: &str) -> Vec<GlinerCandidate> {
     let mut candidates = Vec::new();
     let tokens = token_spans(text);
+    let char_index = char_index_by_byte(text);
     let mut i = 0;
 
     while i < tokens.len() {
@@ -207,8 +225,8 @@ pub fn extract_candidates(text: &str) -> Vec<GlinerCandidate> {
             score: 1.0,
             review_only: true,
             extractor: default_extractor(),
-            start_offset,
-            end_offset,
+            start_offset: char_index[start_offset],
+            end_offset: char_index[end_offset],
         });
 
         i = j;
@@ -520,6 +538,7 @@ impl GlinerEngine {
                                         ) {
                                             Some(spans) if !spans.is_empty() => {
                                                 let spans = greedy_nms(spans, 1);
+                                                let char_index = char_index_by_byte(text);
                                                 let mut candidates: Vec<GlinerCandidate> =
                                                     Vec::new();
                                                 for span in spans {
@@ -548,8 +567,8 @@ impl GlinerEngine {
                                                         score: span.score.clamp(0.0, 1.0),
                                                         review_only: true,
                                                         extractor: "gliner-onnx".to_string(),
-                                                        start_offset: s0,
-                                                        end_offset: e1,
+                                                        start_offset: char_index[s0],
+                                                        end_offset: char_index[e1],
                                                     });
                                                 }
                                                 candidates.sort_by(|a, b| {
@@ -698,6 +717,41 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Jones"));
         assert!(texts.iter().all(|t| !t.ends_with(',')));
         assert!(texts.iter().all(|t| !t.ends_with('.')));
+    }
+
+    /// `start_offset`/`end_offset` are documented as character offsets, so a
+    /// multibyte UTF-8 prefix must not shift them like byte offsets would.
+    #[test]
+    fn gliner_multibyte_utf8_prefix_returns_char_offsets_matching_span_text() {
+        let text = "Café résumé — Alice Cooper works at Acme.";
+        let cands = extract_candidates(text);
+        let alice = cands
+            .iter()
+            .find(|c| c.text == "Alice Cooper")
+            .expect("Alice Cooper extracted");
+        assert_eq!(
+            text.chars()
+                .skip(alice.start_offset)
+                .take(alice.end_offset - alice.start_offset)
+                .collect::<String>(),
+            alice.text,
+            "character offsets must slice back to the span text"
+        );
+        // With the multibyte prefix, byte and char offsets necessarily differ;
+        // a byte-offset implementation would land past "Alice Cooper".
+        let byte_start = text.find("Alice Cooper").expect("byte start");
+        assert_ne!(
+            alice.start_offset, byte_start,
+            "the multibyte prefix must make char and byte offsets diverge"
+        );
+        for cand in &cands {
+            let sliced: String = text
+                .chars()
+                .skip(cand.start_offset)
+                .take(cand.end_offset - cand.start_offset)
+                .collect();
+            assert_eq!(sliced, cand.text, "candidate {cand:?}");
+        }
     }
 
     #[test]
