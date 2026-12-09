@@ -1439,6 +1439,127 @@ async fn add_task_decisions(
     }
 }
 
+/// How far back `related_rulings` looks for a note.
+const RELATED_RULINGS_DAYS: i64 = 14;
+/// How many notes `related_rulings` lists at most.
+const RELATED_RULINGS_MAX: usize = 5;
+
+/// The ids a task row names as its container (`contained_by`, one id or a list).
+fn task_parents(payload: &MemoryPayload) -> Vec<&str> {
+    match payload.metadata.get("contained_by") {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(ids)) => ids.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn task_labels(payload: &MemoryPayload) -> Vec<&str> {
+    payload
+        .metadata
+        .get("task")
+        .and_then(|t| t.get("labels"))
+        .and_then(Value::as_array)
+        .map(|l| l.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// `related_rulings` for `task_claim` and `task_get`: notes that
+/// [`crate::task::intent::detect_ruling_signals`] flags, written in the last
+/// [`RELATED_RULINGS_DAYS`] days on other live tasks that share a label or a
+/// parent with `task_id`, or are its parent or child. Newest first, at most
+/// [`RELATED_RULINGS_MAX`], each note whole. Notes are not searched, so a
+/// ruling made under a sibling task would otherwise not reach the session
+/// that picks this one up.
+async fn related_rulings(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+) -> Result<Vec<Value>, String> {
+    let rows = store
+        .list(namespace, None, Some("task"))
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(this) = rows.iter().find(|r| r.id == task_id) else {
+        return Ok(Vec::new());
+    };
+    let labels = task_labels(&this.payload);
+    let parents = task_parents(&this.payload);
+    let now = chrono::Utc::now();
+    let since = now - chrono::Duration::days(RELATED_RULINGS_DAYS);
+    let mut found: Vec<(chrono::DateTime<chrono::Utc>, Value)> = Vec::new();
+    for row in &rows {
+        if row.id == task_id
+            || !gate::is_task(row)
+            || gate::is_retired(&row.payload.metadata, now.timestamp())
+        {
+            continue;
+        }
+        let their_parents = task_parents(&row.payload);
+        let related = task_labels(&row.payload).iter().any(|l| labels.contains(l))
+            || their_parents.iter().any(|p| parents.contains(p))
+            || parents.contains(&row.id.as_str())
+            || their_parents.contains(&task_id);
+        if !related {
+            continue;
+        }
+        let history = row
+            .payload
+            .metadata
+            .get("task")
+            .and_then(|t| t.get("history"))
+            .and_then(Value::as_array);
+        for entry in history.into_iter().flatten() {
+            let Some(note) = entry.get("note").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(at) = entry
+                .get("at")
+                .and_then(Value::as_str)
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&chrono::Utc))
+            else {
+                continue;
+            };
+            if at < since || crate::task::intent::detect_ruling_signals(note).is_empty() {
+                continue;
+            }
+            found.push((
+                at,
+                json!({
+                    "task_id": row.id,
+                    "title": row.payload.content,
+                    "at": entry.get("at"),
+                    "note": note,
+                }),
+            ));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.truncate(RELATED_RULINGS_MAX);
+    Ok(found.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Puts `related_rulings` on a claim or get reply: present (`[]` when none)
+/// when the task rows could be read; left out, with a warning logged, when
+/// they could not, so the reply itself never fails on it.
+async fn add_related_rulings(
+    reply: &mut Value,
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+) {
+    match related_rulings(store, namespace, task_id).await {
+        Ok(list) => {
+            if let Some(obj) = reply.as_object_mut() {
+                obj.insert("related_rulings".to_string(), json!(list));
+            }
+        }
+        Err(e) => {
+            tracing::warn!(task = task_id, error = %e, "related_rulings: could not list tasks");
+        }
+    }
+}
+
 /// The active task's payload with the entries of its cached
 /// `subagent_prompt_injection` left out that quote a memory retired since the
 /// claim (superseded, expired or archived): memory entries naming it and
@@ -6365,6 +6486,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
                 // read: other claims need not wait for it.
                 drop(_claim_guard);
                 add_task_decisions(&mut body, &store, &namespace, &id).await;
+                add_related_rulings(&mut body, &store, &namespace, &id).await;
                 return encode(&body);
             }
             Ok(ClaimOutcome::Claimed {
@@ -6490,6 +6612,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     });
     drop(_claim_guard);
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
+    add_related_rulings(&mut reply, &store, &namespace, &id).await;
     if let Some(hint) = hint_root
         .as_deref()
         .and_then(|root| crate::root_marker::root_hint(&namespace, root))
@@ -7048,6 +7171,7 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
     );
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
+    add_related_rulings(&mut reply, &store, &namespace, &id).await;
     encode(&reply)
 }
 
@@ -16758,6 +16882,147 @@ exit 0
             )
             .await
             .expect("seed a memory");
+    }
+
+    const SLOW_CI_RULING: &str = "Owner: go upstream without waiting for fork CI; builds are slow";
+
+    async fn create_related_task(
+        store: &Arc<dyn VectorStore>,
+        title: &str,
+        extra: Value,
+    ) -> String {
+        let mut args = json!({ "namespace": "MyProj", "title": title });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let reply = handle_task_create(args, emb(), store.clone()).await;
+        let parsed: Value = serde_json::from_str(&reply)
+            .unwrap_or_else(|e| panic!("create failed: {reply} -- {e}"));
+        parsed["id"].as_str().expect("id").to_string()
+    }
+
+    /// Adds `note` to task `id`, dated `days_ago` days back.
+    async fn add_dated_note(store: &Arc<dyn VectorStore>, id: &str, note: &str, days_ago: i64) {
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": note }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (vector, mut payload) = store.get("MyProj", id).await.unwrap().unwrap();
+        let at = (chrono::Utc::now() - chrono::Duration::days(days_ago)).to_rfc3339();
+        let history = payload.metadata["task"]["history"].as_array_mut().unwrap();
+        history.last_mut().unwrap()["at"] = json!(at);
+        store.upsert("MyProj", id, vector, payload).await.unwrap();
+    }
+
+    fn ruling_notes(reply: &Value) -> Vec<String> {
+        reply["related_rulings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("related_rulings missing: {reply}"))
+            .iter()
+            .map(|r| r["note"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// An owner ruling written as a note on a sibling task (shared label)
+    /// reaches whoever claims or reads this task, whole, with its task id,
+    /// title and time; a plain progress note and an unrelated task's ruling
+    /// do not.
+    #[tokio::test]
+    async fn claim_and_get_list_ruling_notes_from_related_tasks() {
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "task a", json!({ "labels": ["x", "y"] })).await;
+        let b = create_related_task(&store, "task b", json!({ "labels": ["y"] })).await;
+        let other = create_related_task(&store, "unrelated", json!({ "labels": ["z"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        add_dated_note(&store, &a, "ran the tests, all green", 0).await;
+        add_dated_note(&store, &other, "Owner: decided to squash merge commits", 0).await;
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store.clone()).await,
+        )
+        .unwrap();
+        assert_eq!(ruling_notes(&read), [SLOW_CI_RULING], "{read}");
+        let entry = &read["related_rulings"][0];
+        assert_eq!(entry["task_id"], json!(a));
+        assert_eq!(entry["title"], json!("task a"));
+        assert!(entry["at"].is_string(), "{read}");
+
+        let claimed: Value = serde_json::from_str(
+            &handle_task_claim(
+                json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "ses_b" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(ruling_notes(&claimed), [SLOW_CI_RULING], "{claimed}");
+        // A repeat claim by the holder lists them too, as task_decisions does.
+        let again: Value = serde_json::from_str(
+            &handle_task_claim(
+                json!({ "namespace": "MyProj", "id": b, "assignee": "agent-b", "session_id": "ses_b" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(ruling_notes(&again), [SLOW_CI_RULING], "{again}");
+    }
+
+    /// A parent's ruling reaches its child, and a sibling under the same
+    /// parent counts as related without a shared label.
+    #[tokio::test]
+    async fn related_rulings_follow_the_parent() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_related_task(&store, "epic", json!({})).await;
+        let c1 = create_related_task(&store, "child one", json!({ "parent_id": parent })).await;
+        let c2 = create_related_task(&store, "child two", json!({ "parent_id": parent })).await;
+        add_dated_note(&store, &parent, SLOW_CI_RULING, 2).await;
+        add_dated_note(&store, &c2, "Owner: decided to keep the old wire format", 1).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": c1, "namespace": "MyProj" }), store.clone()).await,
+        )
+        .unwrap();
+        assert_eq!(
+            ruling_notes(&read),
+            ["Owner: decided to keep the old wire format", SLOW_CI_RULING],
+            "{read}"
+        );
+    }
+
+    /// Only the last 14 days count, and at most five notes come back, newest
+    /// first.
+    #[tokio::test]
+    async fn related_rulings_are_recent_newest_first_and_capped() {
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "task a", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "task b", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, "Owner: old ruling, decided long ago", 15).await;
+        let empty: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store.clone()).await,
+        )
+        .unwrap();
+        assert_eq!(ruling_notes(&empty), Vec::<String>::new(), "{empty}");
+
+        for day in 1..=6 {
+            add_dated_note(
+                &store,
+                &a,
+                &format!("Owner: decided rule {day}; {SLOW_CI_RULING}"),
+                day,
+            )
+            .await;
+        }
+        let read: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store.clone()).await,
+        )
+        .unwrap();
+        let expected: Vec<String> = (1..=5)
+            .map(|day| format!("Owner: decided rule {day}; {SLOW_CI_RULING}"))
+            .collect();
+        assert_eq!(ruling_notes(&read), expected, "{read}");
     }
 
     fn decision_ids(reply: &Value) -> Vec<String> {
