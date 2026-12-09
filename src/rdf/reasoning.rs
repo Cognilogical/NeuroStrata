@@ -404,7 +404,7 @@ impl ReasoningProfile {
 
 /// Identifies the W3C OWL 2 RL rule that fired to produce an inferred triple.
 /// Serde tags match `crate::formal_kernel::KernelOwl2RlRuleId::as_str` exactly.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Owl2RlRuleId {
     /// prp-dom: (?p rdfs:domain ?c) ^ (?x ?p ?y) => (?x rdf:type ?c)
     #[serde(rename = "prp-dom")]
@@ -518,6 +518,43 @@ pub enum Owl2RlRuleId {
 }
 
 impl Owl2RlRuleId {
+    pub const ALL: [Owl2RlRuleId; 30] = [
+        Self::PrpDom,
+        Self::PrpRng,
+        Self::PrpTrp,
+        Self::PrpSymp,
+        Self::PrpInv,
+        Self::PrpSpo1,
+        Self::PrpSpo2,
+        Self::PrpEqp,
+        Self::CaxSco,
+        Self::CaxEqc,
+        Self::ClsHv,
+        Self::ClsSvf,
+        Self::ClsAvf,
+        Self::CaxDwViolation,
+        Self::OwlUniverse,
+        Self::ScmEqc,
+        Self::RdfsScoTrans,
+        Self::EqSym,
+        Self::EqTrans,
+        Self::EqRepS,
+        Self::EqRepP,
+        Self::EqRepO,
+        Self::ClsInt1,
+        Self::ClsInt2,
+        Self::ClsUni,
+        Self::RdfsContainer,
+        Self::ScmSpo,
+        Self::ScmEqp1,
+        Self::ScmEqp2,
+        Self::ClsOo,
+    ];
+
+    pub fn from_kernel_tag(tag: u8) -> Option<Self> {
+        Self::ALL.get(tag as usize).copied()
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::PrpDom => "prp-dom",
@@ -762,6 +799,19 @@ pub fn nt_triple(triple: &oxrdf::Triple) -> String {
         escape_nt(triple.predicate.as_str()),
         nt_term(&triple.object)
     )
+}
+
+fn parse_nt_triple(line: &str) -> Option<oxrdf::Triple> {
+    use oxttl::NTriplesParser;
+    let mut parser = NTriplesParser::new().for_reader(line.as_bytes());
+    match parser.next() {
+        Some(Ok(quad)) => Some(oxrdf::Triple::new(
+            quad.subject,
+            quad.predicate,
+            quad.object,
+        )),
+        _ => None,
+    }
 }
 
 /// Canonical material hashed into `certificate_sha256`. Covers the profile and
@@ -1220,8 +1270,10 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             target: &oxrdf::Term,
             path: &mut Vec<oxrdf::Triple>,
             visited: &mut HashSet<(usize, oxrdf::NamedOrBlankNode)>,
+            depth: usize,
         ) -> bool {
-            if hop == chain.len() {
+            const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
+            if hop == chain.len() || depth >= MAX_PRP_SPO2_CHAIN_DEPTH {
                 return false;
             }
             let last = hop + 1 == chain.len();
@@ -1245,7 +1297,16 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
                     continue;
                 }
                 path.push(m.clone());
-                if dfs_prp_spo2(g, chain, hop + 1, &next_nb, target, path, visited) {
+                if dfs_prp_spo2(
+                    g,
+                    chain,
+                    hop + 1,
+                    &next_nb,
+                    target,
+                    path,
+                    visited,
+                    depth + 1,
+                ) {
                     return true;
                 }
                 path.pop();
@@ -1265,6 +1326,7 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             &t.object,
             &mut members,
             &mut visited,
+            0,
         ) {
             continue;
         }
@@ -1562,10 +1624,13 @@ fn audit_scm_spo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         .into_iter()
         .filter(|p| !p.iter().any(|x| nt_triple(x) == concl_nt))
         .collect();
-    // Prefer grounded, acyclic witnesses (#585/#602): prefer candidates whose
-    // midpoint sits on a finite base-only rdfs:subPropertyOf chain s ->* mid ->* o,
-    // then shortest total grounded path length, then fewest non-base premises,
-    // then lexicographic premise tuple for determinism.
+    // scm-spo witness ranking (#585/#602, J-P2-1/J-P2-4/J-P2-6/J-P2-10):
+    // rank by groundedness preference, not proof of acyclicity. "Grounded"
+    // means each hop lies on a finite base-only rdfs:subPropertyOf path
+    // (s ->* mid and mid ->* o). When any grounded witness exists, discard
+    // ungrounded candidates so re-selection prefers finite/base-anchored
+    // evidence. Tie-break by total grounded path length, then fewest non-base
+    // premises, then lexicographic premise tuple for determinism.
     fn base_spo_distance(
         g: &AuditGraph,
         src: &oxrdf::NamedOrBlankNode,
@@ -1600,9 +1665,10 @@ fn audit_scm_spo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         }
         None
     }
-    let mut ranked = well_founded;
-    ranked.sort_by(|a, b| {
-        let key = |p: &Vec<oxrdf::Triple>| {
+    // Schwartzian transform: compute distance key once per candidate (J-P2-4).
+    let mut keyed: Vec<(bool, usize, usize, Vec<String>, Vec<oxrdf::Triple>)> = well_founded
+        .into_iter()
+        .map(|p| {
             let (d1, d2) = if p.len() == 2 {
                 let mid = term_to_nb(&p[0].object);
                 let d1 = base_spo_distance(g, &t.subject, &p[0].object);
@@ -1617,14 +1683,17 @@ fn audit_scm_spo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             let total = d1.unwrap_or(usize::MAX / 2) + d2.unwrap_or(usize::MAX / 2);
             let non_base = p.iter().filter(|x| !g.is_base(&nt_triple(x))).count();
             let lex = p.iter().map(nt_triple).collect::<Vec<_>>();
-            (!grounded, total, non_base, lex)
-        };
-        key(a).cmp(&key(b))
-    });
-    ranked
+            (!grounded, total, non_base, lex, p)
+        })
+        .collect();
+    if keyed.iter().any(|k| !k.0) {
+        keyed.retain(|k| !k.0);
+    }
+    keyed.sort_by(|a, b| (&a.0, a.1, a.2, &a.3).cmp(&(&b.0, b.1, b.2, &b.3)));
+    keyed
         .into_iter()
         .next()
-        .map(|p| mk_step(Owl2RlRuleId::ScmSpo, p, t))
+        .map(|(_, _, _, _, p)| mk_step(Owl2RlRuleId::ScmSpo, p, t))
 }
 
 /// eq-sym: sameAs(x,y) => sameAs(y,x). One premise.
@@ -1838,11 +1907,16 @@ fn audit_cls_uni(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
 
 /// cls-oo: T(c owl:oneOf L) ^ yi in L => T(yi rdf:type c).
 fn audit_cls_oo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    audit_cls_oo_with_stats(g, t).0
+}
+
+fn audit_cls_oo_with_stats(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<DerivationStep>, usize) {
     if t.predicate.as_str() != RDF_TYPE {
-        return None;
+        return (None, 0);
     }
     let t_subject_term = nb_to_term(&t.subject);
     let mut cand = Vec::new();
+    let mut max_arena: usize = 0;
     for ax in g.triples_with_pred(OWL_ONE_OF) {
         if nb_to_term(&ax.subject) != t.object {
             continue;
@@ -1850,29 +1924,47 @@ fn audit_cls_oo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         // Walk the RDF list, considering all matching rdf:first/rdf:rest arcs
         // (malformed multi-arcs) and emitting a proof per matching member arc
         // using only the prefix cells needed to reach that member (#585).
-        // Use a parent-pointer arena so prefixes are not cloned per cell; only the
-        // matching member's prefix is materialized (#602).
+        // Parent-pointer arena avoids per-node cloning (#602 J-P2-3). Fuel is
+        // charged per (first,rest) expansion pair (#618) so a single multi-arc
+        // list cell cannot push an unbounded number of arena entries. BFS
+        // (FIFO) explores shorter prefixes first. Cycle membership is checked
+        // by walking the parent chain (O(depth), no heap allocation per push).
         let mut arena: Vec<(oxrdf::Triple, oxrdf::Triple, Option<usize>)> = Vec::new();
-        let mut stack: Vec<(oxrdf::Term, Option<usize>, HashSet<String>)> =
-            vec![(ax.object.clone(), None, HashSet::new())];
-        let mut fuel = g.all.len().saturating_mul(4).saturating_add(16);
-        while let Some((cur, prefix_tail, visited)) = stack.pop() {
-            if fuel == 0 {
-                break;
-            }
-            fuel -= 1;
+        let mut queue: std::collections::VecDeque<(oxrdf::Term, Option<usize>)> =
+            std::collections::VecDeque::new();
+        queue.push_back((ax.object.clone(), None));
+        let fuel_budget = g.all.len().saturating_mul(4).saturating_add(16);
+        let mut fuel = fuel_budget;
+        let mut fuel_exhausted = false;
+        'bfs: while let Some((cur, prefix_tail)) = queue.pop_front() {
             if cur == named_term(RDF_NIL) {
                 continue;
             }
             let Some(cur_nb) = term_to_nb(&cur) else {
                 continue;
             };
-            let cur_key = nt_term(&cur);
-            if visited.contains(&cur_key) {
-                continue; // cyclic branch
+            // Cyclic branch guard: walk ancestor chain for current node.
+            // The immediate parent edge's object is always `cur` (it is how we
+            // arrived), so only the root and strictly earlier ancestors count
+            // as a revisit; a rest self-loop is a cycle too.
+            let mut seen_on_path = false;
+            if let Some(parent_idx) = prefix_tail {
+                let (_, parent_rest, _) = &arena[parent_idx];
+                if cur == ax.object || parent_rest.subject == cur_nb {
+                    seen_on_path = true;
+                }
+                let mut anc = arena[parent_idx].2;
+                while let Some(i) = anc {
+                    if arena[i].1.object == cur {
+                        seen_on_path = true;
+                        break;
+                    }
+                    anc = arena[i].2;
+                }
             }
-            let mut next_visited = visited.clone();
-            next_visited.insert(cur_key);
+            if seen_on_path {
+                continue;
+            }
 
             let firsts: Vec<oxrdf::Triple> = g
                 .triples_with_pred(RDF_FIRST)
@@ -1889,8 +1981,14 @@ fn audit_cls_oo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             }
             for first in &firsts {
                 for rest in &rests {
+                    if fuel == 0 {
+                        fuel_exhausted = true;
+                        break 'bfs;
+                    }
+                    fuel = fuel.saturating_sub(1);
                     let idx = arena.len();
                     arena.push((first.clone(), rest.clone(), prefix_tail));
+                    debug_assert!(arena.len() <= fuel_budget);
                     if first.object == t_subject_term {
                         let mut pairs: Vec<(oxrdf::Triple, oxrdf::Triple)> = Vec::new();
                         let mut cur_idx = Some(idx);
@@ -1907,12 +2005,20 @@ fn audit_cls_oo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
                         }
                         cand.push(premises);
                     }
-                    stack.push((rest.object.clone(), Some(idx), next_visited.clone()));
+                    queue.push_back((rest.object.clone(), Some(idx)));
                 }
             }
         }
+        if arena.len() > max_arena {
+            max_arena = arena.len();
+        }
+        if fuel_exhausted {
+            // Completeness is fuel-limited for this axiom: fail closed rather
+            // than claiming an exhaustive search (J-P2-7).
+            continue;
+        }
     }
-    pick_minimal_step(Owl2RlRuleId::ClsOo, cand, t)
+    (pick_minimal_step(Owl2RlRuleId::ClsOo, cand, t), max_arena)
 }
 
 /// Zero-premise universe axioms emitted by the engine (owl:Thing / owl:Class /
@@ -2080,6 +2186,105 @@ fn audit_disjointness_violations(g: &AuditGraph) -> Vec<DerivationStep> {
 
 /// Topologically order derivation steps (Kahn, lexicographic tie-break) so DAG
 /// order matches dependency order and the kernel continuity check is meaningful.
+/// Schematic verifier for a persisted step (J-P2-8): checks the step's own
+/// rule/premises/conclusion shape without re-running producer search.
+fn verify_step_schema(step: &DerivationStep) -> bool {
+    let concl = match parse_nt_triple(&step.conclusion) {
+        Some(t) => t,
+        None => return false,
+    };
+    let premises: Vec<oxrdf::Triple> = step
+        .premises
+        .iter()
+        .filter_map(|p| parse_nt_triple(p))
+        .collect();
+    if premises.len() != step.premises.len() {
+        return false;
+    }
+    let min = match step.rule {
+        Owl2RlRuleId::OwlUniverse => 0,
+        Owl2RlRuleId::ScmEqc
+        | Owl2RlRuleId::EqSym
+        | Owl2RlRuleId::RdfsContainer
+        | Owl2RlRuleId::ScmEqp1
+        | Owl2RlRuleId::ScmEqp2 => 1,
+        Owl2RlRuleId::PrpTrp
+        | Owl2RlRuleId::PrpSpo2
+        | Owl2RlRuleId::ClsHv
+        | Owl2RlRuleId::ClsSvf
+        | Owl2RlRuleId::CaxDwViolation
+        | Owl2RlRuleId::ClsOo => 3,
+        Owl2RlRuleId::ClsAvf
+        | Owl2RlRuleId::ClsInt1
+        | Owl2RlRuleId::ClsInt2
+        | Owl2RlRuleId::ClsUni => 4,
+        _ => 2,
+    };
+    if premises.len() < min {
+        return false;
+    }
+    let pred = concl.predicate.as_str();
+    let has_pred = |p: &str| premises.iter().any(|t| t.predicate.as_str() == p);
+    match step.rule {
+        Owl2RlRuleId::PrpDom => pred == RDF_TYPE && has_pred(RDFS_DOMAIN),
+        Owl2RlRuleId::PrpRng => pred == RDF_TYPE && has_pred(RDFS_RANGE),
+        Owl2RlRuleId::PrpSpo1 => has_pred(RDFS_SUBPROP_OF),
+        Owl2RlRuleId::PrpTrp => {
+            has_pred(RDF_TYPE)
+                && premises.iter().any(|t| {
+                    t.predicate.as_str() == RDF_TYPE && t.object == named_term(OWL_TRANSITIVE)
+                })
+        }
+        Owl2RlRuleId::PrpSymp => has_pred(RDF_TYPE),
+        Owl2RlRuleId::PrpInv => has_pred(OWL_INVERSE_OF),
+        Owl2RlRuleId::PrpSpo2 => has_pred(OWL_CHAIN_AXIOM),
+        Owl2RlRuleId::PrpEqp | Owl2RlRuleId::CaxSco | Owl2RlRuleId::CaxEqc => {
+            has_pred(pred)
+                || has_pred(OWL_EQUIV_PROP)
+                || has_pred(RDFS_SUBCLASS_OF)
+                || has_pred(OWL_EQUIV_CLASS)
+        }
+        Owl2RlRuleId::ClsHv => {
+            pred == RDF_TYPE && has_pred(OWL_HAS_VALUE) && has_pred(OWL_ON_PROPERTY)
+        }
+        Owl2RlRuleId::ClsSvf => {
+            pred == RDF_TYPE && has_pred(OWL_SOME_VALUES) && has_pred(OWL_ON_PROPERTY)
+        }
+        Owl2RlRuleId::ClsAvf => {
+            pred == RDF_TYPE && has_pred(OWL_ALL_VALUES) && has_pred(OWL_ON_PROPERTY)
+        }
+        Owl2RlRuleId::CaxDwViolation => {
+            pred == RDF_TYPE
+                && concl.object == named_term(OWL_NOTHING)
+                && has_pred(OWL_DISJOINT_WITH)
+        }
+        Owl2RlRuleId::OwlUniverse => {
+            pred == RDF_TYPE
+                && (concl.object == named_term(OWL_THING) || concl.object == named_term(OWL_CLASS))
+        }
+        Owl2RlRuleId::ScmEqc => pred == RDFS_SUBCLASS_OF && has_pred(OWL_EQUIV_CLASS),
+        Owl2RlRuleId::RdfsScoTrans | Owl2RlRuleId::ScmSpo => {
+            pred == RDFS_SUBPROP_OF || pred == RDFS_SUBCLASS_OF
+        }
+        Owl2RlRuleId::EqSym | Owl2RlRuleId::EqTrans => pred == OWL_SAME_AS,
+        Owl2RlRuleId::EqRepS | Owl2RlRuleId::EqRepP | Owl2RlRuleId::EqRepO => has_pred(OWL_SAME_AS),
+        Owl2RlRuleId::ClsInt1 | Owl2RlRuleId::ClsInt2 => {
+            pred == RDF_TYPE && has_pred(OWL_INTERSECTION_OF)
+        }
+        Owl2RlRuleId::ClsUni => pred == RDF_TYPE && has_pred(OWL_UNION_OF),
+        Owl2RlRuleId::RdfsContainer => {
+            has_pred(pred)
+                || premises
+                    .iter()
+                    .any(|t| is_container_membership_iri(t.predicate.as_str()))
+        }
+        Owl2RlRuleId::ScmEqp1 | Owl2RlRuleId::ScmEqp2 => {
+            pred == RDFS_SUBPROP_OF && has_pred(OWL_EQUIV_PROP)
+        }
+        Owl2RlRuleId::ClsOo => pred == RDF_TYPE && has_pred(OWL_ONE_OF),
+    }
+}
+
 fn topo_order_steps(
     steps: Vec<DerivationStep>,
     base_nt: &HashSet<String>,
@@ -2137,13 +2342,26 @@ fn topo_order_steps(
     }
 
     if out.len() != n {
-        // Cycle fallback: no step can make progress; append the unreachable
-        // remainder in original index order. Downstream independent
-        // certificate verification still fails closed on unavailable premises.
-        for (i, st) in steps.into_iter().enumerate() {
-            if !emitted[i] {
-                out.push(st);
-            }
+        // Cycle fallback (J-P2-1): no remaining step can make progress because
+        // the selected witness set contains a dependency cycle. Append the
+        // unreachable remainder deterministically by (grounded premise count,
+        // conclusion, premises) rather than arbitrary/hash order. Downstream
+        // independent certificate verification still fails closed when a
+        // required premise is unavailable in the reconstructed chain.
+        let mut remainder: Vec<(usize, String, Vec<String>, DerivationStep)> = steps
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !emitted[*i])
+            .map(|(_, st)| {
+                let grounded = st.premises.iter().filter(|p| base_nt.contains(*p)).count();
+                let concl = st.conclusion.clone();
+                let prem = st.premises.clone();
+                (grounded, concl, prem, st)
+            })
+            .collect();
+        remainder.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        for (_, _, _, st) in remainder {
+            out.push(st);
         }
     }
     Ok(out)
@@ -2200,6 +2418,15 @@ pub fn verify_persisted_certificate(
     audit_triples.extend_from_slice(inferred_triples);
     let graph = AuditGraph::new_with_base(audit_triples, base_triples.to_vec());
     for st in &certificate.steps {
+        if !verify_step_schema(st) {
+            return Err(ReasoningMaterializeError::KernelVerificationFailed {
+                reason: format!(
+                    "step for {} has invalid schematic shape for {}",
+                    st.conclusion,
+                    st.rule.as_str()
+                ),
+            });
+        }
         let conclusion = match inferred_triples
             .iter()
             .find(|t| nt_triple(t) == st.conclusion)
@@ -2255,20 +2482,20 @@ pub fn verify_persisted_certificate(
     let mut available = base_nt;
     let mut kernel_steps = Vec::with_capacity(certificate.steps.len());
     for st in &certificate.steps {
-        if st.premises.len() > u8::MAX as usize {
+        if st.premises.len() > u16::MAX as usize {
             return Err(ReasoningMaterializeError::KernelVerificationFailed {
                 reason: format!(
                     "step for {} has {} premises (kernel cap {})",
                     st.conclusion,
                     st.premises.len(),
-                    u8::MAX
+                    u16::MAX
                 ),
             });
         }
         let premises_available = st.premises.iter().all(|p| available.contains(p));
         kernel_steps.push(crate::formal_kernel::KernelCertificateStep {
             rule_tag: st.rule.to_kernel_tag(),
-            premise_count: st.premises.len() as u8,
+            premise_count: st.premises.len() as u16,
             premises_available,
         });
         available.insert(st.conclusion.clone());
@@ -3682,10 +3909,11 @@ mod tests {
                     "{case}: malformed intersection list must not produce a false entailment"
                 ),
                 Err(ReasoningMaterializeError::ProofUnavailable { triple, .. }) => {
-                    // Fail-closed is safe: the entailment was not certified/emitted.
-                    // It must not be the malformed-list entailment we care about,
-                    // except we accept fail-closed rejection of that exact triple.
-                    let _ = triple;
+                    assert_eq!(
+                        triple,
+                        nt_triple(&want),
+                        "{case}: fail-closed proof miss must reject the malformed cls-int1 entailment itself"
+                    );
                 }
                 Err(e) => panic!("{case}: unexpected error (not fail-closed proof miss): {e:?}"),
             }
@@ -3725,5 +3953,102 @@ mod tests {
             ],
             "missing-first",
         );
+    }
+
+    #[test]
+    fn audit_cls_oo_charges_fuel_per_expansion_pair_on_multi_arc_cell() {
+        // Single list node with 20 rdf:first and 20 rdf:rest arcs => 400 pairs.
+        // Fuel budget is g.all.len()*4+16; with ~42 triples this is < 200.
+        // The walk must stop at fuel budget, not after visiting the node once.
+        let mut base = vec![ex_tb("http://ex.org/C", OWL_ONE_OF, "http://ex.org/L0")];
+        for i in 0..20 {
+            base.push(ex_tb(
+                "http://ex.org/L0",
+                EX_FIRST,
+                &format!("http://ex.org/m{i}"),
+            ));
+            base.push(ex_tb(
+                "http://ex.org/L0",
+                EX_REST,
+                &format!("http://ex.org/n{i}"),
+            ));
+        }
+        let target = ex_tb("http://ex.org/m0", RDF_TYPE, "http://ex.org/C");
+        let g = AuditGraph::new(base.clone());
+        let fuel_budget = base.len().saturating_mul(4).saturating_add(16);
+        // Direct audit: should not loop/panic and should be bounded by fuel.
+        // With fuel < 400, the walk is truncated (fail-closed) for unexplored
+        // branches.
+        let (step, max_arena) = audit_cls_oo_with_stats(&g, &target);
+        assert!(fuel_budget < 20 * 20);
+        assert!(
+            max_arena <= fuel_budget,
+            "arena entries {} exceeded fuel budget {} (fuel must be charged per expansion pair)",
+            max_arena,
+            fuel_budget
+        );
+        // A proof found before exhaustion is still a sound positive witness
+        // (truncation only hides alternatives, it cannot invalidate one): every
+        // premise must be a real graph triple and the conclusion must be `target`.
+        if let Some(step) = step {
+            assert_eq!(step.rule, Owl2RlRuleId::ClsOo);
+            assert_eq!(step.conclusion, nt_triple(&target));
+            let base_nt: HashSet<String> = base.iter().map(nt_triple).collect();
+            assert!(
+                step.premises.iter().all(|p| base_nt.contains(p)),
+                "certified cls-oo proof must be grounded in graph triples"
+            );
+        }
+        // Fail-closed on truncation: a member the walk cannot reach within the
+        // fuel budget yields no proof. m19 is the last of 20 firsts, i.e. pair
+        // 381+, beyond the 180-pair budget.
+        let unreachable = ex_tb("http://ex.org/m19", RDF_TYPE, "http://ex.org/C");
+        let (late_step, _) = audit_cls_oo_with_stats(&g, &unreachable);
+        assert!(
+            late_step.is_none(),
+            "fuel-exhausted search must not claim a proof it never reached"
+        );
+    }
+
+    #[test]
+    fn owl2rl_rule_tag_round_trip_matches_kernel() {
+        for (idx, rule) in Owl2RlRuleId::ALL.iter().enumerate() {
+            let tag = rule.to_kernel_tag() as usize;
+            assert_eq!(tag, idx, "tag index drift for {}", rule.as_str());
+            let round = Owl2RlRuleId::from_kernel_tag(tag as u8).expect("round trip");
+            assert_eq!(&round, rule);
+            let k = crate::formal_kernel::kernel_rule_from_tag(tag as u8).expect("kernel tag");
+            assert_eq!(k.as_str(), rule.as_str(), "kernel/rust name drift");
+        }
+    }
+
+    #[test]
+    fn certify_owl_one_of_enumeration_with_130_members() {
+        // Regression #622: >u8::MAX premises (130 members => 1 axiom + 2*130 list triples = 261 premises)
+        // must be certifiable with u16 premise_count.
+        let members: Vec<String> = (0..130).map(|i| format!("http://ex.org/m{i}")).collect();
+        let member_refs: Vec<&str> = members.iter().map(|s| s.as_str()).collect();
+        let mut base = list_triples("http://ex.org/L", &member_refs);
+        base.push(ex_tb("http://ex.org/C", OWL_ONE_OF, "http://ex.org/L_c0"));
+        let target = ex_tb("http://ex.org/m129", RDF_TYPE, "http://ex.org/C");
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 200_000, ReasoningProfile::OwlRl)
+            .expect("130-member oneOf must certify with widened premise_count");
+        let nt = nt_triple(&target);
+        let step = out
+            .certificate
+            .steps
+            .iter()
+            .find(|st| st.conclusion == nt)
+            .expect("membership proof present");
+        assert_eq!(step.rule, Owl2RlRuleId::ClsOo);
+        assert!(
+            step.premises.len() > u8::MAX as usize,
+            "regression requires >255 premises, got {}",
+            step.premises.len()
+        );
+        // Persisted certificate must verify independently.
+        verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base)
+            .expect("persisted cert must verify for 130-member oneOf");
     }
 }
