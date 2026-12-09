@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import {
   mkdtempSync,
@@ -33,7 +32,8 @@ import plugin, {
   PREFETCH_LRU_CAP,
   SUBAGENT_CONTEXT_MARKER,
   buildSubagentContextHeader,
-  injectSubagentPrompt
+  injectSubagentPrompt,
+  wsProjectId
 } from './dist/index.js'
 
 function resetModuleState() {
@@ -761,9 +761,7 @@ test('UserPromptSubmit preserves typed edges in the working set', () => {
     )
     parent.working_set = {
       version: 1,
-      project_id: createHash('sha256')
-        .update(root.replace(/\\/g, '/').replace(/(?<=.)\/+$/u, ''), 'utf8')
-        .digest('hex'),
+      project_id: wsProjectId(root),
       namespace: 'gc-codex',
       session_id: 'ses-codex-gc',
       epoch: 0,
