@@ -17107,10 +17107,15 @@ exit 0
         .await;
         let refused = claim_as(&store, &id, "ses_b").await;
         assert!(refused.starts_with("ERROR"), "{refused}");
-        assert!(
-            refused.contains("the holder's last call was 1200s ago"),
-            "{refused}"
-        );
+        // A second can pass between the stamp and the refusal on a busy
+        // machine, so allow a few seconds over the stamped age.
+        let secs: u64 = refused
+            .split("the holder's last call was ")
+            .nth(1)
+            .and_then(|rest| rest.split("s ago").next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no holder's last call in: {refused}"));
+        assert!((1200..=1210).contains(&secs), "{refused}");
         assert!(!refused.contains("without an update"), "{refused}");
     }
 
