@@ -318,12 +318,17 @@ pub fn pack_golden_rules(
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut dropped = 0usize;
-    for rule in golden_rules {
+    for (idx, rule) in golden_rules.iter().enumerate() {
         let content = rule.payload.content.replace('\n', " ");
         let room = max_bytes.saturating_sub(used);
         // Charge the joining newline up front: every consumer renders one
         // line per entry, so a line that exactly fills the raw room would
         // still overrun the budget by its separator.
+        // J-8: once no room remains for even a minimal line, stop scanning.
+        if room <= 1 {
+            dropped += golden_rules.len().saturating_sub(idx);
+            break;
+        }
         let fits = |line: &str| line.len() + 1 <= room;
         let whole = render(rule, &content);
         let line = if fits(&whole) {
@@ -343,6 +348,11 @@ pub fn pack_golden_rules(
     (lines, dropped)
 }
 
+fn golden_rules_dropped_notice(dropped: usize) -> String {
+    // J-21: one canonical notice text across snapshot and session-start surfaces.
+    format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)")
+}
+
 /// The named session-start sections within one byte budget: `handoff_note`
 /// first, then `golden_rules` (whole rules while they fit, the rest by first
 /// sentence). This is the `active_session.json` pair a plugin injects.
@@ -355,9 +365,16 @@ pub fn session_start_sections(
         .map(|note| truncate_bytes(&note, SESSION_START_HANDOFF_MAX_BYTES))
         .filter(|note| !note.is_empty());
     let used = handoff.as_ref().map(|note| note.len() + 1).unwrap_or(0);
+    let budget = SESSION_START_SECTION_MAX_BYTES.saturating_sub(used);
+    // J-13: reserve room for a possible dropped notice so it is never silently lost.
+    let reserve = if golden_rules.is_empty() {
+        0
+    } else {
+        golden_rules_dropped_notice(golden_rules.len()).len() + 1
+    };
     let (mut golden, mut dropped) = pack_golden_rules(
         golden_rules,
-        SESSION_START_SECTION_MAX_BYTES.saturating_sub(used),
+        budget.saturating_sub(reserve),
         |r, snippet| format!("[{}] {}: {}", r.payload.memory_type, r.id, snippet),
     );
     if dropped > 0 {
@@ -366,7 +383,7 @@ pub fn session_start_sections(
         // they were delivered.
         let mut used = used + golden.iter().map(|line| line.len() + 1).sum::<usize>();
         loop {
-            let notice = format!("(+{dropped} more Golden Rules: call neurostrata_get_snapshot)");
+            let notice = golden_rules_dropped_notice(dropped);
             if used + notice.len() + 1 <= SESSION_START_SECTION_MAX_BYTES {
                 golden.push(notice);
                 break;
@@ -502,14 +519,53 @@ mod session_start_section_tests {
                 .is_some_and(|last| last.contains("more Golden Rules")),
             "dropped rules are named, not silently lost: {golden:?}"
         );
+        // J-13/J-21: the notice is the canonical text with the exact count.
+        let last = golden.last().expect("a last line");
+        let dropped: usize = last
+            .trim_start_matches("(+")
+            .split_whitespace()
+            .next()
+            .expect("a dropped count")
+            .parse()
+            .expect("a numeric dropped count");
+        assert_eq!(last, &golden_rules_dropped_notice(dropped));
     }
 
     #[test]
     fn format_golden_rules_section_reports_rules_left_out() {
-        let rules = [rule("a", &"x".repeat(4050)), rule("b", &"y".repeat(300))];
+        let rules = [rule("a", &"x".repeat(3850)), rule("b", &"y".repeat(2000))];
         let section = format_golden_rules_section(&rules);
         assert!(section.contains("`a`: "), "{section}");
         assert!(section.contains("more Golden Rules"), "{section}");
+    }
+
+    #[test]
+    fn format_golden_rules_section_keeps_header_and_notice_inside_the_budget() {
+        // J-3: the header and the dropped-rules notice are charged to the same
+        // 4096-byte budget as the rule lines.
+        let rules: Vec<SearchResult> = (0..80)
+            .map(|i| rule(&format!("r{i:02}"), &"word ".repeat(300)))
+            .collect();
+        let section = format_golden_rules_section(&rules);
+        assert!(
+            section.len() <= SESSION_START_SECTION_MAX_BYTES,
+            "section is {} bytes, over the {} budget",
+            section.len(),
+            SESSION_START_SECTION_MAX_BYTES
+        );
+        // J-13/J-21: the canonical notice names the exact dropped count.
+        let last = section.rsplit('\n').next().expect("a last line");
+        let dropped: usize = last
+            .trim_start_matches("  - (+")
+            .split_whitespace()
+            .next()
+            .expect("a dropped count")
+            .parse()
+            .expect("a numeric dropped count");
+        assert_eq!(
+            last,
+            format!("  - {}", golden_rules_dropped_notice(dropped))
+        );
     }
 
     #[test]
@@ -561,9 +617,50 @@ mod session_start_section_tests {
         ]));
         assert_eq!(latest_task_note(&blank_latest), None);
 
-        // A task with no history array yields None.
+        // #636: non-string note values are skipped (not coerced/panicked).
+        let non_string_notes = task_with_history(json!([
+            { "status": "open", "note": "real note" },
+            { "status": "in_progress", "note": 123 },
+            { "status": "in_progress", "note": true },
+            { "status": "in_progress", "note": {"a": 1} },
+            { "status": "in_progress", "note": ["x"] }
+        ]));
+        assert_eq!(
+            latest_task_note(&non_string_notes).as_deref(),
+            Some("real note")
+        );
+
+        // #644: non-object entries are skipped and scan order is positional
+        // (reverse array order), not timestamp order.
+        let positional_scan = task_with_history(json!([
+            { "status": "open", "at": "2026-06-03T00:00:00Z", "note": "older position" },
+            "raw",
+            42,
+            null,
+            { "status": "in_progress", "at": "2026-01-01T00:00:00Z", "note": "newer position despite older timestamp" }
+        ]));
+        assert_eq!(
+            latest_task_note(&positional_scan).as_deref(),
+            Some("newer position despite older timestamp")
+        );
+
+        // #638: A task with an empty history array yields None.
         let no_history = task_with_history(json!([]));
         assert_eq!(latest_task_note(&no_history), None);
+
+        // #638: missing task key and non-array history both yield None.
+        let missing_task = MemoryPayload {
+            content: "task work".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        assert_eq!(latest_task_note(&missing_task), None);
+        let non_array_history = task_with_history(json!("not-an-array"));
+        assert_eq!(latest_task_note(&non_array_history), None);
     }
 }
 
@@ -1306,28 +1403,31 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     if golden_rules.is_empty() {
         return String::new();
     }
-    let mut out = String::from("### Golden Rules (Global & Pinned — ALWAYS ENFORCED):");
-    let (lines, dropped) = pack_golden_rules(
-        golden_rules,
-        SESSION_START_SECTION_MAX_BYTES,
-        |r, snippet| {
-            format!(
-                "  - [{}] `{}`: {}",
-                r.payload.memory_type,
-                r.id,
-                snippet.replace('\n', " ")
-            )
-        },
-    );
+    let header = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
+    // J-3: the header and a possible dropped notice share the rule budget.
+    // Reserve the notice for the worst case (every rule dropped) so it can
+    // never be appended past the limit or silently lost (J-13, J-21).
+    let notice_reserve = golden_rules_dropped_notice(golden_rules.len()).len() + 5;
+    let budget = SESSION_START_SECTION_MAX_BYTES
+        .saturating_sub(header.len())
+        .saturating_sub(notice_reserve);
+    let (lines, dropped) = pack_golden_rules(golden_rules, budget, |r, snippet| {
+        format!(
+            "  - [{}] `{}`: {}",
+            r.payload.memory_type,
+            r.id,
+            snippet.replace('\n', " ")
+        )
+    });
+    let mut out = String::from(header);
     for line in lines {
         out.push('\n');
         out.push_str(&line);
     }
     if dropped > 0 {
-        out.push_str(&format!(
-            "\n  - (+{dropped} more Golden Rules: call neurostrata_get_snapshot)"
-        ));
+        out.push_str(&format!("\n  - {}", golden_rules_dropped_notice(dropped)));
     }
+    debug_assert!(out.len() <= SESSION_START_SECTION_MAX_BYTES);
     out
 }
 
@@ -18256,6 +18356,78 @@ exit 0
             after_second.get("handoff_note"),
             None,
             "a previous task's handoff_note must be removed when the new active task has no note"
+        );
+    }
+
+    // #634: whitespace-only trailing note must also drop the stale persisted handoff.
+    #[test]
+    fn persist_session_file_removes_stale_handoff_note_when_latest_note_is_whitespace_only() {
+        let root = git_checkout();
+        let task_with_note = MemoryPayload {
+            content: "first task".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses_1",
+                    "updated_at": "2026-06-01T00:00:00Z",
+                    "history": [
+                        { "status": "in_progress", "note": "previous task handoff" }
+                    ]
+                }
+            }),
+        };
+        persist_session_file_dropping_stale(
+            root.path(),
+            "MyProj",
+            &[],
+            Some(("MyProj-t1", &task_with_note)),
+            &[],
+            None,
+            &session_home_dirs(),
+        );
+        assert_eq!(
+            stored_session(root.path()).get("handoff_note"),
+            Some(&json!("previous task handoff"))
+        );
+
+        let task_whitespace_note = MemoryPayload {
+            content: "second task".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses_1",
+                    "updated_at": "2026-06-02T00:00:00Z",
+                    "history": [
+                        { "status": "open" },
+                        { "status": "in_progress", "note": "   \t\n  " }
+                    ]
+                }
+            }),
+        };
+        persist_session_file_dropping_stale(
+            root.path(),
+            "MyProj",
+            &[],
+            Some(("MyProj-t2", &task_whitespace_note)),
+            &[],
+            None,
+            &session_home_dirs(),
+        );
+        let after_second = stored_session(root.path());
+        assert_eq!(
+            after_second.get("handoff_note"),
+            None,
+            "whitespace-only latest note must not keep a stale handoff_note"
         );
     }
 

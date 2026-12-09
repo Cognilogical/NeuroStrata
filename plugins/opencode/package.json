@@ -27,9 +27,9 @@
     "node": ">=22"
   },
   "overrides": {
-    "tar": "8.0.2",
-    "cross-spawn": "7.1.1",
-    "glob": "14.0.6",
-    "minimatch": "11.0.10"
+    "tar": ">=8.0.2",
+    "cross-spawn": ">=7.1.1",
+    "glob": ">=14.0.6",
+    "minimatch": ">=11.0.10"
   }
 }

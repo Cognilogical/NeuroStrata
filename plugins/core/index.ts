@@ -2261,8 +2261,15 @@ export class NeuroStrataMCPClient {
     body: JsonRpcRequest,
     timeoutMs = this.timeoutMs
   ): Promise<JsonRpcResponse> {
+    // J-19: guard invalid timeout overrides (0/negative/NaN/Infinity).
+    const effectiveTimeoutMs =
+      typeof timeoutMs === 'number' &&
+      Number.isFinite(timeoutMs) &&
+      timeoutMs > 0
+        ? timeoutMs
+        : this.timeoutMs
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs)
     try {
       const response = await fetch(this.endpoint, {
         method: 'POST',
@@ -2275,7 +2282,7 @@ export class NeuroStrataMCPClient {
       return (await response.json()) as JsonRpcResponse
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError')
-        throw new Error(`request timed out after ${timeoutMs}ms`)
+        throw new Error(`request timed out after ${effectiveTimeoutMs}ms`)
       throw err
     } finally {
       clearTimeout(timer)
@@ -4751,7 +4758,8 @@ function wsGoldenProjection(node: WorkingSetNode, summary: string): string {
 function wsHandoffLine(activeSession: Record<string, unknown>): string {
   const note = wsNormalizedText(asString(activeSession.handoff_note) ?? '').trim()
   if (note === '') return ''
-  return `[NeuroStrata Handoff] ${wsTruncateUtf8(note, WORKING_SET_SUMMARY_MAX_BYTES)}\n`
+  // J-9: escape frame tokens like other frame lines.
+  return `[NeuroStrata Handoff] ${wsEscapeFrameToken(wsTruncateUtf8(note, WORKING_SET_SUMMARY_MAX_BYTES))}\n`
 }
 
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
@@ -4926,11 +4934,14 @@ export function renderWorkingSetFrame(
       const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
       goldenLines.push(manifest)
       // Rules the frame could not hold still arrive: each call renders the
-      // window after the last one. The rotation cursor advances on every tool
-      // cycle (turn_seq alone stalls when tool cycles are not turns), so later
-      // tool calls show the rules this one left out.
+      // window after the last one. rule_window_seq advances once per tool
+      // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
+      // turn_seq alone would stall), keeping the renderer pure.
       const availableBytes =
-        WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest)
+        WORKING_SET_MAX_FRAME_BYTES -
+        baseBytes -
+        Buffer.byteLength(manifest) -
+        workingLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
       const start =
         golden.length > 0
           ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
@@ -4938,11 +4949,20 @@ export function renderWorkingSetFrame(
       const rotated = [...golden.slice(start), ...golden.slice(0, start)]
       let deferredUsed = 0
       for (const node of rotated) {
-        const line = wsGoldenProjection(
+        // J-11: try a shorter projection instead of breaking on first oversize.
+        let summaryBudget = WORKING_SET_SUMMARY_MAX_BYTES
+        let line = wsGoldenProjection(
           node,
-          wsTruncateUtf8(node.summary, WORKING_SET_SUMMARY_MAX_BYTES)
+          wsTruncateUtf8(node.summary, summaryBudget)
         )
-        if (deferredUsed + Buffer.byteLength(line) > availableBytes) break
+        while (
+          deferredUsed + Buffer.byteLength(line) > availableBytes &&
+          summaryBudget > 0
+        ) {
+          summaryBudget = Math.floor(summaryBudget / 2)
+          line = wsGoldenProjection(node, wsTruncateUtf8(node.summary, summaryBudget))
+        }
+        if (deferredUsed + Buffer.byteLength(line) > availableBytes) continue
         goldenLines.push(line)
         deferredUsed += Buffer.byteLength(line)
       }
@@ -4998,18 +5018,24 @@ export function renderWorkingSetTier0Prefix(
   )
   let body = handoff + projections.join('')
   if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
+    // J-5/J-14/J-18(b): keep manifest ahead of/with a truncated handoff.
     const idsHash = wsSha(
       rules
         .map((rule) => rule.id)
         .sort()
         .join('\n')
     )
-    body = `${handoff}[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
+    const manifest = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`
+    let handoffLine = handoff
+    body = manifest + handoffLine
     while (
       Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES &&
-      body.length > 0
-    )
-      body = wsTruncateUtf8(body, Buffer.byteLength(body) - 1)
+      handoffLine.length > 0
+    ) {
+      handoffLine = wsTruncateUtf8(handoffLine, Math.max(0, Buffer.byteLength(handoffLine) - 1))
+      body = manifest + handoffLine
+    }
+    if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) body = manifest
   }
   const text = open + body + close
   return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
