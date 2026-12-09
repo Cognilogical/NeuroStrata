@@ -142,12 +142,12 @@ Both endpoints are singular and discoverable, are covered by the same auth middl
 
 Filesystem events and directory walks must agree on what is eligible, to avoid watch churn on ignored paths and to prevent indexing paths the walker would skip.
 
-**Contract:** extract a shared, pure predicate `is_ingest_eligible_path(path, root)` used by both:
+**Contract:** extract a shared predicate `is_ingest_eligible_path(path, root)` used by both:
 
 - the ingest walker/producer filter (replacing or delegating from the current inline `skipped_dirs` / skip logic in `src/parser/ingest.rs`), and
 - the watcher event filter in `src/ingest_watch.rs`.
 
-**Eligibility rules (concrete):** reject any path whose traversal is inside, or any component/name matches, the ingest skip set (currently including at least: `node_modules`, `target`, `vendor`, `.venv`, `venv`, `env`, `.env`, `dist`, `build`, `out`, `.dolt`, `.git`, `.next`, `.nuxt`, `__pycache__`, `.fastembed_cache`, `.idea`, `.vscode`, `coverage`), and reject LadybugDB/database files and transient store artifacts (e.g. `*.db`, `*.wal`, lock/checkpoint sidecars) anywhere under a registered root so the store does not trigger self-ingest loops. Accept only regular file/dir change events that would be considered by a normal ingest walk. The predicate is deterministic and side-effect free.
+**Eligibility rules (concrete):** only the part of the path below the root counts. Reject any path with a folder below the root whose name matches the ingest skip set (currently including at least: `node_modules`, `target`, `vendor`, `.venv`, `venv`, `env`, `.env`, `dist`, `build`, `out`, `.dolt`, `.git`, `.next`, `.nuxt`, `__pycache__`, `.fastembed_cache`, `.idea`, `.vscode`, `coverage`), and reject LadybugDB/database files and transient store artifacts (e.g. `*.db`, `*.wal`, lock/checkpoint sidecars) anywhere under a registered root so the store does not trigger self-ingest loops. Accept only regular file/dir change events that would be considered by a normal ingest walk. The skip set names folders, so the last part of the path counts only when it is not a regular file: a file called `build` or `env` is eligible. Only then does the predicate read the filesystem, with `symlink_metadata`, so a symlink never counts as a file. Hidden names (`.env`, `.git`) stay skipped even as files, because the walk never yields hidden entries. A path that no longer exists counts as a folder, so deleting `target/` or `dist/` does not start an ingest. The predicate writes nothing.
 
 ## 5. Persistence format (strict JSON)
 
