@@ -6425,6 +6425,8 @@ export async function runWorkingSetToolCycle(input: {
  * A subagent shares its parent's session id, so it must never take the only
  * copy of a changed rule: with `subagent` it gets the full frame on a changed
  * cycle or at its own session start, records nothing, and gets '' otherwise.
+ * Rules not yet marked sent go out on the main agent's next call, changed
+ * cycle or not.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included.
@@ -6451,10 +6453,19 @@ async function workingSetInjectionInner(
   if (!active) return ''
   const subagent = !!options?.subagent
   const sessionStart = !!options?.sessionStart
-  if (!sessionStart && !cycle.changed) return ''
+  if (subagent && !sessionStart && !cycle.changed) return ''
   const state = await loadWorkingSet(active)
   const parent = wsActiveParent(active)
   const full = renderWorkingSetFrame(state, parent)
+  // A subagent's cycle can take the frame change that carried a new rule; the
+  // main agent still owes that rule, so an unchanged cycle sends it then.
+  if (
+    !sessionStart &&
+    !cycle.changed &&
+    (full.goldenFingerprint === state.golden_injected_fingerprint ||
+      full.goldenFingerprint === wsSha(''))
+  )
+    return ''
   const fullText =
     typeof cycle.frame === 'string' && cycle.frame !== ''
       ? cycle.frame

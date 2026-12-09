@@ -11677,6 +11677,32 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
+  it('golden: a rule a subagent took is sent on the next unchanged main call', async () => {
+    const { root, scope, path } = setup('ns-gr-owed-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const sub = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { subagent: true }
+      )
+      assert.match(sub, /never skip the gate/)
+      const main = await mod.workingSetInjection(scope, { changed: false })
+      assert.match(main, /never skip the gate/)
+      assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('golden: a subagent session start gets the rules and marks nothing', async () => {
     const { root, scope, path } = setup('ns-gr-substart-')
     try {

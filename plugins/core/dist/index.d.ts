@@ -746,6 +746,8 @@ export declare function runWorkingSetToolCycle(input: {
  * A subagent shares its parent's session id, so it must never take the only
  * copy of a changed rule: with `subagent` it gets the full frame on a changed
  * cycle or at its own session start, records nothing, and gets '' otherwise.
+ * Rules not yet marked sent go out on the main agent's next call, changed
+ * cycle or not.
  *
  * It never throws: a Stop hook that fails blocks the turn end, so any error
  * falls back to the cycle's own frame, rules included.
