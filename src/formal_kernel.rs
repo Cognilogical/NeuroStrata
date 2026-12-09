@@ -2055,7 +2055,9 @@ impl KernelCertificateVerdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelCertificateStep {
     pub rule_tag: u8,
-    pub premise_count: u8,
+    /// Widened to u16 (#622) so owl:oneOf enumerations with >128 members
+    /// (and other N-ary witnesses up to 65,535 premises) remain certifiable.
+    pub premise_count: u16,
     pub premises_available: bool,
 }
 
@@ -2086,7 +2088,7 @@ pub const fn verify_derivation_certificate(
         match kernel_rule_from_tag(st.rule_tag) {
             None => return KernelCertificateVerdict::UnknownRule,
             Some(rule) => {
-                if st.premise_count < rule.min_premise_count() {
+                if st.premise_count < rule.min_premise_count() as u16 {
                     return KernelCertificateVerdict::PremiseCountMismatch;
                 }
             }
