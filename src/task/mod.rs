@@ -8846,17 +8846,29 @@ pub async fn handle_task_complete(
     // guards in the same commit_action_batch so a concurrent retire/delete cannot
     // slip between precheck and commit.
     {
-        let mut ac4_targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut ac4_targets: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+            std::collections::BTreeMap::new();
         for w in &batch_writes {
             for edge in crate::store::ladybug::edge_specs(&w.payload.metadata) {
                 if edge.target_id != id {
-                    ac4_targets.insert(edge.target_id);
+                    ac4_targets
+                        .entry(edge.target_id)
+                        .or_default()
+                        .push(w.payload.metadata.clone());
                 }
             }
         }
         for edge in &batch_edges {
             if edge.target != id {
-                ac4_targets.insert(edge.target.clone());
+                let src_meta = batch_writes
+                    .iter()
+                    .find(|w| w.id == edge.source)
+                    .map(|w| w.payload.metadata.clone())
+                    .unwrap_or_else(|| json!({}));
+                ac4_targets
+                    .entry(edge.target.clone())
+                    .or_default()
+                    .push(src_meta);
             }
         }
         // Rows this same batch creates (stub file nodes for declared targets)
@@ -8864,10 +8876,22 @@ pub async fn handle_task_complete(
         // not as pre-existing heads. A staged id may be qualified while the
         // declaration is not, so resolve the declaration the same way upsert
         // does before deciding it is staged.
+        let live_memories = store.list(&namespace, None, None).await.map_err(|e| {
+            format!(
+                "ERROR: could not list namespace '{}' for AC4 commit precheck: {}",
+                namespace, e
+            )
+        })?;
+        let mut all_known_ids: std::collections::BTreeSet<&str> =
+            live_memories.iter().map(|m| m.id.as_str()).collect();
+        for w in &batch_writes {
+            all_known_ids.insert(w.id.as_str());
+        }
+        let known = crate::store::ladybug::KnownIds::new(all_known_ids.into_iter());
         let staged_ids: std::collections::BTreeSet<&str> =
             batch_writes.iter().map(|w| w.id.as_str()).collect();
         let staged_known = crate::store::ladybug::KnownIds::new(staged_ids.iter().copied());
-        for target in ac4_targets {
+        for (target, source_metas) in ac4_targets {
             if target.is_empty() || target == id {
                 continue;
             }
@@ -8886,34 +8910,53 @@ pub async fn handle_task_complete(
                             target
                         ));
                     }
-                    let expected_updated = p
+                    // ActiveRow CAS compares integer metadata.task.updated_at only;
+                    // use RowFingerprint when task.updated_at is absent or non-integer
+                    // so non-task targets and RFC3339-timestamped rows still validate.
+                    if let Some(expected_updated) = p
                         .metadata
                         .get("task")
                         .and_then(|t| t.get("updated_at"))
                         .and_then(Value::as_i64)
-                        .or_else(|| {
-                            p.metadata
-                                .get("updated_at")
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                .map(|d| d.timestamp())
+                    {
+                        expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                            row_id: target.clone(),
+                            twin_id: None,
+                            expected_twin_version: None,
+                            expected_task_status: None,
+                            expected_updated_at: Some(expected_updated),
                         });
-                    expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
-                        row_id: target.clone(),
-                        twin_id: None,
-                        expected_twin_version: None,
-                        expected_task_status: None,
-                        expected_updated_at: expected_updated,
-                    });
+                    } else {
+                        expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                            row_id: target.clone(),
+                            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                                Some(&p),
+                                0,
+                            ),
+                        });
+                    }
                 }
                 Ok(None) => {
                     if staged {
                         continue;
                     }
-                    return Err(format!(
-                        "BLOCKED (AC4): completion target '{}' no longer exists at commit time; re-run completion after fixing targets.",
-                        target
-                    ));
+                    // Only reject missing targets that classify_target considers
+                    // resolvable/declared; orphaned targets remain non-blocking
+                    // per classify_unmatched.
+                    let is_resolvable_declared = source_metas.iter().any(|meta| {
+                        matches!(
+                            crate::diagnostic::classify::classify_target(
+                                &known, &namespace, meta, &target
+                            ),
+                            crate::diagnostic::classify::TargetClass::Declared(_)
+                        )
+                    });
+                    if is_resolvable_declared {
+                        return Err(format!(
+                            "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
+                            target
+                        ));
+                    }
                 }
                 Err(e) => {
                     return Err(format!(
