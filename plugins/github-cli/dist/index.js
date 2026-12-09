@@ -6494,6 +6494,7 @@ export function resetState() {
     cachedTaskInjection.clear();
     pendingPrefetchDeliveries.clear();
     beforeHandledTouches.clear();
+    openCodeSessionStream = false;
     resetAllSessionEpochs();
     PROCESS_SESSION_ID = `process:${randomUUID()}`;
 }
@@ -7527,8 +7528,13 @@ export async function initialize(ctx) {
     // OpenCode's event stream carries session start, compaction and deletion.
     if (typeof ctx?.event?.subscribe === 'function') {
         try {
-            void watchOpenCodeSessions(ctx.event.subscribe(), projectRoot);
+            // Only while the stream lasts: once it ends or fails, the compaction
+            // hook reports compactions again.
+            const stream = ctx.event.subscribe();
             openCodeSessionStream = true;
+            void watchOpenCodeSessions(stream, projectRoot).finally(() => {
+                openCodeSessionStream = false;
+            });
         }
         catch {
             // No stream: OpenCode claims age out.

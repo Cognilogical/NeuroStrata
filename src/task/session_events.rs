@@ -106,23 +106,27 @@ impl SessionEvent {
 /// `resume` start, a start without a reason (a new session id has nothing
 /// delivered yet) and an end keep it. Applied before the report's folder
 /// is checked: it only causes a resend, never suppresses recall.
-pub fn begin_recall_epoch(ev: &SessionEvent, ledger: &crate::context::delivered::DeliveredLedger) {
+/// `namespace` is the report's namespace as the store resolves it, the
+/// form a file touch keys its session by.
+pub fn begin_recall_epoch(
+    ev: &SessionEvent,
+    namespace: &str,
+    ledger: &crate::context::delivered::DeliveredLedger,
+) {
     use crate::context::delivered::{EpochStart, SessionScope};
     let start = match ev.kind {
         Some(SessionEventKind::Compact) => EpochStart::Compact,
-        Some(SessionEventKind::Start) => {
-            match ev.reason.as_deref().and_then(EpochStart::parse) {
-                Some(start) if start != EpochStart::Resume => start,
-                _ => return,
-            }
-        }
+        Some(SessionEventKind::Start) => match ev.reason.as_deref().and_then(EpochStart::parse) {
+            Some(start) if start != EpochStart::Resume => start,
+            _ => return,
+        },
         _ => return,
     };
-    let (Some(namespace), Some(session_id)) = (&ev.namespace, &ev.session_id) else {
+    let Some(session_id) = &ev.session_id else {
         return;
     };
     let scope = SessionScope {
-        namespace: namespace.clone(),
+        namespace: namespace.to_string(),
         session_id: session_id.clone(),
         agent_id: None,
     };
@@ -809,7 +813,8 @@ mod tests {
             agent_id: None,
         };
         let report = |kind: &str, reason: Option<&str>| {
-            let mut body = json!({"namespace": NS, "session_id": "s1", "folder": "/x", "kind": kind});
+            let mut body =
+                json!({"namespace": NS, "session_id": "s1", "folder": "/x", "kind": kind});
             if let Some(reason) = reason {
                 body["reason"] = json!(reason);
             }
@@ -830,19 +835,15 @@ mod tests {
         for (ev, resets) in cases {
             ledger.begin_epoch(&scope, EpochStart::Resume);
             ledger.mark_delivered(&scope, &keys);
-            begin_recall_epoch(&ev, &ledger);
-            assert_eq!(
-                !ledger.is_delivered(&scope, "m1#abc"),
-                resets,
-                "{ev:?}"
-            );
+            begin_recall_epoch(&ev, NS, &ledger);
+            assert_eq!(!ledger.is_delivered(&scope, "m1#abc"), resets, "{ev:?}");
         }
         // Another session's report leaves this one's set alone.
         ledger.mark_delivered(&scope, &keys);
         let other = SessionEvent::from_json(
             &json!({"namespace": NS, "session_id": "s2", "folder": "/x", "kind": "start", "reason": "clear"}),
         );
-        begin_recall_epoch(&other, &ledger);
+        begin_recall_epoch(&other, NS, &ledger);
         assert!(ledger.is_delivered(&scope, "m1#abc"));
     }
 

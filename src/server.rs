@@ -3198,6 +3198,10 @@ async fn file_touch_plan(
     if let Err(e) = check_namespace_arg(namespace) {
         return refuse(e);
     }
+    // As memories_for_file does (#514): a case variant of the namespace
+    // reads, and is remembered as, the stored one.
+    let resolved_namespace = resolve_namespace(store, namespace).await;
+    let namespace = resolved_namespace.as_str();
     let text_arg = |key: &str| {
         arguments
             .get(key)

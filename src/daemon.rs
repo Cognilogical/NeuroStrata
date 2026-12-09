@@ -3063,7 +3063,14 @@ async fn handle_http_session_event(
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
     let event = crate::task::session_events::SessionEvent::from_json(&req);
-    crate::task::session_events::begin_recall_epoch(&event, &state.delivered);
+    if let Some(raw) = event
+        .namespace
+        .as_deref()
+        .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
+    {
+        let namespace = crate::server::resolve_namespace(&state.vector_store, raw).await;
+        crate::task::session_events::begin_recall_epoch(&event, &namespace, &state.delivered);
+    }
     let reply =
         crate::task::session_events::handle_session_event(event, state.vector_store.clone()).await;
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
