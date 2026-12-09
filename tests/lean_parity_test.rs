@@ -27,7 +27,7 @@ use formal_kernel::{
     evaluate_claim_decision, evaluate_claim_scope_gate, evaluate_connector_post_gate,
     evaluate_connector_pre_gate, evaluate_import_precheck, evaluate_insight_define,
     evaluate_procedure_fire, evaluate_reducer_total, evaluate_retention_gate,
-    evaluate_scenario_commit, evaluate_seq_continuity, evaluate_sovereignty_gate,
+    evaluate_scenario_commit, evaluate_seq_continuity, evaluate_sovereignty_gate, handover_allowed,
     import_precheck_tag, intersect_var_bounds, is_action_memory_shareable, is_memory_valid_at,
     join_task_status, kernel_rule_tag, lifecycle_can_transition, procedure_fire_tag,
     resolve_cross_file_call, resolve_scenario_row, retention_verdict_tag, seq_decision_tag,
@@ -252,6 +252,19 @@ fn generate_rust_truth_table() -> Vec<String> {
                     tag
                 ));
             }
+        }
+    }
+
+    // HANDOVER: 16 rows (4 claim states × 4 ages since the end, grace 60 s)
+    for &(state_label, state) in claim_states.iter() {
+        for secs in [None, Some(0i64), Some(60), Some(61)] {
+            let secs_label = secs.map_or_else(|| "none".to_string(), |s| s.to_string());
+            lines.push(format!(
+                "HANDOVER|{}|{}|60|{}",
+                state_label,
+                secs_label,
+                bool_str(handover_allowed(state, secs, 60))
+            ));
         }
     }
 
@@ -1540,12 +1553,12 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     let rust_lines = generate_rust_truth_table();
     assert_eq!(
         rust_lines.len(),
-        4001,
-        "expected 4001 canonical lines (1297 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 8 new OWL-RL rules)"
+        4017,
+        "expected 4017 canonical lines (1297 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 8 new OWL-RL rules + 16 HANDOVER)"
     );
 
     // Section-count verification: 64 TASK_FSM + 16 LIFECYCLE + 128 MESH_MERGE
-    // + 3 EPOCH_GATE + 48 TASK_CLAIM + 32 SOVEREIGNTY_GATE + 8 IMPORT_PRECHECK
+    // + 3 EPOCH_GATE + 48 TASK_CLAIM + 16 HANDOVER + 32 SOVEREIGNTY_GATE + 8 IMPORT_PRECHECK
     // + 60 PROCEDURE_FIRE + 16 TWIN_CRDT_STATUS + 6 TWIN_CRDT_SEQ + 32 RETENTION_GATE
     // + 32 CLAIM_SCOPE_GATE + 32 ACTION_GATE + 32 ACTION_REVERT + 16 ACTION_TASK_EFFECT
     // + 4 ACTION_SHAREABLE + 72 HYBRID_SLOTS + ...,
@@ -1578,6 +1591,11 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         *section_counts.get("TASK_CLAIM").unwrap_or(&0),
         48,
         "expected 48 TASK_CLAIM rows"
+    );
+    assert_eq!(
+        *section_counts.get("HANDOVER").unwrap_or(&0),
+        16,
+        "expected 16 HANDOVER rows"
     );
     assert_eq!(
         *section_counts.get("SOVEREIGNTY_GATE").unwrap_or(&0),
@@ -1791,6 +1809,13 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "TASK_CLAIM|in_progress|unheld|live|refuse_live_holder",
         "TASK_CLAIM|in_progress|other|stale|takeover_stale_holder",
         "TASK_CLAIM|in_progress|other|ended_by_holder_session|takeover_stale_holder",
+        "HANDOVER|live|none|60|false",
+        "HANDOVER|live|0|60|false",
+        "HANDOVER|ended_by_holder_session|60|60|true",
+        "HANDOVER|ended_by_holder_session|61|60|false",
+        "HANDOVER|ended_by_holder_session|none|60|false",
+        "HANDOVER|ended_other|0|60|false",
+        "HANDOVER|stale|0|60|false",
         "SOVEREIGNTY_GATE|true|false|false|true|true|not_shareable",
         "SOVEREIGNTY_GATE|true|true|true|true|true|forbidden_runtime_counter",
         "IMPORT_PRECHECK|true|false|false|refuse_private_sovereign",
