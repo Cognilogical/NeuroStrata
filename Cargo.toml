@@ -179,6 +179,10 @@ name = "shacl_validation_test"
 path = "tests/shacl_validation_test.rs"
 
 [[test]]
+name = "shex_fixtures_test"
+path = "tests/shex_fixtures_test.rs"
+
+[[test]]
 name = "recall_exact_identifier"
 path = "tests/recall_exact_identifier.rs"
 

@@ -232,6 +232,26 @@ pub fn legacy_view_of(task: Option<&Value>) -> LegacyView<'_> {
     }
 }
 
+/// The branch and worktree `task` was claimed in, each `None` when empty.
+/// A live or legacy claim's come from the compatibility copy. An ended claim
+/// keeps no copy ([`write_claim`]), so its own record supplies them: a task
+/// left in progress by its session's end still belongs to that worktree, and
+/// the push gate must not read it as unattributed.
+pub fn scope_of(task: Option<&Value>) -> (Option<String>, Option<String>) {
+    let keep = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_owned);
+    let fields = legacy_view_of(task);
+    let (branch, worktree) = (keep(fields.branch), keep(fields.worktree));
+    if branch.is_some() || worktree.is_some() {
+        return (branch, worktree);
+    }
+    match task.and_then(read_claim) {
+        Some(c) if !c.legacy && c.ended.is_some() => {
+            (keep(c.branch.as_deref()), keep(c.worktree.as_deref()))
+        }
+        _ => (None, None),
+    }
+}
+
 /// Whether `session` names a session: absent, empty and `"unknown"` do not,
 /// and such a caller keeps main's code path.
 pub fn is_session(session: Option<&str>) -> bool {
@@ -1260,6 +1280,11 @@ mod tests {
             "src/server.rs",
             r#"a.get("session_id")"#,
             "tool arguments (receipt_session), the caller's own session",
+        ),
+        (
+            "src/task/session_events.rs",
+            r#"query.get("session_id")"#,
+            "a queries[] row of the session ledger (session_queries.json)",
         ),
         (
             "src/synaptic_mesh/attention.rs",
