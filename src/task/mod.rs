@@ -6839,12 +6839,6 @@ pub async fn handle_task_update(
         None => None,
     };
 
-    // The ruling nudge's search also runs before the task is locked or saved:
-    // a slow search then never holds up a claim or completion of this task,
-    // and a client that gives up while it runs retries an update that has not
-    // been saved yet, so the note is not appended twice.
-    let ruling_rows = ruling_candidates(&emb, &store, &namespace, note.as_deref()).await;
-
     // Resolve the effective row id before taking the claim lock, so every
     // spelling of one task serializes against a concurrent claim/update.
     let effective_id = match resolve_task_effective_id(&store, &namespace, &id).await {
@@ -7133,7 +7127,14 @@ pub async fn handle_task_update(
             dirty_tree_hash: binding.dirty_tree_hash,
         });
     }
-    let ruling_rows = match ruling_rows {
+    // The ruling nudge's search runs only after the task is saved and its
+    // lock released. A search that outlives its deadline is dropped, but the
+    // query it started can keep the store's read turn until it ends, so any
+    // task read after it could come back busy; with every task read and write
+    // done first, a slow search can only shorten the nudge, never fail or
+    // delay the update. It is bounded by its own deadline, so a client
+    // waiting on the reply waits at most that long more.
+    let ruling_rows = match ruling_candidates(&emb, &store, &namespace, note.as_deref()).await {
         Some(rows) => Some(ruling_candidates_still_nameable(&store, &namespace, rows).await),
         None => None,
     };
@@ -15078,6 +15079,170 @@ exit 0
             .expect("retire the rule");
         let kept = ruling_candidates_still_nameable(&store, "MyProj", rows).await;
         assert!(kept.iter().all(|r| r.id != rule_id), "{kept:?}");
+    }
+
+    /// Wraps a real store whose vector search outlives the ruling nudge's
+    /// deadline and, like a LadybugDB query that keeps the read turn after
+    /// its caller gave up, leaves every other read and write busy for a while
+    /// after the search started, even once the search future is dropped.
+    struct HeldTurnSearchStore {
+        inner: Arc<dyn VectorStore>,
+        busy: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl HeldTurnSearchStore {
+        fn check(&self) -> anyhow::Result<()> {
+            if self.busy.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("database is busy");
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VectorStore for HeldTurnSearchStore {
+        async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.init(namespace).await
+        }
+        async fn upsert(
+            &self,
+            namespace: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: MemoryPayload,
+        ) -> anyhow::Result<crate::traits::UpsertReport> {
+            self.check()?;
+            self.inner.upsert(namespace, id, vector, payload).await
+        }
+        async fn search(
+            &self,
+            namespace: &str,
+            vector: Vec<f32>,
+            limit: usize,
+            include_tasks: bool,
+            include_archived: bool,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            let held = RULING_SEARCH_TIMEOUT + std::time::Duration::from_secs(2);
+            self.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+            let busy = self.busy.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(held).await;
+                busy.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+            tokio::time::sleep(held).await;
+            self.inner
+                .search(namespace, vector, limit, include_tasks, include_archived)
+                .await
+        }
+        async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.delete(namespace, id).await
+        }
+        async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+            self.inner.clear_ingested(namespace).await
+        }
+        async fn relink_edges(&self, namespace: &str, source_key: &str) -> anyhow::Result<usize> {
+            self.inner.relink_edges(namespace, source_key).await
+        }
+        async fn list(
+            &self,
+            namespace: &str,
+            user_id: Option<&str>,
+            memory_type: Option<&str>,
+        ) -> anyhow::Result<Vec<SearchResult>> {
+            self.check()?;
+            self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn get(
+            &self,
+            namespace: &str,
+            id: &str,
+        ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+            self.check()?;
+            self.inner.get(namespace, id).await
+        }
+        async fn relocate(
+            &self,
+            id: &str,
+            from: &str,
+            to: &str,
+        ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+            self.inner.relocate(id, from, to).await
+        }
+        async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            self.inner.list_namespaces().await
+        }
+        async fn export_graph(
+            &self,
+            include_retired: bool,
+            include_archived: bool,
+            project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+            anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.inner
+                .export_graph(
+                    include_retired,
+                    include_archived,
+                    project_contexts,
+                    anchor_override,
+                )
+                .await
+        }
+        async fn increment_access_count(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+            self.inner.increment_access_count(namespace, id).await
+        }
+        async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+            self.inner.export_database(dir).await
+        }
+        async fn checkpoint(&self) -> anyhow::Result<()> {
+            self.inner.checkpoint().await
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl crate::traits::AsAny for HeldTurnSearchStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[tokio::test]
+    async fn task_update_saves_the_note_when_the_ruling_search_holds_the_store() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        let store: Arc<dyn VectorStore> = Arc::new(HeldTurnSearchStore {
+            inner: inner.clone(),
+            busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let note = "Owner said skip the rerun; fork CI is enough";
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": note }),
+            emb(),
+            store,
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{reply}"));
+        assert_eq!(parsed["id"], json!(id), "{reply}");
+        assert_eq!(parsed["appended"]["note"], json!(note), "{reply}");
+        let nudge = parsed["ruling_nudge"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the plain nudge: {reply}"));
+        assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+        assert!(!nudge.contains("This may change"), "{nudge}");
+
+        let (_, saved) = inner
+            .get("MyProj", &id)
+            .await
+            .expect("read the task")
+            .expect("the task row");
+        assert!(
+            saved.metadata.to_string().contains(note),
+            "the note is saved: {}",
+            saved.metadata
+        );
     }
 
     #[tokio::test]
