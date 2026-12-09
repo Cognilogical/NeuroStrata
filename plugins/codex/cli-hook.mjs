@@ -40,6 +40,12 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+// Subagent hooks share the parent's session id; core keeps them from taking
+// the only copy of a changed Golden Rule.
+function isSubagent(event) {
+  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+}
+
 // The Codex process this hook runs under: the first ancestor named codex,
 // at most four levels up (on Windows the hook runs through PowerShell). It
 // is the same across `/clear` and `/compact` and differs per session. One
@@ -205,7 +211,9 @@ async function postToolUseReply(projectDir, event) {
       event.tool_response?.isError === true,
     advanceTurn: false
   })
-  const text = await mod.workingSetInjection(scope, cycle)
+  const text = await mod.workingSetInjection(scope, cycle, {
+    subagent: isSubagent(event)
+  })
   if (text) {
     output.hookSpecificOutput.additionalContext = text
   }

@@ -865,7 +865,10 @@ test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', 
     assert.ok(!out.hookSpecificOutput.updatedToolOutput.includes(raw))
     // Claude Code rejects the whole reply unless additionalContext is a string.
     assert.equal(typeof out.hookSpecificOutput.additionalContext, 'string')
-    assert.match(out.hookSpecificOutput.additionalContext, /task:task-claude-gc/)
+    assert.match(
+      out.hookSpecificOutput.additionalContext,
+      /task:task-claude-gc/
+    )
 
     const mixed = runClaudeReply(
       {
@@ -952,6 +955,53 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
   }
 })
 
+test('a subagent PostToolUse gets a changed rule but the main agent still does too', () => {
+  const root = canonicalTempDir('ns-claude-gr-sub-')
+  try {
+    writeClaudeWorkingSetParent(root, 'claim before editing')
+    runClaudeReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-claude-gc',
+        source: 'startup',
+        cwd: root
+      },
+      root
+    )
+    const touch = (id, file, extra = {}) =>
+      runClaudeReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-claude-gc',
+          tool_name: 'Read',
+          tool_use_id: id,
+          tool_input: { file_path: file },
+          tool_response: 'ok',
+          cwd: root,
+          ...extra
+        },
+        root
+      )
+    writeClaudeWorkingSetParent(root, 'subagent-visible rule')
+    const sub = touch('s1', 'src/s.ts', {
+      agent_id: 'agent-1',
+      agent_type: 'general-purpose'
+    })
+    assert.match(
+      sub.hookSpecificOutput.additionalContext,
+      /subagent-visible rule/
+    )
+    const main = touch('m1', 'src/m.ts')
+    assert.match(
+      main.hookSpecificOutput.additionalContext,
+      /subagent-visible rule/
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC SessionStart and Stop emit native shapes', () => {
   const root = canonicalTempDir('ns-claude-ws-boundary-')
   try {
@@ -985,7 +1035,10 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
     assert.equal(stop.continue, true)
     assert.equal(stop.hookSpecificOutput.hookEventName, 'Stop')
     assert.equal(typeof stop.hookSpecificOutput.additionalContext, 'string')
-    assert.match(stop.hookSpecificOutput.additionalContext, /changed claude rule/)
+    assert.match(
+      stop.hookSpecificOutput.additionalContext,
+      /changed claude rule/
+    )
 
     const subagent = runClaudeReply(
       {
@@ -1095,7 +1148,10 @@ test('UserPromptSubmit activates typed-edge neighbors before the model call', ()
     )
     assert.equal(reply.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
     assert.equal(typeof reply.hookSpecificOutput.additionalContext, 'string')
-    assert.match(reply.hookSpecificOutput.additionalContext, /task:task-claude-gc/)
+    assert.match(
+      reply.hookSpecificOutput.additionalContext,
+      /task:task-claude-gc/
+    )
     assert.match(reply.hookSpecificOutput.additionalContext, /mem:r1/)
     const persisted = JSON.parse(readFileSync(path, 'utf8')).working_set
     assert.equal(persisted.turn_seq, 1)

@@ -742,11 +742,18 @@ export declare function runWorkingSetToolCycle(input: {
  * Decide what a hook appends for the working-set frame. Golden Rule text is
  * sent whole at session start and again only when the rule lines themselves
  * change; every other changed frame omits the rules section.
+ *
+ * A subagent shares its parent's session id, so it must never take the only
+ * copy of a changed rule: with `subagent` it gets the full frame on a changed
+ * cycle, records nothing, and gets '' otherwise.
  */
 export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     changed: boolean;
+    frame?: string;
+    fingerprint?: string;
 }, options?: {
     sessionStart?: boolean;
+    subagent?: boolean;
 }): Promise<string>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;

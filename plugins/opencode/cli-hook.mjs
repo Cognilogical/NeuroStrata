@@ -51,6 +51,12 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+// Subagent hooks share the parent's session id; core keeps them from taking
+// the only copy of a changed Golden Rule.
+function isSubagent(event) {
+  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+}
+
 function workingSetScope(projectDir, event) {
   const sessionId = asString(
     event?.session_id ?? event?.sessionId ?? event?.sessionID
@@ -179,7 +185,9 @@ async function postToolUseReply(projectDir, event) {
   if (cycle.replacementText !== null) {
     output.hookSpecificOutput.updatedToolOutput = cycle.replacementText
   }
-  const text = await mod.workingSetInjection(scope, cycle)
+  const text = await mod.workingSetInjection(scope, cycle, {
+    subagent: isSubagent(event)
+  })
   if (text) {
     output.hookSpecificOutput.additionalContext = text
   }
@@ -291,7 +299,9 @@ async function main() {
           event.event_id ?? event.eventId ?? event.id
         )
       })
-      const text = await mod.workingSetInjection(scope, cycle)
+      const text = await mod.workingSetInjection(scope, cycle, {
+        subagent: isSubagent(event)
+      })
       if (text) {
         output.hookSpecificOutput.additionalContext = text
       }

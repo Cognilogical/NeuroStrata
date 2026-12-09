@@ -4588,11 +4588,7 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
   })
 
   it('tracks mutations_since_note per (session_id, task_id, worktree) scope without cross-worktree bleed (#572)', async () => {
-    const {
-      server,
-      url: endpoint,
-      counters
-    } = await createMockDaemonServer()
+    const { server, url: endpoint, counters } = await createMockDaemonServer()
     try {
       resetClientForTesting()
       let beforeHook = null
@@ -9616,7 +9612,10 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       })
     )
     const frames = [0, 1, 2, 3, 4].map((turn) =>
-      renderWorkingSetFrame(wsState(scope, { roots: rules, turn_seq: turn }), {})
+      renderWorkingSetFrame(
+        wsState(scope, { roots: rules, turn_seq: turn }),
+        {}
+      )
     )
     for (const frame of frames) {
       assert.ok(frame.text.includes('[NeuroStrata Golden Rule Manifest]'))
@@ -9682,7 +9681,9 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     const frame = renderWorkingSetFrame(state, {
       handoff_note: 'finish the packer'
     })
-    const handoffAt = frame.text.indexOf('[NeuroStrata Handoff] finish the packer')
+    const handoffAt = frame.text.indexOf(
+      '[NeuroStrata Handoff] finish the packer'
+    )
     const rulesAt = frame.text.indexOf('[NeuroStrata Golden Rules')
     assert.ok(handoffAt >= 0, frame.text)
     assert.ok(rulesAt > handoffAt)
@@ -11712,7 +11713,11 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       const mod = await import('./dist/index.js')
       const text = await mod.workingSetInjection(
         scope,
-        { changed: false, frame: '[NeuroStrata Working Set] CYCLE-FRAME\n', fingerprint: 'f'.repeat(64) },
+        {
+          changed: false,
+          frame: '[NeuroStrata Working Set] CYCLE-FRAME\n',
+          fingerprint: 'f'.repeat(64)
+        },
         { sessionStart: true }
       )
       assert.match(text, /CYCLE-FRAME/)
@@ -11808,7 +11813,10 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       const scope = wsScope(root)
       wsParent(
         root,
-        wsState(scope, { epoch: 1, golden_injected_fingerprint: 'c'.repeat(64) })
+        wsState(scope, {
+          epoch: 1,
+          golden_injected_fingerprint: 'c'.repeat(64)
+        })
       )
       const adopted = await loadWorkingSet(wsScope(root, { epoch: 0 }))
       assert.equal(adopted.epoch, 1)
@@ -12895,13 +12903,21 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         now - 29000
       )
       for (let i = 0; i < 9; i++)
-        queuePendingSessionEvent(root, report('compact', 'ses-b'), now - 20000 + i)
+        queuePendingSessionEvent(
+          root,
+          report('compact', 'ses-b'),
+          now - 20000 + i
+        )
       const kinds = pendingOf(root).map((e) => e.body.kind)
       assert.equal(kinds.length, 10)
       assert.deepEqual(kinds.slice(0, 2), ['end', 'start'], `${kinds}`)
       // With nothing else left to drop, the oldest goes.
       for (let i = 0; i < 10; i++)
-        queuePendingSessionEvent(root, report('end', `ses-${i}`), now - 10000 + i)
+        queuePendingSessionEvent(
+          root,
+          report('end', `ses-${i}`),
+          now - 10000 + i
+        )
       const sessions = pendingOf(root).map((e) => e.body.session_id)
       assert.deepEqual(
         sessions,
