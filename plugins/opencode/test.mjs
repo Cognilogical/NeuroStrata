@@ -1456,6 +1456,13 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
     location,
     data: { sessionID, ...(parentID ? { parentID } : {}), location }
   })
+  const events = drainedStream([
+    created('ses_top'),
+    created('ses_child', 'ses_top'),
+    created('ses_grandchild', 'ses_child'),
+    // A child in another folder the same OpenCode server serves.
+    created('ses_foreign', 'ses_top', { directory: tmpdir() })
+  ])
   try {
     let before
     await plugin.setup({
@@ -1472,18 +1479,9 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
           if (name === 'execute.before') before = cb
         }
       },
-      event: {
-        subscribe: () =>
-          stream([
-            created('ses_top'),
-            created('ses_child', 'ses_top'),
-            created('ses_grandchild', 'ses_child'),
-            // A child in another folder the same OpenCode server serves.
-            created('ses_foreign', 'ses_top', { directory: tmpdir() })
-          ])
-      }
+      event: { subscribe: () => events }
     })
-    await new Promise((r) => setTimeout(r, 50))
+    await events.drained
     const cases = [
       [
         'neurostrata_neurostrata_task_update',
