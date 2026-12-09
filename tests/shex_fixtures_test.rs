@@ -205,6 +205,34 @@ ex:S { ex:label xsd:string MaxLength 3 }
     }
 ];
 
+/// The triples inside a `Candidate [...]` listing are a set: the engine
+/// enumerates them in hash order, which varies between processes (the
+/// F08 capture run and its discharge run listed the same two triples in
+/// opposite orders). Sort that one segment on both sides so the pin
+/// stays exact about everything else — verdict, failure class, counts,
+/// and wording.
+fn normalize_candidate_order(reason: &str) -> String {
+    let Some(start) = reason.find("Candidate [") else {
+        return reason.to_string();
+    };
+    let inner_start = start + "Candidate [".len();
+    let Some(end_rel) = reason[inner_start..].find(']') else {
+        return reason.to_string();
+    };
+    let inner = &reason[inner_start..inner_start + end_rel];
+    if inner.is_empty() {
+        return reason.to_string();
+    }
+    let mut items: Vec<&str> = inner.split(", ").collect();
+    items.sort_unstable();
+    format!(
+        "{}Candidate [{}]{}",
+        &reason[..start],
+        items.join(", "),
+        &reason[inner_start + end_rel + 1..]
+    )
+}
+
 fn check(fx: &Fixture) {
     let results = shex(fx.data, fx.schema, BASE, SHAPE_MAP)
         .unwrap_or_else(|e| panic!("fixture {}: validation errored: {e}", fx.id));
@@ -217,9 +245,18 @@ fn check(fx: &Fixture) {
     let r = &results[0];
     let executed = format!(
         "{} | {} | {} | {:?}",
-        r.node, r.shape, r.conformant, r.reason
+        r.node,
+        r.shape,
+        r.conformant,
+        normalize_candidate_order(&r.reason)
     );
-    let expected = format!("{} | {} | {} | {:?}", NODE, SHAPE, fx.conformant, fx.reason);
+    let expected = format!(
+        "{} | {} | {} | {:?}",
+        NODE,
+        SHAPE,
+        fx.conformant,
+        normalize_candidate_order(fx.reason)
+    );
     assert_eq!(executed, expected, "fixture {}", fx.id);
 }
 
