@@ -209,7 +209,8 @@ const RULING_RELATED_LIMIT: usize = 3;
 const RULING_SEARCH_FETCH: usize = 20;
 /// The widest search round of the ruling nudge.
 const RULING_SEARCH_FETCH_MAX: usize = 1280;
-/// How long the nudge's search may take in all; rows found by then are kept.
+/// How long the nudge's search and the re-read of its rows may take in all;
+/// rows the search found by then are kept, and a re-read past it names none.
 const RULING_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 /// Characters of each named memory shown in the nudge.
 const RULING_RULE_PREVIEW_CHARS: usize = 120;
@@ -223,14 +224,22 @@ struct RulingRelated {
 }
 
 /// Whether the ruling nudge may name this row: a live rule or fact, not the
-/// namespace registry, and not a disputed mesh variant. Like the other task
-/// replies (task_decisions, waiting_memories), it takes no principal: the
-/// namespace is the access boundary.
+/// namespace registry, not a disputed mesh variant, and not a row another
+/// instance wrote through the mesh (that row is sovereign: this node must not
+/// supersede it). Like the other task replies (task_decisions,
+/// waiting_memories), it takes no principal: the namespace is the access
+/// boundary.
 fn ruling_may_name(row: &MemoryPayload, now: i64) -> bool {
     matches!(row.memory_type.as_str(), "rule" | "fact")
         && is_live_memory(row, now)
         && !crate::registry::is_registry_row(&row.metadata)
         && !crate::synaptic_mesh::conflict::is_conflicting(row)
+        && !crate::store::ladybug::has_foreign_mesh_origin(&row.metadata)
+}
+
+/// The one deadline the ruling nudge's search and re-read share.
+fn ruling_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + RULING_SEARCH_TIMEOUT
 }
 
 /// One round of the hybrid search on a ruling note.
@@ -265,16 +274,15 @@ async fn ruling_search_round(
 /// The rows a ruling note may change: the first [`RULING_RELATED_LIMIT`]
 /// rows of the hybrid search on the note that [`ruling_may_name`] accepts, in
 /// the search's own order. The search widens until it finds that many, runs
-/// out of rows, or reaches [`RULING_SEARCH_FETCH_MAX`]; at the
-/// [`RULING_SEARCH_TIMEOUT`] deadline it keeps what it found, and with
-/// nothing found it is an error.
+/// out of rows, or reaches [`RULING_SEARCH_FETCH_MAX`]; at `deadline` it
+/// keeps what it found, and with nothing found it is an error.
 async fn rules_a_ruling_may_change(
     emb: &Arc<dyn Embedder>,
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     note: &str,
+    deadline: tokio::time::Instant,
 ) -> anyhow::Result<Vec<RulingRelated>> {
-    let deadline = tokio::time::Instant::now() + RULING_SEARCH_TIMEOUT;
     let vector = tokio::time::timeout_at(deadline, emb.embed(note))
         .await
         .map_err(|_| anyhow::anyhow!("embedding the note timed out"))??;
@@ -327,10 +335,11 @@ async fn ruling_candidates(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     note: Option<&str>,
+    deadline: tokio::time::Instant,
 ) -> Option<Vec<RulingRelated>> {
     let note = note.filter(|n| !crate::task::intent::detect_ruling_signals(n).is_empty())?;
     Some(
-        match rules_a_ruling_may_change(emb, store, namespace, note).await {
+        match rules_a_ruling_may_change(emb, store, namespace, note, deadline).await {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!(error = %e, "ruling nudge: rule search failed; nudge names no rule");
@@ -342,21 +351,33 @@ async fn ruling_candidates(
 
 /// Reads the candidate rows again just before the reply and keeps those that
 /// [`ruling_may_name`] still accepts, with their current text, so a row
-/// superseded or archived while the update ran is not named. A failed read
-/// names none.
+/// superseded or archived while the update ran is not named. A failed read,
+/// or one still running at `deadline`, names none.
 async fn ruling_candidates_still_nameable(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     rows: Vec<RulingRelated>,
+    deadline: tokio::time::Instant,
 ) -> Vec<RulingRelated> {
     if rows.is_empty() {
         return rows;
     }
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-    let fresh: HashMap<String, MemoryPayload> = match store.get_many(&[namespace], &ids).await {
-        Ok(found) => found.into_iter().collect(),
-        Err(e) => {
+    let fresh: HashMap<String, MemoryPayload> = match tokio::time::timeout_at(
+        deadline,
+        store.get_many(&[namespace], &ids),
+    )
+    .await
+    {
+        Ok(Ok(found)) => found.into_iter().collect(),
+        Ok(Err(e)) => {
             tracing::warn!(error = %e, "ruling nudge: re-reading the named rows failed; nudge names no rule");
+            return Vec::new();
+        }
+        Err(_) => {
+            tracing::warn!(
+                "ruling nudge: re-reading the named rows timed out; nudge names no rule"
+            );
             return Vec::new();
         }
     };
@@ -7132,12 +7153,16 @@ pub async fn handle_task_update(
     // query it started can keep the store's read turn until it ends, so any
     // task read after it could come back busy; with every task read and write
     // done first, a slow search can only shorten the nudge, never fail or
-    // delay the update. It is bounded by its own deadline, so a client
-    // waiting on the reply waits at most that long more.
-    let ruling_rows = match ruling_candidates(&emb, &store, &namespace, note.as_deref()).await {
-        Some(rows) => Some(ruling_candidates_still_nameable(&store, &namespace, rows).await),
-        None => None,
-    };
+    // delay the update. The search and the re-read of its rows share one
+    // deadline, so a client waiting on the reply waits at most that long more.
+    let deadline = ruling_deadline();
+    let ruling_rows =
+        match ruling_candidates(&emb, &store, &namespace, note.as_deref(), deadline).await {
+            Some(rows) => {
+                Some(ruling_candidates_still_nameable(&store, &namespace, rows, deadline).await)
+            }
+            None => None,
+        };
     // Byte-compat: both legacy keys stay on the wire. The nudge is retired
     // (always null) because a legacy `queries[]` stamp can no longer certify
     // graph lookup; receipt-based advisories supersede it in `task_validate`.
@@ -14969,6 +14994,7 @@ exit 0
             &store,
             "MyProj",
             Some("Owner: no need to wait for fork CI; builds are slow"),
+            ruling_deadline(),
         )
         .await;
         let fallback = ruling_nudge(&id, rows.as_deref());
@@ -15014,7 +15040,7 @@ exit 0
         let fact = "Fork CI on the mirror takes about forty minutes per run";
         let fact_id = seed_ruling_row(&store, "MyProj", "fact", fact, json!({})).await;
         let note = "Owner: no need to wait for fork CI; builds are slow";
-        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note))
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
             .await
             .expect("a ruling note");
         let nudge = ruling_nudge("t-1", Some(&rows));
@@ -15043,7 +15069,7 @@ exit 0
             json!({}),
         )
         .await;
-        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note))
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
             .await
             .expect("a ruling note");
         assert!(rows.iter().any(|r| r.id == rule_id), "{rows:?}");
@@ -15055,7 +15081,7 @@ exit 0
         let rule = "Wait for fork CI to pass before sending a PR upstream";
         let rule_id = seed_ruling_row(&store, "MyProj", "rule", rule, json!({})).await;
         let note = "Owner: no need to wait for fork CI; builds are slow";
-        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note))
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
             .await
             .expect("a ruling note");
         assert!(rows.iter().any(|r| r.id == rule_id), "{rows:?}");
@@ -15077,17 +15103,35 @@ exit 0
             )
             .await
             .expect("retire the rule");
-        let kept = ruling_candidates_still_nameable(&store, "MyProj", rows).await;
+        let kept =
+            ruling_candidates_still_nameable(&store, "MyProj", rows, ruling_deadline()).await;
         assert!(kept.iter().all(|r| r.id != rule_id), "{kept:?}");
     }
 
-    /// Wraps a real store whose vector search outlives the ruling nudge's
-    /// deadline and, like a LadybugDB query that keeps the read turn after
-    /// its caller gave up, leaves every other read and write busy for a while
-    /// after the search started, even once the search future is dropped.
+    /// Wraps a real store for the ruling nudge's deadline tests. With
+    /// `hold_search`, its vector search outlives the deadline and, like a
+    /// LadybugDB query that keeps the read turn after its caller gave up,
+    /// leaves every other read and write busy for a while after the search
+    /// started, even once the search future is dropped. With `stall_reread`,
+    /// a `get_many` after a search never returns.
     struct HeldTurnSearchStore {
         inner: Arc<dyn VectorStore>,
         busy: Arc<std::sync::atomic::AtomicBool>,
+        hold_search: bool,
+        stall_reread: bool,
+        searched: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl HeldTurnSearchStore {
+        fn new(inner: Arc<dyn VectorStore>, hold_search: bool, stall_reread: bool) -> Self {
+            Self {
+                inner,
+                busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                hold_search,
+                stall_reread,
+                searched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
     }
 
     impl HeldTurnSearchStore {
@@ -15122,14 +15166,18 @@ exit 0
             include_tasks: bool,
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
-            let held = RULING_SEARCH_TIMEOUT + std::time::Duration::from_secs(2);
-            self.busy.store(true, std::sync::atomic::Ordering::SeqCst);
-            let busy = self.busy.clone();
-            tokio::spawn(async move {
+            self.searched
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.hold_search {
+                let held = RULING_SEARCH_TIMEOUT + std::time::Duration::from_secs(2);
+                self.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+                let busy = self.busy.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(held).await;
+                    busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
                 tokio::time::sleep(held).await;
-                busy.store(false, std::sync::atomic::Ordering::SeqCst);
-            });
-            tokio::time::sleep(held).await;
+            }
             self.inner
                 .search(namespace, vector, limit, include_tasks, include_archived)
                 .await
@@ -15159,6 +15207,17 @@ exit 0
         ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
             self.check()?;
             self.inner.get(namespace, id).await
+        }
+        async fn get_many(
+            &self,
+            namespaces: &[&str],
+            ids: &[String],
+        ) -> anyhow::Result<Vec<(String, MemoryPayload)>> {
+            if self.stall_reread && self.searched.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.check()?;
+            self.inner.get_many(namespaces, ids).await
         }
         async fn relocate(
             &self,
@@ -15212,10 +15271,8 @@ exit 0
     async fn task_update_saves_the_note_when_the_ruling_search_holds_the_store() {
         let inner = store_with_namespace("MyProj").await;
         let id = create_task(&inner, "MyProj", "the work", 2).await;
-        let store: Arc<dyn VectorStore> = Arc::new(HeldTurnSearchStore {
-            inner: inner.clone(),
-            busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        });
+        let store: Arc<dyn VectorStore> =
+            Arc::new(HeldTurnSearchStore::new(inner.clone(), true, false));
         let note = "Owner said skip the rerun; fork CI is enough";
 
         let reply = handle_task_update(
@@ -15243,6 +15300,68 @@ exit 0
             "the note is saved: {}",
             saved.metadata
         );
+    }
+
+    #[tokio::test]
+    async fn task_update_replies_by_the_deadline_when_the_reread_stalls() {
+        let inner = store_with_namespace("MyProj").await;
+        let rule = "Wait for fork CI to pass before sending a PR upstream";
+        seed_ruling_row(&inner, "MyProj", "rule", rule, json!({})).await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        let store: Arc<dyn VectorStore> =
+            Arc::new(HeldTurnSearchStore::new(inner.clone(), false, true));
+        let note = "Owner: no need to wait for fork CI; builds are slow";
+
+        let started = tokio::time::Instant::now();
+        let reply = tokio::time::timeout(
+            RULING_SEARCH_TIMEOUT + std::time::Duration::from_secs(5),
+            handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "note": note }),
+                emb(),
+                store,
+            ),
+        )
+        .await
+        .expect("the update replies although the re-read never returns");
+        assert!(
+            started.elapsed() < RULING_SEARCH_TIMEOUT + std::time::Duration::from_secs(2),
+            "replied after {:?}",
+            started.elapsed()
+        );
+        let parsed: Value = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("{reply}"));
+        assert_eq!(parsed["appended"]["note"], json!(note), "{reply}");
+        let nudge = parsed["ruling_nudge"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the plain nudge: {reply}"));
+        assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+        assert!(!nudge.contains("This may change"), "{nudge}");
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_skips_a_row_imported_through_the_mesh() {
+        let store = store_with_namespace("MyProj").await;
+        let note = "Owner: no need to wait for fork CI; builds are slow";
+        let imported = seed_ruling_row(
+            &store,
+            "MyProj",
+            "rule",
+            "Wait for fork CI to pass before sending a PR upstream",
+            json!({ "mesh": { "mesh_id": "mesh-alpha", "origin": "mesh-import" } }),
+        )
+        .await;
+        let local = seed_ruling_row(
+            &store,
+            "MyProj",
+            "rule",
+            "Fork CI must pass before an upstream PR is sent",
+            json!({}),
+        )
+        .await;
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        assert!(rows.iter().all(|r| r.id != imported), "{rows:?}");
+        assert!(rows.iter().any(|r| r.id == local), "{rows:?}");
     }
 
     #[tokio::test]
