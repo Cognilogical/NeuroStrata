@@ -5846,8 +5846,12 @@ function sessionOwnClaim(
   const taskId = asString(entry.task_id)
   return taskId ? { taskId, status: asString(entry.status) } : undefined
 }
+function isSyntheticFallbackEventId(eventId?: string): boolean {
+  return typeof eventId === 'string' && eventId.includes(':fallback:')
+}
 function wsRememberEvent(state: WorkingSetState, eventId?: string): boolean {
-  if (!eventId || !wsText(eventId, 256)) return true
+  if (!eventId || !wsText(eventId, 256) || isSyntheticFallbackEventId(eventId))
+    return true
   if (state.recent_event_ids.includes(eventId)) return false
   state.recent_event_ids = [eventId, ...state.recent_event_ids].slice(
     0,
@@ -6303,6 +6307,7 @@ export async function runWorkingSetToolCycle(input: {
   if (
     input.eventId &&
     wsText(input.eventId, 256) &&
+    !isSyntheticFallbackEventId(input.eventId) &&
     current.recent_event_ids.includes(input.eventId)
   ) {
     const rendered = renderWorkingSetFrame(current, wsActiveParent(scope))
