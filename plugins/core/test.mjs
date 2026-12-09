@@ -11641,3 +11641,665 @@ describe("task claims carry the harness's own session id", () => {
     }
   })
 })
+
+import {
+  NeuroStrataMCPClient as LifecycleClient,
+  sessionEventEndpoint,
+  SESSION_EVENT_TIMEOUT_MS
+} from './dist/index.js'
+
+describe('session lifecycle reports reach the daemon', () => {
+  /** A daemon stand-in: answers `/session/event` with `eventStatus` (or
+   *  never, for 'hang') and every MCP call with an empty tool result. */
+  function lifecycleDaemon(eventStatus = 200) {
+    const seen = []
+    const state = { eventStatus }
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => (body += c))
+      req.on('end', () => {
+        seen.push({ path: req.url, body: body ? JSON.parse(body) : null })
+        if (req.url === '/session/event') {
+          if (state.eventStatus === 'hang') return
+          res.writeHead(state.eventStatus, {
+            'Content-Type': 'application/json'
+          })
+          res.end(
+            JSON.stringify({
+              ok: state.eventStatus === 200,
+              did: [],
+              skipped: null
+            })
+          )
+          return
+        }
+        const id = JSON.parse(body).id
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            result: { content: [{ type: 'text', text: '{}' }] }
+          })
+        )
+      })
+    })
+    return new Promise((done) =>
+      server.listen(0, '127.0.0.1', () => {
+        const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+        done({ server, seen, state, endpoint })
+      })
+    )
+  }
+
+  const body = (kind = 'end') => ({
+    namespace: 'LifecycleNs',
+    session_id: 'ses-a',
+    folder: '/repo',
+    kind
+  })
+
+  it('posts to /session/event next to /mcp', async () => {
+    assert.equal(
+      sessionEventEndpoint('http://h:1/mcp'),
+      'http://h:1/session/event'
+    )
+    assert.equal(
+      sessionEventEndpoint('http://h:1/mcp/'),
+      'http://h:1/session/event'
+    )
+    const d = await lifecycleDaemon()
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 't',
+        timeoutMs: 5000
+      })
+      const result = await client.postSessionEvent(body())
+      assert.deepEqual(result, { ok: true, status: 200 })
+      assert.equal(d.seen[0].path, '/session/event')
+      assert.deepEqual(d.seen[0].body, body())
+    } finally {
+      d.server.close()
+    }
+  })
+
+  it('treats 404 as an older daemon', async () => {
+    const d = await lifecycleDaemon(404)
+    const root = mkdtempSync(join(tmpdir(), 'ns-lifecycle-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const result = await client.sendSessionEvent(body(), root)
+      assert.deepEqual(result, { ok: false, status: 404 })
+      assert.equal(
+        existsSync(join(root, '.NeuroStrata', 'active_session.json')),
+        false,
+        'an older daemon is not asked again'
+      )
+    } finally {
+      d.server.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('returns within the timeout when the daemon hangs', async () => {
+    const d = await lifecycleDaemon('hang')
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const started = Date.now()
+      const result = await client.postSessionEvent(body())
+      const took = Date.now() - started
+      assert.deepEqual(result, { ok: false, status: 0 })
+      assert.ok(took < SESSION_EVENT_TIMEOUT_MS + 500, `took ${took} ms`)
+    } finally {
+      d.server.closeAllConnections?.()
+      d.server.close()
+    }
+  })
+
+  it('a failed report is sent before the next call', async () => {
+    const d = await lifecycleDaemon(503)
+    const root = mkdtempSync(join(tmpdir(), 'ns-lifecycle-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    try {
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const first = await client.sendSessionEvent(body('compact'), root)
+      assert.deepEqual(first, { ok: false, status: 503 })
+      const file = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      assert.equal(file.pending_events.length, 1)
+      d.state.eventStatus = 200
+      d.seen.length = 0
+      await client.callTool('neurostrata_task_list', {
+        namespace: 'LifecycleNs'
+      })
+      assert.deepEqual(
+        d.seen.map((s) => s.path),
+        ['/session/event', '/mcp'],
+        'the pending report goes first'
+      )
+      assert.equal(d.seen[0].body.kind, 'compact')
+      const after = JSON.parse(
+        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+      )
+      assert.equal(after.pending_events, undefined)
+    } finally {
+      d.server.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+import {
+  initialize as lifecycleInitialize,
+  findReplacedSession,
+  writeSessionHandoff,
+  reportSessionStart,
+  renderHandoffs,
+  lastAssistantExcerpt,
+  resetClientForTesting as lifecycleReset
+} from './dist/index.js'
+
+describe('session start, end and compaction reports', () => {
+  /** A daemon stand-in that records every lifecycle report it gets. */
+  function recordingDaemon(reply = { ok: true, did: [], skipped: null }) {
+    const reports = []
+    const server = http.createServer((req, res) => {
+      let body = ''
+      req.on('data', (c) => (body += c))
+      req.on('end', () => {
+        if (req.url === '/session/event') reports.push(JSON.parse(body))
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify(reply))
+      })
+    })
+    return new Promise((done) =>
+      server.listen(0, '127.0.0.1', () =>
+        done({
+          server,
+          reports,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`
+        })
+      )
+    )
+  }
+
+  async function project(endpoint) {
+    const root = mkdtempSync(join(tmpdir(), 'ns-lifecycle-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    await lifecycleInitialize({
+      config: { endpoint, namespace: 'LifecycleNs', bearerToken: 't' },
+      projectDir: root
+    })
+    return root
+  }
+
+  it("clear in one window leaves the other window's claim", async () => {
+    const d = await recordingDaemon()
+    const root = await project(d.endpoint)
+    try {
+      const one = { CLAUDE_PID: '100' }
+      const two = { CLAUDE_PID: '200' }
+      await writeSessionHandoff(
+        { hook_event_name: 'SessionEnd', session_id: 'ses-a', reason: 'clear' },
+        one
+      )
+      await reportSessionStart({ session_id: 'ses-a2', source: 'clear' }, one)
+      // The other window's own /clear has no recorded end of its own.
+      await reportSessionStart({ session_id: 'ses-b2', source: 'clear' }, two)
+      const starts = d.reports.filter((r) => r.kind === 'start')
+      assert.equal(starts[0].replaces, 'ses-a')
+      assert.equal(starts[0].replaced_ended, undefined)
+      assert.equal(starts[1].replaces, undefined, JSON.stringify(starts[1]))
+      assert.equal(d.reports[0].kind, 'end')
+      assert.equal(d.reports[0].reason, 'clear')
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a start sent again later shows its handoffs on the next NeuroStrata call', async () => {
+    const note = 'handoff (clear, 2026-12-08T10:00:00Z): status in_progress.'
+    const state = { status: 503 }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        if (req.url !== '/session/event') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: {} }))
+          return
+        }
+        const start = JSON.parse(text).kind === 'start'
+        res.writeHead(state.status, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            ok: state.status === 200,
+            did: [],
+            skipped: null,
+            handoffs: start ? [{ task_id: 'task-h', note }] : []
+          })
+        )
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const root = await project(`http://127.0.0.1:${server.address().port}/mcp`)
+    try {
+      const started = await reportSessionStart(
+        { session_id: 'ses-b', source: 'clear' },
+        {}
+      )
+      assert.equal(started.ok, false, 'the daemon was away at the start')
+      state.status = 200
+      const call = (session) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name: 'mcp__neurostrata__neurostrata_search_memory',
+          session_id: session,
+          tool_input: { namespace: 'LifecycleNs', query: 'parser' }
+        })
+      const other = await call('ses-o')
+      assert.ok(
+        !(other.hookSpecificOutput?.additionalContext ?? '').includes('task-h'),
+        'another session is not shown them'
+      )
+      const first = await call('ses-b')
+      const shown = first.hookSpecificOutput?.additionalContext ?? ''
+      assert.match(shown, /\[NeuroStrata Handoffs\]/)
+      assert.ok(shown.includes(note), shown)
+      const again = await call('ses-b')
+      assert.ok(
+        !(again.hookSpecificOutput?.additionalContext ?? '').includes('task-h'),
+        'shown once'
+      )
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('compaction keeps the session and reports compact', async () => {
+    const d = await recordingDaemon()
+    const root = await project(d.endpoint)
+    const transcript = join(root, 'transcript.jsonl')
+    writeFileSync(
+      transcript,
+      [
+        JSON.stringify({ type: 'user', message: { content: 'go' } }),
+        JSON.stringify({
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: 'Wrote   the\nparser.' }] }
+        })
+      ].join('\n')
+    )
+    try {
+      await writeSessionHandoff(
+        {
+          hook_event_name: 'PreCompact',
+          session_id: 'ses-a',
+          trigger: 'manual',
+          transcript_path: transcript
+        },
+        {}
+      )
+      assert.deepEqual(d.reports, [
+        {
+          namespace: 'LifecycleNs',
+          session_id: 'ses-a',
+          folder: root,
+          kind: 'compact',
+          reason: 'manual',
+          excerpt: 'Wrote the parser.'
+        }
+      ])
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a start without a recent matching end replaces nothing', () => {
+    const state = {
+      ending_sessions: {
+        100: { session_id: 'ses-a', folder: '/repo', at: 1_000 }
+      }
+    }
+    const env = { CLAUDE_PID: '100' }
+    const start = { session_id: 'ses-a2', source: 'clear' }
+    assert.equal(
+      findReplacedSession(start, env, state, '/repo', 1_000 + 30_001),
+      undefined
+    )
+    assert.equal(
+      findReplacedSession(start, env, state, '/other', 1_500),
+      undefined
+    )
+    assert.equal(
+      findReplacedSession(
+        { ...start, source: 'startup' },
+        env,
+        state,
+        '/repo',
+        1_500
+      ),
+      undefined
+    )
+    assert.equal(
+      findReplacedSession(start, env, state, '/repo', 1_500).sessionId,
+      'ses-a'
+    )
+  })
+
+  it('codex clear posts one start with replaces and replaced_ended', async () => {
+    const d = await recordingDaemon()
+    const root = await project(d.endpoint)
+    try {
+      const codex = { NEUROSTRATA_HARNESS_PID: '900' }
+      await reportSessionStart(
+        { session_id: 'ses-c1', source: 'startup' },
+        codex
+      )
+      await reportSessionStart({ session_id: 'ses-c2', source: 'clear' }, codex)
+      assert.equal(d.reports.length, 2)
+      assert.equal(d.reports[0].replaces, undefined)
+      assert.equal(d.reports[1].replaces, 'ses-c1')
+      assert.equal(d.reports[1].replaced_ended, true)
+    } finally {
+      d.server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('session start text lists the snapshot handoffs', () => {
+    assert.equal(renderHandoffs([]), '')
+    assert.equal(renderHandoffs(undefined), '')
+    const text = renderHandoffs([
+      {
+        task_id: 't-1',
+        title: 'Parser',
+        reason: 'clear',
+        note: 'handoff (clear, x): status in_progress.'
+      }
+    ])
+    assert.match(text, /\[NeuroStrata Handoffs\]/)
+    assert.match(
+      text,
+      /- t-1 \(Parser\): handoff \(clear, x\): status in_progress\./
+    )
+  })
+
+  it('reads the last assistant message of a transcript', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ns-transcript-'))
+    try {
+      const path = join(dir, 't.jsonl')
+      writeFileSync(
+        path,
+        JSON.stringify({
+          payload: {
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'x'.repeat(700) }]
+          }
+        })
+      )
+      assert.equal(lastAssistantExcerpt(path).length, 600)
+      assert.equal(lastAssistantExcerpt(join(dir, 'missing.jsonl')), undefined)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+import { queuePendingSessionEvent } from './dist/index.js'
+
+describe('pending lifecycle reports stay until the daemon takes them', () => {
+  /** Records each report; `state.status` answers it ('hang' never does). */
+  function daemon(status = 200) {
+    const reports = []
+    const state = { status }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        if (req.url !== '/session/event') {
+          res.writeHead(503)
+          res.end()
+          return
+        }
+        if (state.status === 'hang') return
+        reports.push(JSON.parse(text))
+        res.writeHead(state.status, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({ ok: state.status === 200, did: [], skipped: null })
+        )
+      })
+    })
+    return new Promise((done) =>
+      server.listen(0, '127.0.0.1', () =>
+        done({
+          reports,
+          state,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          close() {
+            server.closeAllConnections?.()
+            server.close()
+          }
+        })
+      )
+    )
+  }
+
+  function folder() {
+    const root = mkdtempSync(join(tmpdir(), 'ns-pending-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    return root
+  }
+
+  const pendingOf = (root) =>
+    JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    ).pending_events ?? []
+
+  const report = (kind, session) => ({
+    namespace: 'LifecycleNs',
+    session_id: session,
+    folder: '/repo',
+    kind
+  })
+
+  it('a report in flight stays in the file, so a killed runner loses nothing', async () => {
+    const d = await daemon('hang')
+    const root = folder()
+    try {
+      queuePendingSessionEvent(root, report('end', 'ses-a'))
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      const flushing = client.flushSessionEvents(root)
+      await new Promise((r) => setTimeout(r, 200))
+      assert.equal(pendingOf(root).length, 1, 'still on disk while posting')
+      assert.equal(await flushing, false)
+      const [kept] = pendingOf(root)
+      assert.equal(kept.body.kind, 'end')
+      assert.equal(typeof kept.id, 'string')
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('reports go out oldest first and each leaves the file once taken', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      // Appended out of order, as a re-queue after a concurrent report was.
+      queuePendingSessionEvent(root, report('start', 'ses-b'), now - 1000)
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - 2000)
+      const ids = pendingOf(root).map((e) => e.id)
+      assert.equal(new Set(ids).size, 2, `distinct ids: ${ids}`)
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      assert.equal(await client.flushSessionEvents(root), true)
+      assert.deepEqual(
+        d.reports.map((r) => r.kind),
+        ['end', 'start']
+      )
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('at the cap, an end and the start that replaces it outlast later compactions', () => {
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - 30000)
+      queuePendingSessionEvent(
+        root,
+        { ...report('start', 'ses-b'), replaces: 'ses-a' },
+        now - 29000
+      )
+      for (let i = 0; i < 9; i++)
+        queuePendingSessionEvent(root, report('compact', 'ses-b'), now - 20000 + i)
+      const kinds = pendingOf(root).map((e) => e.body.kind)
+      assert.equal(kinds.length, 10)
+      assert.deepEqual(kinds.slice(0, 2), ['end', 'start'], `${kinds}`)
+      // With nothing else left to drop, the oldest goes.
+      for (let i = 0; i < 10; i++)
+        queuePendingSessionEvent(root, report('end', `ses-${i}`), now - 10000 + i)
+      const sessions = pendingOf(root).map((e) => e.body.session_id)
+      assert.deepEqual(
+        sessions,
+        Array.from({ length: 10 }, (_, i) => `ses-${i}`)
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a report the daemon failed stays, the ones it took leave', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(root, report('end', 'ses-a'), now - 2000)
+      queuePendingSessionEvent(root, report('start', 'ses-b'), now - 1000)
+      const second = pendingOf(root)[1].id
+      const client = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: null,
+        timeoutMs: 5000
+      })
+      // The daemon takes the first, then fails.
+      const original = client.postSessionEvent.bind(client)
+      let calls = 0
+      client.postSessionEvent = async (b) =>
+        ++calls === 1 ? original(b) : { ok: false, status: 503 }
+      assert.equal(await client.flushSessionEvents(root), false)
+      assert.deepEqual(
+        pendingOf(root).map((e) => [e.id, e.body.kind]),
+        [[second, 'start']]
+      )
+    } finally {
+      d.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('a queued handoff keeps no transcript text in the checkout', () => {
+  it('the excerpt is read again from the transcript when the report goes out', async () => {
+    const reports = []
+    const state = { status: 503 }
+    const server = http.createServer((req, res) => {
+      let text = ''
+      req.on('data', (c) => (text += c))
+      req.on('end', () => {
+        if (req.url === '/session/event') reports.push(JSON.parse(text))
+        res.writeHead(state.status, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: state.status === 200, did: [] }))
+      })
+    })
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    const endpoint = `http://127.0.0.1:${server.address().port}/mcp`
+    const root = mkdtempSync(join(tmpdir(), 'ns-excerpt-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const transcript = join(root, 'transcript.jsonl')
+    const said = 'The deploy key is in the vault entry named prod'
+    writeFileSync(
+      transcript,
+      JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: said }] }
+      })
+    )
+    try {
+      await lifecycleInitialize({
+        config: { endpoint, namespace: 'LifecycleNs', bearerToken: 't' },
+        projectDir: root
+      })
+      await writeSessionHandoff(
+        {
+          hook_event_name: 'SessionEnd',
+          session_id: 'ses-a',
+          reason: 'logout',
+          transcript_path: transcript
+        },
+        {}
+      )
+      assert.equal(reports[0].excerpt, said, 'the first try carries it')
+      const file = readFileSync(
+        join(root, '.NeuroStrata', 'active_session.json'),
+        'utf8'
+      )
+      assert.ok(!file.includes(said), `the file keeps no excerpt: ${file}`)
+      assert.equal(JSON.parse(file).pending_events.length, 1)
+      state.status = 200
+      reports.length = 0
+      // The next report sends the pending one first.
+      await reportSessionStart({ session_id: 'ses-b', source: 'startup' }, {})
+      assert.deepEqual(
+        reports.map((r) => r.kind),
+        ['end', 'start']
+      )
+      assert.equal(reports[0].excerpt, said, 'the retry carries it again')
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
+      lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})

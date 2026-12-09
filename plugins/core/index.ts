@@ -38,7 +38,7 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 
@@ -2184,11 +2184,265 @@ export function extractToolNames(result: unknown): string[] {
 // MCP client
 // ──────────────────────────────────────────────────────────────────────
 
+// ──────────────────────────────────────────────────────────────────────
+// Session lifecycle reports
+// ──────────────────────────────────────────────────────────────────────
+
+export type SessionEventKind = 'start' | 'end' | 'compact'
+
+/** One lifecycle report for the daemon's `POST /session/event`. */
+export interface SessionEventBody {
+  namespace: string
+  session_id: string
+  folder: string
+  kind: SessionEventKind
+  reason?: string
+  replaces?: string
+  replaced_ended?: boolean
+  excerpt?: string
+}
+
+/** A hook must finish within the harness budget even when the daemon hangs. */
+export const SESSION_EVENT_TIMEOUT_MS = 1500
+/** Reports kept for a retry, oldest dropped first. */
+export const SESSION_EVENT_PENDING_MAX = 10
+/** A report older than this no longer describes the session; it is dropped. */
+export const SESSION_EVENT_PENDING_TTL_MS = 10 * 60 * 1000
+
+/** The lifecycle route beside the MCP endpoint: its trailing `/mcp` replaced. */
+export function sessionEventEndpoint(endpoint: string): string {
+  // A loop, not /\/+$/: that regex backtracks quadratically on many slashes.
+  let end = endpoint.length
+  while (end > 0 && endpoint[end - 1] === '/') end--
+  const base = endpoint.slice(0, end)
+  return base.endsWith('/mcp')
+    ? `${base.slice(0, -'/mcp'.length)}/session/event`
+    : `${base}/session/event`
+}
+
+/**
+ * Whether a report the daemon did not accept is worth sending again: only
+ * when the daemon did not answer or failed. A 404 is an older daemon without
+ * the route, and any other answer would be the same next time.
+ */
+function sessionEventRetriable(status: number): boolean {
+  return status === 0 || status >= 500
+}
+
+/** A handoff note the daemon shows a starting session. */
+export interface SessionHandoff {
+  task_id?: string
+  title?: string
+  at?: string
+  reason?: string
+  note?: string
+}
+
+export interface SessionEventResult {
+  ok: boolean
+  status: number
+  handoffs?: SessionHandoff[]
+}
+
+/**
+ * The handoffs a starting session should read first, one line each; empty
+ * when there are none.
+ */
+export function renderHandoffs(handoffs: SessionHandoff[] | undefined): string {
+  const lines = (handoffs ?? [])
+    .filter((h) => typeof h.note === 'string' && h.note.trim() !== '')
+    .map((h) => {
+      const title =
+        typeof h.title === 'string' && h.title ? ` (${h.title})` : ''
+      return `- ${h.task_id ?? '?'}${title}: ${h.note}`
+    })
+  if (lines.length === 0) return ''
+  return `${SESSION_HANDOFFS_OPEN} where earlier work stopped:\n${lines.join('\n')}`
+}
+
+const SESSION_HANDOFFS_OPEN = '[NeuroStrata Handoffs]'
+
+/** The handoffs a start reply named that no start frame showed, rendered,
+ *  by session id: OpenCode has no start frame, and a start sent again from
+ *  the pending queue is answered after its frame went out. */
+const startHandoffsToShow = new Map<string, string>()
+
+/** Keeps the handoffs a delivered start named until its session is shown
+ *  them. */
+function rememberStartHandoffs(
+  body: SessionEventBody,
+  result: SessionEventResult
+): void {
+  if (body.kind !== 'start' || !result.ok) return
+  const text = renderHandoffs(result.handoffs)
+  if (text) startHandoffsToShow.set(body.session_id, text)
+}
+
+/** The handoffs a session has not been shown yet, given once. */
+function takeStartHandoffs(sessionId: string | undefined): string | undefined {
+  if (!sessionId) return undefined
+  const text = startHandoffsToShow.get(sessionId)
+  startHandoffsToShow.delete(sessionId)
+  return text
+}
+
+/** OpenCode: puts the handoffs a session's start named into its context, as
+ *  one system block kept in place on every call until the session compacts
+ *  or ends (OpenCode builds the context for each model call). */
+function injectStartHandoffs(event: any, sessionId: string | undefined): void {
+  const text = sessionId ? startHandoffsToShow.get(sessionId) : undefined
+  if (!text || !event || typeof event !== 'object') return
+  if (Array.isArray(event.system)) {
+    upsertWorkingSetSystemPrefix(event.system, text, SESSION_HANDOFFS_OPEN)
+  } else if (
+    typeof event.additionalContext === 'string' &&
+    !event.additionalContext.includes(SESSION_HANDOFFS_OPEN)
+  ) {
+    event.additionalContext = event.additionalContext
+      ? `${event.additionalContext}\n${text}`
+      : text
+  } else if (event.additionalContext === undefined) {
+    event.additionalContext = text
+  }
+}
+
+interface PendingSessionEvent {
+  /** Names the report so the runner that delivers it removes only it. */
+  id: string
+  at: number
+  /** The report without its excerpt: transcript text stays out of the
+   *  checkout, where `.NeuroStrata/` may be committed. */
+  body: SessionEventBody
+  /** The transcript the excerpt is read from again when the report goes out. */
+  transcript_path?: string
+}
+
+/** A report no other pending report depends on: a compaction, or a start
+ *  that replaces nothing. An end, and a start that takes its claims over,
+ *  only work as a pair. */
+function expendablePendingEvent(e: PendingSessionEvent): boolean {
+  return (
+    e.body.kind === 'compact' || (e.body.kind === 'start' && !e.body.replaces)
+  )
+}
+
+/** The pending reports still worth sending, oldest first: a report queued
+ *  again after a failure must not go out after one queued meanwhile. Past
+ *  SESSION_EVENT_PENDING_MAX the oldest expendable report goes first, so an
+ *  end is not dropped while the start that replaces it stays. */
+function livePendingEvents(raw: unknown, now: number): PendingSessionEvent[] {
+  if (!Array.isArray(raw)) return []
+  const live = raw
+    .filter(
+      (e): e is PendingSessionEvent =>
+        typeof e === 'object' &&
+        e !== null &&
+        typeof (e as PendingSessionEvent).at === 'number' &&
+        typeof (e as PendingSessionEvent).body === 'object' &&
+        (e as PendingSessionEvent).body !== null
+    )
+    .map((e, i) =>
+      typeof e.id === 'string' && e.id ? e : { ...e, id: `queued-${e.at}-${i}` }
+    )
+    .filter((e) => now - e.at <= SESSION_EVENT_PENDING_TTL_MS)
+    .sort((a, b) => a.at - b.at)
+  while (live.length > SESSION_EVENT_PENDING_MAX) {
+    const i = live.findIndex(expendablePendingEvent)
+    live.splice(i === -1 ? 0 : i, 1)
+  }
+  return live
+}
+
+function sessionStatePath(projectRoot: string): string {
+  return join(projectRoot, '.NeuroStrata', 'active_session.json')
+}
+
+/**
+ * Keeps a report for a retry in `active_session.json` (#467's lock). Its
+ * excerpt is not written: `transcriptPath` is, and the excerpt is read from
+ * it again when the report goes out.
+ */
+export function queuePendingSessionEvent(
+  projectRoot: string,
+  body: SessionEventBody,
+  now: number = Date.now(),
+  transcriptPath?: string
+): boolean {
+  const { excerpt: _notKept, ...stored } = body
+  const entry: PendingSessionEvent = { id: randomUUID(), at: now, body: stored }
+  if (transcriptPath) entry.transcript_path = transcriptPath
+  return mutateSessionFileLocked(
+    projectRoot,
+    sessionStatePath(projectRoot),
+    (current) => {
+      const state = current ?? {}
+      return {
+        ...state,
+        pending_events: livePendingEvents(
+          [
+            ...(Array.isArray(state.pending_events) ? state.pending_events : []),
+            entry
+          ],
+          now
+        )
+      }
+    }
+  )
+}
+
+/** The live pending reports, oldest first; the file keeps them until the
+ *  daemon takes each one, so a runner killed mid-send loses none. */
+function readPendingSessionEvents(
+  projectRoot: string,
+  now: number
+): PendingSessionEvent[] {
+  let pending: PendingSessionEvent[] = []
+  mutateSessionFileLocked(
+    projectRoot,
+    sessionStatePath(projectRoot),
+    (current) => {
+      pending = livePendingEvents(current?.pending_events, now)
+      return undefined
+    }
+  )
+  return pending
+}
+
+/** Removes the report the daemon took (or will never take) from the file. */
+function dropPendingSessionEvent(
+  projectRoot: string,
+  id: string,
+  now: number
+): void {
+  mutateSessionFileLocked(
+    projectRoot,
+    sessionStatePath(projectRoot),
+    (current) => {
+      if (current === null || !('pending_events' in current)) return undefined
+      const rest = livePendingEvents(current.pending_events, now).filter(
+        (e) => e.id !== id
+      )
+      if (rest.length > 0) return { ...current, pending_events: rest }
+      const { pending_events: _done, ...state } = current
+      return state
+    }
+  )
+}
+
+/** The report as it is sent: its excerpt read again from the transcript. */
+function pendingBody(e: PendingSessionEvent): SessionEventBody {
+  const excerpt = lastAssistantExcerpt(e.transcript_path)
+  return excerpt ? { ...e.body, excerpt } : e.body
+}
+
 export class NeuroStrataMCPClient {
   private readonly endpoint: string
   private readonly token: string | null
   private readonly timeoutMs: number
   private requestId = 0
+  /** Project folder whose pending lifecycle reports go out before the next
+   *  call; set once a report could not be delivered. */
+  private pendingRoot: string | null = null
   /** Daemon memory advisory captured on the last errored tool call, drained by
    *  the plugin's execute.after handler so the agent sees it as a suffix line
    *  rather than an opaque throw. Cleared on every callTool. */
@@ -2212,6 +2466,8 @@ export class NeuroStrataMCPClient {
   }
 
   async callTool(name: string, args: unknown): Promise<string> {
+    if (this.pendingRoot !== null)
+      await this.flushSessionEvents(this.pendingRoot)
     const id = ++this.requestId
     const response = await this.post(buildToolCallRequest(id, name, args))
     // Compute the tool text once: it is the same payload the error path
@@ -2245,6 +2501,101 @@ export class NeuroStrataMCPClient {
     }
     this.pendingDaemonAdvisory = null
     return text
+  }
+
+  /**
+   * POSTs one lifecycle report. Never throws: a daemon that is down or hung
+   * gives `{ok: false, status: 0}` within SESSION_EVENT_TIMEOUT_MS, and an
+   * older daemon without the route gives `{ok: false, status: 404}`.
+   */
+  async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), SESSION_EVENT_TIMEOUT_MS)
+    try {
+      const response = await fetch(sessionEventEndpoint(this.endpoint), {
+        method: 'POST',
+        headers: buildHeaders(this.token),
+        body: JSON.stringify(body),
+        signal: controller.signal
+      })
+      let accepted = false
+      let handoffs: SessionHandoff[] | undefined
+      if (response.ok) {
+        try {
+          const reply = (await response.json()) as {
+            ok?: unknown
+            handoffs?: unknown
+          }
+          accepted = reply?.ok === true
+          if (Array.isArray(reply?.handoffs))
+            handoffs = reply.handoffs.filter(
+              (h): h is SessionHandoff => typeof h === 'object' && h !== null
+            )
+        } catch {
+          accepted = false
+        }
+      }
+      return handoffs
+        ? { ok: accepted, status: response.status, handoffs }
+        : { ok: accepted, status: response.status }
+    } catch {
+      return { ok: false, status: 0 }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  /**
+   * Sends a lifecycle report after any earlier ones still pending for
+   * `projectRoot`, keeping order. A report the daemon did not answer is
+   * kept for a retry before this session's next NeuroStrata call. When an
+   * earlier report finds the daemon still away, this one is queued without
+   * a second request, so a hook waits for one timeout at most.
+   */
+  async sendSessionEvent(
+    body: SessionEventBody,
+    projectRoot: string,
+    transcriptPath?: string
+  ): Promise<SessionEventResult> {
+    const keep = () => {
+      if (queuePendingSessionEvent(projectRoot, body, Date.now(), transcriptPath))
+        this.pendingRoot = projectRoot
+    }
+    if (!(await this.flushSessionEvents(projectRoot))) {
+      keep()
+      return { ok: false, status: 0 }
+    }
+    const result = await this.postSessionEvent(body)
+    if (!result.ok && sessionEventRetriable(result.status)) keep()
+    return result
+  }
+
+  /**
+   * Sends the reports pending for `projectRoot`, oldest first, removing each
+   * from the file once the daemon answers it. Returns false when the daemon
+   * is away; that report and the later ones stay. Two runners may send the
+   * same report: the daemon applies a replay as a no-op (an end finds the
+   * claim already ended, a start finds it already moved).
+   */
+  async flushSessionEvents(projectRoot: string): Promise<boolean> {
+    const now = Date.now()
+    const pending = readPendingSessionEvents(projectRoot, now)
+    this.pendingRoot = null
+    for (const e of pending) {
+      const result = await this.postSessionEvent(pendingBody(e))
+      if (!result.ok && sessionEventRetriable(result.status)) {
+        this.pendingRoot = projectRoot
+        return false
+      }
+      dropPendingSessionEvent(projectRoot, e.id, now)
+      rememberStartHandoffs(e.body, result)
+    }
+    return true
+  }
+
+  /** Bind the folder whose pending reports go out before the next call. */
+  watchPendingSessionEvents(projectRoot: string): void {
+    this.pendingRoot = projectRoot
   }
 
   async listToolNames(timeoutMs?: number): Promise<string[]> {
@@ -5212,12 +5563,13 @@ export function projectWorkingSetMessages(
 /** Replace or append the immutable-prefix system part in place. */
 export function upsertWorkingSetSystemPrefix(
   system: unknown[],
-  tier0Text: string
+  tier0Text: string,
+  marker: string = WORKING_SET_TIER0_OPEN
 ): boolean {
   if (!Array.isArray(system)) return false
   let index = -1
   for (let i = 0; i < system.length; i++) {
-    if (wsPartText(system[i]).includes(WORKING_SET_TIER0_OPEN)) {
+    if (wsPartText(system[i]).includes(marker)) {
       index = i
       break
     }
@@ -7634,6 +7986,7 @@ export function resetState(): void {
 
 export function resetClientForTesting(): void {
   mcpClient = undefined
+  startHandoffsToShow.clear()
   resetState()
 }
 
@@ -7928,6 +8281,7 @@ export async function sessionContextHandler(
   config: ResolvedConfig
 ): Promise<void> {
   const sessionId = asString(event?.sessionID ?? event?.session_id)
+  injectStartHandoffs(event, sessionId)
   const scope = workingSetHookScope(config, sessionId)
   if (!scope || !event || typeof event !== 'object') return
   const loaded = wsReadParent(scope)
@@ -8813,6 +9167,9 @@ export async function initialize(ctx: any): Promise<void> {
     token,
     timeoutMs: config.requestTimeoutMs
   })
+  // A lifecycle report an earlier hook could not deliver goes out before
+  // this process's first NeuroStrata call.
+  mcpClient.watchPendingSessionEvents(projectRoot)
   cachedTaskInjection.clear()
   subagentFileRecallCache.clear()
 
@@ -8853,6 +9210,15 @@ export async function initialize(ctx: any): Promise<void> {
     ctx.session.hook('prompt', (event: any) =>
       sessionPromptHandler(event, config)
     )
+  }
+
+  // OpenCode's event stream carries session start, compaction and deletion.
+  if (typeof ctx?.event?.subscribe === 'function') {
+    try {
+      void watchOpenCodeSessions(ctx.event.subscribe(), projectRoot)
+    } catch {
+      // No stream: OpenCode claims age out.
+    }
   }
 
   // Claude Code style hook events.
@@ -8951,6 +9317,17 @@ export async function handleHookEvent(
   const toolInput = firstRecord(toolInputRaw)
 
   if (hookEventName === 'PreToolUse') {
+    // The agent's own NeuroStrata call goes straight to the daemon, so a
+    // pending lifecycle report (a handover first of all) is sent before it.
+    // A start sent from the queue was answered after its frame went out:
+    // this call's reply shows the handoffs it named.
+    let startHandoffs: string | undefined
+    if (toolNameRaw.startsWith('neurostrata_')) {
+      await mcpClient.flushSessionEvents(effectiveProjectRoot(config))
+      startHandoffs = takeStartHandoffs(
+        asString(event.session_id) ?? asString(event.sessionID)
+      )
+    }
     // task_claim / get_snapshot get the session's project folder as
     // `worktree`; the allow below carries the changed input.
     addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config))
@@ -9074,6 +9451,8 @@ export async function handleHookEvent(
         }
       }
     }
+    const agentContext =
+      [recallBlock, startHandoffs].filter(Boolean).join('\n\n') || undefined
 
     // A denial never delivers the recall block, so the prefetch dedup state
     // has to be rolled back: an allowed retry must still see the governing
@@ -9092,7 +9471,7 @@ export async function handleHookEvent(
           hookEventName: 'PreToolUse',
           permissionDecision: 'deny',
           permissionDecisionReason: reason,
-          ...(recallBlock ? { additionalContext: recallBlock } : {})
+          ...(agentContext ? { additionalContext: agentContext } : {})
         }
       }
     }
@@ -9193,7 +9572,7 @@ export async function handleHookEvent(
         hookEventName: 'PreToolUse',
         permissionDecision: 'allow',
         updatedInput: toolInput,
-        ...(recallBlock ? { additionalContext: recallBlock } : {})
+        ...(agentContext ? { additionalContext: agentContext } : {})
       }
     }
   }
@@ -9254,6 +9633,366 @@ export async function fetchContextPlan(opts: {
 // ──────────────────────────────────────────────────────────────────────
 // Adapter factory
 // ──────────────────────────────────────────────────────────────────────
+
+// ──────────────────────────────────────────────────────────────────────
+// Session lifecycle: end, compaction and the start that replaces a session
+// ──────────────────────────────────────────────────────────────────────
+
+/** The handoff excerpt cap; the daemon caps too. */
+export const HANDOFF_EXCERPT_MAX = 600
+/** How long after a Claude `/clear` end its start may claim the pairing. */
+export const ENDING_SESSION_MAX_AGE_MS = 30_000
+/** Bounded read of a transcript tail: the last message is near the end. */
+const TRANSCRIPT_TAIL_BYTES = 256 * 1024
+
+function messageText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((part) => {
+      const p = asRecord(part)
+      const kind = asString(p.type)
+      return kind === 'text' || kind === 'output_text'
+        ? (asString(p.text) ?? '')
+        : ''
+    })
+    .filter((t) => t !== '')
+    .join('\n')
+}
+
+/**
+ * The last assistant message in a JSONL transcript (Claude Code's
+ * `{type: "assistant", message: {content}}` or Codex's
+ * `{payload: {role: "assistant", content}}`), whitespace folded and cut to
+ * `max` characters. Undefined when there is none or the file is unreadable.
+ */
+export function lastAssistantExcerpt(
+  transcriptPath: string | undefined,
+  max: number = HANDOFF_EXCERPT_MAX
+): string | undefined {
+  if (!transcriptPath) return undefined
+  let text: string
+  try {
+    const fd = openSync(transcriptPath, 'r')
+    try {
+      const size = fstatSync(fd).size
+      const length = Math.min(size, TRANSCRIPT_TAIL_BYTES)
+      const buf = Buffer.alloc(length)
+      readSync(fd, buf, 0, length, size - length)
+      text = buf.toString('utf8')
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return undefined
+  }
+  const lines = text.split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let row: Record<string, unknown>
+    try {
+      row = asRecord(JSON.parse(lines[i]))
+    } catch {
+      continue
+    }
+    const message = asRecord(row.message ?? row.payload)
+    const assistant =
+      asString(row.type) === 'assistant' ||
+      asString(message.role) === 'assistant'
+    if (!assistant) continue
+    const said = messageText(message.content).replace(/\s+/g, ' ').trim()
+    if (said) return said.slice(0, max)
+  }
+  return undefined
+}
+
+function lifecycleSession(event: Record<string, unknown>): string | undefined {
+  const id = asString(event.session_id ?? event.sessionId ?? event.sessionID)
+  return id && id !== 'unknown' ? id : undefined
+}
+
+function lifecycleBody(
+  event: Record<string, unknown>,
+  kind: SessionEventKind,
+  folder: string
+): SessionEventBody | undefined {
+  const session = lifecycleSession(event)
+  if (!session || !config.namespace) return undefined
+  const body: SessionEventBody = {
+    namespace: config.namespace,
+    session_id: session,
+    folder,
+    kind
+  }
+  const reason = asString(event.reason ?? event.trigger ?? event.source)
+  if (reason) body.reason = reason
+  return body
+}
+
+interface EndingSession {
+  session_id: string
+  folder: string
+  at: number
+}
+
+/**
+ * The session a starting one replaces, from harness facts only:
+ * - Claude Code: a `clear` start in the same Claude process (`CLAUDE_PID`)
+ *   and folder as a `clear` end recorded within ENDING_SESSION_MAX_AGE_MS
+ *   (Claude runs that end to completion before the start).
+ * - Codex: a `clear` start in the same Codex process
+ *   (`NEUROSTRATA_HARNESS_PID`, set by the runner) and folder as the last
+ *   start seen there; Codex ends the old session only later, so the daemon
+ *   is told it ended (`replacedEnded`).
+ * Any other start replaces nothing.
+ */
+export function findReplacedSession(
+  event: Record<string, unknown>,
+  env: Record<string, string | undefined>,
+  state: Record<string, unknown> | null,
+  folder: string,
+  now: number = Date.now()
+):
+  | { sessionId: string; replacedEnded: boolean; key: string; map: string }
+  | undefined {
+  if (asString(event.source) !== 'clear') return undefined
+  const session = lifecycleSession(event)
+  const pick = (map: string, key: string | undefined, maxAge?: number) => {
+    if (!key) return undefined
+    const entry = asRecord(
+      asRecord(state?.[map])[key]
+    ) as Partial<EndingSession>
+    const old = asString(entry.session_id)
+    if (!old || old === session) return undefined
+    if (typeof entry.folder !== 'string' || !sameFolder(entry.folder, folder))
+      return undefined
+    if (
+      maxAge !== undefined &&
+      !(typeof entry.at === 'number' && now - entry.at <= maxAge)
+    )
+      return undefined
+    return old
+  }
+  const claude = asString(env.CLAUDE_PID)
+  const fromClaude = pick('ending_sessions', claude, ENDING_SESSION_MAX_AGE_MS)
+  if (claude && fromClaude)
+    return {
+      sessionId: fromClaude,
+      replacedEnded: false,
+      key: claude,
+      map: 'ending_sessions'
+    }
+  const harness = asString(env.NEUROSTRATA_HARNESS_PID)
+  const fromCodex = pick('harness_sessions', harness)
+  if (harness && fromCodex)
+    return {
+      sessionId: fromCodex,
+      replacedEnded: true,
+      key: harness,
+      map: 'harness_sessions'
+    }
+  return undefined
+}
+
+function readLifecycleState(root: string): Record<string, unknown> | null {
+  let state: Record<string, unknown> | null = null
+  mutateSessionFileLocked(root, sessionStatePath(root), (current) => {
+    state = current
+    return undefined
+  })
+  return state
+}
+
+function writeLifecycleEntry(
+  root: string,
+  map: string,
+  key: string,
+  entry: EndingSession | null
+): void {
+  mutateSessionFileLocked(root, sessionStatePath(root), (current) => {
+    const state = current ?? {}
+    const entries = { ...asRecord(state[map]) }
+    if (entry === null) delete entries[key]
+    else entries[key] = entry
+    return { ...state, [map]: entries }
+  })
+}
+
+/**
+ * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
+ * handoff note on the session's tasks, and on `end` to end its claims. A
+ * Claude `/clear` end first records itself under its Claude process, so the
+ * start that follows can take its claims over. Never throws.
+ */
+export async function writeSessionHandoff(
+  event: Record<string, unknown>,
+  env: Record<string, string | undefined> = process.env
+): Promise<SessionEventResult | undefined> {
+  try {
+    if (!mcpClient) return undefined
+    const name = asString(event.hook_event_name ?? event.hookEventName) ?? ''
+    const kind: SessionEventKind = /compact/i.test(name) ? 'compact' : 'end'
+    const root = effectiveProjectRoot(config as ResolvedConfig)
+    const body = lifecycleBody(event, kind, root)
+    if (!body) return undefined
+    const claudePid = asString(env.CLAUDE_PID)
+    if (kind === 'end' && body.reason === 'clear' && claudePid)
+      writeLifecycleEntry(root, 'ending_sessions', claudePid, {
+        session_id: body.session_id,
+        folder: root,
+        at: Date.now()
+      })
+    const transcript = asString(event.transcript_path ?? event.transcriptPath)
+    const excerpt = lastAssistantExcerpt(transcript)
+    if (excerpt) body.excerpt = excerpt
+    return await mcpClient.sendSessionEvent(body, root, transcript)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * SessionStart: reports the start, naming the session it replaces when the
+ * harness facts show one (see findReplacedSession). Returns the daemon's
+ * reply, whose `handoffs` the start frame shows. Never throws.
+ */
+export async function reportSessionStart(
+  event: Record<string, unknown>,
+  env: Record<string, string | undefined> = process.env
+): Promise<SessionEventResult | undefined> {
+  try {
+    if (!mcpClient) return undefined
+    const root = effectiveProjectRoot(config as ResolvedConfig)
+    const body = lifecycleBody(event, 'start', root)
+    if (!body) return undefined
+    const replaced = findReplacedSession(
+      event,
+      env,
+      readLifecycleState(root),
+      root
+    )
+    if (replaced) {
+      body.replaces = replaced.sessionId
+      if (replaced.replacedEnded) body.replaced_ended = true
+    }
+    const harnessPid = asString(env.NEUROSTRATA_HARNESS_PID)
+    if (harnessPid && !asString(env.CLAUDE_PID))
+      writeLifecycleEntry(root, 'harness_sessions', harnessPid, {
+        session_id: body.session_id,
+        folder: root,
+        at: Date.now()
+      })
+    const result = await mcpClient.sendSessionEvent(body, root)
+    // The Claude pairing is kept until the daemon took the start, so a retry
+    // still finds it.
+    if (replaced && result.ok && replaced.map === 'ending_sessions')
+      writeLifecycleEntry(root, replaced.map, replaced.key, null)
+    return result
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
+ * or undefined. `session.created` in the folder reports a start that
+ * replaces nothing (`/new` opens a new session beside the old one); a
+ * subagent's child session (`parentID`) is not reported, its calls count as
+ * the parent's. `session.compaction.ended` reports `compact`;
+ * `session.deleted` reports `end`. Both count for any session but one seen
+ * starting in another folder or as a child (`notOurs`), or whose event
+ * names another folder: a session resumed after the plugin subscribed sends
+ * no `session.created`. Plain exit sends no event, so those claims age out.
+ */
+export function openCodeSessionReport(
+  event: unknown,
+  folder: string,
+  notOurs: Set<string>
+): SessionEventBody | undefined {
+  const e = asRecord(event)
+  const data = asRecord(e.data)
+  const session = asString(data.sessionID)
+  if (!session || !config.namespace) return undefined
+  const where =
+    asString(asRecord(data.location).directory) ??
+    asString(asRecord(e.location).directory)
+  const elsewhere = where !== undefined && !sameFolder(where, folder)
+  const base = { namespace: config.namespace, session_id: session, folder }
+  switch (asString(e.type)) {
+    case 'session.created':
+      if (!where || elsewhere || asString(data.parentID)) {
+        notOurs.add(session)
+        return undefined
+      }
+      notOurs.delete(session)
+      return { ...base, kind: 'start' }
+    case 'session.compaction.ended': {
+      if (elsewhere || notOurs.has(session)) return undefined
+      const reason = asString(data.reason)
+      return reason
+        ? { ...base, kind: 'compact', reason }
+        : { ...base, kind: 'compact' }
+    }
+    case 'session.deleted':
+      if (elsewhere || notOurs.delete(session)) return undefined
+      return { ...base, kind: 'end', reason: 'deleted' }
+    default:
+      return undefined
+  }
+}
+
+/**
+ * Reads OpenCode's event stream (`ctx.event.subscribe()` returns an async
+ * iterable) for the life of the plugin and reports each mapped event. A
+ * stream that ends or fails stops the reports, never the plugin.
+ */
+export async function watchOpenCodeSessions(
+  stream: unknown,
+  folder: string
+): Promise<void> {
+  const events = stream as AsyncIterable<unknown> | undefined
+  if (!events || typeof events[Symbol.asyncIterator] !== 'function') return
+  const notOurs = new Set<string>()
+  try {
+    for await (const event of events) {
+      const body = openCodeSessionReport(event, folder, notOurs)
+      if (!body || !mcpClient) continue
+      const result = await mcpClient.sendSessionEvent(body, folder)
+      // After a compaction or an end the handoffs are history.
+      if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
+      rememberStartHandoffs(body, result)
+    }
+  } catch {
+    // The stream is a convenience: without it OpenCode claims age out.
+  }
+}
+
+/**
+ * A hook runner's lifecycle step, the same on every runner: SessionEnd and
+ * PreCompact report the handoff; SessionStart reports the start and returns
+ * the handoff text its frame shows. Event names match in any case (Copilot
+ * CLI spells them in camelCase). Never throws; '' when there is nothing to
+ * show.
+ */
+export async function lifecycleHookStep(
+  name: string,
+  event: Record<string, unknown>,
+  env: Record<string, string | undefined> = process.env
+): Promise<string> {
+  try {
+    const lower = name.toLowerCase()
+    if (lower === 'sessionend' || lower === 'precompact') {
+      await writeSessionHandoff({ ...event, hook_event_name: name }, env)
+      return ''
+    }
+    if (lower === 'sessionstart') {
+      const started = await reportSessionStart(event, env)
+      return renderHandoffs(started?.handoffs)
+    }
+  } catch {
+    // A lifecycle report never changes the hook's reply.
+  }
+  return ''
+}
 
 export function createHarnessPlugin(
   pluginId = 'neurostrata',
