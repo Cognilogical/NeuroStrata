@@ -231,10 +231,9 @@ pub fn scope_of(task: Option<&Value>) -> (Option<String>, Option<String>) {
         return (branch, worktree);
     }
     match task.and_then(read_claim) {
-        Some(c) if !c.legacy && c.ended.is_some() => (
-            keep(c.branch.as_deref()),
-            keep(c.worktree.as_deref()),
-        ),
+        Some(c) if !c.legacy && c.ended.is_some() => {
+            (keep(c.branch.as_deref()), keep(c.worktree.as_deref()))
+        }
         _ => (None, None),
     }
 }
