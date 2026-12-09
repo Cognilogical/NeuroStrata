@@ -275,7 +275,27 @@ async fn replace_session(
         };
         end_session(store, namespace, old, &handoff, now, did).await;
     }
-    let moved = hand_over_session(store, namespace, root, old, new, reason, now, did).await;
+    let (moved, elsewhere) =
+        hand_over_session(store, namespace, root, old, new, reason, now, did).await;
+    if moved.is_empty() && elsewhere.is_empty() {
+        return;
+    }
+    let golden = super::collect_golden_rules(store, namespace, None).await;
+    // Another folder's session file may still map `old` to a claim that
+    // moved: a refresh there drops that stale entry. It adds none for `new`,
+    // whose session file is the start folder's. A folder with no session
+    // file gets none.
+    for folder in &elsewhere {
+        let other = Path::new(folder);
+        if !other
+            .join(".NeuroStrata")
+            .join("active_session.json")
+            .is_file()
+        {
+            continue;
+        }
+        super::refresh_active_session_file(store, other, namespace, &golden, None, None).await;
+    }
     if moved.is_empty() {
         return;
     }
@@ -289,7 +309,6 @@ async fn replace_session(
         agent_id: None,
     };
     let primary = super::resolve::active_task_for(&moved, &caller, |_| true).map(|r| r.id.clone());
-    let golden = super::collect_golden_rules(store, namespace, None).await;
     let (first, last): (Vec<_>, Vec<_>) =
         moved.iter().partition(|r| Some(&r.id) != primary.as_ref());
     for row in first.into_iter().chain(last) {
@@ -594,7 +613,9 @@ fn handover_candidate(task: &Task, old: &str, now: i64) -> Option<claim::Claim> 
 /// `old`'s own end closed within the grace moves to `new` (the same agent
 /// id) with one write per task. Returns the moved tasks in `root` (or with
 /// no folder recorded), for the session-file refresh: a claim in another
-/// folder belongs in that folder's file, not this one. Subagents'
+/// folder belongs in that folder's file, not this one. Also returns those
+/// other folders, once each, whose session files may still name `old`.
+/// The folder is the moved claim's own. Subagents'
 /// claims move first, so the session's own claims carry the latest update,
 /// the order the session file and the resolver both rank by.
 #[allow(clippy::too_many_arguments)]
@@ -607,14 +628,15 @@ async fn hand_over_session(
     reason: &str,
     now: i64,
     did: &mut Outcome,
-) -> Vec<SearchResult> {
+) -> (Vec<SearchResult>, Vec<String>) {
     let root_str = root.to_string_lossy().into_owned();
     let mut moved = Vec::new();
+    let mut elsewhere: Vec<String> = Vec::new();
     let mut rows = match in_progress_tasks(store, namespace).await {
         Ok(rows) => rows,
         Err(e) => {
             did.failed.push(e);
-            return moved;
+            return (moved, elsewhere);
         }
     };
     rows.retain(|row| handover_candidate(&row_task(row), old, now).is_some());
@@ -641,6 +663,7 @@ async fn hand_over_session(
             agent_id: c.holder.agent_id.clone(),
         };
         c.legacy = false;
+        let folder = c.worktree.clone().filter(|w| !w.is_empty());
         claim::hand_over(&mut c, to, &at, note.clone());
         let mut noted = annotate(&task, &note_ctx(&task, new, note));
         claim::write_claim(task_obj_mut(&mut noted.payload), &c, None);
@@ -656,10 +679,10 @@ async fn hand_over_session(
         }
         did.did
             .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
-        let here = claim::scope_of(task.payload.metadata.get("task"))
-            .1
-            .is_none_or(|w| crate::paths::same_location(&w, &root_str));
-        if !here {
+        if let Some(w) = folder.filter(|w| !crate::paths::same_location(w, &root_str)) {
+            if !elsewhere.iter().any(|e| crate::paths::same_location(e, &w)) {
+                elsewhere.push(w);
+            }
             continue;
         }
         moved.push(SearchResult {
@@ -669,7 +692,7 @@ async fn hand_over_session(
             evidence: None,
         });
     }
-    moved
+    (moved, elsewhere)
 }
 
 /// The latest handoff note on a task: `{task_id, title, at, reason, note}`,
@@ -1218,6 +1241,52 @@ mod tests {
         let ids = session_file_ids(f.repo.path(), "ses-c");
         assert!(ids.contains(&"t-here".to_string()), "{ids:?}");
         assert!(!ids.contains(&"t-sub".to_string()), "{ids:?}");
+    }
+
+    #[tokio::test]
+    async fn a_clear_drops_the_old_sessions_entry_from_another_worktrees_file() {
+        let f = fixture().await;
+        let other = git_repo();
+        crate::root_marker::write_new_marker(
+            other.path(),
+            &crate::root_marker::RootConfig::new(NS),
+        )
+        .expect("write the root marker");
+        let elsewhere = other.path().to_string_lossy().into_owned();
+        seed(
+            &f.store,
+            "t-sub",
+            ("ses-a", Some("agent-1")),
+            &elsewhere,
+            NOW,
+        )
+        .await;
+        let ns_dir = other.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": NS,
+                "sessions": { "ses-a": { "task_id": "t-sub", "task_ids": ["t-sub"] } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            session_file_ids(other.path(), "ses-a"),
+            vec!["t-sub", "t-sub"]
+        );
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        let mut ev = event("start", "ses-c", &f.root());
+        ev["replaces"] = json!("ses-a");
+        ev["reason"] = json!("clear");
+        let reply = send(&f, ev, NOW + 5).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(claim_of(&f.store, "t-sub").await.holder.session_id, "ses-c");
+        // The other worktree's file no longer maps the old session to the
+        // moved claim, and gains no entry for the new session.
+        assert!(session_file_ids(other.path(), "ses-a").is_empty());
+        assert!(session_file_ids(other.path(), "ses-c").is_empty());
     }
 
     #[tokio::test]
