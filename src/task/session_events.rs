@@ -125,11 +125,7 @@ pub fn begin_recall_epoch(
     let Some(session_id) = &ev.session_id else {
         return;
     };
-    let scope = SessionScope {
-        namespace: namespace.to_string(),
-        session_id: session_id.clone(),
-        agent_id: None,
-    };
+    let scope = SessionScope::new(namespace, session_id, None);
     // The report names no agent: its subagents' scopes start over too.
     ledger.begin_session_epoch(&scope, start);
 }
@@ -808,11 +804,7 @@ mod tests {
     #[test]
     fn a_report_that_empties_the_context_begins_a_new_recall_epoch() {
         use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
-        let scope = SessionScope {
-            namespace: NS.into(),
-            session_id: "s1".into(),
-            agent_id: None,
-        };
+        let scope = SessionScope::new(NS, "s1", None);
         let report = |kind: &str, reason: Option<&str>| {
             let mut body =
                 json!({"namespace": NS, "session_id": "s1", "folder": "/x", "kind": kind});

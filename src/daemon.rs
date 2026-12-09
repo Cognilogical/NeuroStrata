@@ -3063,13 +3063,14 @@ async fn handle_http_session_event(
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
     let event = crate::task::session_events::SessionEvent::from_json(&req);
-    if let Some(raw) = event
+    // The ledger folds the namespace's case, so the raw name reaches the
+    // scope a file touch wrote under its resolved name.
+    if let Some(namespace) = event
         .namespace
         .as_deref()
         .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
     {
-        let namespace = crate::server::resolve_namespace(&state.vector_store, raw).await;
-        crate::task::session_events::begin_recall_epoch(&event, &namespace, &state.delivered);
+        crate::task::session_events::begin_recall_epoch(&event, namespace, &state.delivered);
     }
     // A session the plugin does not report on (a child, another folder):
     // its recall epoch starts over and nothing else is applied.
@@ -5415,7 +5416,8 @@ mod tests {
 
     /// A lifecycle report through the daemon's route empties the very ledger
     /// the /mcp file touch reads, for the session and its subagents, and
-    /// leaves another session alone.
+    /// leaves another session alone; a case variant of the stored namespace
+    /// reaches the same scope.
     #[tokio::test]
     async fn a_session_event_resets_the_ledger_file_touch_reads() {
         use crate::context::delivered::{EpochStart, SessionScope};
@@ -5423,11 +5425,8 @@ mod tests {
         let root = scratch_root("session-event-ledger");
         std::fs::create_dir_all(&root).unwrap();
         let state = caller_path_state(&root, vec![]).await;
-        let scope = |session: &str, agent: Option<&str>| SessionScope {
-            namespace: "ns".into(),
-            session_id: session.into(),
-            agent_id: agent.map(String::from),
-        };
+        // As file_touch_plan builds it for memories stored under "NS".
+        let scope = |session: &str, agent: Option<&str>| SessionScope::new("NS", session, agent);
         let key = vec!["m1#abc".to_string()];
         for s in [
             scope("s1", None),

@@ -39,6 +39,18 @@ pub struct SessionScope {
     pub agent_id: Option<String>,
 }
 
+impl SessionScope {
+    /// Case variants of a namespace share one scope, so a lifecycle report
+    /// resets what a file touch recorded however each resolved the name.
+    pub fn new(namespace: &str, session_id: &str, agent_id: Option<&str>) -> Self {
+        Self {
+            namespace: namespace.to_lowercase(),
+            session_id: session_id.to_string(),
+            agent_id: agent_id.map(String::from),
+        }
+    }
+}
+
 /// `"{id}#{first 12 hex chars of sha256(content)}"`: the content revision.
 pub fn delivery_key(id: &str, content: &str) -> String {
     let digest = hex::encode(Sha256::digest(content.as_bytes()));
@@ -445,11 +457,7 @@ mod tests {
     use super::*;
 
     fn scope(session: &str, agent: Option<&str>) -> SessionScope {
-        SessionScope {
-            namespace: "ns".into(),
-            session_id: session.into(),
-            agent_id: agent.map(String::from),
-        }
+        SessionScope::new("ns", session, agent)
     }
 
     fn keys(k: &str) -> Vec<String> {

@@ -3217,11 +3217,7 @@ async fn file_touch_plan(
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
-        .map(|session_id| SessionScope {
-            namespace: namespace.to_string(),
-            session_id: session_id.to_string(),
-            agent_id: text_arg("agent_id").map(String::from),
-        });
+        .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
     let mut epoch = None;
     if let Some(scope) = &scope {
         if let Some(Value::Array(keys)) = arguments.get("forget_delivered") {
@@ -33009,11 +33005,7 @@ mod context_plan_tests {
     use crate::context::delivered::{EpochStart, SessionScope};
 
     fn touch_scope(session: &str) -> SessionScope {
-        SessionScope {
-            namespace: "ns".into(),
-            session_id: session.into(),
-            agent_id: None,
-        }
+        SessionScope::new("ns", session, None)
     }
 
     async fn touch(
