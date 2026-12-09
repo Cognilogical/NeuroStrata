@@ -2624,6 +2624,7 @@ const STATE_KEYS = [
     'used_frame_bytes',
     'frame_fingerprint',
     'last_injected_fingerprint',
+    'golden_injected_fingerprint',
     'roots',
     'young_gen',
     'evicted_stubs',
@@ -2814,6 +2815,7 @@ function wsBlankState(scope) {
         used_frame_bytes: 0,
         frame_fingerprint: wsEmptyFingerprint(),
         last_injected_fingerprint: wsEmptyFingerprint(),
+        golden_injected_fingerprint: wsEmptyFingerprint(),
         roots: [],
         young_gen: [],
         evicted_stubs: [],
@@ -3069,7 +3071,9 @@ function wsSameOrder(values, sorted, compare) {
 function wsValidateState(value, scope) {
     const rec = wsRecord(value);
     if (!rec ||
-        !wsExactKeys(rec, STATE_KEYS.filter((key) => key !== 'edges' && key !== 'rule_window_seq'), ['edges', 'rule_window_seq']))
+        !wsExactKeys(rec, STATE_KEYS.filter((key) => key !== 'edges' &&
+            key !== 'rule_window_seq' &&
+            key !== 'golden_injected_fingerprint'), ['edges', 'rule_window_seq', 'golden_injected_fingerprint']))
         return null;
     if (rec.version !== 1 ||
         rec.project_id !== scope.projectId ||
@@ -3087,7 +3091,9 @@ function wsValidateState(value, scope) {
         rec.max_idle_turns > 30)
         return null;
     if (!HEX64.test(rec.frame_fingerprint) ||
-        !HEX64.test(rec.last_injected_fingerprint))
+        !HEX64.test(rec.last_injected_fingerprint) ||
+        (Object.hasOwn(rec, 'golden_injected_fingerprint') &&
+            !HEX64.test(rec.golden_injected_fingerprint)))
         return null;
     if (rec.active_turn_id !== null && !wsText(rec.active_turn_id, 128))
         return null;
@@ -3171,6 +3177,8 @@ function wsValidateState(value, scope) {
         used_frame_bytes: rec.used_frame_bytes,
         frame_fingerprint: rec.frame_fingerprint,
         last_injected_fingerprint: rec.last_injected_fingerprint,
+        golden_injected_fingerprint: rec.golden_injected_fingerprint ??
+            wsEmptyFingerprint(),
         roots: rootNodes,
         young_gen: youngNodes,
         evicted_stubs: stubNodes,
@@ -3346,6 +3354,7 @@ export async function loadWorkingSet(scopeInput) {
     adopted.recent_event_ids = [];
     adopted.frame_fingerprint = wsEmptyFingerprint();
     adopted.last_injected_fingerprint = wsEmptyFingerprint();
+    adopted.golden_injected_fingerprint = wsEmptyFingerprint();
     return adopted;
 }
 /** Merge only working_set into a valid parent session file, best effort. */
@@ -3848,6 +3857,7 @@ export async function advanceWorkingSetTurn(stateInput, namespace, sessionId, pr
         state.recent_event_ids = [];
         state.frame_fingerprint = wsEmptyFingerprint();
         state.last_injected_fingerprint = wsEmptyFingerprint();
+        state.golden_injected_fingerprint = wsEmptyFingerprint();
         workingSetInjectionFingerprints.delete(workingSetInjectionKey(scope));
         for (const node of [...state.roots, ...state.young_gen])
             node.last_touched_turn = 0;
@@ -4173,7 +4183,7 @@ function wsHandoffLine(activeSession) {
     return `[NeuroStrata Handoff] ${wsEscapeFrameToken(wsTruncateUtf8(note, WORKING_SET_SUMMARY_MAX_BYTES))}\n`;
 }
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
-export function renderWorkingSetFrame(state, activeSession) {
+export function renderWorkingSetFrame(state, activeSession, options) {
     const close = `${WORKING_SET_FRAME_CLOSE}\n`;
     const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`;
     const handoff = wsHandoffLine(activeSession);
@@ -4326,17 +4336,24 @@ export function renderWorkingSetFrame(state, activeSession) {
             }
         }
     }
-    let text = header +
-        handoff +
-        goldenHeading +
-        goldenLines.join('') +
-        workingHeading +
-        workingLines.join('') +
-        close;
-    if (Buffer.byteLength(text) > WORKING_SET_MAX_FRAME_BYTES) {
-        text = `${WORKING_SET_FRAME_OPEN}\n${handoff}${goldenHeading}${workingHeading}${close}`;
+    const assemble = (golden) => header + handoff + golden + workingHeading + workingLines.join('') + close;
+    const fullGolden = goldenHeading + goldenLines.join('');
+    let fullText = assemble(fullGolden);
+    let goldenFingerprint = wsSha(goldenLines.join(''));
+    let text = options?.omitGoldenRules ? assemble('') : fullText;
+    if (Buffer.byteLength(fullText) > WORKING_SET_MAX_FRAME_BYTES) {
+        // Oversize fallback: the frame carries no rules at all.
+        const fallback = (golden) => `${WORKING_SET_FRAME_OPEN}\n${handoff}${golden}${workingHeading}${close}`;
+        fullText = fallback(goldenHeading);
+        goldenFingerprint = wsSha('');
+        text = options?.omitGoldenRules ? fallback('') : fullText;
     }
-    return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) };
+    return {
+        text,
+        usedBytes: Buffer.byteLength(text),
+        fingerprint: wsSha(fullText),
+        goldenFingerprint
+    };
 }
 function wsGoldenRules(state, activeSession) {
     const fromState = state.roots

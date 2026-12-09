@@ -557,6 +557,9 @@ export interface WorkingSetState {
     used_frame_bytes: number;
     frame_fingerprint: string;
     last_injected_fingerprint: string;
+    /** sha of the Golden Rule lines last sent to the agent (empty fingerprint
+     *  when never sent); lets later frames omit an unchanged rules block. */
+    golden_injected_fingerprint: string;
     roots: WorkingSetNode[];
     young_gen: WorkingSetNode[];
     evicted_stubs: WorkingSetStub[];
@@ -639,10 +642,13 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
     digest?: ToolOutputDigest;
 }>;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
-export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>): {
+export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
+    omitGoldenRules?: boolean;
+}): {
     text: string;
     usedBytes: number;
     fingerprint: string;
+    goldenFingerprint: string;
 };
 /** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
 export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, activeSession?: ActiveSessionState | null): {

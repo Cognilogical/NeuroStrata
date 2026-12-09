@@ -3209,6 +3209,9 @@ export interface WorkingSetState {
   used_frame_bytes: number
   frame_fingerprint: string
   last_injected_fingerprint: string
+  /** sha of the Golden Rule lines last sent to the agent (empty fingerprint
+   *  when never sent); lets later frames omit an unchanged rules block. */
+  golden_injected_fingerprint: string
   roots: WorkingSetNode[]
   young_gen: WorkingSetNode[]
   evicted_stubs: WorkingSetStub[]
@@ -3277,6 +3280,7 @@ const STATE_KEYS = [
   'used_frame_bytes',
   'frame_fingerprint',
   'last_injected_fingerprint',
+  'golden_injected_fingerprint',
   'roots',
   'young_gen',
   'evicted_stubs',
@@ -3483,6 +3487,7 @@ function wsBlankState(scope: WorkingSetScope): WorkingSetState {
     used_frame_bytes: 0,
     frame_fingerprint: wsEmptyFingerprint(),
     last_injected_fingerprint: wsEmptyFingerprint(),
+    golden_injected_fingerprint: wsEmptyFingerprint(),
     roots: [],
     young_gen: [],
     evicted_stubs: [],
@@ -3791,9 +3796,12 @@ function wsValidateState(
     !wsExactKeys(
       rec,
       STATE_KEYS.filter(
-        (key) => key !== 'edges' && key !== 'rule_window_seq'
+        (key) =>
+          key !== 'edges' &&
+          key !== 'rule_window_seq' &&
+          key !== 'golden_injected_fingerprint'
       ),
-      ['edges', 'rule_window_seq']
+      ['edges', 'rule_window_seq', 'golden_injected_fingerprint']
     )
   )
     return null
@@ -3820,7 +3828,9 @@ function wsValidateState(
     return null
   if (
     !HEX64.test(rec.frame_fingerprint as string) ||
-    !HEX64.test(rec.last_injected_fingerprint as string)
+    !HEX64.test(rec.last_injected_fingerprint as string) ||
+    (Object.hasOwn(rec, 'golden_injected_fingerprint') &&
+      !HEX64.test(rec.golden_injected_fingerprint as string))
   )
     return null
   if (rec.active_turn_id !== null && !wsText(rec.active_turn_id, 128))
@@ -3955,6 +3965,9 @@ function wsValidateState(
     used_frame_bytes: rec.used_frame_bytes,
     frame_fingerprint: rec.frame_fingerprint as string,
     last_injected_fingerprint: rec.last_injected_fingerprint as string,
+    golden_injected_fingerprint:
+      (rec.golden_injected_fingerprint as string | undefined) ??
+      wsEmptyFingerprint(),
     roots: rootNodes,
     young_gen: youngNodes,
     evicted_stubs: stubNodes,
@@ -4166,6 +4179,7 @@ export async function loadWorkingSet(
   adopted.recent_event_ids = []
   adopted.frame_fingerprint = wsEmptyFingerprint()
   adopted.last_injected_fingerprint = wsEmptyFingerprint()
+  adopted.golden_injected_fingerprint = wsEmptyFingerprint()
   return adopted
 }
 
@@ -4738,6 +4752,7 @@ export async function advanceWorkingSetTurn(
     state.recent_event_ids = []
     state.frame_fingerprint = wsEmptyFingerprint()
     state.last_injected_fingerprint = wsEmptyFingerprint()
+    state.golden_injected_fingerprint = wsEmptyFingerprint()
     workingSetInjectionFingerprints.delete(workingSetInjectionKey(scope))
     for (const node of [...state.roots, ...state.young_gen])
       node.last_touched_turn = 0
@@ -5120,8 +5135,14 @@ function wsHandoffLine(activeSession: Record<string, unknown>): string {
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(
   state: WorkingSetState,
-  activeSession: Record<string, unknown>
-): { text: string; usedBytes: number; fingerprint: string } {
+  activeSession: Record<string, unknown>,
+  options?: { omitGoldenRules?: boolean }
+): {
+  text: string
+  usedBytes: number
+  fingerprint: string
+  goldenFingerprint: string
+} {
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(activeSession.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(activeSession.task_id ?? activeSession.active_task_id, 128)} [${wsHeaderValue(activeSession.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
   const handoff = wsHandoffLine(activeSession)
@@ -5323,18 +5344,26 @@ export function renderWorkingSetFrame(
       }
     }
   }
-  let text =
-    header +
-    handoff +
-    goldenHeading +
-    goldenLines.join('') +
-    workingHeading +
-    workingLines.join('') +
-    close
-  if (Buffer.byteLength(text) > WORKING_SET_MAX_FRAME_BYTES) {
-    text = `${WORKING_SET_FRAME_OPEN}\n${handoff}${goldenHeading}${workingHeading}${close}`
+  const assemble = (golden: string): string =>
+    header + handoff + golden + workingHeading + workingLines.join('') + close
+  const fullGolden = goldenHeading + goldenLines.join('')
+  let fullText = assemble(fullGolden)
+  let goldenFingerprint = wsSha(goldenLines.join(''))
+  let text = options?.omitGoldenRules ? assemble('') : fullText
+  if (Buffer.byteLength(fullText) > WORKING_SET_MAX_FRAME_BYTES) {
+    // Oversize fallback: the frame carries no rules at all.
+    const fallback = (golden: string): string =>
+      `${WORKING_SET_FRAME_OPEN}\n${handoff}${golden}${workingHeading}${close}`
+    fullText = fallback(goldenHeading)
+    goldenFingerprint = wsSha('')
+    text = options?.omitGoldenRules ? fallback('') : fullText
   }
-  return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
+  return {
+    text,
+    usedBytes: Buffer.byteLength(text),
+    fingerprint: wsSha(fullText),
+    goldenFingerprint
+  }
 }
 
 function wsGoldenRules(

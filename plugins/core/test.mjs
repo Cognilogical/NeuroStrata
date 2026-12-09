@@ -8772,6 +8772,7 @@ const wsState = (scope, overrides = {}) => ({
   used_frame_bytes: 0,
   frame_fingerprint: '0'.repeat(64),
   last_injected_fingerprint: '0'.repeat(64),
+  golden_injected_fingerprint: '0'.repeat(64),
   roots: [],
   young_gen: [],
   evicted_stubs: [],
@@ -11521,6 +11522,53 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     assert.match(summary, /GOVERNS/)
     assert.ok(Buffer.byteLength(summary) <= 512)
     rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+})
+
+describe('golden rules once per epoch: frame option and state key', () => {
+  it('omits the golden rules section but keeps the full-frame fingerprint', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-gr-omit-')))
+    const state = wsState(scope, {
+      roots: [
+        wsNode('rule:abc', 'golden_rule', { summary: 'always claim first' }),
+        wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })
+      ]
+    })
+    const parent = {
+      namespace: scope.namespace,
+      task_id: 't',
+      status: 'in_progress'
+    }
+    const full = core.renderWorkingSetFrame(state, parent)
+    const lean = core.renderWorkingSetFrame(state, parent, {
+      omitGoldenRules: true
+    })
+    assert.match(full.text, /Golden Rules — ALWAYS ENFORCED/)
+    assert.ok(!lean.text.includes('Golden Rules'))
+    assert.ok(!lean.text.includes('always claim first'))
+    assert.match(lean.text, /file:src\/a\.ts/)
+    assert.equal(lean.fingerprint, full.fingerprint)
+    assert.equal(lean.goldenFingerprint, full.goldenFingerprint)
+    assert.match(full.goldenFingerprint, /^[0-9a-f]{64}$/)
+    assert.equal(lean.usedBytes, Buffer.byteLength(lean.text))
+  })
+
+  it('loads a state file written before golden_injected_fingerprint existed', async () => {
+    const root = canonicalTempDir('ns-core-gr-legacy-')
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        roots: [wsNode('rule:abc', 'golden_rule', { summary: 'always claim' })]
+      })
+      delete state.golden_injected_fingerprint
+      wsParent(root, state)
+      const loaded = await loadWorkingSet(scope)
+      assert.equal(loaded.roots.length, 1)
+      assert.equal(loaded.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 
