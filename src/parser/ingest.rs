@@ -72,14 +72,27 @@ pub const SKIPPED_DIRS: &[&str] = &[
 /// path eligible? Skipped directories and database/transient store artifacts
 /// are rejected; only paths inside the registered root survive.
 pub fn is_ingest_eligible_path(path: &Path, root: &Path) -> bool {
+    // `symlink_metadata`: the walk never ingests a symlink, so a link named
+    // `build` that points at a file must not count as a file either.
+    eligible_path(path, root, || {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+    })
+}
+
+/// The same check for a path the watcher's backend reported as a removed
+/// file. The path is gone, so the filesystem cannot say what it was; the
+/// event can. A deleted file named `build` is then judged as a file, while
+/// a removal of unknown kind keeps the gone-path-is-a-folder rule.
+pub fn is_ingest_eligible_removed_file(path: &Path, root: &Path) -> bool {
+    eligible_path(path, root, || true)
+}
+
+fn eligible_path(path: &Path, root: &Path, is_file: impl FnOnce() -> bool) -> bool {
     if !is_within(path, root) {
         return false;
     }
     // Only the part below the root counts: a project that itself sits under
     // a folder named `build` or `target` is still ingested.
-    // `symlink_metadata`: the walk never ingests a symlink, so a link named
-    // `build` that points at a file must not count as a file either.
-    let is_file = || std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
     if path_is_in_skipped_dir(&below_root(path, root), is_file) {
         return false;
     }
@@ -8476,6 +8489,23 @@ use super::x;"#;
         std::fs::write(root.join(".git"), "gitdir: ../main/.git\n").unwrap();
         assert!(!is_ingest_eligible_path(&root.join(".env"), root));
         assert!(!is_ingest_eligible_path(&root.join(".git"), root));
+    }
+
+    /// A deleted path cannot be checked on disk. Labelled by the watcher as a
+    /// removed file, `scripts/build` is eligible; unlabelled it still counts
+    /// as a folder. Hidden names stay skipped either way.
+    #[test]
+    fn a_removed_file_named_like_a_skipped_folder_is_eligible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let gone = root.join("scripts").join("build");
+        assert!(is_ingest_eligible_removed_file(&gone, root));
+        assert!(!is_ingest_eligible_path(&gone, root));
+        assert!(!is_ingest_eligible_removed_file(&root.join(".env"), root));
+        assert!(!is_ingest_eligible_removed_file(
+            &root.join("target").join("x.rs"),
+            root
+        ));
     }
 
     /// A symlink is never ingested, so a link named like a skipped folder

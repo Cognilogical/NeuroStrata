@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use notify::event::{ModifyKind, RenameMode};
+use notify::event::{ModifyKind, RemoveKind, RenameMode};
 use notify::{Error, Event, EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -125,6 +125,7 @@ fn translate_native_event(
                     path: old,
                     kind: WatchEventKind::Rename,
                     new_path: Some(resolved_new),
+                    removed_file: false,
                 });
             }
             // Unpaired `To` without `From`: treat as upsert at this path.
@@ -134,11 +135,19 @@ fn translate_native_event(
         EventKind::Remove(_) => (WatchEventKind::Remove, None),
         EventKind::Any | EventKind::Other => (WatchEventKind::Modify, None),
     };
+    // notify 8.2 labels removals on Linux (inotify: IN_DELETE without
+    // IN_ISDIR is RemoveKind::File) and on macOS (FSEvents: ItemRemoved with
+    // ItemIsFile is RemoveKind::File, ItemIsDir is Folder, a symlink is
+    // Other). Windows (ReadDirectoryChangesW) and kqueue report every removal
+    // as RemoveKind::Any: the path is gone, so nothing says what it was, and
+    // the eligibility check keeps treating it as a folder there.
+    let removed_file = matches!(event.kind, EventKind::Remove(RemoveKind::File));
     Some(WatchEvent {
         root: PathBuf::from("/"),
         path,
         kind,
         new_path,
+        removed_file,
     })
 }
 
@@ -211,12 +220,17 @@ pub struct WatchEvent {
     pub path: PathBuf,
     pub kind: WatchEventKind,
     pub new_path: Option<PathBuf>,
+    /// True only for a `Remove` the backend labelled as a file. Every other
+    /// event, and a remove of unknown kind, leaves it false.
+    pub removed_file: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PathEffect {
     pub path: PathBuf,
     pub upsert: bool,
+    /// Carried from `WatchEvent::removed_file` for the removed path.
+    pub removed_file: bool,
 }
 
 #[async_trait]
@@ -267,21 +281,27 @@ pub fn normalize_event(event: WatchEvent) -> Vec<PathEffect> {
         WatchEventKind::Create | WatchEventKind::Modify => vec![PathEffect {
             path: event.path,
             upsert: true,
+            removed_file: false,
         }],
         WatchEventKind::Remove => vec![PathEffect {
             path: event.path,
             upsert: false,
+            removed_file: event.removed_file,
         }],
         WatchEventKind::Rename => {
             let new_path = event.new_path.clone().unwrap_or_else(|| event.path.clone());
+            // No backend reports what a rename's old path was, so it keeps
+            // the gone-path-is-a-folder rule.
             vec![
                 PathEffect {
                     path: event.path,
                     upsert: false,
+                    removed_file: false,
                 },
                 PathEffect {
                     path: new_path,
                     upsert: true,
+                    removed_file: false,
                 },
             ]
         }
@@ -1152,7 +1172,14 @@ impl IngestWatchService {
                 let eligible_effects: Vec<&PathEffect> = effects
                     .iter()
                     .filter(|effect| {
-                        crate::parser::ingest::is_ingest_eligible_path(&effect.path, canonical)
+                        if effect.removed_file {
+                            crate::parser::ingest::is_ingest_eligible_removed_file(
+                                &effect.path,
+                                canonical,
+                            )
+                        } else {
+                            crate::parser::ingest::is_ingest_eligible_path(&effect.path, canonical)
+                        }
                     })
                     .collect();
                 if eligible_effects.is_empty() {
@@ -1422,6 +1449,7 @@ impl IngestWatchService {
                 path: root,
                 kind: WatchEventKind::Modify,
                 new_path: None,
+                removed_file: false,
             };
             self.ingest_event(synthetic, now)?;
         }
@@ -1551,6 +1579,7 @@ mod tests {
             path: PathBuf::from("/tmp/fresh-root/src/lib.rs"),
             kind,
             new_path: None,
+            removed_file: false,
         }
     }
 
@@ -1574,6 +1603,7 @@ mod tests {
                 path: root_a.join("one.rs"),
                 kind: WatchEventKind::Modify,
                 new_path: None,
+                removed_file: false,
             },
         );
         // The next distinct event (root B) is dropped on overflow.
@@ -1586,6 +1616,7 @@ mod tests {
                 path: root_b.join("two.rs"),
                 kind: WatchEventKind::Modify,
                 new_path: None,
+                removed_file: false,
             },
         );
 
@@ -1662,6 +1693,28 @@ mod tests {
         assert!(translate_native_event(&write, &pending).is_some());
     }
 
+    /// Only a removal the backend labelled as a file sets `removed_file`.
+    #[test]
+    fn translate_native_remove_keeps_only_a_known_file_kind() {
+        let pending = Mutex::new(HashMap::new());
+        let path = PathBuf::from("/tmp/fresh-root/scripts/build");
+        for (kind, expected) in [
+            (RemoveKind::File, true),
+            (RemoveKind::Folder, false),
+            (RemoveKind::Any, false),
+            (RemoveKind::Other, false),
+        ] {
+            let ev = Event {
+                kind: EventKind::Remove(kind),
+                paths: vec![path.clone()],
+                attrs: Default::default(),
+            };
+            let translated = translate_native_event(&ev, &pending).unwrap();
+            assert_eq!(translated.kind, WatchEventKind::Remove);
+            assert_eq!(translated.removed_file, expected, "{kind:?}");
+        }
+    }
+
     #[test]
     fn normalize_event_create_and_modify_upsert_the_path() {
         for kind in [WatchEventKind::Create, WatchEventKind::Modify] {
@@ -1686,6 +1739,7 @@ mod tests {
             path: PathBuf::from("/tmp/fresh-root/src/lib.rs"),
             kind: WatchEventKind::Rename,
             new_path: Some(PathBuf::from("/tmp/fresh-root/src/lib_v2.rs")),
+            removed_file: false,
         };
         let effects = normalize_event(event);
         assert_eq!(effects.len(), 2);
@@ -2197,6 +2251,7 @@ mod tests {
             path,
             kind,
             new_path: None,
+            removed_file: false,
         }
     }
 
@@ -2259,6 +2314,23 @@ mod tests {
         );
     }
 
+    /// A deleted file named like a skipped folder wakes the watcher when the
+    /// backend says it was a file; a folder or unknown removal does not.
+    #[tokio::test]
+    async fn removed_file_named_like_a_skipped_folder_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, canonical) = service_with(&dir, Arc::new(RecordingTrigger::default()));
+        service.register("NeuroStrata", &canonical).unwrap();
+        let gone = canonical.join("scripts").join("build");
+        let t0 = tokio::time::Instant::now();
+        let mut folder_or_unknown = source_event(&canonical, gone.clone(), WatchEventKind::Remove);
+        service.ingest_event(folder_or_unknown.clone(), t0).unwrap();
+        assert_eq!(service.status(None).roots[0].pending_paths_count, 0);
+        folder_or_unknown.removed_file = true;
+        service.ingest_event(folder_or_unknown, t0).unwrap();
+        assert_eq!(service.status(None).roots[0].pending_paths_count, 1);
+    }
+
     #[tokio::test]
     async fn loop_c_ineligible_paths_never_enter_pending() {
         let dir = tempfile::tempdir().unwrap();
@@ -2297,6 +2369,7 @@ mod tests {
                     path: eligible.clone(),
                     kind: WatchEventKind::Rename,
                     new_path: Some(ineligible.clone()),
+                    removed_file: false,
                 },
                 tokio::time::Instant::now(),
             )
@@ -2322,6 +2395,7 @@ mod tests {
                     path: old.clone(),
                     kind: WatchEventKind::Rename,
                     new_path: Some(new.clone()),
+                    removed_file: false,
                 },
                 tokio::time::Instant::now(),
             )
@@ -2637,6 +2711,7 @@ mod tests {
             path: PathBuf::from(path),
             kind: WatchEventKind::Modify,
             new_path: None,
+            removed_file: false,
         };
         enqueue_coalesced(&tx, &queued, &dropped, ev("/tmp/fresh-root/src/a.rs"));
         enqueue_coalesced(&tx, &queued, &dropped, ev("/tmp/fresh-root/src/a.rs"));
