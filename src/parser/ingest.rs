@@ -88,100 +88,16 @@ pub fn is_ingest_eligible_removed_file(path: &Path, root: &Path) -> bool {
 }
 
 fn eligible_path(path: &Path, root: &Path, is_file: impl FnOnce() -> bool) -> bool {
-    if !is_within(path, root) {
-        return false;
-    }
     // Only the part below the root counts: a project that itself sits under
-    // a folder named `build` or `target` is still ingested.
-    if path_is_in_skipped_dir(&below_root(path, root), is_file) {
+    // a folder named `build` or `target` is still ingested. A path outside
+    // the root, or one whose `..` climbs out of it, has no such part.
+    let Some(below) = crate::paths::below_root(path, root) else {
+        return false;
+    };
+    if path_is_in_skipped_dir(&below, is_file) {
         return false;
     }
     !is_store_artifact(path)
-}
-
-/// `path` with its `root` prefix removed, for matching skipped folders.
-/// Callers walk from the root as given, so the root usually prefixes the
-/// path. When the two are spelled differently (`a/../repo`), the part below
-/// the root comes from the same lexical normalization `is_within` used.
-fn below_root<'a>(path: &'a Path, root: &Path) -> std::borrow::Cow<'a, Path> {
-    if let Ok(rest) = path.strip_prefix(root) {
-        return std::borrow::Cow::Borrowed(rest);
-    }
-    let (Some(path_norm), Some(root_norm)) = (normalize_lexical(path), normalize_lexical(root))
-    else {
-        return std::borrow::Cow::Borrowed(path);
-    };
-    let rest = if root_norm.is_empty() || root_norm == "." {
-        Some(path_norm.as_str())
-    } else if path_norm == root_norm {
-        Some("")
-    } else {
-        path_norm.strip_prefix(&format!("{}/", root_norm.trim_end_matches('/')))
-    };
-    match rest {
-        Some(rest) => std::borrow::Cow::Owned(std::path::PathBuf::from(rest)),
-        None => std::borrow::Cow::Borrowed(path),
-    }
-}
-
-/// Lexical root containment that copes with relative roots (CLI-style) as well
-/// as absolute ones, without touching the filesystem. Component-aware: interior
-/// `.`/`..` are resolved, and a path whose `..` escapes its root is rejected.
-fn is_within(path: &Path, root: &Path) -> bool {
-    let Some(path_norm) = normalize_lexical(path) else {
-        return false;
-    };
-    let Some(root_norm) = normalize_lexical(root) else {
-        return false;
-    };
-
-    if root_norm.is_empty() || root_norm == "." {
-        // A relative, empty, or "." root never authorizes absolute paths.
-        // `has_root`, not `is_absolute`: on Windows `\tmp\x` has no drive, so
-        // it is not absolute, but it is still not relative to the root.
-        return !path.has_root() && !path_norm.is_empty();
-    }
-    if path.is_absolute() != root.is_absolute() {
-        // A relative root does not authorize absolute paths.
-        return false;
-    }
-    path_norm == root_norm || path_norm.starts_with(&format!("{}/", root_norm))
-}
-
-/// Component-aware lexical normalization: resolves interior `.` and `..`,
-/// returns `None` when a `..` escapes the start of the path.
-fn normalize_lexical(path: &Path) -> Option<String> {
-    let s = path.to_string_lossy().replace('\\', "/");
-    let absolute = s.starts_with('/');
-    let mut parts: Vec<String> = Vec::new();
-    for comp in s.split('/') {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            if absolute {
-                if parts.pop().is_none() {
-                    // `..` past the root is an escape.
-                    return None;
-                }
-            } else {
-                match parts.last() {
-                    Some(top) if top != ".." => {
-                        parts.pop();
-                    }
-                    _ => parts.push("..".to_string()),
-                }
-            }
-        } else {
-            parts.push(comp.to_string());
-        }
-    }
-    let joined = if absolute {
-        format!("/{}", parts.join("/"))
-    } else {
-        parts.join("/")
-    };
-    Some(joined)
 }
 
 /// `is_file` is asked only when the last component matches a skipped name.

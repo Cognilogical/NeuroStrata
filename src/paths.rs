@@ -56,8 +56,15 @@ impl AbsPath {
 }
 
 /// Parse `raw` as an absolute path of either platform, or `None` when it is
-/// relative. `.` and `..` components are resolved lexically.
+/// relative. `.` and `..` components are resolved lexically; a `..` at the
+/// top stays at the top, as the operating system reads it.
 fn parse_absolute(raw: &str) -> Option<AbsPath> {
+    parse_absolute_with(raw, false)
+}
+
+/// [`parse_absolute`], refusing (`None`) a path whose `..` climbs above its
+/// root when `refuse_escape` is set.
+fn parse_absolute_with(raw: &str, refuse_escape: bool) -> Option<AbsPath> {
     // POSIX leaves a leading `//` to the system; Linux and macOS read it as
     // `/`. Off Windows only two backslashes (`\\server`) are UNC: that is how
     // a Windows client spells it. Any other pair of leading separators (`//`,
@@ -125,7 +132,9 @@ fn parse_absolute(raw: &str) -> Option<AbsPath> {
         match part {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                if parts.pop().is_none() && refuse_escape {
+                    return None;
+                }
             }
             p => parts.push(p.to_string()),
         }
@@ -156,6 +165,65 @@ pub fn relative_to(path: &str, root: &str) -> Option<String> {
         return None;
     }
     Some(path.parts[root.parts.len()..].join("/"))
+}
+
+/// `path` below `root` by spelling alone, with `/` separators: `""` when the
+/// two are the same path, `None` when `root` does not contain `path`. Unlike
+/// [`relative_to`], the root may be relative, as a CLI walk spells it, and a
+/// `..` that climbs out is refused rather than collapsed: above the top of an
+/// absolute path, or out of a relative root. A relative, empty or `.` root
+/// never contains an absolute or rooted path.
+pub fn relative_lexical(path: &str, root: &str) -> Option<String> {
+    if is_absolute_any(root) {
+        let path = parse_absolute_with(path, true)?;
+        let root = parse_absolute_with(root, true)?;
+        if path.windows != root.windows
+            || path.root != root.root
+            || !path.parts.starts_with(&root.parts)
+        {
+            return None;
+        }
+        return Some(path.parts[root.parts.len()..].join("/"));
+    }
+    if is_absolute_any(path) {
+        return None;
+    }
+    let path = relative_parts(path);
+    let rest = path.strip_prefix(relative_parts(root).as_slice())?;
+    if rest.first().is_some_and(|part| part == "..") {
+        return None;
+    }
+    Some(rest.join("/"))
+}
+
+/// Components of a relative path with `.` dropped and `..` collapsed where
+/// it can be; leading `..` are kept, since they climb out of the start.
+fn relative_parts(raw: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for part in raw.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|top| top != "..") => {
+                parts.pop();
+            }
+            p => parts.push(p.to_string()),
+        }
+    }
+    parts
+}
+
+/// The part of `path` below `root`, for matching its components by name, or
+/// `None` when [`relative_lexical`] says `root` does not contain `path`. When
+/// `root` prefixes `path` component by component, the path keeps its own
+/// components, so on Linux and macOS a `\` inside a file name stays part of
+/// that name. Otherwise (a root spelled `repo/src/..`) the part comes from
+/// [`relative_lexical`].
+pub fn below_root<'a>(path: &'a Path, root: &Path) -> Option<std::borrow::Cow<'a, Path>> {
+    let rel = relative_lexical(&path.to_string_lossy(), &root.to_string_lossy())?;
+    Some(match path.strip_prefix(root) {
+        Ok(rest) => std::borrow::Cow::Borrowed(rest),
+        Err(_) => std::borrow::Cow::Owned(PathBuf::from(rel)),
+    })
 }
 
 /// The host's own form of an absolute path, or `None` when this host would
@@ -2906,5 +2974,84 @@ mod tests {
         let wt2 = base.join("wt2");
         link_worktree(&wt2, &data_common.join("worktrees").join("wt2"));
         assert_eq!(main_checkout_root(&s(&wt2)), Some(wt2.clone()));
+    }
+
+    #[test]
+    fn relative_lexical_absolute_roots() {
+        let rel = |p, r| relative_lexical(p, r);
+        assert_eq!(rel("/r/src/lib.rs", "/r"), Some("src/lib.rs".into()));
+        assert_eq!(rel("/r", "/r/"), Some(String::new()));
+        assert_eq!(rel("/other/x", "/r"), None);
+        // `..` resolved lexically inside the path and in the root.
+        assert_eq!(rel("/r/src/../lib.rs", "/r"), Some("lib.rs".into()));
+        assert_eq!(rel("/r/a/x.rs", "/r/a/src/.."), Some("x.rs".into()));
+        // A `..` that climbs out is refused, even above the top.
+        assert_eq!(rel("/r/src/../../outside.rs", "/r"), None);
+        assert_eq!(rel("/../etc/passwd", "/"), None);
+        // Drive letters fold; the Win32 verbatim prefix is dropped.
+        assert_eq!(
+            rel(r"c:\repo\src\a.rs", r"C:\repo"),
+            Some("src/a.rs".into())
+        );
+        assert_eq!(rel(r"\\?\C:\repo\a.rs", r"C:\repo"), Some("a.rs".into()));
+        // A rooted path without a drive is not under a UNC root.
+        assert_eq!(
+            rel(r"\server\share\repo\src\lib.rs", r"\\server\share\repo"),
+            None
+        );
+        assert_eq!(
+            rel(r"\\server\share\repo\src\lib.rs", r"\\server\share\repo"),
+            Some("src/lib.rs".into())
+        );
+        // An absolute root never contains a relative path.
+        assert_eq!(rel("src/lib.rs", "/r"), None);
+    }
+
+    #[test]
+    fn relative_lexical_relative_roots() {
+        let rel = |p, r| relative_lexical(p, r);
+        assert_eq!(rel("src/lib.rs", "src"), Some("lib.rs".into()));
+        assert_eq!(rel("./src/lib.rs", "."), Some("src/lib.rs".into()));
+        assert_eq!(rel("src/lib.rs", ""), Some("src/lib.rs".into()));
+        assert_eq!(rel("src", "src"), Some(String::new()));
+        assert_eq!(
+            rel("../other/src/a.rs", "../other"),
+            Some("src/a.rs".into())
+        );
+        assert_eq!(rel("lib/a.rs", "src"), None);
+        // A relative root never contains an absolute or rooted path.
+        assert_eq!(rel("/tmp/r/src/lib.rs", "."), None);
+        assert_eq!(rel(r"\tmp\x", "."), None);
+        // A `..` that climbs out of the root is refused.
+        assert_eq!(rel("../x.rs", "."), None);
+        assert_eq!(rel("src/../../x.rs", "src"), None);
+    }
+
+    #[test]
+    fn below_root_keeps_the_paths_own_components_when_the_root_prefixes_it() {
+        let root = Path::new("/r");
+        assert_eq!(
+            below_root(Path::new("/r/src/lib.rs"), root).as_deref(),
+            Some(Path::new("src/lib.rs"))
+        );
+        assert_eq!(below_root(Path::new("/other/x"), root), None);
+        assert_eq!(below_root(Path::new("/r/../../etc/passwd"), root), None);
+        // A root spelled with `..`: the part comes from the lexical rule.
+        assert_eq!(
+            below_root(
+                Path::new("/x/build/repo/src/lib.rs"),
+                Path::new("/x/build/repo/src/..")
+            ),
+            Some(std::borrow::Cow::Owned(PathBuf::from("src/lib.rs")))
+        );
+    }
+
+    /// On Linux and macOS `\` is an ordinary file name character: the part
+    /// below the root keeps `vendor\module.rs` as one component.
+    #[cfg(not(windows))]
+    #[test]
+    fn below_root_keeps_a_backslash_inside_a_unix_file_name() {
+        let below = below_root(Path::new(r"/r/src/vendor\module.rs"), Path::new("/r")).unwrap();
+        assert_eq!(below.components().count(), 2);
     }
 }
