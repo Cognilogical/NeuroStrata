@@ -1598,8 +1598,70 @@ test('a subagent is mapped while the daemon has not answered an earlier session 
     assert.equal(args.session_id, 'ses_top')
     assert.equal(args.agent_id, 'ses_child')
   } finally {
-    for (const res of held) res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
+    for (const res of held)
+      res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
     server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a reloaded plugin still maps a subagent that was already running', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-reload-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const here = { directory: root }
+  const load = async (events) => {
+    let before
+    const subscribed = drainedStream(events)
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'ReloadNs',
+        bearerToken: 't'
+      },
+      tool: {
+        hook: async (name, cb) => {
+          if (name === 'execute.before') before = cb
+        }
+      },
+      event: { subscribe: () => subscribed }
+    })
+    await subscribed.drained
+    return before
+  }
+  const stamp = async (before, sessionID) => {
+    const args = { id: 'task-parent', namespace: 'ReloadNs', status: 'blocked' }
+    await before({ tool: 'neurostrata_task_update', args, sessionID })
+    return [args.session_id, args.agent_id]
+  }
+  const kept = () =>
+    JSON.parse(readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8'))
+      .session_parents
+  try {
+    await load([
+      { type: 'session.created', data: { sessionID: 'ses_top', location: here } },
+      {
+        type: 'session.created',
+        data: { sessionID: 'ses_child', parentID: 'ses_top', location: here }
+      }
+    ])
+    // OpenCode reloads the plugin; the running child sends no new
+    // session.created.
+    resetModuleState()
+    let before = await load([])
+    assert.deepEqual(await stamp(before, 'ses_child'), ['ses_top', 'ses_child'])
+
+    // A deleted child is forgotten, in memory and in the file.
+    before = await load([
+      { type: 'session.deleted', data: { sessionID: 'ses_child', location: here } }
+    ])
+    assert.deepEqual(await stamp(before, 'ses_child'), ['ses_child', undefined])
+    assert.deepEqual(kept(), {})
+  } finally {
+    daemon.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
   }

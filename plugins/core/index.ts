@@ -2015,6 +2015,42 @@ export function recordSessionParent(child: string, parent: string): void {
   if (child && parent && child !== parent) sessionParents.set(child, parent)
 }
 
+/**
+ * The map is also kept in the folder's `active_session.json`: OpenCode
+ * hot-reloads plugins, and a reloaded plugin sees no `session.created` for a
+ * subagent that is already running. `parent` null forgets `child`; the
+ * newest `SESSION_PARENTS_MAX` entries are kept.
+ */
+const SESSION_PARENTS_KEY = 'session_parents'
+const SESSION_PARENTS_MAX = 200
+
+function keepSessionParent(
+  folder: string,
+  child: string,
+  parent: string | null
+): void {
+  mutateSessionFileLocked(folder, sessionStatePath(folder), (current) => {
+    const state = current ?? {}
+    const parents = { ...asRecord(state[SESSION_PARENTS_KEY]) }
+    if (parents[child] === (parent ?? undefined)) return undefined
+    delete parents[child]
+    if (parent !== null) parents[child] = parent
+    const kept = Object.entries(parents).slice(-SESSION_PARENTS_MAX)
+    return { ...state, [SESSION_PARENTS_KEY]: Object.fromEntries(kept) }
+  })
+}
+
+/** Reads the map an earlier load of the plugin kept for `folder`. */
+export function loadSessionParents(folder: string): void {
+  mutateSessionFileLocked(folder, sessionStatePath(folder), (current) => {
+    const kept = asRecord(current?.[SESSION_PARENTS_KEY])
+    for (const [child, parent] of Object.entries(kept))
+      if (typeof parent === 'string' && !sessionParents.has(child))
+        recordSessionParent(child, parent)
+    return undefined
+  })
+}
+
 /** The top-level session of `id`: itself unless it is a known subagent's. */
 export function rootSessionOf(id: string): string {
   let current = id
@@ -9986,7 +10022,10 @@ export function openCodeSessionReport(
       const parent = asString(data.parentID)
       // A child session in this folder is a subagent: its calls are sent
       // as its top session's (see [callerSession]).
-      if (parent && where && !elsewhere) recordSessionParent(session, parent)
+      if (parent && where && !elsewhere) {
+        recordSessionParent(session, parent)
+        keepSessionParent(folder, session, parent)
+      }
       if (!where || elsewhere || parent) {
         notOurs.add(session)
         return undefined
@@ -10002,6 +10041,8 @@ export function openCodeSessionReport(
         : { ...base, kind: 'compact' }
     }
     case 'session.deleted':
+      if (!elsewhere && sessionParents.delete(session))
+        keepSessionParent(folder, session, null)
       if (elsewhere || notOurs.delete(session)) return undefined
       return { ...base, kind: 'end', reason: 'deleted' }
     default:
@@ -10020,6 +10061,7 @@ export async function watchOpenCodeSessions(
 ): Promise<void> {
   const events = stream as AsyncIterable<unknown> | undefined
   if (!events || typeof events[Symbol.asyncIterator] !== 'function') return
+  loadSessionParents(folder)
   const notOurs = new Set<string>()
   // Reports go out in order, but the loop never waits on one: a subagent's
   // session.created must be mapped before its first task call, also while
