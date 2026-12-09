@@ -93,7 +93,7 @@ All of that cognitive machinery lives inside **one self-managing binary**. There
 > (cd plugins/opencode && npm install && npm run build)
 > ```
 >
-> This step needs Node 18 or newer (the plugin declares `engines >= 18`).
+> This step needs Node 22 LTS or newer (the plugin declares `engines >= 22`).
 > The same applies to every other embedded plugin under `plugins/` — each one
 > ships a tracked `dist/` bundle that the Rust binary embeds.
 
