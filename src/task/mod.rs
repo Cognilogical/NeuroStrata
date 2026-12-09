@@ -17495,6 +17495,41 @@ exit 0
         assert_eq!(stored_task(&store, &other).await["status"], "blocked");
     }
 
+    /// An OpenCode subagent runs as a child session with an id of its own.
+    /// Sent as the plugin stamps it (the top session as session_id, the
+    /// child as agent_id), its status change and completion on its parent's
+    /// task pass the holder check; under the child's own id it is another
+    /// session.
+    #[tokio::test]
+    async fn an_opencode_child_session_stamped_as_its_parent_passes_the_holder_check() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_oc_top").await;
+        let own_id = json!({ "session_id": "ses_oc_child" });
+        let refused = complete_with(&store, &id, own_id.clone())
+            .await
+            .expect_err("under its own id the child is another session");
+        assert!(refused.contains("is held by"), "{refused}");
+        let stamped = json!({ "session_id": "ses_oc_top", "agent_id": "ses_oc_child" });
+        complete_with(&store, &id, stamped.clone())
+            .await
+            .expect("the child session completes its parent's task");
+        assert_eq!(stored_task(&store, &id).await["status"], "done");
+
+        let other = create_task(&store, "MyProj", "more work", 2).await;
+        claim_as(&store, &other, "ses_oc_top").await;
+        let with_status = |mut args: Value| {
+            args["status"] = json!("blocked");
+            args["note"] = json!("waits on CI");
+            args
+        };
+        let refused = update_with(&store, &other, with_status(own_id)).await;
+        assert!(refused.contains("is held by"), "{refused}");
+        let blocked = update_with(&store, &other, with_status(stamped)).await;
+        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        assert_eq!(stored_task(&store, &other).await["status"], "blocked");
+    }
+
     #[tokio::test]
     async fn a_call_without_a_session_is_unchanged() {
         let store = store_with_namespace("MyProj").await;

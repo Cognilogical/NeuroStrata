@@ -1414,3 +1414,114 @@ test('opencode reports compaction and deletion of a session it did not see start
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test("an OpenCode subagent's task calls carry its top session as session_id and its own id as agent_id", async () => {
+  const calls = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      const rpc = body ? JSON.parse(body) : {}
+      if (rpc.method === 'tools/call') calls.push(rpc.params)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        req.url === '/session/event'
+          ? JSON.stringify({ ok: true, did: [], skipped: null })
+          : JSON.stringify({
+              jsonrpc: '2.0',
+              id: rpc.id ?? 1,
+              result: {
+                tools: [
+                  { name: 'neurostrata_guard_validate' },
+                  { name: 'neurostrata_task_create' }
+                ],
+                content: [{ type: 'text', text: '{"verdict":"allow"}' }]
+              }
+            })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-subagent-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const here = { directory: root }
+  const created = (sessionID, parentID, location = here) => ({
+    type: 'session.created',
+    location,
+    data: { sessionID, ...(parentID ? { parentID } : {}), location }
+  })
+  try {
+    let before
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'SubagentNs',
+        bearerToken: 't',
+        strictMode: true,
+        requestTimeoutMs: 2000
+      },
+      tool: {
+        hook: async (name, cb) => {
+          if (name === 'execute.before') before = cb
+        }
+      },
+      event: {
+        subscribe: () =>
+          stream([
+            created('ses_top'),
+            created('ses_child', 'ses_top'),
+            created('ses_grandchild', 'ses_child'),
+            // A child in another folder the same OpenCode server serves.
+            created('ses_foreign', 'ses_top', { directory: tmpdir() })
+          ])
+      }
+    })
+    await new Promise((r) => setTimeout(r, 50))
+    const cases = [
+      [
+        'neurostrata_neurostrata_task_update',
+        'ses_child',
+        'ses_top',
+        'ses_child'
+      ],
+      [
+        'neurostrata_task_complete',
+        'ses_grandchild',
+        'ses_top',
+        'ses_grandchild'
+      ],
+      ['neurostrata_task_update', 'ses_top', 'ses_top', undefined],
+      ['neurostrata_task_update', 'ses_foreign', 'ses_foreign', undefined]
+    ]
+    for (const [tool, sessionID, top, agent] of cases) {
+      // The agent's own label and a made-up agent id are both replaced.
+      const args = {
+        id: 'task-parent',
+        namespace: 'SubagentNs',
+        status: 'blocked',
+        session_id: 'label',
+        agent_id: 'made-up'
+      }
+      await before({ tool, args, sessionID })
+      assert.equal(args.session_id, top, `${tool} from ${sessionID}`)
+      assert.equal(args.agent_id, agent, `${tool} from ${sessionID}`)
+    }
+    // The edit guard checks the child's edit as its top session's.
+    await before({
+      tool: 'bash',
+      args: { command: 'cargo build' },
+      sessionID: 'ses_grandchild'
+    })
+    const guard = calls
+      .filter((c) => c.name === 'neurostrata_guard_validate')
+      .at(-1)?.arguments
+    assert.equal(guard?.session_id, 'ses_top')
+    assert.equal(guard?.agent_id, 'ses_grandchild')
+  } finally {
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
