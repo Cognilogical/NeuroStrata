@@ -78,6 +78,44 @@ fn publication_version_of(value: &lbug::Value) -> u64 {
     }
 }
 
+/// Whether a vector is unit length within float tolerance. The optional
+/// exact dot-product prefilter is only meaningful for unit vectors.
+fn is_unit_vector(v: &[f32]) -> bool {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    (norm - 1.0).abs() <= 1e-3
+}
+
+/// Exact dot-product scores for unit-length query/row vectors, sorted by
+/// descending score then id. The 4-lane unroll keeps the hot loop
+/// SIMD-friendly without pulling in a numeric crate. Rows whose width does
+/// not match the query are skipped (they cannot be scored honestly).
+pub fn exact_dot_scores(query: &[f32], rows: &[(String, Vec<f32>)]) -> Vec<(String, f32)> {
+    let mut scored: Vec<(String, f32)> = Vec::with_capacity(rows.len());
+    for (id, emb) in rows {
+        if emb.len() != query.len() {
+            continue;
+        }
+        let mut acc = [0.0f32; 4];
+        let mut q_chunks = query.chunks_exact(4);
+        let mut e_chunks = emb.chunks_exact(4);
+        for (q, e) in q_chunks.by_ref().zip(e_chunks.by_ref()) {
+            acc[0] += q[0] * e[0];
+            acc[1] += q[1] * e[1];
+            acc[2] += q[2] * e[2];
+            acc[3] += q[3] * e[3];
+        }
+        let mut sum = acc[0] + acc[1] + acc[2] + acc[3];
+        for (q, e) in q_chunks.remainder().iter().zip(e_chunks.remainder()) {
+            sum += *q * *e;
+        }
+        if sum.is_finite() {
+            scored.push((id.clone(), sum));
+        }
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored
+}
+
 /// Internal search routine shared by `search`, `search_with_domain`, and `search_hybrid_with_domain`.
 /// Takes an owned `HashSet<String>` of domain keys (already normalized).
 async fn search_inner(
@@ -372,7 +410,14 @@ async fn search_inner(
                 }
             }
 
-            // Step 1: Base vector search.
+            // Step 1: Base vector search (exact scan).
+            //
+            // LadybugDB executes `array_distance(m.embedding, query)` over
+            // candidate rows in the namespace. This is an exact distance scan
+            // (no HNSW/ANN index) because LadybugDB dynamic vector extension
+            // loading is intentionally disabled (LOAD vector is WAL-logged and
+            // can brick DB reopen across binary versions; see memory 98d82a06).
+            // Deterministic tie-break: ORDER BY dist ASC, m.id ASC.
             //
             // Structural nodes are stored with an all-zero embedding, and the
             // distance from an all-zero row is the query vector's own magnitude
@@ -401,9 +446,88 @@ async fn search_inner(
                 .collect::<Vec<_>>()
                 .join(", ");
 
+            // Optional exact in-memory dot-product prefilter (default OFF):
+            // NEUROSTRATA_VECTOR_PREFILTER=exact_dot narrows the exact scan to
+            // the highest-dot ids. It never approximates: non-unit vectors,
+            // width mismatches or query errors fall back to the full scan.
+            let mut prefilter_scores: Option<HashMap<String, f32>> = None;
+            if std::env::var("NEUROSTRATA_VECTOR_PREFILTER")
+                .map(|v| v.trim().eq_ignore_ascii_case("exact_dot"))
+                .unwrap_or(false)
+            {
+                let prefilter_query = format!(
+                    "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}] RETURN m.id, m.embedding",
+                    safe_ns, excluded_types_str
+                );
+                let mut candidates: Vec<(String, Vec<f32>)> = Vec::new();
+                let mut unit_contract = is_unit_vector(&vector);
+                if unit_contract {
+                    match conn.query(&prefilter_query) {
+                        Ok(result) => {
+                            for row in result {
+                                let row = match row.row_result() {
+                                    Ok(r) => r,
+                                    Err(_) => {
+                                        unit_contract = false;
+                                        break;
+                                    }
+                                };
+                                let id = format!("{}", row[0]);
+                                let mut emb: Vec<f32> = Vec::new();
+                                if let lbug::Value::Array(_, vals) | lbug::Value::List(_, vals) = &row[1] {
+                                    for v in vals {
+                                        match v {
+                                            lbug::Value::Float(f) => emb.push(*f),
+                                            lbug::Value::Double(d) => emb.push(*d as f32),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if emb.len() != vector.len() {
+                                    unit_contract = false;
+                                    break;
+                                }
+                                let norm = emb.iter().map(|x| x * x).sum::<f32>().sqrt();
+                                if norm <= f32::EPSILON {
+                                    continue; // all-zero embedding: no signal
+                                }
+                                if (norm - 1.0).abs() > 1e-3 {
+                                    unit_contract = false;
+                                    break;
+                                }
+                                candidates.push((id, emb));
+                            }
+                        }
+                        Err(_) => unit_contract = false,
+                    }
+                }
+                if unit_contract {
+                    let mut scored = exact_dot_scores(&vector, &candidates);
+                    scored.truncate(fetch_limit);
+                    prefilter_scores = Some(scored.into_iter().collect());
+                }
+            }
+            let vector_path = if prefilter_scores.is_some() {
+                "exact_dot_prefilter"
+            } else {
+                "ladybug_array_distance_scan"
+            };
+            let prefilter_clause = match &prefilter_scores {
+                Some(scores) if scores.is_empty() => " AND m.id IN []".to_string(),
+                Some(scores) => format!(
+                    " AND m.id IN [{}]",
+                    scores
+                        .keys()
+                        .map(|id| format!("'{}'", escape_ladybug_string(id)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                None => String::new(),
+            };
+
             let search_query = format!(
-                "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}] RETURN m.id, array_distance(m.embedding, {}) AS dist, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata ORDER BY dist ASC, m.id ASC LIMIT {}",
-                safe_ns, excluded_types_str, vec_str, fetch_limit
+                "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}]{} RETURN m.id, array_distance(m.embedding, {}) AS dist, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata ORDER BY dist ASC, m.id ASC LIMIT {}",
+                safe_ns, excluded_types_str, prefilter_clause, vec_str, fetch_limit
             );
 
             let result = conn.query(&search_query)?;
@@ -418,10 +542,23 @@ async fn search_inner(
             for row in result {
                 let row = row.row_result()?;
                 let id: String = format!("{}", row[0]);
-                let distance: f32 = match &row[1] {
-                    lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => *f,
-                    lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => *d as f32,
-                    _ => continue,
+                let sql_distance: Option<f32> = match &row[1] {
+                    lbug::Value::Float(f) if f.is_finite() && *f >= 0.0 => Some(*f),
+                    lbug::Value::Double(d) if d.is_finite() && *d >= 0.0 => Some(*d as f32),
+                    _ => None,
+                };
+                // The prefilter owns the distance when active: map the exact
+                // dot product to `1 - dot` (unit vectors), never the SQL value.
+                let distance: f32 = if let Some(scores) = &prefilter_scores {
+                    match scores.get(&id) {
+                        Some(dot) => 1.0 - dot.clamp(-1.0, 1.0),
+                        None => continue,
+                    }
+                } else {
+                    match sql_distance {
+                        Some(d) => d,
+                        None => continue,
+                    }
                 };
 
                 let content: String = format!("{}", row[2]);
@@ -534,7 +671,7 @@ async fn search_inner(
                         kind: crate::traits::EvidenceKind::DirectMatch,
                         path: vec![],
                         explanation: "This memory matched the query vector.".to_string(),
-                        derivation: vec![],
+                        derivation: vec![format!("vector_path={vector_path}")],
                     }]),
                 };
 
@@ -27155,6 +27292,41 @@ mod tests {
     use super::*;
     use crate::traits::memory_vocabulary;
     use serde_json::json;
+
+    #[test]
+    fn exact_dot_prefilter_matches_array_distance_order_for_unit_vectors() {
+        // Unit query and rows: cosine distance is 1 - dot, so array_distance
+        // ordering (ascending distance, id tie-break) must equal the
+        // prefilter's (-dot, id) ordering.
+        let q = [1.0f32, 0.0, 0.0, 0.0];
+        let rows = vec![
+            ("a".to_string(), vec![1.0, 0.0, 0.0, 0.0]),
+            ("b".to_string(), vec![0.0, 1.0, 0.0, 0.0]),
+            ("c".to_string(), vec![0.707_106_77, 0.707_106_77, 0.0, 0.0]),
+            ("d".to_string(), vec![-1.0, 0.0, 0.0, 0.0]),
+        ];
+        let scored = exact_dot_scores(&q, &rows);
+        let ids: Vec<&str> = scored.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "c", "b", "d"]);
+        let distances: Vec<f32> = scored.iter().map(|(_, dot)| 1.0 - dot).collect();
+        let mut expected = distances.clone();
+        expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(distances, expected, "distances must be ascending");
+        assert!((scored[0].1 - 1.0).abs() < 1e-6);
+        assert!((scored[1].1 - 0.707_106_77).abs() < 1e-6);
+        // Top-k order is exactly the array_distance order for unit vectors.
+        assert_eq!(
+            scored
+                .iter()
+                .take(2)
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        // Width-mismatched rows cannot be scored honestly and are skipped.
+        let short = vec![("x".to_string(), vec![1.0, 0.0])];
+        assert!(exact_dot_scores(&q, &short).is_empty());
+    }
 
     #[tokio::test]
     async fn legacy_row_presence_is_rechecked_inside_the_write_turn() {

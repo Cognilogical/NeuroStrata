@@ -583,6 +583,7 @@ mod tests {
             signature: None,
             signer_did: Some(did.clone()),
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
         let mut leaky_frame = frame.clone();

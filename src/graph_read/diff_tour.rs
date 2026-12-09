@@ -748,7 +748,7 @@ pub async fn execute_diff_tour(
         .unwrap_or(DEFAULT_MAX_BLAST_RADIUS_CALLERS)
         .clamp(1, 100);
     let principal = resolve_principal(
-        trusted_principal.unwrap_or("admin"),
+        trusted_principal.unwrap_or(&crate::rebac::current_authenticated_principal()),
         request.principal.as_deref(),
     );
 
@@ -1663,6 +1663,63 @@ mod tests {
         assert!(!resp
             .untested_modified_symbols
             .contains(&"src/server.rs::handle_request".to_string()));
+    }
+
+    /// §2.7: a non-admin authenticated caller cannot become admin by putting
+    /// `principal: "admin"` in the request; the admin-owned row is filtered.
+    #[tokio::test]
+    async fn diff_tour_non_admin_cannot_impersonate_admin_via_request_principal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "DiffTourPrincipalNs";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                "sym-admin-owned",
+                vec![0.1; 384],
+                MemoryPayload {
+                    content: "functions check_principal in src/priv.rs\nlines 1-9\n\nfn check_principal() {}".to_string(),
+                    location: "src/priv.rs".to_string(),
+                    location_lines: "1-9".to_string(),
+                    memory_type: "code_ast".to_string(),
+                    metadata: json!({
+                        "domain": "code_ast",
+                        "symbol": "check_principal",
+                        "symbol_kind": "functions",
+                        "visible_to": ["admin"],
+                    }),
+                    user_id: "admin".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let req = DiffTourRequest {
+            namespace: ns.to_string(),
+            project_root: None,
+            diff_text: Some(
+                "--- a/src/priv.rs\n+++ b/src/priv.rs\n@@ -1,9 +1,9 @@\n fn check_principal() {}\n"
+                    .to_string(),
+            ),
+            changed_spans: None,
+            max_blast_radius_callers: None,
+            principal: Some("admin".to_string()),
+        };
+
+        let impersonated = execute_diff_tour(&store, &req, Some("bob"))
+            .await
+            .expect("diff tour");
+        assert_eq!(
+            impersonated.total_symbols_touched, 0,
+            "bob must not see admin-owned symbols via the request principal field"
+        );
+        let as_admin = execute_diff_tour(&store, &req, Some("admin"))
+            .await
+            .expect("diff tour");
+        assert_eq!(as_admin.total_symbols_touched, 1, "admin sees the row");
     }
 
     #[tokio::test]

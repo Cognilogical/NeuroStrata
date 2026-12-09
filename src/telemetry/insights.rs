@@ -1181,7 +1181,7 @@ pub async fn execute_insights(
     let namespace = crate::server::resolve_namespace(store, &request.namespace).await;
     let action = request.action.trim().to_ascii_lowercase();
     let principal = resolve_principal(
-        trusted_principal.unwrap_or("admin"),
+        trusted_principal.unwrap_or(&crate::rebac::current_authenticated_principal()),
         request.principal.as_deref(),
     );
 
@@ -1741,5 +1741,79 @@ mod tests {
             remove_custom_insight(&store, ns, "lock-probe").await,
             Ok(true)
         );
+    }
+
+    /// §2.7: a non-admin authenticated caller cannot become admin by putting
+    /// `principal: "admin"` in the request; admin-owned rows stay invisible.
+    #[tokio::test]
+    async fn insights_non_admin_cannot_impersonate_admin_via_request_principal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "InsightsPrincipalNs";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                "sym-admin-owned",
+                vec![0.1; 384],
+                MemoryPayload {
+                    content: "pub fn admin_only() {}".to_string(),
+                    location: "src/priv.rs".to_string(),
+                    location_lines: "1-9".to_string(),
+                    memory_type: "code_ast".to_string(),
+                    metadata: json!({
+                        "domain": "code_ast",
+                        "symbol": "admin_only",
+                        "symbol_kind": "functions",
+                        "visible_to": ["admin"],
+                    }),
+                    user_id: "admin".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let req = InsightsRequest {
+            namespace: ns.to_string(),
+            action: "snapshot".to_string(),
+            name: None,
+            title: None,
+            query_kind: None,
+            query: None,
+            path_prefix: None,
+            project_root: None,
+            from_ts: None,
+            to_ts: None,
+            backfill_points: None,
+            principal: Some("admin".to_string()),
+        };
+
+        let impersonated = execute_insights(&store, &req, Some("bob"))
+            .await
+            .expect("snapshot");
+        let cov = impersonated
+            .series
+            .iter()
+            .find(|s| s.name == "governance_coverage_pct")
+            .unwrap();
+        assert!(
+            (cov.current_value - 100.0).abs() < 1e-6,
+            "bob sees no rows, so nothing is ungoverned: {}",
+            cov.current_value
+        );
+        assert!(cov.top_offenders.is_empty());
+
+        let as_admin = execute_insights(&store, &req, Some("admin"))
+            .await
+            .expect("snapshot");
+        let cov = as_admin
+            .series
+            .iter()
+            .find(|s| s.name == "governance_coverage_pct")
+            .unwrap();
+        assert!((cov.current_value - 0.0).abs() < 1e-6);
+        assert!(cov.top_offenders.iter().any(|o| o.contains("src/priv.rs")));
     }
 }

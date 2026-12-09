@@ -2025,12 +2025,18 @@ describe('prefetch shared-ID ownership (#569)', () => {
     try {
       const boxA = {}
       const boxB = {}
-      await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
+      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
         delivery: boxA
       })
-      await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
+      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
         delivery: boxB
       })
+      assert.equal(a.length, 1)
+      assert.deepEqual(
+        b,
+        [],
+        'overlapping prefetch does not re-send the shared snippet'
+      )
       assert.equal(
         pendingIdOwners.get('mem-x:'),
         2,
@@ -2038,6 +2044,11 @@ describe('prefetch shared-ID ownership (#569)', () => {
       )
 
       confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle) // original delivered X
+      assert.equal(
+        injectedMemoryIds.has('mem-x:'),
+        true,
+        'the delivered id stays in session dedup while the overlap is still pending'
+      )
       assert.equal(pendingIdOwners.get('mem-x:'), 1)
       restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle) // overlap denied
       assert.equal(pendingIdOwners.has('mem-x:'), false)
@@ -2046,6 +2057,208 @@ describe('prefetch shared-ID ownership (#569)', () => {
         injectedMemoryIds.has('mem-x:'),
         'an id delivered by the original must stay pinned after an overlap is denied'
       )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('three-party overlap: mixed settlement keeps a delivered id (#635)', async () => {
+    const { server } = await fileRecallDaemon({
+      ...xBody,
+      'src/c.ts': {
+        memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
+      }
+    })
+    try {
+      const boxA = {}
+      const boxB = {}
+      const boxC = {}
+      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
+        delivery: boxA
+      })
+      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
+        delivery: boxB
+      })
+      const c = await prefetchMemoriesForFile('shared-ns', 'src/c.ts', {
+        delivery: boxC
+      })
+      assert.equal(a.length, 1)
+      assert.deepEqual(b, [])
+      assert.deepEqual(c, [])
+      assert.equal(pendingIdOwners.get('mem-x:'), 3)
+
+      confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
+      assert.equal(pendingIdOwners.get('mem-x:'), 2)
+      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
+      assert.equal(
+        injectedMemoryIds.has('mem-x:'),
+        true,
+        'a delivered id stays pinned while any owner remains'
+      )
+      restorePrefetchDelivery('shared-ns', 'src/c.ts', boxC.handle)
+      assert.equal(pendingIdOwners.has('mem-x:'), false)
+      assert.equal(
+        injectedMemoryIds.has('mem-x:'),
+        true,
+        'a confirmed delivery stays pinned after every overlap is denied'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('three-party overlap: restoring every undelivered claim releases the id (#635)', async () => {
+    const { server } = await fileRecallDaemon({
+      ...xBody,
+      'src/c.ts': {
+        memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
+      }
+    })
+    try {
+      const boxA = {}
+      const boxB = {}
+      const boxC = {}
+      await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
+        delivery: boxA
+      })
+      await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
+        delivery: boxB
+      })
+      await prefetchMemoriesForFile('shared-ns', 'src/c.ts', {
+        delivery: boxC
+      })
+      assert.equal(pendingIdOwners.get('mem-x:'), 3)
+      restorePrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
+      restorePrefetchDelivery('shared-ns', 'src/c.ts', boxC.handle)
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
+      assert.equal(injectedMemoryIds.has('mem-x:'), true)
+      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
+      assert.equal(pendingIdOwners.has('mem-x:'), false)
+      assert.equal(
+        injectedMemoryIds.has('mem-x:'),
+        false,
+        'an id no caller ever received is released once the last claim settles'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('two-party overlap restored first keeps the original pending claim (#635)', async () => {
+    const { server } = await fileRecallDaemon(xBody)
+    try {
+      const boxA = {}
+      const boxB = {}
+      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
+        delivery: boxA
+      })
+      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
+        delivery: boxB
+      })
+      assert.equal(a.length, 1)
+      assert.deepEqual(b, [])
+      assert.equal(pendingIdOwners.get('mem-x:'), 2)
+
+      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle) // overlap denied first
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
+      assert.equal(
+        injectedMemoryIds.has('mem-x:'),
+        true,
+        'the original pending claim still holds the id'
+      )
+
+      confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
+      assert.equal(pendingIdOwners.has('mem-x:'), false)
+      assert.equal(injectedMemoryIds.has('mem-x:'), true)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('mismatched handles settle nothing and repeated settlement is idempotent (#639, #643)', async () => {
+    const { server } = await fileRecallDaemon(xBody)
+    try {
+      const boxA = {}
+      const boxB = {}
+      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
+        delivery: boxA
+      })
+      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
+        delivery: boxB
+      })
+      assert.equal(a.length, 1)
+      assert.deepEqual(b, [])
+      assert.equal(pendingIdOwners.get('mem-x:'), 2)
+
+      // #639: a handle belongs to the invocation (and path) that created it.
+      confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxB.handle)
+      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxA.handle)
+      assert.equal(
+        pendingIdOwners.get('mem-x:'),
+        2,
+        'mismatched handles leave the real owners untouched'
+      )
+
+      // #643: repeated settlement of one handle never double-decrements.
+      confirmPrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
+      confirmPrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
+      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
+
+      restorePrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
+      assert.equal(pendingIdOwners.has('mem-x:'), false)
+      assert.equal(injectedMemoryIds.has('mem-x:'), false)
+      restorePrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
+      assert.equal(pendingIdOwners.has('mem-x:'), false)
+
+      // Observable: the released id is delivered again on the next touch.
+      const retry = await prefetchMemoriesForFile('shared-ns', 'src/a.ts')
+      assert.equal(retry.length, 1)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('handleless settlement is a safe no-op while another delivery holds a claim (#642)', async () => {
+    const { server } = await fileRecallDaemon(xBody)
+    try {
+      const boxA = {}
+      const boxB = {}
+      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
+        delivery: boxA
+      })
+      assert.equal(a.length, 1)
+      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
+        delivery: boxB
+      })
+      assert.deepEqual(b, [])
+      assert.equal(pendingIdOwners.get('mem-x:'), 2)
+
+      confirmPrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
+
+      // The overlap's queue is now empty: handleless settles take no record
+      // and must not release the live claim owned by boxA.
+      confirmPrefetchDelivery('shared-ns', 'src/b.ts')
+      restorePrefetchDelivery('shared-ns', 'src/b.ts')
+      assert.equal(
+        pendingIdOwners.get('mem-x:'),
+        1,
+        'a handleless settle must not release another handle claim'
+      )
+      assert.equal(injectedMemoryIds.has('mem-x:'), true)
+
+      confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
+      assert.equal(pendingIdOwners.has('mem-x:'), false)
+      assert.equal(injectedMemoryIds.has('mem-x:'), true)
     } finally {
       server.close()
       resetModuleState()
@@ -2223,6 +2436,59 @@ describe('prefetch same-path overlap (#534 race 2)', () => {
         retry.length,
         1,
         'the allowed retry must receive the governing rule'
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('cross-path prefetches in flight together share one claim and settle it (#640)', async () => {
+    const bodies = {
+      'src/a.ts': {
+        memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
+      },
+      'src/b.ts': {
+        memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
+      }
+    }
+    const { server } = await delayedFileRecallDaemon(bodies, 60)
+    try {
+      const boxA = {}
+      const boxB = {}
+      const [a, b] = await Promise.all([
+        prefetchMemoriesForFile('race2-ns', 'src/a.ts', {
+          delivery: boxA
+        }),
+        prefetchMemoriesForFile('race2-ns', 'src/b.ts', {
+          delivery: boxB
+        })
+      ])
+      assert.deepEqual(
+        [a.length, b.length].sort(),
+        [0, 1],
+        'one cross-path prefetch delivers the shared id, the other shares the claim'
+      )
+      assert.equal(
+        pendingIdOwners.get('mem-x:'),
+        2,
+        'both in-flight deliveries must own the shared pending id'
+      )
+
+      const aDelivered = a.length === 1
+      const deliveredBox = aDelivered ? boxA : boxB
+      const deliveredPath = aDelivered ? 'src/a.ts' : 'src/b.ts'
+      const overlapBox = aDelivered ? boxB : boxA
+      const overlapPath = aDelivered ? 'src/b.ts' : 'src/a.ts'
+
+      confirmPrefetchDelivery('race2-ns', deliveredPath, deliveredBox.handle)
+      assert.equal(pendingIdOwners.get('mem-x:'), 1)
+      restorePrefetchDelivery('race2-ns', overlapPath, overlapBox.handle)
+      assert.equal(pendingIdOwners.has('mem-x:'), false)
+      assert.equal(
+        injectedMemoryIds.has('mem-x:'),
+        true,
+        'the confirmed delivery stays pinned after the overlap settles'
       )
     } finally {
       server.close()
@@ -6397,6 +6663,97 @@ export default { handleHookEvent };
       }
     } finally {
       rmSync(base, { recursive: true, force: true })
+    }
+  })
+
+  it('opencode PostToolUse bounds output, has a deterministic fallback id, and rejects empty content (J-17/J-20/J-22)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ns-opencode-post-'))
+    const capture = join(dir, 'calls.jsonl')
+    try {
+      mkdirSync(join(dir, 'dist'), { recursive: true })
+      writeFileSync(
+        join(dir, 'cli-hook.mjs'),
+        readFileSync(new URL('../opencode/cli-hook.mjs', import.meta.url), 'utf8')
+      )
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }))
+      writeFileSync(
+        join(dir, 'dist', 'index.js'),
+        `import { appendFileSync } from 'node:fs'
+export const WORKING_SET_FRAME_OPEN = '<frame>'
+export function adapterStatus() { return { namespace: 'cap-ns' } }
+export function currentSessionEpoch() { return 0 }
+export async function runWorkingSetContextCycle() { return { changed: false } }
+export async function runWorkingSetPromptCycle() { return { changed: false } }
+export async function runWorkingSetToolCycle(args) {
+  appendFileSync(process.env.NS_CAPTURE, JSON.stringify(args) + '\\n')
+  return { replacementText: null, changed: false }
+}
+export function resolveHookProjectDir(_harness, event) { return event.cwd ?? process.cwd() }
+export function readHarnessConfig() { return {} }
+export function usableNamespace() { return undefined }
+export async function initialize() {}
+export async function onTurnEnd() {}
+export default {}
+`
+      )
+      const runPost = (event) =>
+        new Promise((resolveRun, rejectRun) => {
+          const child = spawn(process.execPath, [join(dir, 'cli-hook.mjs')], {
+            cwd: dir,
+            env: { ...process.env, NS_CAPTURE: capture },
+            stdio: ['pipe', 'pipe', 'ignore']
+          })
+          let stdout = ''
+          child.stdout.on('data', (chunk) => {
+            stdout += chunk
+          })
+          child.on('error', rejectRun)
+          child.on('close', () => resolveRun(stdout))
+          child.stdin.end(
+            JSON.stringify({
+              hook_event_name: 'PostToolUse',
+              session_id: 'ses_1',
+              cwd: dir,
+              tool_name: 'bash',
+              tool_input: { cmd: 'x' },
+              ...event
+            })
+          )
+        })
+      const calls = () =>
+        readFileSync(capture, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+
+      // J-17: oversized tool output is bounded before it reaches the working set.
+      await runPost({ tool_response: 'z'.repeat(20000), tool_use_id: 'toolu_1' })
+      let [call] = calls()
+      assert.equal(call.eventId, 'opencode:PostToolUse:toolu_1')
+      assert.equal(call.outputIsText, true)
+      const marker = '\n[truncated by NeuroStrata hook]'
+      assert.equal(call.rawText.length, 16384 + marker.length)
+      assert.ok(call.rawText.endsWith(marker))
+
+      // J-22: an empty content[] is not successful text output.
+      rmSync(capture, { force: true })
+      await runPost({ tool_response: { content: [] } })
+      ;[call] = calls()
+      assert.equal(call.rawText, null)
+      assert.equal(call.outputIsText, false)
+
+      // J-20: with no aliased id, the fallback id is deterministic per event.
+      rmSync(capture, { force: true })
+      await runPost({ tool_response: 'small' })
+      await runPost({ tool_response: 'small' })
+      await runPost({ tool_response: 'small', tool_input: { cmd: 'y' } })
+      const ids = calls().map((c) => c.eventId)
+      assert.equal(ids[0], ids[1], 'the same event yields the same fallback id')
+      assert.notEqual(ids[0], ids[2], 'different events yield different ids')
+      assert.match(ids[0], /^opencode:PostToolUse:fallback:[0-9a-f]{16}$/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 })
@@ -11680,6 +12037,32 @@ describe("task claims carry the harness's own session id", () => {
     } finally {
       server.close()
       resetClientForTesting()
+    }
+  })
+})
+
+describe('opencode plugin package hygiene (#627)', () => {
+  it('has zero runtime dependencies and >= security override floors', () => {
+    const pkg = JSON.parse(
+      readFileSync(join(REPO_ROOT, 'plugins', 'opencode', 'package.json'), 'utf8')
+    )
+    assert.deepEqual(
+      pkg.dependencies ?? {},
+      {},
+      'the opencode plugin must not grow runtime dependencies'
+    )
+    const overrides = pkg.overrides ?? {}
+    for (const [name, floor] of [
+      ['tar', '8.0.2'],
+      ['cross-spawn', '7.1.1'],
+      ['glob', '14.0.6'],
+      ['minimatch', '11.0.10']
+    ]) {
+      assert.equal(
+        overrides[name],
+        `>=${floor}`,
+        `${name} must be a >= floor so security patches are not upper-bounded`
+      )
     }
   })
 })

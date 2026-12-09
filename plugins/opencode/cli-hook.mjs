@@ -71,41 +71,70 @@ function workingSetScope(projectDir, event) {
   }
 }
 
+const MAX_HOOK_TOOL_OUTPUT_CHARS = 16384
+
+function truncateHookOutput(text) {
+  if (typeof text !== 'string') return text
+  if (text.length <= MAX_HOOK_TOOL_OUTPUT_CHARS) return text
+  return text.slice(0, MAX_HOOK_TOOL_OUTPUT_CHARS) + '\n[truncated by NeuroStrata hook]'
+}
+
 function canonicalEventId(name, nativeId) {
   const id = asString(nativeId)
   return id ? `opencode:${name}:${id}` : undefined
 }
 
-function resultEventId(event) {
-  return canonicalEventId(
-    'PostToolUse',
-    event?.tool_use_id ??
-      event?.toolUseId ??
-      event?.tool_call_id ??
-      event?.toolCallId ??
-      event?.event_id ??
-      event?.eventId ??
-      event?.id
+// J-20: deterministic fallback when no aliased id field is present.
+function fallbackEventId(name, event, toolName) {
+  const session = asString(event?.session_id ?? event?.sessionId ?? event?.sessionID) ?? 'nosession'
+  const turn = asString(event?.turn_id ?? event?.turnId) ?? 'noturn'
+  const ts = asString(event?.timestamp ?? event?.time ?? event?.ts) ?? 'nots'
+  const basis = JSON.stringify({
+    name,
+    session,
+    turn,
+    tool: toolName ?? '',
+    ts,
+    input: event?.tool_input ?? event?.toolInput ?? null
+  })
+  const hash = createHash('sha256').update(basis, 'utf8').digest('hex').slice(0, 16)
+  return `opencode:${name}:fallback:${hash}`
+}
+
+function resultEventId(event, toolName) {
+  return (
+    canonicalEventId(
+      'PostToolUse',
+      event?.tool_use_id ??
+        event?.toolUseId ??
+        event?.tool_call_id ??
+        event?.toolCallId ??
+        event?.event_id ??
+        event?.eventId ??
+        event?.id
+    ) ?? fallbackEventId('PostToolUse', event, toolName)
   )
 }
 
 function textResult(value) {
   if (typeof value === 'string') {
-    return { rawText: value, outputIsText: true }
+    return { rawText: truncateHookOutput(value), outputIsText: true }
   }
   if (
     value &&
     typeof value === 'object' &&
     Array.isArray(value.content) &&
+    value.content.length > 0 &&
     value.content.every(
       (part) => part && part.type === 'text' && typeof part.text === 'string'
     )
   ) {
     return {
-      rawText: value.content.map((part) => part.text).join('\n'),
+      rawText: truncateHookOutput(value.content.map((part) => part.text).join('\n')),
       outputIsText: true
     }
   }
+  // J-22: empty content[] is not classified as successful text output.
   return { rawText: null, outputIsText: false }
 }
 
@@ -128,11 +157,12 @@ async function postToolUseReply(projectDir, event) {
   const scope = workingSetScope(projectDir, event)
   if (!scope) return output
   const result = textResult(event.tool_response)
+  const toolName = asString(event.tool_name ?? event.toolName) ?? ''
   const cycle = await mod.runWorkingSetToolCycle({
     scope,
     turnId: asString(event.turn_id ?? event.turnId),
-    eventId: resultEventId(event),
-    toolName: asString(event.tool_name ?? event.toolName) ?? '',
+    eventId: resultEventId(event, toolName),
+    toolName,
     toolInput: event.tool_input ?? event.toolInput ?? {},
     rawText: result.rawText,
     outputIsText: result.outputIsText,
