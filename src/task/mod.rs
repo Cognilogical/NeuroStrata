@@ -17121,6 +17121,16 @@ exit 0
         payload.metadata["task"].clone()
     }
 
+    /// The notes in the task's history, oldest first.
+    fn history_notes(task: &Value) -> Vec<String> {
+        task["history"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h["note"].as_str().map(String::from))
+            .collect()
+    }
+
     /// Ages the claim past the staleness window: the task's last update and
     /// the holder's `seen_at`, whichever the row's liveness follows.
     async fn age_claim(store: &Arc<dyn VectorStore>, id: &str) {
@@ -17464,8 +17474,8 @@ exit 0
             task["claim"]["seen_at"], before["claim"]["seen_at"],
             "{task}"
         );
-        let last = task["history"].as_array().unwrap().last().unwrap().clone();
-        assert_eq!(last["note"], "still going", "{task}");
+        let notes = history_notes(&task);
+        assert_eq!(notes[notes.len() - 2..], ["seen it", "still going"], "{task}");
     }
 
     #[tokio::test]
@@ -17505,9 +17515,12 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
         let note = update_with(&store, &id, sub(json!({ "note": "step 3 of 5" }))).await;
         assert!(!note.starts_with("ERROR"), "{note}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"], json!({ "session_id": "ses_a" }));
         assert_eq!(
-            stored_task(&store, &id).await["claim"]["holder"],
-            json!({ "session_id": "ses_a" })
+            history_notes(&task).last().map(String::as_str),
+            Some("step 3 of 5"),
+            "{task}"
         );
         complete_with(&store, &id, sub(json!({})))
             .await
