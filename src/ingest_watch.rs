@@ -120,12 +120,13 @@ fn translate_native_event(
                 Err(_) => None,
             };
             if let Some((old, _)) = paired {
+                let removed_file = crate::parser::ingest::is_regular_file(&resolved_new);
                 return Some(WatchEvent {
                     root: PathBuf::from("/"),
                     path: old,
                     kind: WatchEventKind::Rename,
                     new_path: Some(resolved_new),
-                    removed_file: false,
+                    removed_file,
                 });
             }
             // Unpaired `To` without `From`: treat as upsert at this path.
@@ -141,7 +142,18 @@ fn translate_native_event(
     // Other). Windows (ReadDirectoryChangesW) and kqueue report every removal
     // as RemoveKind::Any: the path is gone, so nothing says what it was, and
     // the eligibility check keeps treating it as a folder there.
-    let removed_file = matches!(event.kind, EventKind::Remove(RemoveKind::File));
+    //
+    // A rename moves the file, so a destination that is a regular file says
+    // the old path was one too. Without this, moving `scripts/build` into
+    // `target/` would leave its node: the old path would count as a folder
+    // and the new one is skipped.
+    let removed_file = match kind {
+        WatchEventKind::Remove => matches!(event.kind, EventKind::Remove(RemoveKind::File)),
+        WatchEventKind::Rename => new_path
+            .as_deref()
+            .is_some_and(crate::parser::ingest::is_regular_file),
+        _ => false,
+    };
     Some(WatchEvent {
         root: PathBuf::from("/"),
         path,
@@ -220,8 +232,9 @@ pub struct WatchEvent {
     pub path: PathBuf,
     pub kind: WatchEventKind,
     pub new_path: Option<PathBuf>,
-    /// True only for a `Remove` the backend labelled as a file. Every other
-    /// event, and a remove of unknown kind, leaves it false.
+    /// True for a `Remove` the backend labelled as a file, and for a `Rename`
+    /// whose destination is a regular file (then the old path was a file).
+    /// Every other event, and a remove of unknown kind, leaves it false.
     pub removed_file: bool,
 }
 
@@ -229,7 +242,8 @@ pub struct WatchEvent {
 pub struct PathEffect {
     pub path: PathBuf,
     pub upsert: bool,
-    /// Carried from `WatchEvent::removed_file` for the removed path.
+    /// Carried from `WatchEvent::removed_file` for the removed path (a
+    /// rename's old path); never set on an upsert.
     pub removed_file: bool,
 }
 
@@ -290,13 +304,11 @@ pub fn normalize_event(event: WatchEvent) -> Vec<PathEffect> {
         }],
         WatchEventKind::Rename => {
             let new_path = event.new_path.clone().unwrap_or_else(|| event.path.clone());
-            // No backend reports what a rename's old path was, so it keeps
-            // the gone-path-is-a-folder rule.
             vec![
                 PathEffect {
                     path: event.path,
                     upsert: false,
-                    removed_file: false,
+                    removed_file: event.removed_file,
                 },
                 PathEffect {
                     path: new_path,
@@ -1715,6 +1727,48 @@ mod tests {
         }
     }
 
+    /// A rename whose destination is a regular file marks the old path as a
+    /// removed file, so moving `scripts/build` into `target/` drops its node.
+    /// A folder destination, or one that is already gone, keeps the folder rule.
+    #[test]
+    fn translate_native_rename_marks_the_old_path_a_file_when_the_destination_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("scripts").join("build");
+        let file_dest = dir.path().join("target").join("build");
+        let folder_dest = dir.path().join("target").join("build-dir");
+        std::fs::create_dir_all(file_dest.parent().unwrap()).unwrap();
+        std::fs::write(&file_dest, "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(&folder_dest).unwrap();
+        let gone_dest = dir.path().join("target").join("gone");
+        for (dest, expected) in [
+            (&file_dest, true),
+            (&folder_dest, false),
+            (&gone_dest, false),
+        ] {
+            let both = Event {
+                kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                paths: vec![old.clone(), dest.clone()],
+                attrs: Default::default(),
+            };
+            let pending = Mutex::new(HashMap::new());
+            let translated = translate_native_event(&both, &pending).unwrap();
+            assert_eq!(translated.kind, WatchEventKind::Rename);
+            assert_eq!(translated.removed_file, expected, "{dest:?}");
+
+            let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(old.clone())
+                .set_tracker(7);
+            let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(dest.clone())
+                .set_tracker(7);
+            assert!(translate_native_event(&from, &pending).is_some());
+            let paired = translate_native_event(&to, &pending).unwrap();
+            assert_eq!(paired.kind, WatchEventKind::Rename);
+            assert_eq!(paired.path, old);
+            assert_eq!(paired.removed_file, expected, "paired {dest:?}");
+        }
+    }
+
     #[test]
     fn normalize_event_create_and_modify_upsert_the_path() {
         for kind in [WatchEventKind::Create, WatchEventKind::Modify] {
@@ -1741,10 +1795,20 @@ mod tests {
             new_path: Some(PathBuf::from("/tmp/fresh-root/src/lib_v2.rs")),
             removed_file: false,
         };
-        let effects = normalize_event(event);
+        let effects = normalize_event(event.clone());
         assert_eq!(effects.len(), 2);
         assert!(!effects[0].upsert);
+        assert!(!effects[0].removed_file);
         assert_eq!(effects[0].path, PathBuf::from("/tmp/fresh-root/src/lib.rs"));
+        let file_rename = normalize_event(WatchEvent {
+            removed_file: true,
+            ..event
+        });
+        assert!(
+            file_rename[0].removed_file,
+            "old side carries the file kind"
+        );
+        assert!(!file_rename[1].removed_file, "an upsert never does");
         assert!(effects[1].upsert);
         assert_eq!(
             effects[1].path,

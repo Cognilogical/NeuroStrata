@@ -72,16 +72,20 @@ pub const SKIPPED_DIRS: &[&str] = &[
 /// path eligible? Skipped directories and database/transient store artifacts
 /// are rejected; only paths inside the registered root survive.
 pub fn is_ingest_eligible_path(path: &Path, root: &Path) -> bool {
-    // `symlink_metadata`: the walk never ingests a symlink, so a link named
-    // `build` that points at a file must not count as a file either.
-    eligible_path(path, root, || {
-        std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
-    })
+    eligible_path(path, root, || is_regular_file(path))
 }
 
-/// The same check for a path the watcher's backend reported as a removed
-/// file. The path is gone, so the filesystem cannot say what it was; the
-/// event can. A deleted file named `build` is then judged as a file, while
+/// Is this path a regular file, as the ingest walk sees it?
+/// `symlink_metadata`: the walk never ingests a symlink, so a link named
+/// `build` that points at a file must not count as a file either.
+pub fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// The same check for a path the watcher knows was a file before it went
+/// away: a removal the backend labelled as a file, or a rename's old path
+/// whose destination is a regular file. The path is gone, so the filesystem
+/// cannot say what it was; the event can. A deleted file named `build` is then judged as a file, while
 /// a removal of unknown kind keeps the gone-path-is-a-folder rule.
 pub fn is_ingest_eligible_removed_file(path: &Path, root: &Path) -> bool {
     eligible_path(path, root, || true)
