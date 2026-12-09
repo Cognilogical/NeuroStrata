@@ -21,6 +21,18 @@ pub struct Holder {
     pub agent_id: Option<String>,
 }
 
+impl Holder {
+    /// The holder a claiming call names: its session, and its subagent when
+    /// the call carries a non-blank `agent_id`. Every claim path builds its
+    /// holder here, so a subagent's claim records it whichever tool made it.
+    pub fn of_caller(session_id: String, agent_id: Option<&str>) -> Self {
+        Self {
+            session_id,
+            agent_id: agent_id.filter(|a| !a.trim().is_empty()).map(String::from),
+        }
+    }
+}
+
 // HandedOver and SessionEnded are written once hand over and session end
 // record their reason; until then only tests and older rows carry them.
 #[allow(dead_code)]

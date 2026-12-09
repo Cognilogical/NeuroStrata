@@ -6312,11 +6312,6 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     }
 
     let assignee = arg_str(&args, "assignee").unwrap_or("unknown").to_string();
-    // A subagent names itself beside its session; it is the holder only of a
-    // task it claims that no one holds.
-    let agent_id = arg_str(&args, "agent_id")
-        .filter(|a| !a.trim().is_empty())
-        .map(String::from);
     let takeover = match args.get("takeover") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -6391,10 +6386,9 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         actor: assignee.clone(),
         session: session.clone(),
     };
-    let holder = claim::Holder {
-        session_id: session.clone(),
-        agent_id,
-    };
+    // A subagent names itself beside its session; it is the holder only of a
+    // task it claims that no one holds.
+    let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
     let now = chrono::Utc::now().timestamp();
     // The worktree a stale holder claimed in; its session file still names
     // the task under the old session until it is cleared after this claim.
@@ -6734,9 +6728,17 @@ pub async fn handle_task_update(
             payload.insert("session_id".to_string(), json!(s));
         }
         // Scope and receipt metadata the update can stamp or record: an
-        // explicit branch/worktree rides onto a claiming transition, and
-        // event_id keys the receipt this call writes.
-        for key in ["branch", "worktree", "project_root", "cwd", "event_id"] {
+        // explicit branch/worktree rides onto a claiming transition, the
+        // agent id names a subagent's claim, and event_id keys the receipt
+        // this call writes.
+        for key in [
+            "branch",
+            "worktree",
+            "project_root",
+            "cwd",
+            "event_id",
+            "agent_id",
+        ] {
             if let Some(value) = arg_str(&args, key) {
                 payload.insert(key.to_string(), json!(value));
             }
@@ -6853,10 +6855,7 @@ pub async fn handle_task_update(
             if let (true, true, Some(session)) = (claiming, unclaimed, &caller_session) {
                 new_claim = true;
                 let scope = judged_scope(&args, &store, &namespace, "task_update");
-                let holder = claim::Holder {
-                    session_id: session.clone(),
-                    agent_id: None,
-                };
+                let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
                 let now = chrono::Utc::now().timestamp();
                 match claim_into(
                     &mut task,
@@ -17238,6 +17237,38 @@ exit 0
             "{task}"
         );
         assert_eq!(task["session_id"], "ses_a", "the copy names the session");
+    }
+
+    /// A task_update to in_progress on an open task is a claim too, and
+    /// records the subagent the same way task_claim does.
+    #[tokio::test]
+    async fn a_subagent_claiming_through_task_update_is_its_own_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the subagent's own work", 2).await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "agent_id": "agent_x", "status": "in_progress" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(
+            task["claim"]["holder"],
+            json!({ "session_id": "ses_a", "agent_id": "agent_x" }),
+            "{task}"
+        );
+
+        // The stored agent id is scanned like task_claim's.
+        let other = create_task(&store, "MyProj", "more work", 2).await;
+        let reply = update_with(
+            &store,
+            &other,
+            json!({ "session_id": "ses_a", "agent_id": scanner_fixture(), "status": "in_progress" }),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert_eq!(stored_task(&store, &other).await["status"], "open");
     }
 
     #[tokio::test]
