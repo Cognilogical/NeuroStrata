@@ -77,8 +77,7 @@ fn string_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
 
 /// The exact funnel message (section 2): `done` cannot be reached from
 /// `task_update`, and saying so points at the one tool that can.
-pub const DONE_FUNNEL_MESSAGE: &str =
-    "ERROR: done is reachable only via neurostrata_task_complete, which requires memory extraction (Lock 2).";
+pub const DONE_FUNNEL_MESSAGE: &str = "ERROR: done is reachable only via neurostrata_task_complete, which requires memory extraction (Lock 2).";
 
 fn check_namespace(namespace: &str) -> Result<(), String> {
     // One canonical rule at every task entry point: a namespace refused here
@@ -2324,7 +2323,7 @@ fn open_session_entry(path: &std::path::Path) -> std::io::Result<std::fs::File> 
             return Err(session_lock_denied(format!(
                 "{} is not a regular file",
                 path.display()
-            )))
+            )));
         }
         Ok(_) => {}
         Err(err) => return Err(err),
@@ -2408,13 +2407,13 @@ fn read_lock_snapshot(path: &std::path::Path) -> std::io::Result<Option<LockSnap
             return Err(session_lock_denied(format!(
                 "{} is a symlink",
                 path.display()
-            )))
+            )));
         }
         Ok(meta) if !meta.is_file() => {
             return Err(session_lock_denied(format!(
                 "{} is not a regular file",
                 path.display()
-            )))
+            )));
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2900,7 +2899,7 @@ impl SessionFileLock {
                                 path: lock_path,
                                 token,
                                 released: false,
-                            })
+                            });
                         }
                         Ok(BarrierOutcome::Retry) => continue,
                         Ok(BarrierOutcome::Timeout) => {
@@ -2980,10 +2979,10 @@ fn session_state_is_safe(
     let denied = |what: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, what);
     match std::fs::symlink_metadata(ns_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(denied(format!("{} is a symlink", ns_dir.display())))
+            return Err(denied(format!("{} is a symlink", ns_dir.display())));
         }
         Ok(meta) if !meta.is_dir() => {
-            return Err(denied(format!("{} is not a directory", ns_dir.display())))
+            return Err(denied(format!("{} is not a directory", ns_dir.display())));
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2994,7 +2993,7 @@ fn session_state_is_safe(
             return Err(denied(format!(
                 "{} is not a regular session file",
                 session_path.display()
-            )))
+            )));
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -3012,7 +3011,7 @@ fn session_state_is_safe(
                 return Err(denied(format!(
                     "{} is not a regular lock file",
                     entry.display()
-                )))
+                )));
             }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -3134,7 +3133,7 @@ pub(crate) fn session_root_denied(
             return Some(format!(
                 "an unreadable root marker {} ({reason})",
                 path.display()
-            ))
+            ));
         }
     };
     let mut marker_matches = false;
@@ -3899,7 +3898,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     return Err(session_lock_denied(format!(
                         "{} is not a regular session file",
                         write_path.display()
-                    )))
+                    )));
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -5344,7 +5343,7 @@ pub async fn handle_task_create(
             n.as_i64().unwrap_or(2)
         }
         Some(_) => {
-            return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string()
+            return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string();
         }
     };
     let labels = match string_list(&args, "labels") {
@@ -5375,14 +5374,14 @@ pub async fn handle_task_create(
                     "ERROR: no task with id '{}' in namespace '{}'.",
                     parent.as_str(),
                     namespace
-                )
+                );
             }
             Err(e) => {
                 return format!(
                     "ERROR: could not read parent_id '{}': {}",
                     parent.as_str(),
                     e
-                )
+                );
             }
         }
     }
@@ -5630,7 +5629,9 @@ pub async fn replay_pending_completion_events(
                 Err(e) => {
                     tracing::warn!(
                         "completion outbox replay: parent read failed for task {} in {}, retaining outbox row: {}",
-                        task_id, namespace, e
+                        task_id,
+                        namespace,
+                        e
                     );
                     pending = true;
                     continue;
@@ -6318,7 +6319,7 @@ pub async fn handle_task_update(
                 return format!(
                     "ERROR: unknown status '{}'. Valid here: open, in_progress, blocked (done only via neurostrata_task_complete).",
                     s
-                )
+                );
             }
         },
     };
@@ -6345,7 +6346,7 @@ pub async fn handle_task_update(
             n.as_i64()
         }
         Some(_) => {
-            return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string()
+            return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string();
         }
     };
     let assignee = arg_str(&args, "assignee").map(|s| s.to_string());
@@ -6852,7 +6853,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
                 return format!(
                     "ERROR: unknown status '{}'. Valid: open, in_progress, blocked, done.",
                     s
-                )
+                );
             }
         },
     };
@@ -6891,7 +6892,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
             return format!(
                 "ERROR: could not list tasks in '{}': {}. Check neurostrata_list_namespaces.",
                 namespace, e
-            )
+            );
         }
     };
     let statuses = task_statuses(&memories);
@@ -7267,14 +7268,14 @@ pub async fn handle_task_complete(
                     Some(t) => match check_title_redacted(t, &mut redactions) {
                         Ok(v) => v,
                         Err(e) => {
-                            return Err(format!("ERROR: follow_up_tasks[{}].title: {}", i, e))
+                            return Err(format!("ERROR: follow_up_tasks[{}].title: {}", i, e));
                         }
                     },
                     None => {
                         return Err(format!(
                             "ERROR: follow_up_tasks[{}] requires a non-empty 'title'.",
                             i
-                        ))
+                        ));
                     }
                 };
                 let description = item
@@ -7289,7 +7290,7 @@ pub async fn handle_task_complete(
                         return Err(format!(
                             "ERROR: follow_up_tasks[{}].task_type '{}' invalid.",
                             i, t
-                        ))
+                        ));
                     }
                 };
                 let priority = match item.get("priority") {
@@ -7303,7 +7304,7 @@ pub async fn handle_task_complete(
                         return Err(format!(
                             "ERROR: follow_up_tasks[{}].priority must be an integer 0-4.",
                             i
-                        ))
+                        ));
                     }
                 };
                 let labels = match string_list(item, "labels") {
@@ -7387,10 +7388,10 @@ pub async fn handle_task_complete(
                         return Err(format!(
                             "ERROR: no memory with id '{}' in namespace '{}' to link.",
                             link_id, namespace
-                        ))
+                        ));
                     }
                     Err(e) => {
-                        return Err(format!("ERROR: could not read memory '{}': {}", link_id, e))
+                        return Err(format!("ERROR: could not read memory '{}': {}", link_id, e));
                     }
                 };
             if effective_link_id == id {
@@ -7422,6 +7423,15 @@ pub async fn handle_task_complete(
                     effective_link_id
                 ));
             }
+            let now_ts = chrono::Utc::now().timestamp();
+            if gate::is_retired(&payload.metadata, now_ts)
+                || crate::store::ladybug::is_retired_at(&payload.metadata, now_ts)
+            {
+                return Err(format!(
+                    "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction.",
+                    effective_link_id
+                ));
+            }
             let declared = payload.metadata.get("extracted_from").cloned();
             let mut arr: Vec<Value> = match declared {
                 None => Vec::new(),
@@ -7430,7 +7440,7 @@ pub async fn handle_task_complete(
                     return Err(format!(
                         "ERROR: memory '{}' has a malformed 'extracted_from' (it must be an array of task ids).",
                         effective_link_id
-                    ))
+                    ));
                 }
             };
             // Capture the original payload before mutation so RowFingerprint CAS
@@ -7513,7 +7523,7 @@ pub async fn handle_task_complete(
                     return Err(format!(
                         "The `memory` argument needs a non-empty `content`: {}",
                         blocked_message(&id)
-                    ))
+                    ));
                 }
             };
             let memory_type = mem
@@ -7533,7 +7543,15 @@ pub async fn handle_task_complete(
                     )
                 }
             };
-            if gate::is_retired(&meta, chrono::Utc::now().timestamp()) {
+            // Caller-supplied exact_edge_targets must not suppress AC4 precheck.
+            // Only vault-sync sets this on its own rows.
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("exact_edge_targets");
+            }
+            let now_ts = chrono::Utc::now().timestamp();
+            if gate::is_retired(&meta, now_ts)
+                || crate::store::ladybug::is_retired_at(&meta, now_ts)
+            {
                 return Err(format!(
                     "BLOCKED (Lock 2): inline memory for task '{id}' is already retired or expired and cannot satisfy Lock 2 extraction."
                 ));
@@ -7646,6 +7664,12 @@ pub async fn handle_task_complete(
                 .await
             {
                 for ec in exact_candidates {
+                    let now_ts = chrono::Utc::now().timestamp();
+                    if gate::is_retired(&ec.payload.metadata, now_ts)
+                        || crate::store::ladybug::is_retired_at(&ec.payload.metadata, now_ts)
+                    {
+                        continue;
+                    }
                     // Reuse only a candidate whose canonical identity matches;
                     // a same-text row of a different type/location is not the
                     // requested lesson, so it is skipped (the lesson is written
@@ -7677,7 +7701,9 @@ pub async fn handle_task_complete(
             if let Some(candidate) = blocked_candidate {
                 return Err(format!(
                     "ERROR: extraction was blocked by dedup ({:?}). The lesson matches an existing memory '{}'. Retry neurostrata_task_complete with link_memory_id: \"{}\" instead of memory.content, or pass a materially different content.",
-                    crate::judgment::policy::DedupDecision::BlockedExact, candidate, candidate
+                    crate::judgment::policy::DedupDecision::BlockedExact,
+                    candidate,
+                    candidate
                 ));
             }
             if let Some(existing_id) = linked_existing {
@@ -19955,6 +19981,102 @@ exit 0
         assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
     }
 
+    /// Lock 2 (Path 2): linking a retired or superseded memory must not satisfy extraction.
+    #[tokio::test]
+    async fn task_complete_rejects_retired_or_superseded_linked_memory() {
+        let store = store_with_namespace("MyProj").await;
+
+        // Retired by past valid_to.
+        let id_retired = create_task(&store, "MyProj", "work a", 2).await;
+        claim(&store, &id_retired).await;
+        let retired_mem =
+            put_decision(&store, "fact", "retired lesson", json!({ "valid_to": 1 })).await;
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id_retired,
+                "reason": "done",
+                "link_memory_id": retired_mem
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("retired linked memory must be rejected");
+        assert!(
+            err.contains("BLOCKED (Lock 2)"),
+            "expected Lock 2 block, got: {err}"
+        );
+        assert_eq!(
+            status_of(&store, "MyProj", &id_retired).await,
+            Status::InProgress
+        );
+
+        // Superseded by non-empty superseded_by.
+        let id_superseded = create_task(&store, "MyProj", "work b", 2).await;
+        claim(&store, &id_superseded).await;
+        let superseded_mem = put_decision(
+            &store,
+            "fact",
+            "superseded lesson",
+            json!({ "superseded_by": "mem-newer" }),
+        )
+        .await;
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id_superseded,
+                "reason": "done",
+                "link_memory_id": superseded_mem
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("superseded linked memory must be rejected");
+        assert!(
+            err.contains("BLOCKED (Lock 2)"),
+            "expected Lock 2 block, got: {err}"
+        );
+        assert_eq!(
+            status_of(&store, "MyProj", &id_superseded).await,
+            Status::InProgress
+        );
+
+        // Inline memory carrying superseded_by (no valid_to) must also be rejected.
+        let id_inline = create_task(&store, "MyProj", "work c", 2).await;
+        claim(&store, &id_inline).await;
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id_inline,
+                "reason": "done",
+                "memory": {
+                    "content": "inline superseded lesson",
+                    "metadata": { "superseded_by": "other" }
+                }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("inline superseded memory must be rejected");
+        assert!(
+            err.contains("BLOCKED (Lock 2)"),
+            "expected Lock 2 block for inline superseded_by, got: {err}"
+        );
+        assert_eq!(
+            status_of(&store, "MyProj", &id_inline).await,
+            Status::InProgress
+        );
+    }
+
     /// Writes a decision row with the given metadata; returns its id.
     async fn put_decision(
         store: &Arc<dyn VectorStore>,
@@ -23424,7 +23546,9 @@ exit 0
         assert_eq!(conflicts[0]["existing"], json!("always use podman"));
         assert_eq!(
             conflicts[0]["suggestion"],
-            json!("JavaScript/TypeScript project: install from the lockfile and keep the package scripts (test, lint) green before pushing.")
+            json!(
+                "JavaScript/TypeScript project: install from the lockfile and keep the package scripts (test, lint) green before pushing."
+            )
         );
         assert_eq!(parsed["tasks_created"], json!([]));
         assert_eq!(
