@@ -237,6 +237,10 @@ async function main() {
   }
   const name = eventName(event)
   let out
+  const lifecycleText =
+    typeof mod.lifecycleHookStep === 'function'
+      ? await mod.lifecycleHookStep(name, event, process.env).catch(() => '')
+      : ''
   if (name === 'preToolUse') {
     out = mapPreToolUseReply(await handler(normalizedPreToolUse(event)))
   } else if (name === 'PreToolUse') {
@@ -260,6 +264,13 @@ async function main() {
     out = await handler(event)
   } else {
     out = noOpReply(name)
+  }
+  if (lifecycleText && name.toLowerCase() === 'sessionstart') {
+    const target = out.hookSpecificOutput ?? out
+    target.additionalContext = target.additionalContext
+      ? `${target.additionalContext}
+${lifecycleText}`
+      : lifecycleText
   }
   await writeStdout(JSON.stringify(out))
 }

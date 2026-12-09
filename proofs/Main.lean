@@ -109,6 +109,12 @@ def main : IO Unit := do
       for cs in claimStates do
         let tag := evaluateClaim s r cs |>.asTag
         IO.println s!"TASK_CLAIM|{s.asStr}|{r.asStr}|{cs.asStr}|{tag}"
+  for cs in claimStates do
+    for secs in ([none, some 0, some 60, some 61] : List (Option Int)) do
+      let secsStr := match secs with
+        | none => "none"
+        | some n => toString n
+      IO.println s!"HANDOVER|{cs.asStr}|{secsStr}|60|{boolToStr (handoverAllowed cs secs 60)}"
   for perm in [false, true] do
     for shareable in [false, true] do
       for counter in [false, true] do
