@@ -45,8 +45,19 @@ pub fn delivery_key(id: &str, content: &str) -> String {
     format!("{id}#{}", &digest[..12])
 }
 
-/// How many of a scope's latest requests a caller can still give back.
-const RECENT_REQUESTS: usize = 32;
+/// A named request's keys do not keep other requests from sending them
+/// until this long after it recorded them: the caller may still give them
+/// back (the guard denied the call), and a request that left a rule out in
+/// the meantime would have lost it. A second copy is the cheaper failure.
+pub const SETTLE_AFTER: Duration = Duration::from_secs(60);
+
+/// How long a caller can still give a request back; a give-back that waited
+/// for the daemon to return is retried within it.
+pub const REQUEST_RETENTION: Duration = Duration::from_secs(60 * 60);
+
+/// At most this many requests per scope are kept for a give-back, oldest
+/// dropped first; far more than a session makes within the retention.
+const MAX_REQUESTS: usize = 4096;
 
 /// A request a caller named: what it recorded, or that the caller gave up
 /// on it before it finished.
@@ -58,24 +69,103 @@ enum Request {
 #[derive(Default)]
 struct ScopeState {
     epoch: u64,
-    delivered: HashSet<String>,
-    /// Oldest first, at most `RECENT_REQUESTS`.
-    requests: VecDeque<(String, Request)>,
+    /// Each delivered key with the requests that recorded it; `None` is a
+    /// record with no request, settled at once.
+    delivered: HashMap<String, HashSet<Option<String>>>,
+    requests: HashMap<String, (Request, Instant)>,
     last_used: Option<Instant>,
 }
 
 impl ScopeState {
     fn remember(&mut self, request: &str, what: Request) {
-        self.requests.push_back((request.to_string(), what));
-        while self.requests.len() > RECENT_REQUESTS {
-            self.requests.pop_front();
+        self.requests
+            .insert(request.to_string(), (what, Instant::now()));
+        while self.requests.len() > MAX_REQUESTS {
+            let Some(oldest) = self
+                .requests
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(r, _)| r.clone())
+            else {
+                break;
+            };
+            self.drop_request(&oldest);
         }
+    }
+
+    /// Drops a request past retention: what it recorded stays, settled.
+    fn drop_request(&mut self, request: &str) {
+        let Some((Request::Recorded(keys), _)) = self.requests.remove(request) else {
+            return;
+        };
+        let held = Some(request.to_string());
+        for k in keys {
+            if let Some(holders) = self.delivered.get_mut(&k) {
+                if holders.remove(&held) {
+                    holders.insert(None);
+                }
+            }
+        }
+    }
+
+    /// Takes back what `request` recorded; another request's record of the
+    /// same key stays.
+    fn give_back(&mut self, request: &str, keys: &[String]) {
+        let held = Some(request.to_string());
+        for k in keys {
+            if let Some(holders) = self.delivered.get_mut(k) {
+                holders.remove(&held);
+                if holders.is_empty() {
+                    self.delivered.remove(k);
+                }
+            }
+        }
+    }
+
+    fn prune_requests(&mut self, retention: Duration) {
+        let old: Vec<String> = self
+            .requests
+            .iter()
+            .filter(|(_, (_, at))| at.elapsed() > retention)
+            .map(|(r, _)| r.clone())
+            .collect();
+        for r in old {
+            self.drop_request(&r);
+            self.requests.remove(&r);
+        }
+    }
+
+    fn is_delivered(&self, key: &str, settle: Duration) -> bool {
+        self.delivered.get(key).is_some_and(|holders| {
+            holders.iter().any(|h| match h {
+                None => true,
+                Some(r) => match self.requests.get(r) {
+                    Some((Request::Recorded(_), at)) => at.elapsed() >= settle,
+                    _ => true,
+                },
+            })
+        })
+    }
+
+    /// Empties the context: a late give-back from the old epoch must not
+    /// take back what a new-epoch request delivered; a give-up stays, since
+    /// it can arrive before its own request opens the epoch.
+    fn reset(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.delivered.clear();
+        self.requests
+            .retain(|_, (r, _)| matches!(r, Request::GivenUp));
     }
 }
 
 struct Inner {
     max_sessions: usize,
     idle: Duration,
+    settle: Duration,
+    retention: Duration,
+    /// The last epoch any scope opened: epochs are never reused, so a reply
+    /// planned in an evicted scope's epoch records nothing in a new one.
+    last_epoch: u64,
     scopes: HashMap<SessionScope, ScopeState>,
     /// Least recently used first.
     order: VecDeque<SessionScope>,
@@ -100,8 +190,10 @@ impl Inner {
             }
         }
         self.order.push_back(scope.clone());
+        let retention = self.retention;
         let state = self.scopes.entry(scope.clone()).or_default();
         state.last_used = Some(Instant::now());
+        state.prune_requests(retention);
         state
     }
 
@@ -112,6 +204,21 @@ impl Inner {
         self.scopes.retain(|_, s| !expired(s));
         let scopes = &self.scopes;
         self.order.retain(|s| scopes.contains_key(s));
+    }
+
+    fn next_epoch(&mut self) -> u64 {
+        self.last_epoch += 1;
+        self.last_epoch
+    }
+
+    /// See [`DeliveredLedger::begin_epoch`].
+    fn begin(&mut self, scope: &SessionScope, start: EpochStart) -> u64 {
+        let opened = self.touch(scope).epoch;
+        if start != EpochStart::Resume || opened == 0 {
+            let epoch = self.next_epoch();
+            self.touch(scope).reset(epoch);
+        }
+        self.touch(scope).epoch
     }
 }
 
@@ -137,18 +244,36 @@ impl Default for DeliveredLedger {
 
 impl DeliveredLedger {
     pub fn new(max_sessions: usize) -> Self {
-        Self::with_idle(max_sessions, SESSION_IDLE_EXPIRY)
+        Self::with_timing(
+            max_sessions,
+            SESSION_IDLE_EXPIRY,
+            SETTLE_AFTER,
+            REQUEST_RETENTION,
+        )
     }
 
-    fn with_idle(max_sessions: usize, idle: Duration) -> Self {
+    fn with_timing(
+        max_sessions: usize,
+        idle: Duration,
+        settle: Duration,
+        retention: Duration,
+    ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 max_sessions,
                 idle,
+                settle,
+                retention,
+                last_epoch: 0,
                 scopes: HashMap::new(),
                 order: VecDeque::new(),
             })),
         }
+    }
+
+    #[cfg(test)]
+    fn with_idle(max_sessions: usize, idle: Duration) -> Self {
+        Self::with_timing(max_sessions, idle, SETTLE_AFTER, REQUEST_RETENTION)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -157,34 +282,48 @@ impl DeliveredLedger {
         inner
     }
 
-    /// Startup, Clear and Compact add 1 to the epoch and empty the set;
-    /// Resume keeps both, except that a scope's first call opens epoch 1.
-    /// Returns the epoch.
+    /// Startup, Clear and Compact open a new epoch and empty the set;
+    /// Resume keeps both, except that a scope's first call opens one.
+    /// Epochs are unique across the ledger. Returns the epoch.
     pub fn begin_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
+        self.lock().begin(scope, start)
+    }
+
+    /// [`Self::begin_epoch`] for `scope` and every other scope of its
+    /// session (its subagents): a lifecycle report names no agent, and a
+    /// subagent context reset in step costs only a second copy.
+    pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         let mut inner = self.lock();
-        let state = inner.touch(scope);
-        if start != EpochStart::Resume || state.epoch == 0 {
-            state.epoch += 1;
-            state.delivered.clear();
-            // A late forget_request from the old epoch must not take back
-            // what a new-epoch request delivered; a give-up stays, since
-            // it can arrive before its own request opens the epoch.
-            state
-                .requests
-                .retain(|(_, r)| matches!(r, Request::GivenUp));
+        let siblings: Vec<SessionScope> = inner
+            .scopes
+            .keys()
+            .filter(|s| {
+                s.agent_id.is_some()
+                    && s.namespace == scope.namespace
+                    && s.session_id == scope.session_id
+            })
+            .cloned()
+            .collect();
+        for s in &siblings {
+            inner.begin(s, start);
         }
-        state.epoch
+        inner.begin(scope, start)
     }
 
     pub fn epoch(&self, scope: &SessionScope) -> u64 {
         self.lock().scopes.get(scope).map_or(0, |s| s.epoch)
     }
 
+    /// Whether `key` went out to this scope's context and is settled: a
+    /// named request's keys count only once its caller can no longer give
+    /// them back.
     pub fn is_delivered(&self, scope: &SessionScope, key: &str) -> bool {
-        self.lock()
+        let inner = self.lock();
+        let settle = inner.settle;
+        inner
             .scopes
             .get(scope)
-            .is_some_and(|s| s.delivered.contains(key))
+            .is_some_and(|s| s.is_delivered(key, settle))
     }
 
     pub fn mark_delivered(&self, scope: &SessionScope, keys: &[String]) {
@@ -208,38 +347,56 @@ impl DeliveredLedger {
             return;
         }
         if let Some(request) = request {
-            if let Some(pos) = state.requests.iter().position(|(r, _)| r == request) {
-                if matches!(state.requests[pos].1, Request::GivenUp) {
-                    state.requests.remove(pos);
+            match state.requests.get(request) {
+                Some((Request::GivenUp, _)) => {
+                    state.requests.remove(request);
                     return;
                 }
+                // A replayed request id: its earlier record is taken back
+                // first, so one give-back covers it.
+                Some((Request::Recorded(old), _)) => {
+                    let old = old.clone();
+                    state.give_back(request, &old);
+                }
+                None => {}
             }
             state.remember(request, Request::Recorded(keys.to_vec()));
         }
-        state.delivered.extend(keys.iter().cloned());
+        let holder = request.map(String::from);
+        for k in keys {
+            state
+                .delivered
+                .entry(k.clone())
+                .or_default()
+                .insert(holder.clone());
+        }
     }
 
-    /// The caller gave up waiting for `request`, so its reply never reached
-    /// the agent: forget what it recorded, or, when it has not finished yet,
-    /// make it record nothing.
+    /// The caller gave up waiting for `request`, or the agent never got its
+    /// reply (the guard denied the call): forget what it recorded, or, when
+    /// it has not finished yet, make it record nothing.
     pub fn forget_request(&self, scope: &SessionScope, request: &str) {
         let mut inner = self.lock();
         let state = inner.touch(scope);
-        match state.requests.iter().position(|(r, _)| r == request) {
-            Some(pos) if matches!(state.requests[pos].1, Request::Recorded(_)) => {
-                if let Some((_, Request::Recorded(keys))) = state.requests.remove(pos) {
-                    for k in keys {
-                        state.delivered.remove(&k);
-                    }
-                }
+        match state.requests.get(request) {
+            Some((Request::Recorded(keys), _)) => {
+                let keys = keys.clone();
+                state.give_back(request, &keys);
+                state.remember(request, Request::GivenUp);
             }
-            Some(_) => {}
+            Some((Request::GivenUp, _)) => {}
             None => state.remember(request, Request::GivenUp),
         }
     }
 
-    pub fn forget(&self, scope: &SessionScope, keys: &[String]) {
+    /// Forgets `keys` whoever recorded them, but only in the epoch the
+    /// caller planned them in: a late give-back must not undo a newer
+    /// epoch's record.
+    pub fn forget(&self, scope: &SessionScope, epoch: Option<u64>, keys: &[String]) {
         if let Some(state) = self.lock().scopes.get_mut(scope) {
+            if epoch.is_some_and(|e| e != state.epoch) {
+                return;
+            }
             for k in keys {
                 state.delivered.remove(k);
             }
@@ -282,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_reply_planned_before_a_clear_records_nothing_in_the_new_epoch() {
-        let l = DeliveredLedger::new(8);
+        let l = settled_at_once();
         let s = scope("s1", None);
         // A scope's first call opens epoch 1 even as a resume.
         let planned = l.begin_epoch(&s, EpochStart::Resume);
@@ -305,7 +462,7 @@ mod tests {
         assert!(!l.is_delivered(&s, "m1#a"));
         l.mark_delivered(&s, &keys("m1#a"));
         assert!(l.is_delivered(&s, "m1#a"));
-        l.forget(&s, &keys("m1#a"));
+        l.forget(&s, None, &keys("m1#a"));
         assert!(!l.is_delivered(&s, "m1#a"));
         l.mark_delivered(&s, &keys("m1#a"));
         l.begin_epoch(&s, EpochStart::Clear);
@@ -344,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_request_given_up_before_it_finished_records_nothing() {
-        let l = DeliveredLedger::new(8);
+        let l = settled_at_once();
         let s = scope("s1", None);
         l.forget_request(&s, "req-1");
         l.mark_delivered_for(&s, None, Some("req-1"), &keys("m1#a"));
@@ -354,9 +511,14 @@ mod tests {
         assert!(l.is_delivered(&s, "m1#a"));
     }
 
+    /// A ledger whose named requests settle at once.
+    fn settled_at_once() -> DeliveredLedger {
+        DeliveredLedger::with_timing(8, SESSION_IDLE_EXPIRY, Duration::ZERO, REQUEST_RETENTION)
+    }
+
     #[test]
     fn a_request_given_up_after_it_finished_sends_its_keys_again() {
-        let l = DeliveredLedger::new(8);
+        let l = settled_at_once();
         let s = scope("s1", None);
         l.mark_delivered_for(&s, None, Some("req-1"), &keys("m1#a"));
         l.mark_delivered_for(&s, None, Some("req-2"), &keys("m2#b"));
@@ -385,5 +547,110 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(!ledger.is_delivered(&s, "k1"));
         assert_eq!(ledger.epoch(&s), 0);
+    }
+
+    /// A request still unsettled (its caller may give it back) does not keep
+    /// another request from sending the same rule; one give-back then leaves
+    /// the other request's record in place.
+    #[test]
+    fn an_unsettled_request_does_not_suppress_another() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        l.mark_delivered_for(&s, Some(e), Some("edit"), &keys("r#a"));
+        assert!(!l.is_delivered(&s, "r#a"), "an edit the guard may deny");
+        l.mark_delivered_for(&s, Some(e), Some("read"), &keys("r#a"));
+        l.forget_request(&s, "edit");
+        let settled =
+            DeliveredLedger::with_timing(8, SESSION_IDLE_EXPIRY, Duration::ZERO, REQUEST_RETENTION);
+        let e = settled.begin_epoch(&s, EpochStart::Startup);
+        settled.mark_delivered_for(&s, Some(e), Some("edit"), &keys("r#a"));
+        settled.mark_delivered_for(&s, Some(e), Some("read"), &keys("r#a"));
+        settled.forget_request(&s, "edit");
+        assert!(settled.is_delivered(&s, "r#a"), "the read still holds it");
+        settled.forget_request(&s, "read");
+        assert!(!settled.is_delivered(&s, "r#a"));
+    }
+
+    /// Many later requests do not push a request out of reach of its
+    /// give-back.
+    #[test]
+    fn a_give_back_finds_its_request_after_many_others() {
+        let l = settled_at_once();
+        let s = scope("s1", None);
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        l.mark_delivered_for(&s, Some(e), Some("lost"), &keys("r#a"));
+        for n in 0..100 {
+            l.mark_delivered_for(&s, Some(e), Some(&format!("r{n}")), &keys("x#b"));
+        }
+        l.forget_request(&s, "lost");
+        assert!(!l.is_delivered(&s, "r#a"));
+    }
+
+    /// A request past retention is dropped, and what it recorded stays.
+    #[test]
+    fn a_request_past_retention_keeps_its_record() {
+        let l = DeliveredLedger::with_timing(
+            8,
+            SESSION_IDLE_EXPIRY,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        let s = scope("s1", None);
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        l.mark_delivered_for(&s, Some(e), Some("old"), &keys("r#a"));
+        std::thread::sleep(Duration::from_millis(20));
+        l.mark_delivered_for(&s, Some(e), Some("new"), &keys("x#b"));
+        assert!(l.is_delivered(&s, "r#a"));
+    }
+
+    /// A scope evicted and opened again gets an epoch never used before, so
+    /// a reply planned in the old scope's epoch records nothing.
+    #[test]
+    fn a_recreated_scope_never_reuses_an_epoch() {
+        let l = settled_at_once();
+        let s = scope("s1", None);
+        let old = l.begin_epoch(&s, EpochStart::Startup);
+        let mut ledger = l.inner.lock().unwrap();
+        ledger.scopes.clear();
+        ledger.order.clear();
+        drop(ledger);
+        let new = l.begin_epoch(&s, EpochStart::Clear);
+        assert_ne!(old, new);
+        l.mark_delivered_for(&s, Some(old), Some("stale"), &keys("r#a"));
+        assert!(!l.is_delivered(&s, "r#a"));
+    }
+
+    /// A late forget_delivered from an old epoch leaves the new epoch's
+    /// record alone.
+    #[test]
+    fn a_give_back_from_an_old_epoch_keeps_the_new_record() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        let old = l.begin_epoch(&s, EpochStart::Startup);
+        let new = l.begin_epoch(&s, EpochStart::Compact);
+        l.mark_delivered_for(&s, Some(new), None, &keys("r#a"));
+        l.forget(&s, Some(old), &keys("r#a"));
+        assert!(l.is_delivered(&s, "r#a"));
+        l.forget(&s, Some(new), &keys("r#a"));
+        assert!(!l.is_delivered(&s, "r#a"));
+    }
+
+    /// A session's reset reaches its subagents' scopes too.
+    #[test]
+    fn a_session_epoch_resets_its_subagents() {
+        let l = DeliveredLedger::new(8);
+        let (main, sub, other) = (
+            scope("s1", None),
+            scope("s1", Some("a1")),
+            scope("s2", Some("a1")),
+        );
+        for s in [&main, &sub, &other] {
+            l.mark_delivered(s, &keys("r#a"));
+        }
+        l.begin_session_epoch(&main, EpochStart::Compact);
+        assert!(!l.is_delivered(&main, "r#a"));
+        assert!(!l.is_delivered(&sub, "r#a"));
+        assert!(l.is_delivered(&other, "r#a"));
     }
 }

@@ -130,7 +130,8 @@ pub fn begin_recall_epoch(
         session_id: session_id.clone(),
         agent_id: None,
     };
-    ledger.begin_epoch(&scope, start);
+    // The report names no agent: its subagents' scopes start over too.
+    ledger.begin_session_epoch(&scope, start);
 }
 
 /// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder

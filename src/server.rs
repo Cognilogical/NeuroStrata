@@ -1347,9 +1347,10 @@ async fn _with_watch(
                                 "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only namespace, files, max_bytes and the session fields below are read." },
                                 "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
-                                "forget_delivered": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: delivery_key values the agent never got (the guard denied the call); they are sent again." },
+                                "forget_delivered": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: delivery_key values the agent never got (the guard denied the call); they are sent again. With `epoch`, only while that epoch lasts." },
+                                "epoch": { "type": "integer", "description": "file_touch only: the epoch a forget_delivered reply was planned in." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it." },
-                                "forget_request": { "type": "string", "description": "file_touch only: a request_id whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
+                                "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
                             },
                             "required": ["namespace"]
                         }
@@ -3220,9 +3221,17 @@ async fn file_touch_plan(
                 .iter()
                 .filter_map(|k| k.as_str().map(String::from))
                 .collect();
-            delivered.forget(scope, &keys);
+            let planned = arguments.get("epoch").and_then(Value::as_u64);
+            delivered.forget(scope, planned, &keys);
         }
-        if let Some(request) = text_arg("forget_request") {
+        // One request, or several: give-backs that failed earlier are
+        // resent together with the next call.
+        let given_back: Vec<&str> = match arguments.get("forget_request") {
+            Some(Value::String(r)) => vec![r.as_str()],
+            Some(Value::Array(rs)) => rs.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        for request in given_back.into_iter().filter(|r| !r.is_empty()) {
             delivered.forget_request(scope, request);
         }
         // A new epoch begins with the session's lifecycle report
