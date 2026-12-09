@@ -9,7 +9,7 @@ This document compiles all the operational mandates, workflows, and behavioral c
   1. Check for existing work: `neurostrata_task_list` with `ready: true` (open tasks whose blockers are all done) or filters for `status`/`assignee`.
   2. If the user's request matches an existing task, claim it: `neurostrata_task_claim` (`id`, `namespace`, `assignee`, `session_id`).
   3. If the request is new, create it FIRST: `neurostrata_task_create` (`namespace`, `title`, optionally description/priority/labels/parent_id/blocked_by), then claim it.
-- **Claim exclusivity:** A task claimed by another live session (no update for <60 minutes) cannot be claimed again — duplicate work fails loudly at claim time. A stale claim is released and taken over automatically; re-claiming from the same session is idempotent.
+- **Claim exclusivity:** A task claimed by another live session (its holder's last call, or for a claim made before claims were recorded the task's last update, under 60 minutes ago) cannot be claimed again — duplicate work fails loudly at claim time. A stale claim is released and taken over automatically; re-claiming from the same session is idempotent.
 - **State Updates:** Use `neurostrata_task_update` for `open` / `in_progress` / `blocked` and to append `note` history entries (the Breath prompt lands here: pause, summarize state, record it on the task). **`status: "done"` is refused by `task_update`** — it points you at `neurostrata_task_complete`, because `done` requires memory extraction (Lock 2). There is no other path to `done`.
 - **No Alternatives:** Never use TodoWrite, TaskCreate, `bd` commands, or markdown TODO lists for tracking. Always use the task tools.
 

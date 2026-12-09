@@ -27,6 +27,8 @@ The memory model is organized into three strata that mirror the cognitive scienc
 2. **Domain** — project-scoped and namespace-scoped rules and facts
 3. **Task** — the working memory of a single unit of work, including the **Central Executive** task machine that enforces locks and completion gates
 
+A task claim is a lease held by one session, live only while that session keeps calling; its claim decisions are proven in the formal kernel.
+
 On top of these strata sits **SynapticGraph**, the retrieval substrate: a usage-and-provenance gain subtracted from vector distance, then a bounded directed graph expansion over `RELATES_TO`/`CONTAINS`/`GOVERNS` edges. Retrieval is deterministic and never depends on lexical search.
 
 ## Evaluation Axes & Non-Goals

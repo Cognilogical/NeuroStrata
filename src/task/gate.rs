@@ -388,13 +388,9 @@ pub fn task_status(result: &SearchResult) -> Status {
 
 /// The worktree the task's claim stamped, if any.
 pub fn task_worktree(result: &SearchResult) -> Option<&str> {
-    non_empty(
-        result
-            .payload
-            .metadata
-            .get("task")
-            .and_then(|t| t.get("worktree")),
-    )
+    super::claim::legacy_view_of(result.payload.metadata.get("task"))
+        .worktree
+        .filter(|s| !s.is_empty())
 }
 
 /// Whether the task's claim was stamped in the worktree at `root`. The claim
@@ -416,23 +412,26 @@ pub(crate) fn age_secs(meta: Option<&Value>, keys: &[&str], now: i64) -> Option<
         if s.is_empty() {
             continue;
         }
-        match chrono::DateTime::parse_from_rfc3339(s) {
-            // Corrupt clocks can be arbitrarily far from `now`; saturate
-            // instead of overflowing the i64 age on a debug build.
-            Ok(stamp) => return Some(now.saturating_sub(stamp.timestamp())),
-            // Silence is how a corrupt timestamp hides forever: a stamped
-            // clock that cannot be parsed is logged, then the next key is
-            // tried (a task with one bad and one good stamp still ages).
-            Err(_) => {
-                tracing::warn!("malformed RFC3339 timestamp '{}' in key '{}'", s, key);
-            }
+        // A stamp that cannot be parsed is logged by the helper, then the next
+        // key is tried (a task with one bad and one good stamp still ages).
+        if let Some(age) = age_of_timestamp(s, now) {
+            return Some(age);
         }
     }
     None
 }
 
-fn non_empty<'a>(value: Option<&'a Value>) -> Option<&'a str> {
-    value.and_then(Value::as_str).filter(|s| !s.is_empty())
+/// Seconds since the RFC 3339 stamp `ts`; `None` (logged) when it is malformed.
+/// Corrupt clocks can be arbitrarily far from `now`, so the age saturates
+/// instead of overflowing the i64 on a debug build.
+pub(crate) fn age_of_timestamp(ts: &str, now: i64) -> Option<i64> {
+    match chrono::DateTime::parse_from_rfc3339(ts) {
+        Ok(stamp) => Some(now.saturating_sub(stamp.timestamp())),
+        Err(_) => {
+            tracing::warn!("malformed RFC3339 timestamp '{}'", ts);
+            None
+        }
+    }
 }
 
 fn claim_blocks_scope(meta: Option<&Value>, scope: Option<&GateScope>) -> bool {
@@ -445,8 +444,9 @@ fn claim_blocks_scope(meta: Option<&Value>, scope: Option<&GateScope>) -> bool {
         .filter(|s| !s.is_empty());
     let caller_identifiable = caller_branch.is_some() || caller_worktree.is_some();
 
-    let claim_branch = non_empty(meta.and_then(|m| m.get("branch")));
-    let claim_worktree = non_empty(meta.and_then(|m| m.get("worktree")));
+    let fields = super::claim::legacy_view_of(meta);
+    let claim_branch = fields.branch.filter(|s| !s.is_empty());
+    let claim_worktree = fields.worktree.filter(|s| !s.is_empty());
     let claim_attributed = claim_branch.is_some() || claim_worktree.is_some();
 
     let branch_matches = claim_branch.is_some() && claim_branch == caller_branch;
@@ -523,9 +523,8 @@ pub fn evaluate_scoped(
                 if retired {
                     continue;
                 }
-                let assignee = meta
-                    .and_then(|t| t.get("assignee"))
-                    .and_then(|a| a.as_str())
+                let assignee = super::claim::legacy_view_of(meta)
+                    .assignee
                     .unwrap_or("unknown");
                 let archived = row
                     .payload
@@ -551,16 +550,24 @@ pub fn evaluate_scoped(
                         detail,
                     });
                 }
-                if age_secs(meta, &["updated_at", "created_at"], now)
-                    .map(|a| a > STALE_AFTER_SECS)
-                    .unwrap_or(false)
+                // The liveness task_claim judges by: the claim's seen_at, and
+                // the task's last update only for a row without a claim object.
+                // A row with neither clock is not reported: absence of data is
+                // not evidence of a dead claim.
+                let claim = meta.and_then(super::claim::read_claim);
+                let updated = super::claim::updated_at_of(meta, now);
+                let has_clock = updated.is_some() || claim.as_ref().is_some_and(|c| !c.legacy);
+                if has_clock
+                    && super::claim::liveness(claim.as_ref(), updated, now)
+                        != crate::formal_kernel::KernelClaimState::Live
                 {
                     report.stale.push(Violation {
                         id: row.id.clone(),
                         kind: "stale_in_progress",
                         detail: format!(
-                            "task '{}' has had no update for over 60 minutes; the claim may be dead -- take it over or release it.",
-                            content
+                            "task '{}': {} was over 60 minutes ago; the claim may be dead -- take it over or release it.",
+                            content,
+                            super::claim::clock_name(claim.as_ref())
                         ),
                     });
                 }
@@ -2059,6 +2066,52 @@ mod tests {
         )];
         let report = evaluate(&memories, NOW);
         assert!(report.stale.is_empty());
+    }
+
+    /// A claim object's liveness is its holder's `seen_at`, as task_claim
+    /// judges it: another session's note does not freshen it, and a renewed
+    /// lease on an old row is not stale.
+    #[test]
+    fn the_stale_advisory_follows_the_claims_seen_at() {
+        let lease = |seen: i64, updated: i64| {
+            json!({ "status": "in_progress", "session_id": "S", "updated_at": iso(updated),
+                    "claim": { "holder": { "session_id": "S" },
+                               "claimed_at": iso(seen), "seen_at": iso(seen) } })
+        };
+        let renewed = task("ns-live", lease(60, DAY));
+        let expired = task("ns-dead", lease(DAY, 60));
+        let report = evaluate(&[renewed, expired], NOW);
+        let stale: Vec<_> = report.stale.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(stale, ["ns-dead"], "{:?}", report.stale);
+    }
+
+    /// The advisory names the clock it judged: the holder's last call for a
+    /// claim object, the task's last update for a row without one.
+    #[test]
+    fn the_stale_advisory_names_its_clock() {
+        let lease = json!({ "status": "in_progress", "session_id": "S", "updated_at": iso(60),
+                            "claim": { "holder": { "session_id": "S" },
+                                       "claimed_at": iso(DAY), "seen_at": iso(DAY) } });
+        let legacy = json!({ "status": "in_progress", "session_id": "S", "updated_at": iso(DAY) });
+        let report = evaluate(&[task("ns-lease", lease), task("ns-legacy", legacy)], NOW);
+        let detail = |id: &str| {
+            report
+                .stale
+                .iter()
+                .find(|v| v.id == id)
+                .map(|v| v.detail.clone())
+                .unwrap_or_default()
+        };
+        assert!(
+            detail("ns-lease").contains("the holder's last call"),
+            "{:?}",
+            report.stale
+        );
+        assert!(
+            detail("ns-legacy").contains("the task's last update"),
+            "{:?}",
+            report.stale
+        );
     }
 
     // --- self-test (Q4.3 of docs/design-wiring-panel.md) -----------------

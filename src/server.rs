@@ -556,7 +556,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no update for 60 minutes) is released and taken over. The reply lists the memories tied to the task in task_decisions, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. The reply lists the memories tied to the task in task_decisions, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -11659,11 +11659,8 @@ async fn handle_supersede_memory(
             .and_then(|t| t.get("status"))
             .and_then(|s| s.as_str())
             == Some("in_progress");
-    let claim_assignee = old_payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("assignee"))
-        .and_then(|a| a.as_str())
+    let claim_assignee = crate::task::claim::legacy_view_of(old_payload.metadata.get("task"))
+        .assignee
         .unwrap_or("unknown")
         .to_string();
 
@@ -14495,10 +14492,7 @@ async fn handle_guard_validate(
             // preflight passes when an InProgress task exists in the namespace.
             let effective_session_id: String = if session_id.is_empty() || session_id == "unknown" {
                 active_task_row
-                    .and_then(|m| m.payload.metadata.get("task"))
-                    .and_then(|t| t.get("session_id"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
+                    .and_then(crate::task::claim::holder_session)
                     .map(String::from)
                     .unwrap_or_default()
             } else {
