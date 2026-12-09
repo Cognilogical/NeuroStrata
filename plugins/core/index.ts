@@ -10021,18 +10021,29 @@ export async function watchOpenCodeSessions(
   const events = stream as AsyncIterable<unknown> | undefined
   if (!events || typeof events[Symbol.asyncIterator] !== 'function') return
   const notOurs = new Set<string>()
+  // Reports go out in order, but the loop never waits on one: a subagent's
+  // session.created must be mapped before its first task call, also while
+  // the daemon is slow to take an earlier report.
+  let sending: Promise<unknown> = Promise.resolve()
   try {
     for await (const event of events) {
       const body = openCodeSessionReport(event, folder, notOurs)
-      if (!body || !mcpClient) continue
-      const result = await mcpClient.sendSessionEvent(body, folder)
-      // After a compaction or an end the handoffs are history.
-      if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
-      rememberStartHandoffs(body, result)
+      const client = mcpClient
+      if (!body || !client) continue
+      sending = sending
+        .then(async () => {
+          const result = await client.sendSessionEvent(body, folder)
+          // After a compaction or an end the handoffs are history.
+          if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
+          rememberStartHandoffs(body, result)
+        })
+        .catch(() => undefined)
     }
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.
   }
+  // A caller that awaits the watcher sees every report answered.
+  await sending
 }
 
 /**

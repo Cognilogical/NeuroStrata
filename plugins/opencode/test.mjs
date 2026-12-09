@@ -1350,11 +1350,16 @@ test('an opencode session sees the handoffs its start reply names', async () => 
         })
       }
     })
-    for (let i = 0; i < 100 && !started; i++)
+    // The watcher does not wait on a report, so the handoffs land once the
+    // start's answer is in, after the stream moved on.
+    let system = '[]'
+    for (let i = 0; i < 100; i++) {
+      const event = { sessionID: 'ses_h', system: [], messages: [] }
+      await sessionHooks.get('context')(event)
+      system = JSON.stringify(event.system)
+      if (started && system.includes('task-h')) break
       await new Promise((r) => setTimeout(r, 20))
-    const event = { sessionID: 'ses_h', system: [], messages: [] }
-    await sessionHooks.get('context')(event)
-    const system = JSON.stringify(event.system)
+    }
     assert.match(system, /\[NeuroStrata Handoffs\]/)
     assert.ok(system.includes('task-h') && system.includes(note), system)
     // Another session's context carries none of them.
@@ -1520,6 +1525,80 @@ test("an OpenCode subagent's task calls carry its top session as session_id and 
     assert.equal(guard?.session_id, 'ses_top')
     assert.equal(guard?.agent_id, 'ses_grandchild')
   } finally {
+    server.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+/** Like [stream]; `drained` resolves once the watcher has taken every event. */
+function drainedStream(events) {
+  let done
+  const drained = new Promise((r) => (done = r))
+  return {
+    drained,
+    async *[Symbol.asyncIterator]() {
+      for (const e of events) yield e
+      done()
+    }
+  }
+}
+
+test('a subagent is mapped while the daemon has not answered an earlier session report', async () => {
+  const held = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (c) => (body += c))
+    req.on('end', () => {
+      // The start report of the top session waits; nothing else does.
+      if (req.url === '/session/event') return held.push(res)
+      const rpc = body ? JSON.parse(body) : {}
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({ jsonrpc: '2.0', id: rpc.id ?? 1, result: { tools: [] } })
+      )
+    })
+  })
+  await new Promise((done) => server.listen(0, '127.0.0.1', done))
+  const root = canonicalTempDir('ns-opencode-slow-report-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  const here = { directory: root }
+  const events = drainedStream([
+    { type: 'session.created', data: { sessionID: 'ses_top', location: here } },
+    {
+      type: 'session.created',
+      data: { sessionID: 'ses_child', parentID: 'ses_top', location: here }
+    }
+  ])
+  try {
+    let before
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        namespace: 'SlowReportNs',
+        bearerToken: 't',
+        requestTimeoutMs: 5000
+      },
+      tool: {
+        hook: async (name, cb) => {
+          if (name === 'execute.before') before = cb
+        }
+      },
+      event: { subscribe: () => events }
+    })
+    const taken = await Promise.race([
+      events.drained.then(() => true),
+      new Promise((r) => setTimeout(() => r(false), 1000))
+    ])
+    assert.ok(taken, 'the watcher waited on the start report')
+    const args = { id: 'task-parent', namespace: 'SlowReportNs', status: 'blocked' }
+    await before({ tool: 'neurostrata_task_update', args, sessionID: 'ses_child' })
+    assert.equal(args.session_id, 'ses_top')
+    assert.equal(args.agent_id, 'ses_child')
+  } finally {
+    for (const res of held) res.end(JSON.stringify({ ok: true, did: [], skipped: null }))
     server.close()
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
