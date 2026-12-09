@@ -33235,8 +33235,13 @@ mod context_plan_tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = test_store(&tmp).await;
         seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
-        let claimed = serde_json::json!({"task": {"status": "in_progress", "session_id": "s1"}});
-        seed_typed(&store, "task-1", vec![0.1f32; 4], "task", claimed, "task").await;
+        // Another session's task with a lower id: the one a lookup naming
+        // no session would credit.
+        for (id, session) in [("task-0", "s2"), ("task-1", "s1")] {
+            let claimed =
+                serde_json::json!({"task": {"status": "in_progress", "session_id": session}});
+            seed_typed(&store, id, vec![0.1f32; 4], "task", claimed, "task").await;
+        }
         let ledger = crate::context::delivered::DeliveredLedger::default();
         let call = serde_json::json!({"session_id": "s1", "stateless": true});
         for _ in 0..2 {
@@ -33249,13 +33254,14 @@ mod context_plan_tests {
             assert!(reply.get("already_delivered").is_none(), "{reply}");
         }
         assert_eq!(ledger.epoch(&touch_scope("s1")), 0);
-        let (_, task) = store.get("ns", "task-1").await.unwrap().unwrap();
-        assert_eq!(
-            task.metadata["task"]["graph_queries_count"],
-            serde_json::json!(2),
-            "the session's task is credited: {}",
-            task.metadata
-        );
+        for (id, count) in [("task-0", serde_json::Value::Null), ("task-1", 2.into())] {
+            let (_, task) = store.get("ns", id).await.unwrap().unwrap();
+            assert_eq!(
+                task.metadata["task"]["graph_queries_count"], count,
+                "only the session's task is credited: {id} {}",
+                task.metadata
+            );
+        }
     }
 
     /// What the agent never got is sent again: the keys of a call the guard
