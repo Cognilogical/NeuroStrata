@@ -823,13 +823,6 @@ export declare function confirmPrefetchDelivery(namespace: string, filePath: str
  * sees the governing rules.
  */
 export declare function restorePrefetchDelivery(namespace: string, filePath: string, request?: string): Promise<void>;
-/**
- * Tell the daemon how a session's context (re)started: `startup`, `clear`
- * and `compact` start a new epoch, so every memory is sent again; `resume`
- * keeps the current one. Fail-soft: a new epoch the daemon did not get is
- * kept and sent with the session's next file touch.
- */
-export declare function handleSessionStartEvent(event: Record<string, unknown>): Promise<void>;
 export declare function formatFileTouchRecallBlock(filePath: string, snippets: string[]): string;
 export declare const SUBAGENT_CONTEXT_MARKER = "### NeuroStrata Task & Graph Context";
 export declare function isReadOnlySubagentAgent(agentId?: string | null): boolean;

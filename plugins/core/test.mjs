@@ -167,7 +167,6 @@ import {
   prefetchMemoriesForFiles,
   formatFileTouchRecallBlocks,
   pendingPrefetchCountForTesting,
-  handleSessionStartEvent,
   extractFilePaths,
   cachedTaskInjection,
   cachedSubagentPromptByTask,
@@ -437,9 +436,7 @@ function createMockDaemonServer({
 /** The daemon's file_touch reply: one entry per file, holding the body
  *  `bodyFor(path)` neurostrata_memories_for_file would answer it. */
 function fileTouchReply(args, bodyFor) {
-  const epoch = args.session_id
-    ? mockEpoch(args.session_id, args.epoch_start)
-    : {}
+  const epoch = args.session_id ? mockEpoch(args.session_id) : {}
   return {
     files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) })),
     ...epoch
@@ -478,12 +475,12 @@ function mockLedgerReply(ledger, args, bodyFor) {
   return { files, epoch: 1 }
 }
 
-/** The mock daemon's epoch per session: a new-epoch start advances it, as
- *  DeliveredLedger::begin_epoch does. */
+/** The mock daemon's epoch per session: a session's first call opens
+ *  epoch 1, as DeliveredLedger::begin_epoch does. */
 const mockEpochs = new Map()
-function mockEpoch(sessionId, start) {
+function mockEpoch(sessionId) {
   let epoch = mockEpochs.get(sessionId) ?? 0
-  if (epoch === 0 || (start && start !== 'resume')) epoch++
+  if (epoch === 0) epoch++
   mockEpochs.set(sessionId, epoch)
   return { epoch }
 }
@@ -1736,6 +1733,66 @@ describe('file touch through context_plan', () => {
     return mock
   }
 
+  it('an older daemon still recalls each file', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-old-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
+    try {
+      const recalls = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts', 'src/bar.ts'],
+        { sessionId: 's-old' }
+      )
+      assert.deepEqual(
+        recalls.map((r) => [r.path, r.snippets.length]),
+        [
+          ['src/foo.ts', 1],
+          ['src/bar.ts', 1]
+        ]
+      )
+      assert.equal(counters.contextPlanArgs.length, 1)
+      assert.equal(counters.memoriesForFile, 4, '2 planned + 2 looked up')
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('gives back the keys of a recall the guard denied', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [first] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        {
+          sessionId: 's1'
+        }
+      )
+      // An overlapping touch of the same path, deduplicated by the daemon,
+      // must not take the first touch's keys.
+      const [second] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        {
+          sessionId: 's1'
+        }
+      )
+      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', first.request)
+      const back = counters.contextPlanArgs[2]
+      assert.deepEqual(back.files, [])
+      assert.equal(back.session_id, 's1')
+      assert.deepEqual(back.forget_delivered, ['mem-rule-1#abc'])
+      // Already given back: nothing more is sent.
+      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', first.request)
+      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', second?.request)
+      assert.equal(counters.contextPlanArgs.length, 3)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('sends every touched file in one file_touch call, in the session', async () => {
     const { server, counters } = await touchDaemon()
     try {
@@ -1770,41 +1827,6 @@ describe('file touch through context_plan', () => {
     }
   })
 
-  it('an older daemon still recalls each file, and stores no epoch start', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'ns-core-old-'))
-    mkdirSync(join(root, '.NeuroStrata'))
-    const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
-    try {
-      const recalls = await prefetchMemoriesForFiles(
-        'pref-ns',
-        ['src/foo.ts', 'src/bar.ts'],
-        { sessionId: 's-old' }
-      )
-      assert.deepEqual(
-        recalls.map((r) => [r.path, r.snippets.length]),
-        [
-          ['src/foo.ts', 1],
-          ['src/bar.ts', 1]
-        ]
-      )
-      assert.equal(counters.contextPlanArgs.length, 1)
-      assert.equal(counters.memoriesForFile, 4, '2 planned + 2 looked up')
-      await handleSessionStartEvent({ session_id: 's-old', source: 'clear' })
-      await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
-        sessionId: 's-old'
-      })
-      assert.equal(counters.contextPlanArgs.at(-1).epoch_start, undefined)
-      const session = join(root, '.NeuroStrata', 'active_session.json')
-      const stored = existsSync(session)
-        ? JSON.parse(readFileSync(session, 'utf8'))
-        : {}
-      assert.equal(stored.pending_epoch_starts?.['s-old'], undefined)
-    } finally {
-      server.close()
-      resetModuleState()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
 
   it('an older daemon gets one budget for all files of a touch', async () => {
     const budgets = []
@@ -1870,23 +1892,6 @@ describe('file touch through context_plan', () => {
     }
   })
 
-  it('keeps a new epoch start when the daemon client is not up', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'ns-core-noclient-'))
-    mkdirSync(join(root, '.NeuroStrata'))
-    const { server } = await touchDaemon({}, root)
-    try {
-      resetClientForTesting()
-      await handleSessionStartEvent({ session_id: 'nc', source: 'compact' })
-      const stored = JSON.parse(
-        readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
-      )
-      assert.equal(stored.pending_epoch_starts?.nc?.start, 'compact')
-    } finally {
-      server.close()
-      resetModuleState()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
 
   it('keeps nothing for touches that return nothing', async () => {
     const { server } = await touchDaemon({ ledger: new Map() })
@@ -1908,46 +1913,6 @@ describe('file touch through context_plan', () => {
     }
   })
 
-  it('gives back the keys of a recall the guard denied, and a session start', async () => {
-    const { server, counters } = await touchDaemon({ ledger: new Map() })
-    try {
-      const [first] = await prefetchMemoriesForFiles(
-        'pref-ns',
-        ['src/foo.ts'],
-        {
-          sessionId: 's1'
-        }
-      )
-      // An overlapping touch of the same path, deduplicated by the daemon,
-      // must not take the first touch's keys.
-      const [second] = await prefetchMemoriesForFiles(
-        'pref-ns',
-        ['src/foo.ts'],
-        {
-          sessionId: 's1'
-        }
-      )
-      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', first.request)
-      const back = counters.contextPlanArgs[2]
-      assert.deepEqual(back.files, [])
-      assert.equal(back.session_id, 's1')
-      assert.deepEqual(back.forget_delivered, ['mem-rule-1#abc'])
-      // Already given back: nothing more is sent.
-      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', first.request)
-      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', second?.request)
-      await handleSessionStartEvent({ session_id: 's1', source: 'clear' })
-      const start = counters.contextPlanArgs[3]
-      assert.equal(counters.contextPlanArgs.length, 4)
-      assert.equal(start.epoch_start, 'clear')
-      assert.equal(start.session_id, 's1')
-      // A source that is no session start is not sent.
-      await handleSessionStartEvent({ session_id: 's1', source: 'other' })
-      assert.equal(counters.contextPlanArgs.length, 4)
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
 
   it('gives the request back when the reply never arrives', async () => {
     const calls = []
@@ -1997,83 +1962,6 @@ describe('file touch through context_plan', () => {
     }
   })
 
-  it('sends a missed epoch start with the next file touch', async () => {
-    const calls = []
-    const replies = []
-    const server = http.createServer((req, res) => {
-      let raw = ''
-      req.on('data', (c) => (raw += c))
-      req.on('end', () => {
-        const payload = JSON.parse(raw)
-        const args = payload.params?.arguments ?? {}
-        const isStart = args.epoch_start && (args.files ?? []).length === 0
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        if (payload.params?.name !== 'neurostrata_context_plan' || isStart) {
-          res.end(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              id: payload.id ?? 0,
-              error: { code: -32000, message: 'busy' }
-            })
-          )
-          return
-        }
-        calls.push(args)
-        const body = fileTouchReply(args, () => ({ memories: [] }))
-        replies.push(body)
-        res.end(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: payload.id ?? 0,
-            result: { content: [{ type: 'text', text: JSON.stringify(body) }] }
-          })
-        )
-      })
-    })
-    await new Promise((r) => server.listen(0, '127.0.0.1', r))
-    const root = mkdtempSync(join(tmpdir(), 'ns-core-epoch-'))
-    mkdirSync(join(root, '.NeuroStrata'))
-    try {
-      resetClientForTesting()
-      await initialize({
-        config: {
-          namespace: 'pref-ns',
-          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
-          bearerToken: 'tok',
-          strictMode: false,
-          requestTimeoutMs: 2000
-        },
-        projectDir: root,
-        tool: { hook: async () => {} },
-        hooks: {}
-      })
-      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
-        sessionId: 'e1'
-      })
-      const before = replies.at(-1).epoch
-      // The clear never reaches the daemon: it is kept for the next touch.
-      await handleSessionStartEvent({ session_id: 'e1', source: 'clear' })
-      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
-        sessionId: 'e1'
-      })
-      const retry = calls.at(-1)
-      assert.equal(retry.epoch_start, 'clear')
-      assert.equal(
-        replies.at(-1).epoch,
-        before + 1,
-        'the daemon starts a new epoch'
-      )
-      // Once the daemon took it, the next touch carries no epoch start.
-      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
-        sessionId: 'e1'
-      })
-      assert.equal(calls.at(-1).epoch_start, undefined)
-    } finally {
-      server.close()
-      resetModuleState()
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
 
   it('a reply that arrives after the plugin gave up does not hide the rule', async () => {
     const ledger = new Map()

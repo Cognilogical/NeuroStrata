@@ -1347,7 +1347,6 @@ async fn _with_watch(
                                 "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only namespace, files, max_bytes and the session fields below are read." },
                                 "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
-                                "epoch_start": { "type": "string", "enum": ["startup", "clear", "compact", "resume"], "description": "file_touch only: how the session (re)started. startup, clear and compact begin a new epoch, which forgets what was delivered; resume keeps it." },
                                 "forget_delivered": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: delivery_key values the agent never got (the guard denied the call); they are sent again." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it." },
                                 "forget_request": { "type": "string", "description": "file_touch only: a request_id whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
@@ -3210,18 +3209,6 @@ async fn file_touch_plan(
         session_id: session_id.to_string(),
         agent_id: text_arg("agent_id").map(String::from),
     });
-    // Checked before anything changes, so a refused call has no effect.
-    let start = match text_arg("epoch_start") {
-        Some(start) => match EpochStart::parse(start) {
-            Some(start) => Some(start),
-            None => {
-                return refuse(format!(
-                    "epoch_start '{start}' is not one of startup, clear, compact, resume"
-                ));
-            }
-        },
-        None => None,
-    };
     let mut epoch = None;
     if let Some(scope) = &scope {
         if let Some(Value::Array(keys)) = arguments.get("forget_delivered") {
@@ -3234,8 +3221,10 @@ async fn file_touch_plan(
         if let Some(request) = text_arg("forget_request") {
             delivered.forget_request(scope, request);
         }
-        // Resume keeps the epoch, or opens a session's first one.
-        epoch = Some(delivered.begin_epoch(scope, start.unwrap_or(EpochStart::Resume)));
+        // A new epoch begins with the session's lifecycle report
+        // (POST /session/event); here the epoch is kept, or a session's
+        // first one opened.
+        epoch = Some(delivered.begin_epoch(scope, EpochStart::Resume));
     }
     let mut paths: Vec<&str> = Vec::new();
     for path in arguments
@@ -32981,6 +32970,16 @@ mod context_plan_tests {
         assert_eq!(plan["validation_conforms"], true);
     }
 
+    use crate::context::delivered::{EpochStart, SessionScope};
+
+    fn touch_scope(session: &str) -> SessionScope {
+        SessionScope {
+            namespace: "ns".into(),
+            session_id: session.into(),
+            agent_id: None,
+        }
+    }
+
     async fn touch(
         store: &Arc<dyn VectorStore>,
         ledger: &crate::context::delivered::DeliveredLedger,
@@ -33145,17 +33144,13 @@ mod context_plan_tests {
             serde_json::json!(["rule:a"]),
             "{second}"
         );
-        let resumed = touch(
-            &store,
-            &ledger,
-            &["src/one.rs"],
-            serde_json::json!({"session_id": "s1", "epoch_start": "resume"}),
-        )
-        .await;
+        ledger.begin_epoch(&touch_scope("s1"), EpochStart::Resume);
+        let resumed = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
         assert!(touched_ids(&resumed, 0, "memories").is_empty(), "{resumed}");
         for start in ["clear", "compact", "startup"] {
-            let args = serde_json::json!({"session_id": "s1", "epoch_start": start});
-            let again = touch(&store, &ledger, &["src/one.rs"], args).await;
+            let parsed = EpochStart::parse(start).expect("epoch start");
+            ledger.begin_epoch(&touch_scope("s1"), parsed);
+            let again = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
             assert_eq!(
                 touched_ids(&again, 0, "memories"),
                 vec!["rule:a"],
@@ -33173,12 +33168,6 @@ mod context_plan_tests {
                 "{fresh}"
             );
         }
-        // A refused epoch start changes nothing, even with a key to forget.
-        let bad = serde_json::json!({"session_id": "s1", "epoch_start": "sideways", "forget_delivered": [key]});
-        assert_eq!(
-            touch(&store, &ledger, &["src/one.rs"], bad).await["ok"],
-            false
-        );
         let held = touch(&store, &ledger, &["src/one.rs"], s1).await;
         assert_eq!(
             held["already_delivered"],
@@ -33210,13 +33199,7 @@ mod context_plan_tests {
         );
         // Given up after it finished: what it recorded is forgotten.
         let give_up = serde_json::json!({"session_id": "s1", "forget_request": "r1"});
-        touch(
-            &store,
-            &ledger,
-            &[],
-            serde_json::json!({"session_id": "s1", "epoch_start": "clear"}),
-        )
-        .await;
+        ledger.begin_epoch(&touch_scope("s1"), EpochStart::Clear);
         touch(
             &store,
             &ledger,
@@ -33232,13 +33215,7 @@ mod context_plan_tests {
             "{after}"
         );
         // Given up before it finished: it records nothing.
-        touch(
-            &store,
-            &ledger,
-            &[],
-            serde_json::json!({"session_id": "s1", "epoch_start": "clear"}),
-        )
-        .await;
+        ledger.begin_epoch(&touch_scope("s1"), EpochStart::Clear);
         touch(
             &store,
             &ledger,
@@ -33264,11 +33241,12 @@ mod context_plan_tests {
             serde_json::json!({"session_id": "s3", "forget_request": "r3"}),
         )
         .await;
+        ledger.begin_epoch(&touch_scope("s3"), EpochStart::Clear);
         touch(
             &store,
             &ledger,
             &["src/one.rs"],
-            serde_json::json!({"session_id": "s3", "request_id": "r3", "epoch_start": "clear"}),
+            serde_json::json!({"session_id": "s3", "request_id": "r3"}),
         )
         .await;
         let fresh = touch(

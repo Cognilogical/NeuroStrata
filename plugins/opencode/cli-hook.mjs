@@ -269,8 +269,6 @@ async function main() {
   }
   let out
   if (name === 'SessionStart') {
-    // startup, clear and compact start a new recall epoch in the daemon.
-    await mod.handleSessionStartEvent?.(event)
     out = await contextReply(
       workingSetScope(projectDir, event),
       name,

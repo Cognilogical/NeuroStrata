@@ -199,10 +199,6 @@ async function main() {
   if (["SessionStart", "SessionEnd", "PreCompact"].includes(name) && typeof mod.lifecycleHookStep === "function") {
     lifecycleText = await mod.lifecycleHookStep(name, event, process.env).catch(() => "");
   }
-  if (name === "SessionStart") {
-    // startup, clear and compact start a new recall epoch in the daemon.
-    await mod.handleSessionStartEvent?.(event);
-  }
   const reply = noOpReply(name);
   // The start frame shows where earlier work stopped, as on every runner.
   if (name === "SessionStart" && typeof lifecycleText === "string" && lifecycleText) {

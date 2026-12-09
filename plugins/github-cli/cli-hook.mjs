@@ -248,8 +248,6 @@ async function main() {
   } else if (name === 'PreToolUse') {
     out = await handler(event)
   } else if (name === 'sessionStart') {
-    // startup, clear and compact start a new recall epoch in the daemon.
-    await mod.handleSessionStartEvent?.(event)
     out = await sessionStartReply(projectDir, event)
   } else if (name === 'postToolUse') {
     out = await postToolUseReply(projectDir, event)
