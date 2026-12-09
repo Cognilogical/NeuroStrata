@@ -7313,16 +7313,6 @@ const executeBeforeHandler = async (input) => {
         if (inspection.memoryMutated) {
             cachedTaskInjection.clear();
         }
-        // The agent read these itself: record them as sent, nothing to show.
-        const read = await prefetchMemoriesForFiles(config.namespace, inspection.queriedFiles, {
-            recordLedgerDir: config.projectRoot,
-            projectRoot: config.projectRoot,
-            sessionId: asString(input?.session_id) ??
-                asString(input?.sessionID) ??
-                activeSessionId
-        });
-        for (const r of read)
-            confirmPrefetchDelivery(config.namespace, r.path, r.request);
     }
     // Track native task mutation tools (claim/update/complete) and memory mutations.
     trackNativeTaskToolCall(toolName, firstRecord(args, altArgs), asRecord(input), effectiveProjectRoot(config));
@@ -7666,9 +7656,6 @@ export async function handleHookEvent(event) {
             if (inspection.memoryMutated) {
                 cachedTaskInjection.clear();
             }
-            const read = await prefetchMemoriesForFiles(config.namespace, inspection.queriedFiles, touchSession);
-            for (const r of read)
-                confirmPrefetchDelivery(config.namespace, r.path, r.request);
         }
         // Subagent tools: enrich & inject subagent prompt, return allow + updatedInput.
         if (isSubagentTool(toolNameRaw)) {

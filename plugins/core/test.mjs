@@ -4702,6 +4702,22 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
         'note-less PreToolUse Code Mode task_update preserves mutationsSinceNote'
       )
 
+      // A Code Mode file lookup is not recorded as delivered before it runs:
+      // neither handler sends a lookup of its own for the file.
+      const lookupsBefore = counters.memoriesForFilePaths.length
+      const lookup =
+        'neurostrata_memories_for_file({ namespace: "round5-ns", path: "src/cm.ts" })'
+      await beforeHandler({ tool: 'execute', input: { code: lookup } })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'execute',
+        tool_input: { code: lookup }
+      })
+      assert.ok(
+        !counters.memoriesForFilePaths.slice(lookupsBefore).includes('src/cm.ts'),
+        'Code Mode lookup must not be pre-recorded as delivered'
+      )
+
       // 3. Call-correlated recall: read A queues recall, shell B finishes first without stealing A's recall
       const readBefore = await beforeHandler({
         tool: 'read',
