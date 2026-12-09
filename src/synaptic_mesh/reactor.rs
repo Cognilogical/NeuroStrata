@@ -759,6 +759,7 @@ mod tests {
             signature: None,
             signer_did: Some(did_a.clone()),
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
         // 1. Egress TaskDelta is rejected per repository sovereignty boundary
@@ -1200,6 +1201,7 @@ mod tests {
             signature: None,
             signer_did: Some(expected_did.clone()),
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
         let rec_active = base_record(LifecycleState::Active, Uuid::new_v4());
@@ -1322,6 +1324,7 @@ mod tests {
                     signature: None,
                     signer_did: Some(did_a.clone()),
                     public_key: None,
+                    signature_scheme: None,
                     patch: None,
                 }
             };

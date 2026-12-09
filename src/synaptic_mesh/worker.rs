@@ -226,13 +226,22 @@ fn newest_lifecycle_timestamp(record: &MeshRecord) -> i64 {
 }
 
 /// Total order over events from independent outboxes: event time first (the
-/// only clock shared ACROSS origins), then the durable identity (generation,
-/// sequence, idempotency key). Epoch seconds are coarse: two independent
-/// events commonly share one, and without the identity tail the stored state
-/// would be decided by drain order.
-type EventKey = (i64, Option<u64>, Option<u64>, Uuid);
+/// only clock shared ACROSS origins), then the durable revision id.
+///
+/// Sequence numbers are deliberately absent: `bus_seq` is a per-origin
+/// counter, so a lower number from one generation is not older than a higher
+/// number from another. `(bus_generation, bus_seq)` is a causal order only
+/// WITHIN one origin, which the caller handles separately by consulting the
+/// record's `applied_origins` watermark for that exact generation.
+///
+/// Epoch seconds are coarse: two independent events commonly share one, and
+/// without the durable identity tail the stored state would be decided by
+/// drain order.
+fn cross_origin_key(time: i64, update_id: Uuid) -> (i64, Uuid) {
+    (time, update_id)
+}
 
-/// The newest event identity this record has accepted, across every origin's
+/// The newest event time this record has accepted, across every origin's
 /// applied watermark and its lifecycle timestamps.
 ///
 /// A supersession leaves `created_at` untouched and carries no retirement
@@ -241,26 +250,15 @@ type EventKey = (i64, Option<u64>, Option<u64>, Uuid);
 /// the event time of that supersession even though the record does not. The
 /// latest revision's own identity is a candidate too: a legacy entry without a
 /// generation leaves no watermark to compare against.
-fn newest_applied_key(record: &MeshRecord) -> EventKey {
+fn newest_applied_time(record: &MeshRecord) -> i64 {
+    let lifecycle = newest_lifecycle_timestamp(record);
     record
         .applied_origins
-        .iter()
-        .map(|(generation, watermark)| {
-            (
-                watermark.at,
-                Some(*generation),
-                Some(watermark.seq),
-                record.update_id,
-            )
-        })
-        .chain(std::iter::once((
-            newest_lifecycle_timestamp(record),
-            record.bus_generation,
-            record.bus_seq,
-            record.update_id,
-        )))
+        .values()
+        .map(|watermark| watermark.at)
+        .chain(std::iter::once(lifecycle))
         .max()
-        .expect("the chain always contains the lifecycle candidate")
+        .unwrap_or(lifecycle)
 }
 
 fn apply_one(
@@ -390,6 +388,12 @@ fn apply_one(
 
     let path = record_path(mesh, &record);
 
+    // The existing record's RDF block, when there is one, is the source of
+    // truth for every field the rebuild does not recompute. Captured out of
+    // the block below so the rebuild can run after the ordering watermark is
+    // stamped.
+    let mut existing_rdf: Option<RdfBlock> = None;
+
     if let Some(existing) = load_existing(&path)? {
         if existing.update_id == record.update_id {
             // Byte-identical apply already landed (crash between rename and
@@ -410,9 +414,15 @@ fn apply_one(
         // outboxes, and a recreated outbox on one node, each number their own
         // events from 1. Compare sequences only when both sides name the same
         // origin; a record written before the origin was recorded keeps the
-        // previous global comparison.
+        // previous global comparison. A generation number alone is NOT origin
+        // identity (J7): two nodes can draw the same generation, and the
+        // per-origin watermark says who actually delivered what.
         let same_origin = match (existing.bus_generation, record.bus_generation) {
-            (Some(committed), Some(incoming)) => committed == incoming,
+            (Some(committed), Some(incoming)) if committed == incoming => existing
+                .applied_origins
+                .get(&incoming)
+                .map_or(true, |watermark| watermark.for_origin(node_id).is_some()),
+            (Some(_), Some(_)) => false,
             // A record written before the origin was recorded cannot be told
             // apart from another outbox by its number alone, so fall back to
             // the author: a foreign writer's sequence is not comparable, and
@@ -449,30 +459,46 @@ fn apply_one(
         // mark-committed, retried after an intervened event from another
         // generation landed. The per-origin watermark, not the latest
         // revision's sequence, is what remembers it.
-        let replayed = match (record.bus_generation, record.bus_seq) {
-            (Some(generation), Some(seq)) => existing
+        //
+        // The watermark is keyed by generation alone, and a recreated outbox
+        // can reuse a generation number while restarting its counter. A
+        // sequence is therefore only a replay signal while the event is also
+        // no newer than what that origin already delivered: a later event
+        // time means a new incarnation of the counter, not an old replay.
+        // The watermark is attributed per origin: a generation reused by a
+        // different outbox must not be read as this origin's history. A
+        // recreated outbox on the SAME node still shares the key, so the event
+        // time guard stays: a sequence is only a replay signal while the event
+        // is also no newer than what that origin already delivered.
+        let newest_time = newest_applied_time(&existing);
+        let origin_watermark = record.bus_generation.and_then(|generation| {
+            existing
                 .applied_origins
                 .get(&generation)
-                .is_some_and(|watermark| seq <= watermark.seq),
+                .and_then(|watermark| watermark.for_origin(node_id))
+        });
+        let replayed = match (record.bus_generation, record.bus_seq) {
+            (Some(_), Some(seq)) => origin_watermark
+                .is_some_and(|watermark| seq <= watermark.seq && entry.ts <= watermark.at),
             _ => false,
         };
         let stale = replayed
             || if !same_origin {
-                // Two independent counters, so the number carries no order. The
-                // event time does: a delayed event older than the stored state is
-                // stale, and one at or after it is the later mutation. Without
-                // this, whichever outbox drained last would win. Equal seconds
-                // are broken by the durable identity (`EventKey`), never by
-                // arrival order.
-                (
-                    entry.ts,
-                    entry.bus_generation(),
-                    entry.bus_seq,
-                    entry.stable_op_id,
-                ) < newest_applied_key(&existing)
+                // Two independent counters, so the sequence carries no order
+                // across origins: comparing them would rank a generation-2
+                // event against a generation-1 one by an arbitrary origin
+                // label (J4/J6). Event time is the only shared clock; equal
+                // seconds are broken by the durable revision id, symmetrically
+                // on both sides, never by arrival order or counter values.
+                (entry.ts, entry.stable_op_id) < (newest_time, existing.update_id)
             } else {
                 match (existing.bus_seq, record.bus_seq) {
-                    (Some(committed), Some(incoming)) => incoming <= committed,
+                    // Same origin: sequences are causal. The event-time
+                    // guard above only relaxes the comparison when a reused
+                    // generation restarted the counter.
+                    (Some(committed), Some(incoming)) => {
+                        incoming <= committed && entry.ts <= newest_time
+                    }
                     (None, None) => existing.update_id > record.update_id,
                     // One side has no durable identity: the durable/live operation
                     // is the later mutation, never a stale replay of a durable one.
@@ -515,14 +541,11 @@ fn apply_one(
         record.origin_mesh_epoch = existing.origin_mesh_epoch;
         record.applied_origins = existing.applied_origins.clone();
 
-        // Rebuild the canonical RDF block from the post-mutation record so
-        // the exported quads reflect the new lifecycle state (spec §5.2c).
-        // The existing block is the source of truth for every other field.
-        if let Some(ref existing_rdf) = existing.rdf {
-            if let Some(new_rdf) = rebuild_rdf_block(&record, existing_rdf) {
-                record.rdf = Some(new_rdf);
-            }
-        }
+        // The canonical RDF block is rebuilt AFTER the applied watermark is
+        // stamped below: the ordering quads are part of the signed projection,
+        // so a rebuild that ran before the stamp would export watermarks that
+        // disagree with the record.
+        existing_rdf = existing.rdf.clone();
     }
 
     // Remember what this origin has delivered. Sequences are per-origin
@@ -533,12 +556,21 @@ fn apply_one(
     // replay from this origin is recognised by its sequence.
     if let (Some(generation), Some(seq)) = (record.bus_generation, record.bus_seq) {
         let at = newest_lifecycle_timestamp(&record).max(entry.ts);
-        let watermark = record
+        record
             .applied_origins
             .entry(generation)
-            .or_insert(AppliedOrigin { seq, at });
-        watermark.seq = watermark.seq.max(seq);
-        watermark.at = watermark.at.max(at);
+            .or_insert_with(|| AppliedOrigin::new(seq, at))
+            .record(node_id, seq, at);
+    }
+
+    // Rebuild the canonical RDF block from the post-mutation record so the
+    // exported quads reflect the new lifecycle state (spec §5.2c) AND the
+    // ordering watermark stamped above. The existing block is the source of
+    // truth for every other field.
+    if let Some(ref existing_rdf) = existing_rdf {
+        if let Some(new_rdf) = rebuild_rdf_block(&record, existing_rdf) {
+            record.rdf = Some(new_rdf);
+        }
     }
 
     // Seal the final stored form: every mutation above (lifecycle
@@ -719,6 +751,8 @@ fn build_record(
         initial_fires,
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
+        entry.bus_generation(),
+        &Default::default(),
     );
 
     let patch_op = if matches!(state, LifecycleState::Archived | LifecycleState::Tombstoned) {
@@ -765,6 +799,7 @@ fn build_record(
         applied_origins: Default::default(),
         origin_mesh_epoch: epoch,
         trust: trust_from(&entry.metadata),
+        signature_scheme: None,
         signature: None,
         signer_did: None,
         public_key: None,
@@ -803,6 +838,10 @@ fn sign_record_with_keypair(
     record.signer_did = Some(did.to_string());
     record.public_key = Some(hex::encode(pubkey));
     record.signature = None;
+    // Stamp the scheme BEFORE computing the payload: the field is part of the
+    // signed bytes, so a v2 record cannot be downgraded by stripping it (or
+    // the ordering metadata it protects) without breaking verification.
+    record.signature_scheme = Some(super::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2);
     let val = signing_value(record)?;
     let payload = crate::did::canonical_signing_bytes(&val)?;
     let sig = crate::did::sign(&payload, &pkey)?;
@@ -823,16 +862,22 @@ pub(crate) fn signing_value(record: &MeshRecord) -> Result<serde_json::Value, St
     serde_json::to_value(record).map_err(|e| e.to_string())
 }
 
-/// The pre-hardening v1 signing value: `bus_generation` and
-/// `applied_origins` removed. Verification may fall back to it ONLY while
-/// the record carries neither field (absent/default), because that is the
-/// only case where the stripped payload authenticates every byte the full
-/// payload would. Never sign with it.
+/// The pre-hardening v1 signing value: `bus_generation`,
+/// `applied_origins`, and `signature_scheme` removed.
+///
+/// Verification may fall back to it only for records that are not stamped
+/// `signature_scheme: 2`, and the outcome is labelled
+/// [`crate::synaptic_mesh::import::SignatureDisposition::VerifiedLegacyV1`]:
+/// the stripped fields are unauthenticated legacy hints. Never sign with it.
 pub(crate) fn legacy_signing_value(record: &MeshRecord) -> Result<serde_json::Value, String> {
     let mut val = serde_json::to_value(record).map_err(|e| e.to_string())?;
     if let Some(object) = val.as_object_mut() {
         object.remove("bus_generation");
         object.remove("applied_origins");
+        // A record explicitly stamped v1 serialises the stamp; the original v1
+        // signer had no such field, so it must be stripped to reproduce its
+        // payload.
+        object.remove("signature_scheme");
     }
     Ok(val)
 }
@@ -967,6 +1012,8 @@ fn rebuild_rdf_block(record: &MeshRecord, existing: &RdfBlock) -> Option<RdfBloc
         initial_fires,
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
+        record.bus_generation,
+        &record.applied_origins,
     );
     Some(RdfBlock {
         // The rebuilt block retains the existing block's schema/format
@@ -2648,6 +2695,7 @@ mod tests {
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         };
         sign_record(&mut record, &key_path).expect("record signs");
@@ -3081,6 +3129,65 @@ mod tests {
         );
     }
 
+    /// J7: a generation number is not origin identity. Two nodes can draw the
+    /// same generation, and the per-origin watermark must keep their counters
+    /// apart: a second origin's HIGHER sequence must not outrank the first
+    /// origin's newer event.
+    #[test]
+    fn a_reused_generation_does_not_let_another_outbox_roll_back_newer_state() {
+        let (mesh, outbox) = fixture("generation-reuse", None);
+        let id = Uuid::now_v7();
+
+        let mut create = created(&id.to_string(), shareable_metadata());
+        create.ts = 1_700_000_500;
+        create.bus_seq = Some(1);
+        create.bus_key = Some("5:1:create".to_string());
+        create.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"5:1:create");
+        outbox.append(&create).unwrap();
+        drain_once(&outbox, &mesh, "node-a").unwrap();
+
+        // Same generation, different outbox, higher sequence, older event:
+        // compared as one counter this would win and roll the lifecycle back.
+        let mut archive = created(&id.to_string(), shareable_metadata());
+        archive.op = OP_ARCHIVED.to_string();
+        archive.ts = 1_700_000_000;
+        archive.bus_seq = Some(100);
+        archive.bus_key = Some("5:100:retire".to_string());
+        archive.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"5:100:retire");
+        outbox.append(&archive).unwrap();
+        let report = drain_once(&outbox, &mesh, "node-b").unwrap();
+        assert_eq!(
+            report.applied, 0,
+            "the older event must not win: {report:?}"
+        );
+        assert_eq!(
+            stored_record(&mesh, &id).lifecycle.state,
+            LifecycleState::Active
+        );
+
+        // Once each origin has delivered, both keep their own watermark slot
+        // instead of overwriting one another.
+        let mut later = created(&id.to_string(), shareable_metadata());
+        later.op = OP_ARCHIVED.to_string();
+        later.ts = 1_700_000_900;
+        later.bus_seq = Some(101);
+        later.bus_key = Some("5:101:retire".to_string());
+        later.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"5:101:retire");
+        outbox.append(&later).unwrap();
+        let report = drain_once(&outbox, &mesh, "node-b").unwrap();
+        assert_eq!(report.applied, 1, "{report:?}");
+        let stored = stored_record(&mesh, &id);
+        let watermark = stored
+            .applied_origins
+            .get(&5)
+            .expect("generation 5 is recorded");
+        assert_eq!(
+            watermark.origins.keys().collect::<Vec<_>>(),
+            vec!["node-a", "node-b"],
+            "each origin keeps its own slot: {watermark:?}"
+        );
+    }
+
     /// The signature must cover the ordering metadata. `bus_generation` and
     /// `applied_origins` were excluded from the v1 payload, so a tampered
     /// generation or watermark rode along under a signature that still
@@ -3113,6 +3220,12 @@ mod tests {
             "the signed payload must carry the watermarks: {value}"
         );
 
+        assert_eq!(
+            record.signature_scheme,
+            Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2),
+            "current signatures are stamped with the v2 scheme"
+        );
+        let authentic = record.clone();
         // A field the old payload excluded now fails verification when
         // tampered, instead of riding along under the valid signature.
         record.bus_generation = Some(4);
@@ -3120,23 +3233,60 @@ mod tests {
             verify_record_signature(&record, &mesh.manifest().signers),
             SignatureDisposition::Invalid(_)
         ));
+
+        // Applied-origin watermark tampering alone is equally fatal: the
+        // generation is unchanged, only the (gen_key, seq) entry moves.
+        record = authentic.clone();
+        let (generation, watermark) = record
+            .applied_origins
+            .iter()
+            .next()
+            .map(|(generation, watermark)| (*generation, watermark.clone()))
+            .expect("the watermark is recorded");
+        let mut tampered = watermark;
+        tampered.seq += 1;
+        record.applied_origins.insert(generation, tampered);
+        assert!(matches!(
+            verify_record_signature(&record, &mesh.manifest().signers),
+            SignatureDisposition::Invalid(_)
+        ));
+
+        // J2 complete-strip downgrade: removing both ordering fields from a
+        // v2 record leaves the scheme stamp, so the v1 fallback is closed...
+        record = authentic.clone();
+        record.bus_generation = None;
+        record.applied_origins.clear();
+        assert!(matches!(
+            verify_record_signature(&record, &mesh.manifest().signers),
+            SignatureDisposition::Invalid(_)
+        ));
+        // ...and stripping the stamp too does not resurrect it: the v2
+        // payload covered the stamp and the ordering fields, so the v1
+        // payload of the stripped record is different bytes.
+        record.signature_scheme = None;
+        assert!(matches!(
+            verify_record_signature(&record, &mesh.manifest().signers),
+            SignatureDisposition::Invalid(_)
+        ));
     }
 
-    /// A v1 signature over the stripped payload is still accepted while the
-    /// record carries no ordering metadata: stripping then hides nothing.
-    /// Once either field is present the fallback is refused, because the
-    /// stripped payload would leave it unauthenticated.
+    /// A v1 signature over the stripped payload is accepted for a record that
+    /// is not stamped v2, even when it carries ordering metadata: the outcome
+    /// is labelled `VerifiedLegacyV1`, and the metadata stays unauthenticated
+    /// (import disregards it before apply). A v2-stamped record never falls
+    /// back to that payload.
     #[test]
-    fn a_legacy_stripped_signature_only_verifies_without_origin_metadata() {
+    fn a_legacy_stripped_signature_verifies_as_legacy_v1() {
         /// The v1 payload exactly as an older peer reconstructed it: the
-        /// record minus the two ordering fields. Deliberately local, so the
-        /// test pins the legacy definition instead of trusting the helper
-        /// that implements it.
+        /// record minus the two ordering fields (and the scheme stamp, which
+        /// did not exist then). Deliberately local, so the test pins the
+        /// legacy definition instead of trusting the helper that implements it.
         fn stripped(record: &MeshRecord) -> serde_json::Value {
             let mut value = serde_json::to_value(record).unwrap();
             let object = value.as_object_mut().unwrap();
             object.remove("bus_generation");
             object.remove("applied_origins");
+            object.remove("signature_scheme");
             value
         }
 
@@ -3162,16 +3312,110 @@ mod tests {
         assert_eq!(
             verify_record_signature(&record, &[]),
             SignatureDisposition::Verified,
-            "a v1 signature with no ordering metadata still verifies"
+            "a v1 signature with no ordering metadata still verifies as whole-record"
         );
 
         record.bus_generation = Some(1);
+        record
+            .applied_origins
+            .insert(1, AppliedOrigin::new(3, 1_700_000_000));
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::VerifiedLegacyV1,
+            "the v1 transition scheme accepts the stripped payload and labels it"
+        );
+
+        // The same bytes stamped v2 must NOT downgrade to the v1 payload.
+        record.signature_scheme =
+            Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2);
         assert!(
             matches!(
                 verify_record_signature(&record, &[]),
                 SignatureDisposition::Invalid(_)
             ),
-            "the stripped fallback must not bless an unauthenticated generation"
+            "a v2-stamped record cannot be verified under the v1 scheme"
+        );
+    }
+
+    /// #621: an RDF-only signature covers the stored quads and nothing else.
+    /// Ordering metadata is therefore trustworthy only when those quads carry
+    /// the ordering triples derived from the record; a payload without them
+    /// must never apply a tampered generation or watermark.
+    #[test]
+    fn rdf_only_verified_record_rejects_tampered_bus_generation_and_applied_origins() {
+        let dir = scratch("rdf-only-ordering");
+        let key_path = dir.join("signing.key");
+        let (pkey, did, pubkey) = crate::did::load_or_generate_keypair(&key_path).unwrap();
+        let id = Uuid::now_v7();
+        let mut record = super::build_record(
+            &created(&id.to_string(), shareable_metadata()),
+            id,
+            None,
+            "node-a",
+            1,
+        );
+        // Sign the RDF-only payload of the ordering-free projection, exactly
+        // as the legacy RDF signer did.
+        let rdf = record.rdf.as_ref().unwrap().clone();
+        record.signer_did = Some(did);
+        record.public_key = Some(hex::encode(pubkey));
+        let rdf_payload = crate::did::signing_payload(
+            &rdf.quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let signature = crate::did::sign(&rdf_payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&signature));
+
+        // Untampered projection: RDF-only, accepted.
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::VerifiedRdfOnly
+        );
+
+        // Tampered bus_generation: the signed quads never covered it.
+        record.bus_generation = Some(9);
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "tampered bus_generation must not ride along under an RDF-only signature"
+        );
+
+        // Tampered applied_origins alone.
+        record.bus_generation = None;
+        record
+            .applied_origins
+            .insert(9, AppliedOrigin::new(42, 1_700_000_000));
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "tampered applied_origins must not ride along under an RDF-only signature"
+        );
+
+        // Positive control: quads that DO carry the ordering triples and a
+        // signature over them keep RDF-only verification working.
+        record.applied_origins.clear();
+        record.bus_generation = Some(2);
+        record
+            .applied_origins
+            .insert(2, AppliedOrigin::new(5, 1_700_000_000));
+        let rebuilt = super::rebuild_rdf_block(&record, &rdf).unwrap();
+        let rebuilt_payload = crate::did::signing_payload(
+            &rebuilt.quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let rebuilt_sig = crate::did::sign(&rebuilt_payload, &pkey).unwrap();
+        record.rdf = Some(rebuilt);
+        record.signature = Some(crate::did::encode_base64(&rebuilt_sig));
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::VerifiedRdfOnly,
+            "ordering quads covered by the RDF signature are accepted"
         );
     }
 
@@ -3256,7 +3500,10 @@ mod tests {
         supersede.ts = at;
         supersede.bus_seq = Some(20);
         supersede.bus_key = Some("1:20:retire".to_string());
-        supersede.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"1:20:retire");
+        // Explicit durable ids: with equal event times the revision id is the
+        // tie-break, so the archive must carry the higher one to be the later
+        // revision. (Sequences are per-origin and never compared across them.)
+        supersede.stable_op_id = Uuid::from_u128(20);
         let (outcome, _) = apply_one(&supersede, &mesh, "node-a", &policy, epoch).unwrap();
         assert!(matches!(outcome, ApplyOutcome::Applied), "supersede");
 
@@ -3266,7 +3513,7 @@ mod tests {
         archive.ts = at;
         archive.bus_seq = Some(100);
         archive.bus_key = Some("2:100:retire".to_string());
-        archive.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:100:retire");
+        archive.stable_op_id = Uuid::from_u128(100);
         let (outcome, _) = apply_one(&archive, &mesh, "node-a", &policy, epoch).unwrap();
         assert!(matches!(outcome, ApplyOutcome::Applied), "archive");
         assert_eq!(
@@ -3290,8 +3537,9 @@ mod tests {
     /// Two independent origins can stamp the same epoch second. With equal
     /// event times neither event causally knows the other, and "whichever
     /// outbox drained last wins" would make the stored state depend on
-    /// delivery order. The durable identity (generation, sequence, op id)
-    /// breaks the tie, so both delivery orders converge on the same winner.
+    /// delivery order. The durable revision id (`update_id`) breaks the tie,
+    /// so both delivery orders converge on the same winner. Per-origin
+    /// sequence numbers are never part of the comparison.
     #[test]
     fn equal_second_independent_events_converge_on_one_winner() {
         fn run(high_first: bool) -> (Option<Uuid>, ApplyOutcome) {
@@ -3310,15 +3558,17 @@ mod tests {
             let (outcome, _) = apply_one(&create, &mesh, "node-a", &policy, epoch).unwrap();
             assert!(matches!(outcome, ApplyOutcome::Applied));
 
-            // Same second, independent origins: the durable identity decides,
-            // not arrival order. (generation 2, seq 1) sorts after (1, 100).
+            // Same second, independent origins: the durable revision id
+            // decides, not arrival order. The low counter carries the HIGH id
+            // on purpose: if sequence numbers leaked back into the comparison
+            // the wrong event would win.
             let mut high = created(&id.to_string(), shareable_metadata());
             high.op = OP_SUPERSEDED.to_string();
             high.superseded_by = Some(target_high.to_string());
             high.ts = at;
             high.bus_seq = Some(1);
             high.bus_key = Some("2:1:retire".to_string());
-            high.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"2:1:retire");
+            high.stable_op_id = Uuid::from_u128(2);
 
             let mut low = created(&id.to_string(), shareable_metadata());
             low.op = OP_SUPERSEDED.to_string();
@@ -3326,7 +3576,7 @@ mod tests {
             low.ts = at;
             low.bus_seq = Some(100);
             low.bus_key = Some("1:100:retire".to_string());
-            low.stable_op_id = Uuid::new_v5(&Uuid::NAMESPACE_OID, b"1:100:retire");
+            low.stable_op_id = Uuid::from_u128(1);
 
             let (first, second) = if high_first { (high, low) } else { (low, high) };
             let (first_outcome, _) = apply_one(&first, &mesh, "node-a", &policy, epoch).unwrap();

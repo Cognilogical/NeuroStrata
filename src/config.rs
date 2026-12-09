@@ -189,6 +189,11 @@ pub struct Config {
     #[serde(default)]
     pub mesh_signing_key_path: Option<PathBuf>,
 
+    /// Default authenticated principal for local MCP/CLI when NEUROSTRATA_PRINCIPAL is unset;
+    /// ignored when NEUROSTRATA_PRINCIPAL is set.
+    #[serde(default)]
+    pub default_principal: Option<String>,
+
     #[serde(default = "default_metrics_ring_capacity")]
     pub metrics_ring_capacity: usize,
 
@@ -254,6 +259,7 @@ impl Config {
                 multimodal: crate::multimodal::MultimodalConfig::default(),
                 federation_allowed_hosts: Vec::new(),
                 mesh_signing_key_path: None,
+                default_principal: None,
                 metrics_ring_capacity: default_metrics_ring_capacity(),
                 metrics_ewma_alpha: default_metrics_ewma_alpha(),
                 metrics_flush_interval_secs: default_metrics_flush_interval_secs(),
@@ -998,6 +1004,7 @@ mod tests {
             multimodal: crate::multimodal::MultimodalConfig::default(),
             federation_allowed_hosts: Vec::new(),
             mesh_signing_key_path: None,
+            default_principal: None,
             metrics_ring_capacity: default_metrics_ring_capacity(),
             metrics_ewma_alpha: default_metrics_ewma_alpha(),
             metrics_flush_interval_secs: default_metrics_flush_interval_secs(),
