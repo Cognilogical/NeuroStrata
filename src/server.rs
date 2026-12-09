@@ -5735,6 +5735,12 @@ async fn handle_add_memory(
         return rejection.to_string();
     }
 
+    // Caller-supplied exact_edge_targets must not suppress AC4 precheck.
+    // Only vault-sync sets this on its own rows.
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.remove("exact_edge_targets");
+    }
+
     if let Some(locations) = arguments.get("locations").and_then(|l| l.as_array()) {
         let (first_path, first_lines) = first_location(locations);
         location = first_path;
@@ -7306,52 +7312,17 @@ async fn get_snapshot_reading(
     let doctor_ran = doctor_rows.is_some();
     let doctor_read_failed = trigger && !doctor_ran;
     if let Some(all_memories) = doctor_rows {
-        let known =
-            crate::store::ladybug::KnownIds::new(all_memories.iter().map(|m| m.id.as_str()));
+        let targets =
+            crate::diagnostic::classify::classify_namespace_targets(namespace, &all_memories);
         let mut unqualified_ingested = 0usize;
-        let mut resolvable = 0usize;
-        let mut missing = 0usize;
-        let mut missing_samples: Vec<String> = Vec::new();
         for m in all_memories.iter() {
             if m.payload.user_id == "auto-ingestor"
                 && !crate::parser::ingest::is_qualified(namespace, &m.id)
             {
                 unqualified_ingested += 1;
             }
-            let exact_row = crate::store::ladybug::has_exact_edge_targets(&m.payload.metadata);
-            for edge in crate::store::ladybug::edge_specs(&m.payload.metadata) {
-                if exact_row {
-                    if crate::parser::ingest::exact_target_match(
-                        namespace,
-                        &edge.target_id,
-                        |candidate| known.contains(candidate),
-                    )
-                    .is_none()
-                    {
-                        missing += 1;
-                        missing_samples.push(edge.target_id.clone());
-                    }
-                    continue;
-                }
-                if known.contains(&edge.target_id) {
-                    continue;
-                }
-                match known.resolve(&edge.target_id) {
-                    Some(ref resolved)
-                        if crate::parser::ingest::is_stored_plain_target(
-                            namespace,
-                            exact_row,
-                            &edge.target_id,
-                            resolved,
-                        ) => {}
-                    Some(_) => resolvable += 1,
-                    None => {
-                        missing += 1;
-                        missing_samples.push(edge.target_id.clone());
-                    }
-                }
-            }
         }
+        let mut missing_samples = targets.orphaned_targets.clone();
         // The three smallest, so the sample does not depend on which read
         // the doctor used or the order the store returned its rows.
         missing_samples.sort();
@@ -7385,16 +7356,16 @@ async fn get_snapshot_reading(
                 unqualified_ingested
             ));
         }
-        if resolvable > 0 {
+        if targets.declared > 0 {
             findings.push(format!(
                 "  resolvable declared targets (older form): {}",
-                resolvable
+                targets.declared
             ));
         }
-        if missing > 0 {
+        if targets.orphaned > 0 {
             findings.push(format!(
                 "  declared targets matching nothing: {} (e.g. {})",
-                missing,
+                targets.orphaned,
                 missing_samples.join(", ")
             ));
         }
@@ -11671,6 +11642,18 @@ async fn handle_supersede_memory(
     let mut carried: Vec<String> = Vec::new();
     let mut new_payload = old_payload.clone();
     new_payload.content = content.to_string();
+    // Caller-supplied exact_edge_targets must not suppress AC4 precheck.
+    // Preserve vault-synced rows' exact-edge marker; strip otherwise.
+    let preserve_exact_edge_targets = old_payload
+        .metadata
+        .get("vault_source")
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    if !preserve_exact_edge_targets {
+        if let Some(obj) = new_payload.metadata.as_object_mut() {
+            obj.remove("exact_edge_targets");
+        }
+    }
     // Locations follow the same wholesale semantics as the pointers below
     // (guinea-pig Option 1: a replacement replaces everything).
     let mut locations_wrote_governs = false;
@@ -22353,6 +22336,81 @@ mod tests {
         assert!(reply.contains("missing"), "{}", reply);
     }
 
+    /// Regression (Sourcery PRRT_kwDOSGVZFM7BeGng): caller-supplied
+    /// `exact_edge_targets` must be stripped so AC4 still classifies a fixable
+    /// declared target as declared (blocking), not orphaned.
+    #[tokio::test]
+    async fn add_memory_strips_caller_exact_edge_targets_so_ac4_catches_declared_target() {
+        let dir = std::env::temp_dir().join(format!("ns-add-exact-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.expect("create the schema");
+
+        // Seed a generation-qualified ingested node so the unqualified target is
+        // resolvable but not a stored plain/exact-edge materialized row.
+        let node_id = "probe::7::src/lib.rs";
+        let node_payload = MemoryPayload {
+            content: "fn lib()".to_string(),
+            user_id: "auto-ingestor".to_string(),
+            memory_type: "file".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({}),
+        };
+        let vector = Arc::new(StubEmbedder).embed("fn lib()").await.unwrap();
+        store
+            .upsert("probe", node_id, vector, node_payload)
+            .await
+            .expect("seed node");
+
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "rule governing lib",
+                "namespace": "probe",
+                "metadata": {
+                    "governs": ["probe::src/lib.rs"],
+                    "exact_edge_targets": true
+                }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("Memory ID:"), "{}", reply);
+        let mem_id = reply
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .expect("memory id in reply")
+            .trim()
+            .to_string();
+
+        let (_, saved) = store.get("probe", &mem_id).await.unwrap().unwrap();
+        assert!(
+            saved.metadata.get("exact_edge_targets").is_none(),
+            "caller-supplied exact_edge_targets must be stripped: {:?}",
+            saved.metadata
+        );
+
+        let all = store.list("probe", None, None).await.unwrap();
+        let targets = crate::diagnostic::classify::classify_namespace_targets("probe", &all);
+        // Caller flag stripped; system may materialize the edge itself, but the
+        // target must never be misclassified as orphaned/lost by AC4.
+        assert_eq!(
+            targets.orphaned, 0,
+            "must not be misclassified orphaned: {:?}",
+            targets
+        );
+        assert!(
+            targets.declared == 1 || targets.materialized == 1,
+            "AC4 must catch target (declared or system-materialized), not lose it: {:?}",
+            targets
+        );
+    }
+
     /// End to end through the handlers an agent calls: a ruling note gets the
     /// nudge, the memory the nudge asks for is saved with add_memory, and
     /// completing the task it waits on lists that memory.
@@ -28483,6 +28541,56 @@ mod tests {
         assert!(
             text2.contains(&low_id),
             "strap holds the low fact (explicit): {text2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_doctor_does_not_report_a_stored_plain_target() {
+        let dir = std::env::temp_dir().join(format!("ns-snap-doc-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("ns").await.expect("create the schema");
+
+        // Ingested node (generation-qualified id).
+        let node = crate::traits::MemoryPayload {
+            content: "fn x()".to_string(),
+            user_id: "auto-ingestor".to_string(),
+            memory_type: "file".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({}),
+        };
+        let vec = Arc::new(StubEmbedder).embed("fn x()").await.unwrap();
+        store
+            .upsert("ns", "ns::3::src/x.rs", vec, node)
+            .await
+            .unwrap();
+
+        // Rule points at the plain own-namespace target (stored form).
+        let rule = crate::traits::MemoryPayload {
+            content: "governs x".to_string(),
+            user_id: "agent".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+        };
+        let vec2 = Arc::new(StubEmbedder).embed("governs x").await.unwrap();
+        store.upsert("ns", "rule-1", vec2, rule).await.unwrap();
+
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "ns" }), store)
+            .await
+            .expect("snapshot");
+        assert!(
+            !text.contains("resolvable declared targets (older form)"),
+            "plain stored target must not be reported as resolvable declared: {text}"
+        );
+        assert!(
+            !text.contains("declared targets matching nothing"),
+            "plain stored target must not be reported as missing: {text}"
         );
     }
 
