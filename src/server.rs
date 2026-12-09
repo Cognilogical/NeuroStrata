@@ -7312,8 +7312,20 @@ async fn get_snapshot_reading(
     let doctor_ran = doctor_rows.is_some();
     let doctor_read_failed = trigger && !doctor_ran;
     if let Some(all_memories) = doctor_rows {
-        let targets =
-            crate::diagnostic::classify::classify_namespace_targets(namespace, &all_memories);
+        // Pinning needs the live generation set; without it a superseded
+        // declaration could rebind onto another source's row. A failed read
+        // skips the target section rather than classifying unpinned (#632).
+        let targets = match store.active_generations(namespace).await {
+            Ok(active_generations) => crate::diagnostic::classify::classify_namespace_targets(
+                namespace,
+                &all_memories,
+                &active_generations,
+            ),
+            Err(e) => {
+                tracing::warn!("doctor target classification skipped for '{namespace}': {e}");
+                crate::diagnostic::classify::TargetClassificationSummary::default()
+            }
+        };
         let mut unqualified_ingested = 0usize;
         for m in all_memories.iter() {
             if m.payload.user_id == "auto-ingestor"
@@ -22364,6 +22376,12 @@ mod tests {
             .upsert("probe", node_id, vector, node_payload)
             .await
             .expect("seed node");
+        // The seeded row is a live target only when its generation is
+        // published; classify pins declarations to the active set (#632).
+        store
+            .publish_generation("probe", "src", 7)
+            .await
+            .expect("publish the seeded generation");
 
         let reply = handle_add_memory(
             serde_json::json!({
@@ -22396,7 +22414,12 @@ mod tests {
         );
 
         let all = store.list("probe", None, None).await.unwrap();
-        let targets = crate::diagnostic::classify::classify_namespace_targets("probe", &all);
+        let active_generations = store.active_generations("probe").await.unwrap();
+        let targets = crate::diagnostic::classify::classify_namespace_targets(
+            "probe",
+            &all,
+            &active_generations,
+        );
         // Caller flag stripped; system may materialize the edge itself, but the
         // target must never be misclassified as orphaned/lost by AC4.
         assert_eq!(

@@ -19,7 +19,18 @@ pub async fn normalize_and_precheck_namespace(
         .list(namespace, None, None)
         .await
         .map_err(|e| e.to_string())?;
-    let summary = crate::diagnostic::classify::classify_namespace_targets(namespace, &memories);
+    // The AC4 gate must not guess: classifying without the live generation set
+    // would let a superseded declaration rebind onto another source's row, so a
+    // failed read blocks instead of falling back (#632).
+    let active_generations = store
+        .active_generations(namespace)
+        .await
+        .map_err(|e| e.to_string())?;
+    let summary = crate::diagnostic::classify::classify_namespace_targets(
+        namespace,
+        &memories,
+        &active_generations,
+    );
     match crate::diagnostic::classify::classify_unmatched(
         summary.materialized,
         summary.declared,

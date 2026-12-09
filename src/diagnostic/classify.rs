@@ -75,8 +75,13 @@ pub struct TargetClassificationSummary {
 pub fn classify_namespace_targets(
     namespace: &str,
     memories: &[crate::traits::SearchResult],
+    active_generations: &std::collections::HashSet<u64>,
 ) -> TargetClassificationSummary {
-    let known = KnownIds::new(memories.iter().map(|m| m.id.as_str()));
+    // Pinned to the namespace's live generations: a superseded generation's
+    // rows are history and must not count as targets, and a declaration whose
+    // generation is still active must not be rebound onto another source's
+    // newer row (#632).
+    let known = KnownIds::pinned(memories.iter().map(|m| m.id.as_str()), active_generations);
     let mut summary = TargetClassificationSummary::default();
 
     for m in memories {
@@ -141,6 +146,10 @@ pub fn classify_unmatched(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn active(generations: &[u64]) -> std::collections::HashSet<u64> {
+        generations.iter().copied().collect()
+    }
 
     #[test]
     fn unmatched_zero_targets_passes() {
@@ -268,7 +277,7 @@ mod tests {
                 evidence: None,
             },
         ];
-        let s = classify_namespace_targets("NeuroStrata", &memories);
+        let s = classify_namespace_targets("NeuroStrata", &memories, &active(&[]));
         assert_eq!(s.materialized, 1);
         assert_eq!(s.declared, 1);
         assert_eq!(
@@ -290,7 +299,7 @@ mod tests {
                 serde_json::json!({ "governs": ["ns::src/x.rs"] }),
             ),
         ];
-        let s = classify_namespace_targets("ns", &memories);
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
         assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
         assert_eq!(s.materialized, 1);
     }
@@ -312,7 +321,7 @@ mod tests {
                 }),
             ),
         ];
-        let s = classify_namespace_targets("ns", &memories);
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
         assert_eq!(s.materialized, 0);
         assert_eq!(s.declared, 0);
         assert_eq!(s.orphaned, 1);
@@ -328,7 +337,7 @@ mod tests {
                 serde_json::json!({ "governs": ["src/x.rs"] }),
             ),
         ];
-        let s = classify_namespace_targets("ns", &memories);
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
         assert_eq!(s.declared, 1);
         assert_eq!(s.declared_targets, vec!["ns::3::src/x.rs".to_string()]);
         assert_eq!(s.raw_declared_targets, vec!["src/x.rs".to_string()]);
@@ -344,7 +353,7 @@ mod tests {
                 serde_json::json!({ "governs": ["ns::src/x.rs"] }),
             ),
         ];
-        let s = classify_namespace_targets("other", &memories);
+        let s = classify_namespace_targets("other", &memories, &active(&[3]));
         assert_eq!(s.declared, 1);
     }
 
@@ -360,9 +369,66 @@ mod tests {
                 serde_json::json!({ "governs": ["ns::missing/src/x.rs"] }),
             ),
         ];
-        let s = classify_namespace_targets("ns", &memories);
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
         assert_eq!(s.materialized, 0);
         assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
         assert_eq!(s.orphaned_targets, vec!["ns::missing/src/x.rs".to_string()]);
+    }
+
+    #[test]
+    fn classify_namespace_targets_pins_a_still_active_generation() {
+        // Gen 2 is still active for its source; the gen 3 row belongs to a
+        // different source. The declaration names gen 2, so it is not
+        // superseded and must not rebind onto the newer row.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::2::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[2, 3]));
+        assert_eq!(s.declared, 0, "{:?}", s.declared_targets);
+        assert_eq!(s.orphaned_targets, vec!["ns::2::src/x.rs".to_string()]);
+    }
+
+    #[test]
+    fn classify_namespace_targets_still_remaps_a_superseded_generation() {
+        // Gen 2 is no longer active anywhere: the declaration is superseded
+        // and #556 remaps it onto the published row.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::2::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
+        assert_eq!(s.declared_targets, vec!["ns::3::src/x.rs".to_string()]);
+        assert_eq!(s.orphaned, 0);
+    }
+
+    #[test]
+    fn classify_namespace_targets_ignores_superseded_rows() {
+        // Two generations hold the same logical path; only gen 3 is active, so
+        // a plain declaration resolves to it instead of going ambiguous.
+        let memories = [
+            row("ns::2::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories, &active(&[3]));
+        // The plain target resolves unambiguously to the live gen-3 row and is
+        // recognized as already-stored form, so it materializes -- with gen 2
+        // still indexed the path would be ambiguous and orphan.
+        assert_eq!(s.materialized, 1);
+        assert_eq!(s.orphaned, 0);
+        assert!(s.declared_targets.is_empty());
     }
 }
