@@ -506,7 +506,10 @@ export interface ActiveSessionState {
     [key: string]: unknown;
 }
 export type WorkingSetExpansion = (request: WorkingSetExpansionRequest) => Promise<WorkingSetNode | WorkingSetStub | null>;
-/** The working set's project id: SHA-256 of the root, real and written with `/`. */
+/**
+ * The working set's project id: SHA-256 of the real root written with `/`,
+ * trailing slashes removed (a drive root `C:\` hashes as `C:`).
+ */
 export declare function wsProjectId(projectRoot: string): string | null;
 /** Mirrors the first-match Rust/Lean working-set decision table exactly. */
 export declare function evaluateWorkingSetEviction(input: {

@@ -2510,7 +2510,10 @@ function wsCanonicalProjectRoot(projectRoot) {
         return null;
     }
 }
-/** The working set's project id: SHA-256 of the root, real and written with `/`. */
+/**
+ * The working set's project id: SHA-256 of the real root written with `/`,
+ * trailing slashes removed (a drive root `C:\` hashes as `C:`).
+ */
 export function wsProjectId(projectRoot) {
     const canonical = wsCanonicalProjectRoot(projectRoot);
     return canonical === null ? null : wsSha(canonical);
