@@ -1,6 +1,6 @@
 {
-  "cliHookRunner": ".NeuroStrata/plugins/codex/cli-hook.mjs",
-  "entry": ".NeuroStrata/plugins/codex/dist/index.js",
+  "cliHookRunner": "/tmp/opencode/ns-part2-owl/.NeuroStrata/plugins/codex/cli-hook.mjs",
+  "entry": "/tmp/opencode/ns-part2-owl/.NeuroStrata/plugins/codex/dist/index.js",
   "id": "neurostrata-codex",
   "namespace": "NeuroStrata"
 }

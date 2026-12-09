@@ -2371,9 +2371,24 @@ fn validated_mcp_request(value: &serde_json::Value) -> Option<crate::server::Jso
     serde_json::from_value::<crate::server::JsonRpcRequest>(parsed).ok()
 }
 
+pub(crate) fn request_authenticated_principal(headers: &axum::http::HeaderMap) -> String {
+    let base = crate::rebac::current_authenticated_principal();
+    let requested = headers
+        .get("x-neurostrata-principal")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match requested {
+        Some(v) if base == "admin" => v.to_string(),
+        Some(v) if v == base => base,
+        _ => base,
+    }
+}
+
 // Handle a single MCP JSON-RPC line
 async fn handle_mcp(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -2384,7 +2399,8 @@ async fn handle_mcp(
         // empty body, as MCP's HTTP transport answers one; the stdio proxy
         // writes nothing for an empty body.
         let is_notification = rpc_req.id.is_none();
-        let response = crate::server::process_mcp_request_with_watch(
+        let principal = request_authenticated_principal(&headers);
+        let response = crate::server::process_mcp_request_with_watch_and_principal(
             rpc_req,
             state.embedder.clone(),
             state.vector_store.clone(),
@@ -2392,6 +2408,7 @@ async fn handle_mcp(
             state.deduplication_checker.clone(),
             state.bus.clone(),
             Some(state.watch.clone()),
+            principal,
         )
         .await;
         if is_notification {
@@ -2745,9 +2762,13 @@ fn env_peers(name: &str) -> Vec<crate::rdf::federation::SparqlServicePeer> {
 
 async fn handle_http_graphql(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::server::handle_graphql_query(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body =
+        crate::server::handle_graphql_query_with_auth(&req, &principal, state.vector_store.clone())
+            .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2779,11 +2800,17 @@ async fn handle_http_storage_status(
 
 async fn handle_http_action(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_action(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_action_with_auth(
+        &req,
+        &principal,
+        state.embedder.clone(),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2870,11 +2897,17 @@ async fn handle_http_vault_sync(
 
 async fn handle_http_scenario(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_scenario(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_scenario_with_auth(
+        &req,
+        &principal,
+        state.embedder.clone(),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2883,9 +2916,13 @@ async fn handle_http_scenario(
 
 async fn handle_http_object_view(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::server::handle_object_view(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body =
+        crate::server::handle_object_view_with_auth(&req, &principal, state.vector_store.clone())
+            .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2894,11 +2931,17 @@ async fn handle_http_object_view(
 
 async fn handle_http_locate(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_locate(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_locate_with_auth(
+        &req,
+        Some(&principal),
+        Some(&state.embedder),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2907,6 +2950,7 @@ async fn handle_http_locate(
 
 async fn handle_http_diff_tour(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(mut req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
     if let Some(raw_root) = req
@@ -2927,7 +2971,13 @@ async fn handle_http_diff_tour(
             }
         }
     }
-    let body = crate::server::handle_diff_tour(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_diff_tour_with_auth(
+        &req,
+        Some(&principal),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         axum::http::StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -2937,9 +2987,16 @@ async fn handle_http_diff_tour(
 
 async fn handle_http_insights(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::server::handle_insights(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_insights_with_auth(
+        &req,
+        Some(&principal),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2948,10 +3005,13 @@ async fn handle_http_insights(
 
 async fn handle_http_taxonomy(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::handlers::taxonomy::handle_taxonomy_with_bus(
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::handlers::taxonomy::handle_taxonomy_with_auth_and_bus(
         &req,
+        &principal,
         state.embedder.clone(),
         state.vector_store.clone(),
         Some(state.bus.clone()),
@@ -3088,6 +3148,65 @@ mod tests {
             "params": { "limit": 10 }
         });
         assert!(super::validated_mcp_request(&good).is_some());
+    }
+
+    /// §2.5: the transport header may delegate only for an admin-authenticated
+    /// caller. A non-admin base can never escalate to admin or move laterally.
+    #[test]
+    fn request_authenticated_principal_header_rules() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_principal = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        let prev_strict = std::env::var("NEUROSTRATA_STRICT_REBAC").ok();
+        std::env::remove_var("NEUROSTRATA_STRICT_REBAC");
+
+        fn headers(value: Option<&'static str>) -> HeaderMap {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert("x-neurostrata-principal", HeaderValue::from_static(value));
+            }
+            headers
+        }
+
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("eve"))),
+            "eve",
+            "admin may delegate at the transport boundary"
+        );
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some(""))),
+            "admin",
+            "an empty header changes nothing"
+        );
+        assert_eq!(
+            super::request_authenticated_principal(&headers(None)),
+            "admin"
+        );
+
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "alice");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("admin"))),
+            "alice",
+            "a non-admin base can never become admin via the header"
+        );
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("alice"))),
+            "alice"
+        );
+        assert_eq!(
+            super::request_authenticated_principal(&headers(None)),
+            "alice"
+        );
+
+        match prev_principal {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        match prev_strict {
+            Some(v) => std::env::set_var("NEUROSTRATA_STRICT_REBAC", v),
+            None => std::env::remove_var("NEUROSTRATA_STRICT_REBAC"),
+        }
     }
 
     /// `/cli/root` takes a caller path, so it is held to the same policy as

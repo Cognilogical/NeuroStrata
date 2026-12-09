@@ -3,7 +3,7 @@ use crate::rdf::ontology::OntologyIndex;
 use crate::rdf::ontology::QueryBudget;
 use crate::traits::{EvidenceEdge, EvidenceKind, MemoryPayload, SearchEvidence, SearchResult};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Configuration for deterministic reasoning.
 #[derive(Debug, Clone, Copy)]
@@ -379,9 +379,10 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasoningProfile {
-    /// Caller label for hierarchy-oriented queries. It does NOT restrict the
-    /// closure: `reason_full()` always materializes full OWL 2 RL; the label is
-    /// recorded on the certificate for operator visibility only (I10).
+    /// Restricted RDFS closure: only RDFS-allowed rules survive the audit
+    /// filter (`prp-dom`, `prp-rng`, `prp-spo1`, `cax-sco`, `rdfs11-subClassOf`,
+    /// `scm-spo`, `rdfs-container-membership`); OWL-only entailments and OWL
+    /// inconsistency violations are pruned before certification.
     Rdfs,
     /// Full supported DataFrog OWL 2 RL materialization + certified derivations.
     OwlRl,
@@ -515,6 +516,35 @@ pub enum Owl2RlRuleId {
     /// (?c owl:oneOf ?list) ^ LIST[?list, ..., ?y, ...] => (?y rdf:type ?c)
     #[serde(rename = "cls-oo")]
     ClsOo,
+    /// prp-fp: functional property entailment.
+    /// (?p rdf:type owl:FunctionalProperty) ^ (?x ?p ?y1) ^ (?x ?p ?y2),
+    /// y1 != y2 => (?y1 owl:sameAs ?y2)
+    #[serde(rename = "prp-fp")]
+    PrpFp,
+    /// prp-ifp: inverse-functional property entailment.
+    /// (?p rdf:type owl:InverseFunctionalProperty) ^ (?x1 ?p ?y) ^ (?x2 ?p ?y),
+    /// x1 != x2 => (?x1 owl:sameAs ?x2)
+    #[serde(rename = "prp-ifp")]
+    PrpIfp,
+    /// prp-irp: irreflexive property inconsistency.
+    /// (?p rdf:type owl:IrreflexiveProperty) ^ (?x ?p ?x) => inconsistency
+    #[serde(rename = "prp-irp")]
+    PrpIrp,
+    /// prp-asyp: asymmetric property inconsistency.
+    /// (?p rdf:type owl:AsymmetricProperty) ^ (?x ?p ?y) ^ (?y ?p ?x)
+    /// => inconsistency
+    #[serde(rename = "prp-asyp")]
+    PrpAsyp,
+    /// prp-pdw: disjoint properties inconsistency.
+    /// (?p1 owl:propertyDisjointWith ?p2) ^ (?x ?p1 ?y) ^ (?x ?p2 ?y)
+    /// => inconsistency
+    #[serde(rename = "prp-pdw")]
+    PrpPdw,
+    /// cls-com: complementary classes inconsistency.
+    /// (?c1 owl:complementOf ?c2) ^ (?x rdf:type ?c1) ^ (?x rdf:type ?c2)
+    /// => inconsistency
+    #[serde(rename = "cls-com")]
+    ClsCom,
 }
 
 impl Owl2RlRuleId {
@@ -550,6 +580,12 @@ impl Owl2RlRuleId {
             Self::ScmEqp1 => "scm-eqp1",
             Self::ScmEqp2 => "scm-eqp2",
             Self::ClsOo => "cls-oo",
+            Self::PrpFp => "prp-fp",
+            Self::PrpIfp => "prp-ifp",
+            Self::PrpIrp => "prp-irp",
+            Self::PrpAsyp => "prp-asyp",
+            Self::PrpPdw => "prp-pdw",
+            Self::ClsCom => "cls-com",
         }
     }
 
@@ -563,6 +599,8 @@ impl Owl2RlRuleId {
             Self::CaxDwViolation => 3,
             Self::ClsAvf | Self::ClsInt1 | Self::ClsInt2 | Self::ClsUni => 4,
             Self::RdfsContainer => 1,
+            Self::PrpFp | Self::PrpIfp | Self::PrpAsyp | Self::PrpPdw | Self::ClsCom => 3,
+            Self::PrpIrp => 2,
             _ => 2,
         }
     }
@@ -600,6 +638,12 @@ impl Owl2RlRuleId {
             Self::ScmEqp1 => 27,
             Self::ScmEqp2 => 28,
             Self::ClsOo => 29,
+            Self::PrpFp => 30,
+            Self::PrpIfp => 31,
+            Self::PrpIrp => 32,
+            Self::PrpAsyp => 33,
+            Self::PrpPdw => 34,
+            Self::ClsCom => 35,
         }
     }
 }
@@ -683,12 +727,15 @@ pub struct MaterializationCertificate {
 }
 
 impl MaterializationCertificate {
-    /// Operator-facing summary. The `profile` label never restricts the
-    /// closure: materialization is always full OWL 2 RL (I10).
+    /// Operator-facing summary. The profile is honest: RDFS restricts the
+    /// closure to the RDFS allowlist, OWL RL materializes the full closure.
     pub fn materialization_summary(&self) -> String {
+        let restricts = matches!(self.certificate.profile, ReasoningProfile::Rdfs);
         format!(
-            "profile={} materialization=owl-rl profile_restricts_closure=false inferred={} verified=true",
+            "profile={} materialization={} profile_restricts_closure={} inferred={} verified=true",
             self.certificate.profile.as_str(),
+            if restricts { "rdfs" } else { "owl-rl" },
+            if restricts { "true" } else { "false" },
             self.certificate.inferred_triple_count
         )
     }
@@ -850,6 +897,13 @@ const OWL_SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 const OWL_INTERSECTION_OF: &str = "http://www.w3.org/2002/07/owl#intersectionOf";
 const OWL_UNION_OF: &str = "http://www.w3.org/2002/07/owl#unionOf";
 const OWL_ONE_OF: &str = "http://www.w3.org/2002/07/owl#oneOf";
+const OWL_FUNCTIONAL_PROPERTY: &str = "http://www.w3.org/2002/07/owl#FunctionalProperty";
+const OWL_INVERSE_FUNCTIONAL_PROPERTY: &str =
+    "http://www.w3.org/2002/07/owl#InverseFunctionalProperty";
+const OWL_IRREFLEXIVE_PROPERTY: &str = "http://www.w3.org/2002/07/owl#IrreflexiveProperty";
+const OWL_ASYMMETRIC_PROPERTY: &str = "http://www.w3.org/2002/07/owl#AsymmetricProperty";
+const OWL_PROPERTY_DISJOINT_WITH: &str = "http://www.w3.org/2002/07/owl#propertyDisjointWith";
+const OWL_COMPLEMENT_OF: &str = "http://www.w3.org/2002/07/owl#complementOf";
 
 /// Deterministic audit index over `base ∪ inferred`, keyed by predicate IRI.
 struct AuditGraph {
@@ -1734,6 +1788,77 @@ fn audit_eq_rep_o(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     pick_minimal_step(Owl2RlRuleId::EqRepO, cand, t)
 }
 
+/// prp-fp: functional property values are the same individual.
+/// (?p rdf:type owl:FunctionalProperty) ^ (?x ?p ?y1) ^ (?x ?p ?y2),
+/// y1 != y2 => (?y1 owl:sameAs ?y2)
+fn audit_prp_fp(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    if t.predicate.as_str() != OWL_SAME_AS {
+        return None;
+    }
+    let y1 = nb_to_term(&t.subject);
+    if y1 == t.object {
+        return None;
+    }
+    let mut cand = Vec::new();
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        if ax.object != named_term(OWL_FUNCTIONAL_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        for m1 in g.triples_with_pred(p) {
+            if m1.object != y1 {
+                continue;
+            }
+            let x = m1.subject.clone();
+            for m2 in g.triples_with_pred(p) {
+                if m2.subject == x && m2.object == t.object && m2.object != m1.object {
+                    cand.push(vec![ax.clone(), m1.clone(), m2.clone()]);
+                }
+            }
+        }
+    }
+    pick_minimal_step(Owl2RlRuleId::PrpFp, cand, t)
+}
+
+/// prp-ifp: inverse-functional property subjects are the same individual.
+/// (?p rdf:type owl:InverseFunctionalProperty) ^ (?x1 ?p ?y) ^ (?x2 ?p ?y),
+/// x1 != x2 => (?x1 owl:sameAs ?x2)
+fn audit_prp_ifp(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
+    if t.predicate.as_str() != OWL_SAME_AS {
+        return None;
+    }
+    let x1 = nb_to_term(&t.subject);
+    if x1 == t.object {
+        return None;
+    }
+    let mut cand = Vec::new();
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        if ax.object != named_term(OWL_INVERSE_FUNCTIONAL_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        for m1 in g.triples_with_pred(p) {
+            if m1.subject != t.subject {
+                continue;
+            }
+            let y = m1.object.clone();
+            for m2 in g.triples_with_pred(p) {
+                if m2.object == y && m2.subject != m1.subject && nb_to_term(&m2.subject) == t.object
+                {
+                    cand.push(vec![ax.clone(), m1.clone(), m2.clone()]);
+                }
+            }
+        }
+    }
+    pick_minimal_step(Owl2RlRuleId::PrpIfp, cand, t)
+}
+
 /// cls-int1: T(x, each part of I) ^ T(I owl:intersectionOf L) => T(x, I).
 fn audit_cls_int1(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     if t.predicate.as_str() != RDF_TYPE {
@@ -2013,8 +2138,10 @@ fn audit_step(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
     push(24, audit_scm_spo(g, t));
     push(25, audit_scm_eqp1(g, t));
     push(26, audit_cls_oo(g, t));
+    push(27, audit_prp_fp(g, t));
+    push(28, audit_prp_ifp(g, t));
     // Universe is axiomatically last: a genuine rule derivation wins on ties.
-    push(27, audit_owl_universe(g, t));
+    push(29, audit_owl_universe(g, t));
 
     steps
         .into_iter()
@@ -2070,12 +2197,331 @@ fn audit_disjointness_violations(g: &AuditGraph) -> Vec<DerivationStep> {
             }
         }
     }
+    out.extend(audit_irp_violations(g));
+    out.extend(audit_asyp_violations(g));
+    out.extend(audit_pdw_violations(g));
+    out.extend(audit_cls_com_violations(g));
     out.sort_by(|a, b| {
         a.conclusion
             .cmp(&b.conclusion)
             .then(a.premises.cmp(&b.premises))
     });
     out
+}
+
+/// Canonical inconsistency conclusion shared by every OWL inconsistency rule:
+/// `?x rdf:type owl:Nothing` (the exact shape `cax-dw` already emits).
+fn inconsistency_conclusion(subject: &oxrdf::NamedOrBlankNode) -> oxrdf::Triple {
+    oxrdf::Triple::new(subject.clone(), iri(RDF_TYPE), named_term(OWL_NOTHING))
+}
+
+/// Record one deduplicated violation step. Premises are sorted so the stored
+/// proof is canonical regardless of graph iteration order.
+fn push_violation(
+    out: &mut Vec<DerivationStep>,
+    seen: &mut BTreeSet<String>,
+    rule: Owl2RlRuleId,
+    mut premises: Vec<oxrdf::Triple>,
+    subject: &oxrdf::NamedOrBlankNode,
+) {
+    premises.sort_by_key(nt_triple);
+    let conclusion = inconsistency_conclusion(subject);
+    let mut key = format!("{}|{}", rule.as_str(), nt_triple(&conclusion));
+    for p in &premises {
+        key.push('|');
+        key.push_str(&nt_triple(p));
+    }
+    if !seen.insert(key) {
+        return;
+    }
+    out.push(mk_step(rule, premises, &conclusion));
+}
+
+/// prp-irp: (?p rdf:type owl:IrreflexiveProperty) ^ (?x ?p ?x) => inconsistency.
+fn audit_irp_violations(g: &AuditGraph) -> Vec<DerivationStep> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        if ax.object != named_term(OWL_IRREFLEXIVE_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        for m in g.triples_with_pred(p) {
+            if nb_to_term(&m.subject) != m.object {
+                continue;
+            }
+            push_violation(
+                &mut out,
+                &mut seen,
+                Owl2RlRuleId::PrpIrp,
+                vec![ax.clone(), m.clone()],
+                &m.subject,
+            );
+        }
+    }
+    out
+}
+
+/// prp-asyp: (?p rdf:type owl:AsymmetricProperty) ^ (?x ?p ?y) ^ (?y ?p ?x)
+/// => inconsistency.
+fn audit_asyp_violations(g: &AuditGraph) -> Vec<DerivationStep> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        if ax.object != named_term(OWL_ASYMMETRIC_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        for m1 in g.triples_with_pred(p) {
+            let Some(y) = term_to_nb(&m1.object) else {
+                continue;
+            };
+            for m2 in g.triples_with_pred(p) {
+                if m2.subject != y || m2.object != nb_to_term(&m1.subject) {
+                    continue;
+                }
+                // Canonical orientation: the conclusion names the smaller
+                // endpoint, so both directions collapse to one violation.
+                let (subject, a, b) = if nt_subject(&m1.subject) <= nt_subject(&y) {
+                    (m1.subject.clone(), m1.clone(), m2.clone())
+                } else {
+                    (y.clone(), m2.clone(), m1.clone())
+                };
+                push_violation(
+                    &mut out,
+                    &mut seen,
+                    Owl2RlRuleId::PrpAsyp,
+                    vec![ax.clone(), a, b],
+                    &subject,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// prp-pdw: (?p1 owl:propertyDisjointWith ?p2) ^ (?x ?p1 ?y) ^ (?x ?p2 ?y)
+/// => inconsistency.
+fn audit_pdw_violations(g: &AuditGraph) -> Vec<DerivationStep> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for ax in g.triples_with_pred(OWL_PROPERTY_DISJOINT_WITH) {
+        let p1 = nb_iri(&ax.subject);
+        let Some(p2) = term_named(&ax.object) else {
+            continue;
+        };
+        if p1.is_empty() {
+            continue;
+        }
+        for m1 in g.triples_with_pred(p1) {
+            for m2 in g.triples_with_pred(p2.as_str()) {
+                if m1.subject != m2.subject || m1.object != m2.object {
+                    continue;
+                }
+                push_violation(
+                    &mut out,
+                    &mut seen,
+                    Owl2RlRuleId::PrpPdw,
+                    vec![ax.clone(), m1.clone(), m2.clone()],
+                    &m1.subject,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// cls-com: (?c1 owl:complementOf ?c2) ^ (?x rdf:type ?c1) ^ (?x rdf:type ?c2)
+/// => inconsistency.
+fn audit_cls_com_violations(g: &AuditGraph) -> Vec<DerivationStep> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for ax in g.triples_with_pred(OWL_COMPLEMENT_OF) {
+        let Some(c2) = term_to_nb(&ax.object) else {
+            continue;
+        };
+        let c1 = nb_to_term(&ax.subject);
+        for m1 in g.triples_with_pred(RDF_TYPE) {
+            if m1.object != c1 {
+                continue;
+            }
+            for m2 in g.triples_with_pred(RDF_TYPE) {
+                if m2.subject != m1.subject || m2.object != nb_to_term(&c2) {
+                    continue;
+                }
+                push_violation(
+                    &mut out,
+                    &mut seen,
+                    Owl2RlRuleId::ClsCom,
+                    vec![ax.clone(), m1.clone(), m2.clone()],
+                    &m1.subject,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Locked RDFS-profile allowlist (spec §4.2). `owl-universe`, `scm-eqp*` and
+/// every OWL-only rule are deliberately excluded.
+fn is_rdfs_profile_rule(rule: &Owl2RlRuleId) -> bool {
+    matches!(
+        rule,
+        Owl2RlRuleId::PrpDom
+            | Owl2RlRuleId::PrpRng
+            | Owl2RlRuleId::PrpSpo1
+            | Owl2RlRuleId::CaxSco
+            | Owl2RlRuleId::RdfsScoTrans
+            | Owl2RlRuleId::ScmSpo
+            | Owl2RlRuleId::RdfsContainer
+    )
+}
+
+/// Deterministic `owl:sameAs` post-pass for `prp-fp`/`prp-ifp`.
+///
+/// The upstream reasoner does not emit these entailments, so the adapter
+/// injects the missing conclusions itself before the audit fixpoint. Returns
+/// only triples not already present, sorted by canonical N-Triples.
+fn same_as_post_pass(g: &AuditGraph, existing: &HashSet<String>) -> Vec<oxrdf::Triple> {
+    let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+
+    // prp-fp: a functional property maps one subject to at most one value.
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        if ax.object != named_term(OWL_FUNCTIONAL_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        let values: Vec<&oxrdf::Triple> = g.triples_with_pred(p).collect();
+        for (i, m1) in values.iter().enumerate() {
+            let Some(y1) = term_to_nb(&m1.object) else {
+                continue;
+            };
+            for m2 in &values[i + 1..] {
+                if m1.subject != m2.subject {
+                    continue;
+                }
+                let Some(y2) = term_to_nb(&m2.object) else {
+                    continue;
+                };
+                if y1 == y2 {
+                    continue;
+                }
+                let (s, o) = if nt_subject(&y1) <= nt_subject(&y2) {
+                    (y1.clone(), y2.clone())
+                } else {
+                    (y2.clone(), y1.clone())
+                };
+                let triple = oxrdf::Triple::new(s, iri(OWL_SAME_AS), nb_to_term(&o));
+                let nt = nt_triple(&triple);
+                if !existing.contains(&nt) {
+                    out.entry(nt).or_insert(triple);
+                }
+            }
+        }
+    }
+
+    // prp-ifp: an inverse-functional property maps at most one subject to a value.
+    for ax in g.triples_with_pred(RDF_TYPE) {
+        if ax.object != named_term(OWL_INVERSE_FUNCTIONAL_PROPERTY) {
+            continue;
+        }
+        let p = nb_iri(&ax.subject);
+        if p.is_empty() {
+            continue;
+        }
+        let values: Vec<&oxrdf::Triple> = g.triples_with_pred(p).collect();
+        for (i, m1) in values.iter().enumerate() {
+            for m2 in &values[i + 1..] {
+                if m1.object != m2.object || m1.subject == m2.subject {
+                    continue;
+                }
+                let (s, o) = if nt_subject(&m1.subject) <= nt_subject(&m2.subject) {
+                    (m1.subject.clone(), m2.subject.clone())
+                } else {
+                    (m2.subject.clone(), m1.subject.clone())
+                };
+                let triple = oxrdf::Triple::new(s, iri(OWL_SAME_AS), nb_to_term(&o));
+                let nt = nt_triple(&triple);
+                if !existing.contains(&nt) {
+                    out.entry(nt).or_insert(triple);
+                }
+            }
+        }
+    }
+
+    out.into_values().collect()
+}
+
+/// Post-filter a full OWL 2 RL closure down to the RDFS profile.
+///
+/// Starts from the full inferred set, keeps only RDFS-allowed rules, rebuilds
+/// the inferred set from their conclusions, and prunes to a fixed point so no
+/// surviving step depends on a filtered-out premise. Every survivor is
+/// re-audited over the restricted graph, so independent verification
+/// reconstructs the exact same certificate.
+fn restrict_to_rdfs_profile(
+    base_triples: &[oxrdf::Triple],
+    full_inferred: &[oxrdf::Triple],
+) -> (Vec<oxrdf::Triple>, Vec<DerivationStep>) {
+    let mut keep: BTreeSet<String> = full_inferred.iter().map(nt_triple).collect();
+    loop {
+        let mut triples = base_triples.to_vec();
+        triples.extend(
+            full_inferred
+                .iter()
+                .filter(|t| keep.contains(&nt_triple(t)))
+                .cloned(),
+        );
+        let graph = AuditGraph::new_with_base(triples, base_triples.to_vec());
+        let mut next = BTreeSet::new();
+        for t in full_inferred {
+            if !keep.contains(&nt_triple(t)) {
+                continue;
+            }
+            let Some(step) = audit_step(&graph, t) else {
+                continue;
+            };
+            if is_rdfs_profile_rule(&step.rule) {
+                next.insert(nt_triple(t));
+            }
+        }
+        if next == keep {
+            break;
+        }
+        keep = next;
+    }
+
+    let mut triples = base_triples.to_vec();
+    triples.extend(
+        full_inferred
+            .iter()
+            .filter(|t| keep.contains(&nt_triple(t)))
+            .cloned(),
+    );
+    let graph = AuditGraph::new_with_base(triples, base_triples.to_vec());
+    let mut inferred = Vec::new();
+    let mut steps = Vec::new();
+    for t in full_inferred {
+        if !keep.contains(&nt_triple(t)) {
+            continue;
+        }
+        if let Some(step) = audit_step(&graph, t) {
+            if is_rdfs_profile_rule(&step.rule) {
+                inferred.push(t.clone());
+                steps.push(step);
+            }
+        }
+    }
+    (inferred, steps)
 }
 
 /// Topologically order derivation steps (Kahn, lexicographic tie-break) so DAG
@@ -2230,12 +2676,17 @@ pub fn verify_persisted_certificate(
             });
         }
     }
-    // Disjointness violations carry the same proof obligation: re-derive the
-    // authoritative violation set and require an exact match.
-    let expected_violations: HashSet<_> = audit_disjointness_violations(&graph)
-        .into_iter()
-        .map(|v| (v.rule, v.premises, v.conclusion))
-        .collect();
+    // Disjointness/inconsistency violations carry the same proof obligation:
+    // re-derive the authoritative violation set and require an exact match. The
+    // RDFS profile omits every OWL violation by construction.
+    let expected_violations: HashSet<_> = if certificate.profile == ReasoningProfile::Rdfs {
+        HashSet::new()
+    } else {
+        audit_disjointness_violations(&graph)
+            .into_iter()
+            .map(|v| (v.rule, v.premises, v.conclusion))
+            .collect()
+    };
     let certified_violations: HashSet<_> = certificate
         .disjointness_violations
         .iter()
@@ -2350,6 +2801,33 @@ impl ReasoningAdapter {
         inferred.sort_by_key(nt_triple);
         inferred.dedup();
 
+        // OWL-only owl:sameAs post-pass (prp-fp/prp-ifp). `reasonable` does not
+        // emit these entailments, so inject the missing conclusions at a fixed
+        // point and let the audit certify them. The RDFS profile excludes every
+        // OWL-only rule, so the post-pass runs for OWL RL only.
+        if profile == ReasoningProfile::OwlRl {
+            loop {
+                let mut all = base_triples.to_vec();
+                all.extend(inferred.iter().cloned());
+                let graph = AuditGraph::new_with_base(all, base_triples.to_vec());
+                let existing: HashSet<String> = graph.all.iter().map(nt_triple).collect();
+                let extra = same_as_post_pass(&graph, &existing);
+                if extra.is_empty() {
+                    break;
+                }
+                let new_len = inferred.len() + extra.len();
+                if new_len > max_inferred_triples {
+                    return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                        max: max_inferred_triples,
+                        actual: new_len,
+                    });
+                }
+                inferred.extend(extra);
+                inferred.sort_by_key(nt_triple);
+                inferred.dedup();
+            }
+        }
+
         let mut audit_graph_triples = base_triples.to_vec();
         audit_graph_triples.extend(inferred.iter().cloned());
         let graph = AuditGraph::new_with_base(audit_graph_triples, base_triples.to_vec());
@@ -2368,7 +2846,16 @@ impl ReasoningAdapter {
                 }
             }
         }
-        let violations = audit_disjointness_violations(&graph);
+
+        // The RDFS profile is a real restriction: keep only the locked RDFS
+        // allowlist to a fixed point and clear OWL inconsistency violations.
+        // OWL RL keeps the full closure and every audited violation.
+        let (inferred, audited, violations) = if profile == ReasoningProfile::Rdfs {
+            let (inferred, steps) = restrict_to_rdfs_profile(base_triples, &inferred);
+            (inferred, steps, Vec::new())
+        } else {
+            (inferred, audited, audit_disjointness_violations(&graph))
+        };
         let steps = topo_order_steps(audited, &base_nt)?;
 
         // Build the digest from canonical material, then verify the assembled
@@ -2821,6 +3308,12 @@ mod tests {
             .expect("materialization must certify");
         assert_eq!(out.certificate.profile, ReasoningProfile::Rdfs);
         assert_eq!(out.certificate.profile.as_str(), "rdfs");
+        let summary = out.materialization_summary();
+        assert!(
+            summary.contains("profile_restricts_closure=true"),
+            "{summary}"
+        );
+        assert!(summary.contains("materialization=rdfs"), "{summary}");
     }
 
     #[test]
@@ -3035,7 +3528,7 @@ mod tests {
     }
 
     #[test]
-    fn rdfs_profile_still_materializes_full_owl_rl() {
+    fn rdfs_profile_restricts_closure_and_summary_is_honest() {
         let p = "http://ex.org/q";
         let base = vec![
             ex_tb(p, RDF_TYPE, EX_TRP),
@@ -3043,15 +3536,217 @@ mod tests {
             ex_tb("http://ex.org/b", p, "http://ex.org/c"),
             ex_tb("http://ex.org/c", p, "http://ex.org/d"),
         ];
-        let out = ReasoningAdapter::new()
+        let adapter = ReasoningAdapter::new();
+        let rdfs = adapter
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::Rdfs)
-            .expect("rdfs-labeled call must still materialize full owl-rl");
-        assert!(out
+            .expect("rdfs profile must certify its restricted closure");
+        assert!(
+            !rdfs
+                .inferred_triples
+                .contains(&ex_tb("http://ex.org/a", p, "http://ex.org/d")),
+            "OWL-only transitive entailment must be pruned under RDFS"
+        );
+        assert!(
+            !rdfs
+                .certificate
+                .steps
+                .iter()
+                .any(|s| s.rule == Owl2RlRuleId::PrpTrp),
+            "no OWL-only rule steps survive under RDFS"
+        );
+        assert!(rdfs.certificate.disjointness_violations.is_empty());
+        let summary = rdfs.materialization_summary();
+        assert!(summary.contains("profile=rdfs"), "{summary}");
+        assert!(summary.contains("materialization=rdfs"), "{summary}");
+        assert!(
+            summary.contains("profile_restricts_closure=true"),
+            "{summary}"
+        );
+        all_inferred_are_certified(&rdfs);
+
+        let owl = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("owl-rl must certify");
+        assert!(owl
             .inferred_triples
             .contains(&ex_tb("http://ex.org/a", p, "http://ex.org/d")));
-        let summary = out.materialization_summary();
-        assert!(summary.contains("materialization=owl-rl"));
-        assert!(summary.contains("profile_restricts_closure=false"));
+        let summary = owl.materialization_summary();
+        assert!(summary.contains("profile=owl-rl"), "{summary}");
+        assert!(summary.contains("materialization=owl-rl"), "{summary}");
+        assert!(
+            summary.contains("profile_restricts_closure=false"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn rdfs_profile_excludes_owl_only_entailments() {
+        let p = "http://ex.org/p";
+        let x = "http://ex.org/x";
+        let y = "http://ex.org/y";
+        let c = "http://ex.org/C";
+        let base = vec![
+            ex_tb(p, "http://www.w3.org/2000/01/rdf-schema#domain", c),
+            ex_tb(x, p, y),
+            ex_tb(p, RDF_TYPE, OWL_SYMMETRIC),
+        ];
+        let adapter = ReasoningAdapter::new();
+
+        let owl = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("owl-rl must certify");
+        assert!(
+            owl.inferred_triples.contains(&ex_tb(y, p, x)),
+            "OWL RL must materialize the symmetric entailment"
+        );
+        assert!(owl
+            .certificate
+            .steps
+            .iter()
+            .any(|s| s.rule == Owl2RlRuleId::PrpSymp));
+
+        let rdfs = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::Rdfs)
+            .expect("rdfs profile must certify its restricted closure");
+        assert!(
+            rdfs.inferred_triples.contains(&ex_tb(x, RDF_TYPE, c)),
+            "RDFS must keep the domain/type entailment"
+        );
+        assert!(
+            !rdfs.inferred_triples.contains(&ex_tb(y, p, x)),
+            "RDFS must prune the symmetric entailment"
+        );
+        assert!(
+            !rdfs
+                .certificate
+                .steps
+                .iter()
+                .any(|s| s.rule == Owl2RlRuleId::PrpSymp),
+            "no prp-symp step survives under RDFS"
+        );
+        all_inferred_are_certified(&rdfs);
+    }
+
+    #[test]
+    fn prp_fp_generates_same_as_and_is_certified() {
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x", p, "http://ex.org/y1"),
+            ex_tb("http://ex.org/x", p, "http://ex.org/y2"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("functional property materialization must certify");
+        let want = ex_tb("http://ex.org/y1", OWL_SAME_AS, "http://ex.org/y2");
+        assert!(
+            out.inferred_triples.contains(&want),
+            "prp-fp must entail owl:sameAs between the two values"
+        );
+        assert!(out
+            .certificate
+            .steps
+            .iter()
+            .any(|s| s.rule == Owl2RlRuleId::PrpFp && s.conclusion == nt_triple(&want)));
+        all_inferred_are_certified(&out);
+    }
+
+    #[test]
+    fn prp_ifp_generates_same_as_and_is_certified() {
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(p, RDF_TYPE, OWL_INVERSE_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x1", p, "http://ex.org/y"),
+            ex_tb("http://ex.org/x2", p, "http://ex.org/y"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("inverse-functional materialization must certify");
+        let want = ex_tb("http://ex.org/x1", OWL_SAME_AS, "http://ex.org/x2");
+        assert!(
+            out.inferred_triples.contains(&want),
+            "prp-ifp must entail owl:sameAs between the two subjects"
+        );
+        assert!(out
+            .certificate
+            .steps
+            .iter()
+            .any(|s| s.rule == Owl2RlRuleId::PrpIfp && s.conclusion == nt_triple(&want)));
+        all_inferred_are_certified(&out);
+    }
+
+    #[test]
+    fn prp_irp_violation_detected() {
+        let base = vec![
+            ex_tb("http://ex.org/p", RDF_TYPE, OWL_IRREFLEXIVE_PROPERTY),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/x"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("irreflexive self-loop is an inconsistency report, not a rejection");
+        assert!(out
+            .certificate
+            .disjointness_violations
+            .iter()
+            .any(|v| v.rule == Owl2RlRuleId::PrpIrp));
+    }
+
+    #[test]
+    fn prp_asyp_violation_detected() {
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(p, RDF_TYPE, OWL_ASYMMETRIC_PROPERTY),
+            ex_tb("http://ex.org/x", p, "http://ex.org/y"),
+            ex_tb("http://ex.org/y", p, "http://ex.org/x"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("asymmetric cycle is an inconsistency report, not a rejection");
+        assert!(out
+            .certificate
+            .disjointness_violations
+            .iter()
+            .any(|v| v.rule == Owl2RlRuleId::PrpAsyp));
+    }
+
+    #[test]
+    fn prp_pdw_violation_detected() {
+        let base = vec![
+            ex_tb(
+                "http://ex.org/p1",
+                OWL_PROPERTY_DISJOINT_WITH,
+                "http://ex.org/p2",
+            ),
+            ex_tb("http://ex.org/x", "http://ex.org/p1", "http://ex.org/y"),
+            ex_tb("http://ex.org/x", "http://ex.org/p2", "http://ex.org/y"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("disjoint properties are an inconsistency report, not a rejection");
+        assert!(out
+            .certificate
+            .disjointness_violations
+            .iter()
+            .any(|v| v.rule == Owl2RlRuleId::PrpPdw));
+    }
+
+    #[test]
+    fn cls_com_violation_detected() {
+        let c1 = "http://ex.org/C1";
+        let c2 = "http://ex.org/C2";
+        let base = vec![
+            ex_tb(c1, OWL_COMPLEMENT_OF, c2),
+            ex_tb("http://ex.org/x", RDF_TYPE, c1),
+            ex_tb("http://ex.org/x", RDF_TYPE, c2),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("complementary classes are an inconsistency report, not a rejection");
+        assert!(out
+            .certificate
+            .disjointness_violations
+            .iter()
+            .any(|v| v.rule == Owl2RlRuleId::ClsCom));
     }
 
     // ---- I2: independent persisted-certificate verification (RED-first) ----

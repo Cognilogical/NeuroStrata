@@ -1651,11 +1651,17 @@ pub enum KernelOwl2RlRuleId {
     ScmEqp1,
     ScmEqp2,
     ClsOo,
+    PrpFp,
+    PrpIfp,
+    PrpIrp,
+    PrpAsyp,
+    PrpPdw,
+    ClsCom,
 }
 
 impl KernelOwl2RlRuleId {
     /// All rules, in canonical tag order. Tag index == position in this array.
-    pub const ALL: [KernelOwl2RlRuleId; 30] = [
+    pub const ALL: [KernelOwl2RlRuleId; 36] = [
         KernelOwl2RlRuleId::PrpDom,
         KernelOwl2RlRuleId::PrpRng,
         KernelOwl2RlRuleId::PrpTrp,
@@ -1686,6 +1692,12 @@ impl KernelOwl2RlRuleId {
         KernelOwl2RlRuleId::ScmEqp1,
         KernelOwl2RlRuleId::ScmEqp2,
         KernelOwl2RlRuleId::ClsOo,
+        KernelOwl2RlRuleId::PrpFp,
+        KernelOwl2RlRuleId::PrpIfp,
+        KernelOwl2RlRuleId::PrpIrp,
+        KernelOwl2RlRuleId::PrpAsyp,
+        KernelOwl2RlRuleId::PrpPdw,
+        KernelOwl2RlRuleId::ClsCom,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -1720,6 +1732,12 @@ impl KernelOwl2RlRuleId {
             KernelOwl2RlRuleId::ScmEqp1 => "scm-eqp1",
             KernelOwl2RlRuleId::ScmEqp2 => "scm-eqp2",
             KernelOwl2RlRuleId::ClsOo => "cls-oo",
+            KernelOwl2RlRuleId::PrpFp => "prp-fp",
+            KernelOwl2RlRuleId::PrpIfp => "prp-ifp",
+            KernelOwl2RlRuleId::PrpIrp => "prp-irp",
+            KernelOwl2RlRuleId::PrpAsyp => "prp-asyp",
+            KernelOwl2RlRuleId::PrpPdw => "prp-pdw",
+            KernelOwl2RlRuleId::ClsCom => "cls-com",
         }
     }
 
@@ -1747,6 +1765,11 @@ impl KernelOwl2RlRuleId {
             KernelOwl2RlRuleId::ClsInt1
             | KernelOwl2RlRuleId::ClsInt2
             | KernelOwl2RlRuleId::ClsUni => 4,
+            KernelOwl2RlRuleId::PrpFp
+            | KernelOwl2RlRuleId::PrpIfp
+            | KernelOwl2RlRuleId::PrpAsyp
+            | KernelOwl2RlRuleId::PrpPdw
+            | KernelOwl2RlRuleId::ClsCom => 3,
             _ => 2,
         }
     }
@@ -2875,6 +2898,33 @@ pub const fn evaluate_working_set_stride_fold(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_kernel_owl2rl_rule_tags_cover_all_rules() {
+        use KernelOwl2RlRuleId as R;
+        assert_eq!(R::ALL.len(), 36);
+        let extended = [
+            (R::PrpFp, 30, "prp-fp", 3),
+            (R::PrpIfp, 31, "prp-ifp", 3),
+            (R::PrpIrp, 32, "prp-irp", 2),
+            (R::PrpAsyp, 33, "prp-asyp", 3),
+            (R::PrpPdw, 34, "prp-pdw", 3),
+            (R::ClsCom, 35, "cls-com", 3),
+        ];
+        for (rule, tag, name, min_premises) in extended {
+            assert_eq!(kernel_rule_tag(rule), tag, "tag for {name}");
+            assert_eq!(kernel_rule_from_tag(tag), Some(rule), "from_tag {tag}");
+            assert_eq!(owl2rl_rule_tag(rule), name);
+            assert_eq!(rule.min_premise_count(), min_premises, "min for {name}");
+            assert_eq!(rule.expected_premise_count(), min_premises);
+        }
+        for (tag, rule) in R::ALL.iter().enumerate() {
+            assert_eq!(kernel_rule_tag(*rule), tag as u8);
+            assert_eq!(kernel_rule_from_tag(tag as u8), Some(*rule));
+        }
+        assert_eq!(kernel_rule_from_tag(36), None);
+        assert_eq!(kernel_rule_from_tag(255), None);
+    }
+
     #[test]
     fn test_classify_epistemic_status() {
         assert_eq!(

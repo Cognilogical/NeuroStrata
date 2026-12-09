@@ -314,7 +314,11 @@ fn materialize(
         base_triple_count: certified.certificate.base_triple_count,
         inferred_triple_count: certified.certificate.inferred_triple_count,
         certificate_sha256: certified.certificate.certificate_sha256,
-        rule_selection: "full_owl2_rl".to_string(),
+        rule_selection: if profile == ReasoningProfile::Rdfs {
+            "rdfs_restricted".to_string()
+        } else {
+            "full_owl2_rl".to_string()
+        },
         inference_graph: certified.inference_graph,
         rdf_star_annotations: certified.rdf_star_annotations,
     })
@@ -1031,10 +1035,10 @@ mod tests {
         )])).await;
         let m = r
             .materialization
-            .expect("rdfs still materializes via full closure");
+            .expect("rdfs still materializes via the restricted closure");
         assert_eq!(m.requested_profile, "rdfs");
         assert_eq!(m.applied_profile, "rdfs");
-        assert_eq!(m.rule_selection, "full_owl2_rl");
+        assert_eq!(m.rule_selection, "rdfs_restricted");
         assert!(m.inferred_triple_count > 0);
     }
 
