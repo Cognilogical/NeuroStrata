@@ -135,7 +135,34 @@ const RULING_MARKERS: &[&str] = &[
     "owner ok",
     "owner:",
     "deferred until",
+    "owner said",
+    "owner ruled",
+    "owner wants",
+    "don't bother",
+    "dont bother",
+    "skip the",
+    "no need to",
 ];
+
+/// Markers that read as a ruling only when an action verb follows
+/// ("no need to rerun", not "no need to worry").
+const RULING_MARKERS_NEEDING_ACTION: &[&str] = &["no need to"];
+
+/// The verbs that make a [`RULING_MARKERS_NEEDING_ACTION`] marker a ruling.
+const RULING_ACTION_VERBS: &[&str] = &[
+    "wait", "rerun", "run", "re-run", "fix", "update", "check", "build", "test", "push",
+];
+
+/// Whether the first word of `rest` is one of [`RULING_ACTION_VERBS`].
+fn starts_with_action_verb(rest: &str) -> bool {
+    let word: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '-')
+        .collect::<String>()
+        .to_lowercase();
+    RULING_ACTION_VERBS.contains(&word.as_str())
+}
 
 /// Words that, between the clause start and a ruling marker, make it the
 /// absence of a decision ("we never decided", "not yet decided"). Covers
@@ -217,6 +244,11 @@ pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
                         .next()
                         .is_some_and(char::is_alphanumeric));
             if mid_word {
+                continue;
+            }
+            if RULING_MARKERS_NEEDING_ACTION.contains(&marker)
+                && !starts_with_action_verb(&text[end..])
+            {
                 continue;
             }
             let clause = text[ruling_clause_start(text, idx)..idx].to_lowercase();
@@ -346,6 +378,44 @@ mod tests {
             assert_eq!(sigs.len(), 1, "{note}");
             assert!(sigs[0].excerpt.starts_with("decided: keep it"), "{note}");
         }
+    }
+
+    #[test]
+    fn owner_phrasings_are_rulings() {
+        let markers = |note: &str| -> Vec<&'static str> {
+            detect_ruling_signals(note)
+                .iter()
+                .map(|s| s.marker)
+                .collect()
+        };
+        assert_eq!(
+            markers("owner said skip the rerun"),
+            vec!["owner said", "skip the"]
+        );
+        assert_eq!(markers("Owner ruled it stays"), vec!["owner ruled"]);
+        assert_eq!(markers("owner wants a plain reply"), vec!["owner wants"]);
+        assert_eq!(
+            markers("Don\u{2019}t bother with the docs"),
+            vec!["don't bother"]
+        );
+        assert_eq!(markers("dont bother with the docs"), vec!["dont bother"]);
+        for verb in RULING_ACTION_VERBS {
+            let note = format!("no need to {verb} it");
+            assert_eq!(markers(&note), vec!["no need to"], "{note}");
+        }
+    }
+
+    #[test]
+    fn no_need_to_without_an_action_verb_is_not_a_ruling() {
+        assert!(detect_ruling_signals("no need to worry").is_empty());
+        assert!(detect_ruling_signals("No need to say more").is_empty());
+        assert!(detect_ruling_signals("no need to").is_empty());
+        assert!(detect_ruling_signals("no need to rerunning").is_empty());
+        assert!(detect_ruling_signals("skip theory for now").is_empty());
+        assert!(detect_ruling_signals("the owner saidno").is_empty());
+        // The negation guard still holds for the new markers.
+        assert!(detect_ruling_signals("we never said owner wants it").is_empty());
+        assert!(detect_ruling_signals("not sure the owner said so").is_empty());
     }
 
     #[test]
