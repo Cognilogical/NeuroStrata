@@ -37,6 +37,12 @@ pub struct DecisionObservation {
     pub result_memory_id: Option<String>,
     pub input_payload_hash: PayloadHash,
     pub candidates: Vec<ObservedCandidate>,
+    /// The 6-feature `laya_pair_v1` vector for the top duplicate candidate,
+    /// captured at recording time so training never has to re-derive pair
+    /// texts from payload hashes. Absent on older observations and when no
+    /// model candidate was scored.
+    #[serde(default)]
+    pub pair_features: Option<[f32; 6]>,
     pub embedder_id: String,
     pub embedder_dimensions: usize,
     pub selected_provider: String,
