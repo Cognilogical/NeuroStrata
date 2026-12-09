@@ -542,11 +542,13 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .and_then(|t| age_of_timestamp(t, now))
         .unwrap_or(0);
     Some(format!(
-        "is held by {} (session '[redacted]'{}), last seen {}s ago: only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason and holder_session_id '[redacted]'.",
+        "is held by {} (session '{}'{}), last seen {}s ago: only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason and holder_session_id '{}'.",
         legacy_view(task).assignee.unwrap_or("unknown"),
+        c.holder.session_id,
         agent,
         seen,
-        STALE_AFTER_SECS / 60
+        STALE_AFTER_SECS / 60,
+        c.holder.session_id
     ))
 }
 

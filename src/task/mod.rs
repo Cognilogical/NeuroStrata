@@ -17558,6 +17558,11 @@ exit 0
             .await
             .expect_err("under its own id the child is another session");
         assert!(refused.contains("is held by"), "{refused}");
+        // The refusal names the holder's session: a takeover needs it.
+        assert!(
+            refused.contains("holder_session_id 'ses_oc_top'"),
+            "{refused}"
+        );
         let stamped = json!({ "session_id": "ses_oc_top", "agent_id": "ses_oc_child" });
         complete_with(&store, &id, stamped.clone())
             .await
