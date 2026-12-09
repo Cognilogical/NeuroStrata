@@ -73,6 +73,24 @@ fn enqueue_coalesced(
 }
 
 /// Translate one native notification into the normalized core event. Returns
+/// Whether a rename's old path, gone and unlabelled, counts as a file on this
+/// host. On Linux and macOS it does: a moved file named `build` must drop its
+/// node, and the price is one extra ingest when a skipped folder itself is
+/// renamed. Windows keeps the gone-path-is-a-folder rule for every removal.
+const UNLABELLED_GONE_PATH_IS_A_FILE: bool = !cfg!(windows);
+
+/// Was a rename's old path a file? A rename moves the entry, so a regular
+/// file at the destination says yes and a folder there says no. Without
+/// this, moving `scripts/build` into `target/` would leave its node: the old
+/// path would count as a folder and the new one is skipped. A destination
+/// that is already gone says nothing, so the host's default decides.
+fn rename_source_was_file(destination: &Path) -> bool {
+    if crate::parser::ingest::is_regular_file(destination) {
+        return true;
+    }
+    std::fs::symlink_metadata(destination).is_err() && UNLABELLED_GONE_PATH_IS_A_FILE
+}
+
 /// `None` for read-side notifications: ingesting a root reads its files, and
 /// re-enqueuing those reads would make a watched root re-ingest itself forever.
 fn translate_native_event(
@@ -120,7 +138,7 @@ fn translate_native_event(
                 Err(_) => None,
             };
             if let Some((old, _)) = paired {
-                let removed_file = crate::parser::ingest::is_regular_file(&resolved_new);
+                let removed_file = rename_source_was_file(&resolved_new);
                 return Some(WatchEvent {
                     root: PathBuf::from("/"),
                     path: old,
@@ -131,6 +149,13 @@ fn translate_native_event(
             }
             // Unpaired `To` without `From`: treat as upsert at this path.
             (WatchEventKind::Create, None)
+        }
+        // FSEvents and kqueue report both sides of a rename as `Name(Any)`;
+        // the side that is gone is the old path, so it is a removal.
+        EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            if std::fs::symlink_metadata(&path).is_err() =>
+        {
+            (WatchEventKind::Remove, None)
         }
         EventKind::Modify(_) => (WatchEventKind::Modify, None),
         EventKind::Remove(_) => (WatchEventKind::Remove, None),
@@ -143,15 +168,17 @@ fn translate_native_event(
     // as RemoveKind::Any: the path is gone, so nothing says what it was, and
     // the eligibility check keeps treating it as a folder there.
     //
-    // A rename moves the file, so a destination that is a regular file says
-    // the old path was one too. Without this, moving `scripts/build` into
-    // `target/` would leave its node: the old path would count as a folder
-    // and the new one is skipped.
+    // A rename's old path is gone and no backend labels its kind, so
+    // `rename_source_was_file` decides it.
     let removed_file = match kind {
-        WatchEventKind::Remove => matches!(event.kind, EventKind::Remove(RemoveKind::File)),
-        WatchEventKind::Rename => new_path
-            .as_deref()
-            .is_some_and(crate::parser::ingest::is_regular_file),
+        WatchEventKind::Remove => match event.kind {
+            EventKind::Remove(RemoveKind::File) => true,
+            // The old side of a rename whose destination was never seen:
+            // moved out of the watched root, or the pair was lost.
+            EventKind::Modify(ModifyKind::Name(_)) => UNLABELLED_GONE_PATH_IS_A_FILE,
+            _ => false,
+        },
+        WatchEventKind::Rename => new_path.as_deref().is_some_and(rename_source_was_file),
         _ => false,
     };
     Some(WatchEvent {
@@ -1743,7 +1770,7 @@ mod tests {
         for (dest, expected) in [
             (&file_dest, true),
             (&folder_dest, false),
-            (&gone_dest, false),
+            (&gone_dest, UNLABELLED_GONE_PATH_IS_A_FILE),
         ] {
             let both = Event {
                 kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
@@ -1767,6 +1794,34 @@ mod tests {
             assert_eq!(paired.path, old);
             assert_eq!(paired.removed_file, expected, "paired {dest:?}");
         }
+    }
+
+    /// A rename's old side seen alone (moved out of the root, or the pair was
+    /// lost, or FSEvents' `Name(Any)` for a gone path) is a removal, and it
+    /// counts as a file except on Windows.
+    #[test]
+    fn translate_native_unpaired_rename_source_follows_the_host_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("scripts").join("build");
+        for kind in [RenameMode::From, RenameMode::Any] {
+            let event = Event::new(EventKind::Modify(ModifyKind::Name(kind))).add_path(old.clone());
+            let pending = Mutex::new(HashMap::new());
+            let translated = translate_native_event(&event, &pending).unwrap();
+            assert_eq!(translated.kind, WatchEventKind::Remove, "{kind:?}");
+            assert_eq!(
+                translated.removed_file, UNLABELLED_GONE_PATH_IS_A_FILE,
+                "{kind:?}"
+            );
+        }
+        // `Name(Any)` for a path that still exists is the new side.
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "x").unwrap();
+        let event =
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any))).add_path(old.clone());
+        let pending = Mutex::new(HashMap::new());
+        let translated = translate_native_event(&event, &pending).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Modify);
+        assert!(!translated.removed_file);
     }
 
     #[test]
