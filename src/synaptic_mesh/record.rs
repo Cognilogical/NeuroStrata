@@ -19,6 +19,11 @@ use uuid::Uuid;
 /// On-disk schema version. Bumping is a breaking change for older daemons.
 pub const MESH_RECORD_SCHEMA_VERSION: &str = "synaptic-mesh-record/v1";
 
+/// Signing-scheme version for whole-record canonical-JSON signatures, which
+/// authenticate the ordering metadata (`bus_generation`, `applied_origins`).
+/// Legacy records carry `None` (or an explicit `1`).
+pub const SIGNATURE_SCHEME_WHOLE_RECORD_V2: u8 = 2;
+
 /// Optional RDF projection block for a mesh record (canonical N-Quads).
 ///
 /// Per spec §5.2g: `RdfBlock { schema, format, canonical_hash, quads }`.
@@ -32,19 +37,80 @@ pub struct RdfBlock {
     pub quads: String,
 }
 
+/// What ONE outbox incarnation has delivered to a record: the origin identity
+/// is the writing node, so two nodes that happen to draw the same generation
+/// number keep separate watermarks instead of collapsing into one slot (J7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginWatermark {
+    /// Highest sequence from this origin that a record has accepted.
+    pub seq: u64,
+    /// Newest event time (unix seconds) accepted from this origin.
+    pub at: i64,
+}
+
 /// What one outbox generation has already delivered to a record.
 ///
 /// Outbox sequences are per-origin counters: a recreated outbox restarts at 1
 /// and two nodes' outboxes are independent. A replay is therefore only
 /// recognisable against the history of what each origin already delivered, not
 /// against the single sequence of the record's latest revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `seq`/`at` are the aggregate maxima across every origin, kept first-class so
+/// a reader that predates [`Self::origins`] still sees a conservative watermark
+/// (it can only suppress, never roll back). Readers that understand `origins`
+/// attribute each delivery to its origin and never trust one outbox's sequence
+/// for another's. The aggregate is NOT the ordering identity: when it disagrees
+/// with the per-origin view, the per-origin view wins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedOrigin {
-    /// Highest sequence from this generation that a record has accepted.
+    /// Highest sequence from this generation that a record has accepted,
+    /// across every origin.
     pub seq: u64,
-    /// Newest event time (unix seconds) accepted from this generation. Event
-    /// time is the only ordering available ACROSS origins.
+    /// Newest event time (unix seconds) accepted from this generation, across
+    /// every origin. Event time is the only ordering available ACROSS origins.
     pub at: i64,
+    /// Per-origin watermarks keyed by the node identity that produced the
+    /// delivery. Empty on records written before origin attribution existed;
+    /// such a record's aggregate is treated as one anonymous origin.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origins: BTreeMap<String, OriginWatermark>,
+}
+
+impl AppliedOrigin {
+    /// A watermark with no origin attribution yet.
+    pub fn new(seq: u64, at: i64) -> Self {
+        Self {
+            seq,
+            at,
+            origins: BTreeMap::new(),
+        }
+    }
+
+    /// What `origin` has already delivered under this generation, if known. A
+    /// legacy record (no attribution) answers with its aggregate, because that
+    /// is the only history it can vouch for.
+    pub fn for_origin(&self, origin: &str) -> Option<OriginWatermark> {
+        match self.origins.get(origin) {
+            Some(watermark) => Some(*watermark),
+            None if self.origins.is_empty() => Some(OriginWatermark {
+                seq: self.seq,
+                at: self.at,
+            }),
+            None => None,
+        }
+    }
+
+    /// Merge one delivery into both the per-origin slot and the aggregate.
+    pub fn record(&mut self, origin: &str, seq: u64, at: i64) {
+        self.seq = self.seq.max(seq);
+        self.at = self.at.max(at);
+        let slot = self
+            .origins
+            .entry(origin.to_string())
+            .or_insert(OriginWatermark { seq, at });
+        slot.seq = slot.seq.max(seq);
+        slot.at = slot.at.max(at);
+    }
 }
 
 /// A single mesh record (memory or procedure).
@@ -106,6 +172,20 @@ pub struct MeshRecord {
     pub origin_mesh_epoch: u32,
     /// Local trust flag. Mirrors the spec's trust model.
     pub trust: super::manifest::Trust,
+    /// Version of the signing scheme the signature below was produced under.
+    ///
+    /// `Some(2)` = the whole-record canonical-JSON payload, which includes
+    /// the ordering metadata (`bus_generation`, `applied_origins`). It is
+    /// stamped by every signature current code produces, and it is itself
+    /// covered by the payload: a v2 record whose ordering fields were stripped
+    /// no longer verifies, so it cannot be downgraded to the v1 scheme (J2).
+    ///
+    /// `None` / `Some(1)` = a legacy record. Its signature may be the v1
+    /// canonical-JSON payload (ordering metadata excluded) or the RDF-only
+    /// payload; both are accepted only as legacy verification outcomes, and
+    /// any ordering metadata they carry is unauthenticated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_scheme: Option<u8>,
     /// Optional Ed25519 signature.
     ///
     /// Records signed by current code carry a signature over the
@@ -247,6 +327,7 @@ mod tests {
             signature: None,
             signer_did: None,
             public_key: None,
+            signature_scheme: None,
             patch: None,
         }
     }

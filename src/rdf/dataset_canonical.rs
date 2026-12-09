@@ -1,6 +1,106 @@
 use sha2::{Digest, Sha256};
 
+use crate::synaptic_mesh::record::AppliedOrigin;
+
 pub const NS_PREFIX: &str = "urn:neurostrata:ns#";
+
+/// The canonical N-Quad lines that bind a record's ordering metadata
+/// (`bus_generation` plus every applied-origin watermark) into the mesh wire
+/// payload.
+///
+/// The ordering fields decide which mesh revision wins, so a payload that
+/// leaves them out authenticates nothing about them: an RDF-only signature
+/// over such a payload would let a tampered generation or watermark ride
+/// along. Emitting them here makes them part of the canonical projection,
+/// and [`rdf_authenticates_ordering`] is the import-side check that a stored
+/// payload really carries them.
+pub fn mesh_ordering_quad_lines(
+    id: &str,
+    namespace: &str,
+    bus_generation: Option<u64>,
+    applied_origins: &std::collections::BTreeMap<u64, AppliedOrigin>,
+) -> Vec<String> {
+    let graph = format!("urn:neurostrata:graph:{}:domain:gen:0", namespace);
+    let str_dt = "http://www.w3.org/2001/XMLSchema#string";
+    let int_dt = "http://www.w3.org/2001/XMLSchema#integer";
+    let mut lines = Vec::new();
+    if let Some(generation) = bus_generation {
+        lines.push(format!(
+            "<urn:neurostrata:memory:{}> <{}busGeneration> \"{}\"^^<{}> <{}> .",
+            id, NS_PREFIX, generation, int_dt, graph
+        ));
+    }
+    for (generation, watermark) in applied_origins {
+        // The aggregate line stays first-class so a reader that predates
+        // per-origin attribution still finds exactly what it expects (it
+        // verifies by subset). The per-origin lines below bind the attribution
+        // itself: a payload without them cannot authenticate who delivered
+        // what, and a tampered origin watermark would go unnoticed.
+        lines.push(format!(
+            "<urn:neurostrata:memory:{}> <{}appliedOrigin> \"{}:{}\"^^<{}> <{}> .",
+            id, NS_PREFIX, generation, watermark.seq, str_dt, graph
+        ));
+        for (origin, delivered) in &watermark.origins {
+            lines.push(format!(
+                "<urn:neurostrata:memory:{}> <{}appliedOrigin> \"{}@{}:{}:{}\"^^<{}> <{}> .",
+                id,
+                NS_PREFIX,
+                generation,
+                escape_inline_literal(origin),
+                delivered.seq,
+                delivered.at,
+                str_dt,
+                graph
+            ));
+        }
+    }
+    lines
+}
+
+/// Escape a value embedded in a quoted N-Quads literal: backslashes and quotes
+/// would otherwise end or reinterpret the literal, and control characters are
+/// not legal raw in N-Quads.
+fn escape_inline_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Does `quads` authenticate exactly the ordering metadata `record` carries?
+///
+/// True when the record carries no ordering metadata (nothing to
+/// authenticate) or when every ordering quad derived from the record's own
+/// `bus_generation` / `applied_origins` is present in the stored payload.
+/// Used to gate RDF-only signature verification: that payload covers the
+/// quads, and only the quads, so ordering fields it does not contain are
+/// unauthenticated and must never be applied.
+pub fn rdf_authenticates_ordering(
+    record: &crate::synaptic_mesh::record::MeshRecord,
+    quads: &str,
+) -> bool {
+    let expected = mesh_ordering_quad_lines(
+        &record.id.to_string(),
+        &record.namespace,
+        record.bus_generation,
+        &record.applied_origins,
+    );
+    if expected.is_empty() {
+        return true;
+    }
+    let (present, _) = canonical_quads(quads);
+    let (expected_set, _) = canonical_quads(&expected.join("\n"));
+    !expected_set.is_empty() && expected_set.is_subset(&present)
+}
 
 /// Canonical mesh wire N-Quads builder (spec 770f: §5.2, §5.3 Phase 1).
 /// Produces deterministic sorted N-Quads + sha256 digest.
@@ -27,6 +127,8 @@ pub fn build_mesh_canonical_nquads(
     initial_fires: Option<i64>,
     valid_to: Option<&str>,
     rehearsal_script: Option<&str>,
+    bus_generation: Option<u64>,
+    applied_origins: &std::collections::BTreeMap<u64, AppliedOrigin>,
 ) -> (String, String) {
     let graph = format!("urn:neurostrata:graph:{}:domain:gen:0", namespace);
     let str_dt = "http://www.w3.org/2001/XMLSchema#string";
@@ -250,6 +352,13 @@ pub fn build_mesh_canonical_nquads(
         graph
     ));
 
+    // Ordering metadata is part of the signed projection: the per-origin
+    // watermarks decide which revision wins, so leaving them out would let a
+    // tampered generation or sequence ride along under a valid RDF signature.
+    for line in mesh_ordering_quad_lines(id, namespace, bus_generation, applied_origins) {
+        push(line);
+    }
+
     let mut set = std::collections::BTreeSet::new();
     for l in lines {
         set.insert(l);
@@ -354,6 +463,8 @@ fn rebuild_canonical_nquads(record: &crate::synaptic_mesh::record::MeshRecord) -
         initial_fires,
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
+        record.bus_generation,
+        &record.applied_origins,
     );
     canonical
 }
@@ -406,6 +517,8 @@ pub const MESH_WIRE_PREDICATES: &[&str] = &[
     "urn:neurostrata:ns#updateId",
     "urn:neurostrata:ns#originMeshEpoch",
     "urn:neurostrata:ns#trust",
+    "urn:neurostrata:ns#busGeneration",
+    "urn:neurostrata:ns#appliedOrigin",
     "urn:neurostrata:ns#supersedes",
     "urn:neurostrata:ns#references",
 ];
@@ -629,6 +742,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            &Default::default(),
         );
         let (b, db) = build_mesh_canonical_nquads(
             "11111111-1111-1111-1111-111111111111",
@@ -656,6 +771,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            &Default::default(),
         );
         assert_eq!(a, b, "N-Quads must be byte-identical");
         assert_eq!(da, db, "SHA-256 must match");
@@ -692,6 +809,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            &Default::default(),
         );
         use crate::synaptic_mesh::record::{LifecycleState, MeshRecord, RdfBlock};
         use chrono::{DateTime, Utc};
@@ -722,6 +841,7 @@ mod tests {
             signer_did: None,
             public_key: None,
             signature: None,
+            signature_scheme: None,
             patch: None,
         };
         assert!(

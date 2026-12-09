@@ -8383,6 +8383,8 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                     initial_fires,
                     valid_to,
                     rehearsal_script,
+                    None,
+                    &Default::default(),
                 );
                 // Honor profile parameter: mesh = canonical N-Quads wire format; local = full MemoryPayload JSON.
                 let result_obj: serde_json::Value = match profile {
@@ -8740,6 +8742,8 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 initial_fires,
                 valid_to,
                 rehearsal_script,
+                None,
+                &Default::default(),
             );
             let created_by_str = payload.user_id.clone();
             let superseded_uuid = superseded_by.and_then(|s| Uuid::parse_str(s).ok());
@@ -8785,6 +8789,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 signer_did: None,
                 public_key: None,
                 signature: None,
+                signature_scheme: None,
                 patch: None,
             };
             let rdf_block = RdfBlock {
