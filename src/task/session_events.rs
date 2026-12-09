@@ -276,14 +276,29 @@ async fn replace_session(
         end_session(store, namespace, old, &handoff, now, did).await;
     }
     let moved = hand_over_session(store, namespace, root, old, new, reason, now, did).await;
-    if let Some((id, payload)) = moved {
-        let golden = super::collect_golden_rules(store, namespace, None).await;
+    if moved.is_empty() {
+        return;
+    }
+    // The session file names every moved task under `new`; the one the
+    // resolver gives the session's own calls is written last, so it is the
+    // entry's primary task.
+    let root_str = root.to_string_lossy();
+    let caller = super::resolve::Caller {
+        session_id: new,
+        folder: Some(&root_str),
+        agent_id: None,
+    };
+    let primary = super::resolve::active_task_for(&moved, &caller, |_| true).map(|r| r.id.clone());
+    let golden = super::collect_golden_rules(store, namespace, None).await;
+    let (first, last): (Vec<_>, Vec<_>) =
+        moved.iter().partition(|r| Some(&r.id) != primary.as_ref());
+    for row in first.into_iter().chain(last) {
         super::refresh_active_session_file(
             store,
             root,
             namespace,
             &golden,
-            Some((&id, &payload)),
+            Some((&row.id, &row.payload)),
             None,
         )
         .await;
@@ -581,7 +596,9 @@ fn handover_candidate(task: &Task, old: &str, root: &str, now: i64) -> Option<cl
 
 /// Start replacing `old`: every claim in `root` that `old`'s own end closed
 /// within the grace moves to `new` (the same agent id) with one write per
-/// task. Returns the last task moved, for the session-file refresh.
+/// task. Returns the moved tasks, for the session-file refresh. Subagents'
+/// claims move first, so the session's own claims carry the latest update,
+/// the order the session file and the resolver both rank by.
 #[allow(clippy::too_many_arguments)]
 async fn hand_over_session(
     store: &Arc<dyn VectorStore>,
@@ -592,20 +609,21 @@ async fn hand_over_session(
     reason: &str,
     now: i64,
     did: &mut Outcome,
-) -> Option<(String, crate::traits::MemoryPayload)> {
+) -> Vec<SearchResult> {
     let root_str = root.to_string_lossy().into_owned();
-    let mut moved = None;
-    let rows = match in_progress_tasks(store, namespace).await {
+    let mut moved = Vec::new();
+    let mut rows = match in_progress_tasks(store, namespace).await {
         Ok(rows) => rows,
         Err(e) => {
             did.failed.push(e);
-            return None;
+            return moved;
         }
     };
+    rows.retain(|row| handover_candidate(&row_task(row), old, &root_str, now).is_some());
+    rows.sort_by_key(|row| {
+        claim::read_claim(&task_value(&row_task(row))).is_some_and(|c| c.holder.agent_id.is_none())
+    });
     for row in rows {
-        if handover_candidate(&row_task(&row), old, &root_str, now).is_none() {
-            continue;
-        }
         let lock = claim_lock(&row.id);
         let _guard = lock.lock().await;
         let (task, vector) = match load_task(store, namespace, &row.id).await {
@@ -640,7 +658,12 @@ async fn hand_over_session(
         }
         did.did
             .push(json!({ "task_id": task.id, "action": "handed_over", "from": old }));
-        moved = Some((task.id, task.payload));
+        moved.push(SearchResult {
+            id: task.id,
+            score: 0.0,
+            payload: task.payload,
+            evidence: None,
+        });
     }
     moved
 }
@@ -1318,6 +1341,49 @@ mod tests {
         let task = task_of(&f.store, "t-stale").await;
         assert_eq!(handoff_count(&task), 1, "{:?}", notes(&task));
         assert!(claim::read_claim(&task).unwrap().ended.is_none());
+    }
+
+    /// A session that held several claims in the folder hands them all over,
+    /// and the session file names every one under the new session, with the
+    /// one the resolver gives the session's own calls first.
+    #[tokio::test]
+    async fn a_handover_of_several_claims_lists_them_all_in_the_session_file() {
+        let f = fixture().await;
+        seed(&f.store, "t-1-own", ("ses-a", None), &f.root(), NOW - 30).await;
+        seed(
+            &f.store,
+            "t-2-sub",
+            ("ses-a", Some("agent-1")),
+            &f.root(),
+            NOW - 10,
+        )
+        .await;
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        send(&f, start, NOW + 1).await;
+        let file: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                f.repo
+                    .path()
+                    .join(".NeuroStrata")
+                    .join("active_session.json"),
+            )
+            .expect("session file"),
+        )
+        .unwrap();
+        let entry = &file["sessions"]["ses-c"];
+        assert_eq!(entry["task_id"], json!("t-1-own"), "{file}");
+        let ids: Vec<&str> = entry["task_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            ids.contains(&"t-1-own") && ids.contains(&"t-2-sub"),
+            "{file}"
+        );
     }
 
     /// An in-progress task with a legacy claim (the old fields only) that
