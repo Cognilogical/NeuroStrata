@@ -108,6 +108,11 @@ impl Task {
     pub fn task_field(&self, key: &str) -> Option<&serde_json::Value> {
         self.payload.metadata.get("task")?.get(key)
     }
+
+    /// The claim's compatibility fields, read through `claim.rs`.
+    pub fn claim_fields(&self) -> super::claim::LegacyView<'_> {
+        super::claim::legacy_view_of(self.payload.metadata.get("task"))
+    }
 }
 
 /// What only the handler knows: the reason argument, whether an inbound
@@ -224,8 +229,13 @@ pub fn apply(task: &Task, to: Status, ctx: &Ctx) -> Result<Task, TransitionError
     // holder's marks. (Only unclaim: reopening a Done row is not a claim, and
     // Done rows may still say who finished them.)
     if outcome.clear_claim {
-        task_obj.remove("assignee");
-        task_obj.remove("session_id");
+        super::claim::clear_holder(
+            &mut task_obj,
+            super::claim::EndReason::Released,
+            &at,
+            None,
+            false,
+        );
     }
 
     let mut history = match task_obj.get("history").and_then(|h| h.as_array()) {
