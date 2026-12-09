@@ -123,6 +123,41 @@ const TOPOLOGY_KEYS: [&str; 5] = [
     "reason",
 ];
 
+/// Metadata keys with a dedicated projection in
+/// `project_memory_payload_to_turtle`. The generic projection must not
+/// duplicate them or re-interpret their structured values.
+const FIXED_METADATA_KEYS: [&str; 20] = [
+    "domain",
+    "mentions",
+    "facets",
+    "feedback_score",
+    "generated_by",
+    "verified_by",
+    "epistemic_tier",
+    "trigger",
+    "valid_to",
+    "last_performed_at",
+    "stale_after",
+    "not_definition",
+    "enforcement",
+    "source",
+    "performance_count",
+    "remaining_fires",
+    "task",
+    "topology",
+    "attempt",
+    "attachments",
+];
+
+/// Whether a custom metadata key can be projected as a prefixed-name local
+/// part without Turtle escaping. Conservative on purpose: exotic keys stay out
+/// of the graph instead of producing unparseable Turtle.
+fn is_iri_safe_metadata_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 fn ttl_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -407,6 +442,37 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
                         triples.push(format!("{} ns:{} \"{}\"^^xsd:integer .", node, pred, n));
                     }
                 }
+            }
+        }
+
+        // Custom metadata: project every remaining key whose name is a safe
+        // prefixed-name local part and whose value is a scalar or a string
+        // array, so operator-defined SHACL shapes can constrain fields the
+        // fixed list above does not know about (e.g. ns:criticality).
+        for (key, value) in meta {
+            if FIXED_METADATA_KEYS.contains(&key.as_str()) || !is_iri_safe_metadata_key(key) {
+                continue;
+            }
+            match value {
+                Value::String(s) => emit_str(&mut triples, key, s),
+                Value::Bool(b) => emit_bool(&mut triples, key, *b),
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        emit_i64(&mut triples, key, i);
+                    } else if let Some(u) = n.as_u64() {
+                        triples.push(format!("ns:focus ns:{} \"{}\"^^xsd:integer .", key, u));
+                    } else if let Some(f) = n.as_f64() {
+                        emit_f64(&mut triples, key, f);
+                    }
+                }
+                Value::Array(arr) => {
+                    for v in arr {
+                        if let Some(s) = v.as_str() {
+                            emit_str(&mut triples, key, s);
+                        }
+                    }
+                }
+                Value::Null | Value::Object(_) => {}
             }
         }
     }
@@ -1294,6 +1360,56 @@ mod tests {
         ] {
             assert!(ttl.contains(needle), "projection missing {needle}: {ttl}");
         }
+    }
+
+    #[test]
+    fn custom_shacl_shape_validates_extra_metadata_field_like_criticality() {
+        let shapes = r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:CriticalityShape a sh:NodeShape ;
+    sh:targetClass ns:Memory ;
+    sh:property [
+        sh:path ns:criticality ;
+        sh:in ( "low" "medium" "high" )
+    ] .
+"#;
+        let good = payload_with_metadata(json!({
+            "criticality": "high",
+            "retry_budget": 3,
+            "escalate": true,
+            "custom_tags": ["a", "b"],
+            "not a key": "ignored",
+        }));
+        let ttl = project_memory_payload_to_turtle(&good);
+        for needle in [
+            "ns:criticality \"high\"",
+            "ns:retry_budget \"3\"^^xsd:integer",
+            "ns:escalate \"true\"^^xsd:boolean",
+            "ns:custom_tags \"a\"",
+            "ns:custom_tags \"b\"",
+        ] {
+            assert!(ttl.contains(needle), "projection missing {needle}: {ttl}");
+        }
+        assert!(
+            !ttl.contains("not a key"),
+            "unsafe metadata key must not be projected: {ttl}"
+        );
+        let violations =
+            validate_rdf_with_ontobug(&ttl, shapes).expect("custom shape must parse and validate");
+        assert!(
+            violations.is_empty(),
+            "valid criticality rejected: {violations:?}"
+        );
+
+        let bad = payload_with_metadata(json!({"criticality": "urgent"}));
+        let ttl = project_memory_payload_to_turtle(&bad);
+        let violations =
+            validate_rdf_with_ontobug(&ttl, shapes).expect("custom shape must parse and validate");
+        assert!(
+            !violations.is_empty(),
+            "custom shape must reject an out-of-enum criticality: {ttl}"
+        );
     }
 
     #[test]

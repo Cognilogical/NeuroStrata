@@ -6,6 +6,7 @@
 //! is guarded by an extraction (Lock 2). See docs/design-task-subsystem.md
 //! sections 1 through 3 and 6 through 8.
 
+pub mod claim;
 pub mod gate;
 pub mod graph_advisories;
 pub mod harness_plugins;
@@ -17,11 +18,14 @@ pub mod push_namespaces;
 pub mod receipt;
 pub mod resolve;
 pub mod routing;
+pub mod session_events;
 pub mod snapshot_readiness;
 pub mod tool_receipts;
 pub mod wiring;
 
-use crate::formal_kernel::{evaluate_claim_decision, KernelClaimDecision};
+use crate::formal_kernel::{
+    evaluate_claim_decision, KernelClaimDecision, KernelClaimState, KernelHolderRelation,
+};
 use crate::judgment::DeduplicationChecker;
 use crate::store::LadybugStore;
 use crate::traits::{Embedder, GraphRead, MemoryPayload, SearchResult, VectorStore};
@@ -77,8 +81,7 @@ fn string_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
 
 /// The exact funnel message (section 2): `done` cannot be reached from
 /// `task_update`, and saying so points at the one tool that can.
-pub const DONE_FUNNEL_MESSAGE: &str =
-    "ERROR: done is reachable only via neurostrata_task_complete, which requires memory extraction (Lock 2).";
+pub const DONE_FUNNEL_MESSAGE: &str = "ERROR: done is reachable only via neurostrata_task_complete, which requires memory extraction (Lock 2).";
 
 fn check_namespace(namespace: &str) -> Result<(), String> {
     // One canonical rule at every task entry point: a namespace refused here
@@ -809,16 +812,17 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         .and_then(|s| s.as_str())
         .and_then(Status::parse)
         .unwrap_or(Status::Open);
+    let holder = claim::legacy_view_of(task);
     let mut summary = json!({
         "id": id,
         "title": payload.content,
         "status": status.as_str(),
         "priority": field("priority"),
         "task_type": field("task_type"),
-        "assignee": field("assignee"),
-        "session_id": field("session_id"),
-        "branch": field("branch"),
-        "worktree": field("worktree"),
+        "assignee": holder.assignee,
+        "session_id": holder.session_id,
+        "branch": holder.branch,
+        "worktree": holder.worktree,
         "labels": field("labels"),
         "blocked_by": field("blocked_by"),
         "description": field("description"),
@@ -1822,11 +1826,7 @@ fn persist_session_file_dropping_stale(
     }
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
-        let holder = task_obj
-            .and_then(|t| t.get("session_id"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let holder = claim::holder_of(task_obj);
         // A claim without a session id leaves the map as it is.
         if let Some(holder) = holder {
             let status = task_obj
@@ -1984,10 +1984,7 @@ fn persist_session_file_dropping_stale(
             // legacy key goes, and the session fields are overwritten or removed
             // when this task payload does not carry them.
             active.remove("active_task_id");
-            match task_obj
-                .and_then(|t| t.get("session_id"))
-                .and_then(|v| v.as_str())
-            {
+            match claim::legacy_view_of(task_obj).session_id {
                 Some(sid) => {
                     active.insert("session_id".to_string(), json!(sid));
                 }
@@ -2324,7 +2321,7 @@ fn open_session_entry(path: &std::path::Path) -> std::io::Result<std::fs::File> 
             return Err(session_lock_denied(format!(
                 "{} is not a regular file",
                 path.display()
-            )))
+            )));
         }
         Ok(_) => {}
         Err(err) => return Err(err),
@@ -2408,13 +2405,13 @@ fn read_lock_snapshot(path: &std::path::Path) -> std::io::Result<Option<LockSnap
             return Err(session_lock_denied(format!(
                 "{} is a symlink",
                 path.display()
-            )))
+            )));
         }
         Ok(meta) if !meta.is_file() => {
             return Err(session_lock_denied(format!(
                 "{} is not a regular file",
                 path.display()
-            )))
+            )));
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2900,7 +2897,7 @@ impl SessionFileLock {
                                 path: lock_path,
                                 token,
                                 released: false,
-                            })
+                            });
                         }
                         Ok(BarrierOutcome::Retry) => continue,
                         Ok(BarrierOutcome::Timeout) => {
@@ -2980,10 +2977,10 @@ fn session_state_is_safe(
     let denied = |what: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, what);
     match std::fs::symlink_metadata(ns_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(denied(format!("{} is a symlink", ns_dir.display())))
+            return Err(denied(format!("{} is a symlink", ns_dir.display())));
         }
         Ok(meta) if !meta.is_dir() => {
-            return Err(denied(format!("{} is not a directory", ns_dir.display())))
+            return Err(denied(format!("{} is not a directory", ns_dir.display())));
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2994,7 +2991,7 @@ fn session_state_is_safe(
             return Err(denied(format!(
                 "{} is not a regular session file",
                 session_path.display()
-            )))
+            )));
         }
         Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -3012,7 +3009,7 @@ fn session_state_is_safe(
                 return Err(denied(format!(
                     "{} is not a regular lock file",
                     entry.display()
-                )))
+                )));
             }
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -3063,7 +3060,7 @@ fn file_names_current_claim(file_session: Option<&str>, task: &Task) -> bool {
     }
     match (
         present(file_session),
-        present(task.task_field("session_id").and_then(|v| v.as_str())),
+        present(task.claim_fields().session_id),
     ) {
         (Some(file), Some(row)) => file == row,
         _ => false,
@@ -3134,7 +3131,7 @@ pub(crate) fn session_root_denied(
             return Some(format!(
                 "an unreadable root marker {} ({reason})",
                 path.display()
-            ))
+            ));
         }
     };
     let mut marker_matches = false;
@@ -3441,11 +3438,8 @@ pub(crate) async fn refresh_active_session_file(
         // A completion may land between the claim's save and this lock. Re-read
         // under the lock and persist only while the row is still the in-progress
         // claim this session just wrote.
-        let claimed_session = claimed_payload
-            .metadata
-            .get("task")
-            .and_then(|t| t.get("session_id"))
-            .and_then(|v| v.as_str());
+        let claimed_session =
+            claim::legacy_view_of(claimed_payload.metadata.get("task")).session_id;
         let write = revalidated_refresh_write(
             store,
             namespace,
@@ -3480,8 +3474,8 @@ pub(crate) async fn refresh_active_session_file(
     // between the snapshot's listing and this lock.
     let root = project_root.to_string_lossy();
     let claimed_here = |task: &Task| {
-        task.task_field("worktree")
-            .and_then(|v| v.as_str())
+        task.claim_fields()
+            .worktree
             .is_some_and(|w| !w.is_empty() && crate::paths::same_location(w, &root))
     };
     let named = session_file_task_id(project_root);
@@ -3899,7 +3893,7 @@ pub(crate) async fn clear_finished_task_from_session_file(
                     return Err(session_lock_denied(format!(
                         "{} is not a regular session file",
                         write_path.display()
-                    )))
+                    )));
                 }
                 Ok(_) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -4017,8 +4011,8 @@ pub(crate) async fn clear_finished_task_from_session_file(
 /// the worktree its claim recorded, and the root the caller names.
 fn session_file_roots_for(args: &Value, task: &Task) -> Vec<std::path::PathBuf> {
     let recorded = task
-        .task_field("worktree")
-        .and_then(|v| v.as_str())
+        .claim_fields()
+        .worktree
         .filter(|s| !s.trim().is_empty())
         .map(std::path::PathBuf::from);
     recorded
@@ -4958,7 +4952,16 @@ pub async fn record_graph_query_with_root(
     query_hint: &str,
     caller_root: Option<&str>,
 ) {
-    record_graph_query_inner(store, namespace, tool_name, query_hint, caller_root, true).await;
+    record_graph_query_inner(
+        store,
+        namespace,
+        tool_name,
+        query_hint,
+        caller_root,
+        None,
+        true,
+    )
+    .await;
 }
 
 /// Append one legacy `queries[]` history row for a path returned by a single
@@ -4972,7 +4975,30 @@ pub async fn record_legacy_query_path(
     query_hint: &str,
     caller_root: Option<&str>,
 ) {
-    record_graph_query_inner(store, namespace, tool_name, query_hint, caller_root, false).await;
+    record_session_query_path(store, namespace, tool_name, query_hint, caller_root, None).await;
+}
+
+/// [`record_legacy_query_path`] for a call that names its session: the row
+/// carries the session id, so the session's handoff can list what it looked
+/// up.
+pub async fn record_session_query_path(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    tool_name: &str,
+    query_hint: &str,
+    caller_root: Option<&str>,
+    session: Option<&str>,
+) {
+    record_graph_query_inner(
+        store,
+        namespace,
+        tool_name,
+        query_hint,
+        caller_root,
+        session,
+        false,
+    )
+    .await;
 }
 
 async fn record_graph_query_inner(
@@ -4981,6 +5007,7 @@ async fn record_graph_query_inner(
     tool_name: &str,
     query_hint: &str,
     caller_root: Option<&str>,
+    session: Option<&str>,
     count_task: bool,
 ) {
     if check_namespace(namespace).is_err() {
@@ -5149,12 +5176,22 @@ async fn record_graph_query_inner(
             if let Some(arr) = doc.get_mut("queries").and_then(|v| v.as_array_mut()) {
                 // Legacy rows stay for compatibility; every quality-metric
                 // reader ignores them in favour of `events[]` receipts.
-                arr.push(json!({
-                    "ts": now,
-                    "tool": tool_name,
-                    "query": hint,
-                    "governed_prefixes": [governed_prefix],
-                }));
+                // The session id lets that session's handoff list its lookups.
+                arr.push(match session.filter(|s| claim::is_session(Some(s))) {
+                    Some(s) => json!({
+                        "ts": now,
+                        "tool": tool_name,
+                        "query": hint,
+                        "governed_prefixes": [governed_prefix],
+                        "session_id": s,
+                    }),
+                    None => json!({
+                        "ts": now,
+                        "tool": tool_name,
+                        "query": hint,
+                        "governed_prefixes": [governed_prefix],
+                    }),
+                });
             }
         });
     }
@@ -5226,10 +5263,13 @@ pub async fn record_tool_receipt(
                     let caller = resolve::Caller {
                         session_id,
                         folder: worktree,
+                        agent_id: None,
                     };
-                    resolve::active_task_for(&rows, &caller, now, is_active)
-                        .map(|resolved| resolved.row)
-                        .map(|r| r.id.clone())
+                    let own = resolve::active_task_for(&rows, &caller, is_active);
+                    if let Some(row) = own.filter(|r| resolve::renewal_due(r, &caller, now)) {
+                        resolve::renew_seen_at(store, &ns, &row.id, session_id, now).await;
+                    }
+                    own.map(|r| r.id.clone())
                 }
                 None => worktree
                     .and_then(|w| pick(&|r| gate::task_in_worktree(r, w)))
@@ -5344,7 +5384,7 @@ pub async fn handle_task_create(
             n.as_i64().unwrap_or(2)
         }
         Some(_) => {
-            return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string()
+            return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string();
         }
     };
     let labels = match string_list(&args, "labels") {
@@ -5375,14 +5415,14 @@ pub async fn handle_task_create(
                     "ERROR: no task with id '{}' in namespace '{}'.",
                     parent.as_str(),
                     namespace
-                )
+                );
             }
             Err(e) => {
                 return format!(
                     "ERROR: could not read parent_id '{}': {}",
                     parent.as_str(),
                     e
-                )
+                );
             }
         }
     }
@@ -5630,7 +5670,9 @@ pub async fn replay_pending_completion_events(
                 Err(e) => {
                     tracing::warn!(
                         "completion outbox replay: parent read failed for task {} in {}, retaining outbox row: {}",
-                        task_id, namespace, e
+                        task_id,
+                        namespace,
+                        e
                     );
                     pending = true;
                     continue;
@@ -5724,6 +5766,301 @@ async fn resolve_task_scope(
         }
     }
     (chosen_root, scope)
+}
+
+/// What [`claim_into`] did with a claim.
+pub(crate) enum ClaimOutcome {
+    /// The caller already held the task (or revived its own ended claim);
+    /// `wrote` says whether the row changed and must be saved. `scope` is
+    /// the caller's resolved scope, where its session file is refreshed.
+    Held { wrote: bool, scope: gate::GateScope },
+    /// The caller is the new holder, in the resolved `scope` (found from
+    /// `scope_root`). `took_over_worktree` is where a stale holder claimed,
+    /// whose session file still names the task.
+    Claimed {
+        took_over_worktree: Option<std::path::PathBuf>,
+        scope_root: std::path::PathBuf,
+        scope: gate::GateScope,
+    },
+    /// Another session holds a live claim: the error reply.
+    Refused(String),
+}
+
+/// The only place a claim is decided (task_claim, and task_update's
+/// open -> in_progress): the kernel judges the caller's relation to the holder
+/// and the claim's liveness, and this writes the result. `ctx` is the history
+/// entry of the claiming move. A caller without a session (absent, empty or
+/// `"unknown"`) is judged by the same liveness as any caller and writes
+/// main's fields; a claim object stays only as the record of earlier
+/// holders.
+/// `scope` resolves and judges the caller's scope; it runs only on the paths
+/// that write, after the machine accepted the move, as on main.
+pub(crate) async fn claim_into(
+    task: &mut Task,
+    holder: claim::Holder,
+    scope: impl std::future::Future<Output = Result<(std::path::PathBuf, gate::GateScope), String>>,
+    assignee: Option<&str>,
+    ctx: &Ctx,
+    now: i64,
+) -> Result<ClaimOutcome, String> {
+    let session = holder.session_id.clone();
+    let real = claim::is_session(Some(&session));
+    let at = chrono::DateTime::from_timestamp(now, 0)
+        .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .unwrap_or_else(machine::timestamp);
+    let row = task.payload.metadata.get("task");
+    let updated = claim::updated_at_of(row, now);
+    // Liveness is judged from the row's claim whoever calls; only a caller
+    // with a session writes and relates through the claim object.
+    let read = row.and_then(claim::read_claim);
+    let claim_state = claim::liveness(read.as_ref(), updated, now);
+    let current = if real { read.clone() } else { None };
+    let fields = task.claim_fields();
+    let row_holder = fields.session_id.unwrap_or("").to_string();
+    let holder_assignee = fields.assignee.unwrap_or("unknown").to_string();
+    // The scope the row records: the compatibility copy, else the claim's
+    // own (an ended claim keeps no copy).
+    let own = |field: Option<&str>, kept: Option<&String>| {
+        [field, kept.map(String::as_str)]
+            .into_iter()
+            .flatten()
+            .find(|v| !v.trim().is_empty())
+            .map(String::from)
+    };
+    let mut branch = own(
+        fields.branch,
+        current.as_ref().and_then(|c| c.branch.as_ref()),
+    );
+    let mut worktree = own(
+        fields.worktree,
+        current.as_ref().and_then(|c| c.worktree.as_ref()),
+    );
+    // A copy missing beside a recorded scope is rewritten from it.
+    let mut backfilled = (claim::is_blank(fields.branch) && branch.is_some())
+        || (claim::is_blank(fields.worktree) && worktree.is_some());
+    let relation = if real {
+        claim::relation_of(current.as_ref(), Some(&session))
+    } else if row_holder == session {
+        KernelHolderRelation::Caller
+    } else if row_holder.is_empty() {
+        KernelHolderRelation::Unheld
+    } else {
+        KernelHolderRelation::Other
+    };
+    let decision = evaluate_claim_decision(task.status().to_kernel(), relation, claim_state);
+    let mut ctx = ctx.clone();
+    let mut took_over_worktree = None;
+    match decision {
+        KernelClaimDecision::IdempotentSameSession | KernelClaimDecision::ReviveOwnEnded => {
+            // Rows written before attribution existed keep the holder but not
+            // the branch/worktree: backfill what is missing so the strict gate
+            // can judge them, and leave attributed rows as they are.
+            let (_, scope) = scope.await?;
+            if claim::is_blank(branch.as_deref()) && scope.branch.is_some() {
+                branch = scope.branch.clone();
+                backfilled = true;
+            }
+            if claim::is_blank(worktree.as_deref()) && scope.worktree.is_some() {
+                worktree = scope.worktree.clone();
+                backfilled = true;
+            }
+            let obj = task_obj_mut(&mut task.payload);
+            let Some(mut held) = current else {
+                if backfilled {
+                    claim::write_legacy_holder(
+                        obj,
+                        &session,
+                        branch.as_deref(),
+                        worktree.as_deref(),
+                        None,
+                        &at,
+                    );
+                }
+                return Ok(ClaimOutcome::Held {
+                    wrote: backfilled,
+                    scope,
+                });
+            };
+            let revive = decision == KernelClaimDecision::ReviveOwnEnded;
+            // A legacy claim has no seen_at to renew: it keeps main's rule
+            // until a write makes it a claim object.
+            let due = !held.legacy && claim::seen_at_due(&held, now);
+            if !(revive || due || backfilled) {
+                return Ok(ClaimOutcome::Held {
+                    wrote: false,
+                    scope,
+                });
+            }
+            // A legacy row records no claim time, so `claimed_at` becomes the
+            // time the claim object first saw this holder, not the original claim.
+            if held.legacy {
+                held.claimed_at = Some(at.clone());
+                held.legacy = false;
+            }
+            claim::revive(&mut held, &at);
+            held.branch = branch;
+            held.worktree = worktree;
+            claim::write_claim(obj, &held, None);
+            return Ok(ClaimOutcome::Held { wrote: true, scope });
+        }
+        KernelClaimDecision::RefuseLiveHolder => {
+            let age = match &read {
+                Some(c) if !c.legacy => c
+                    .seen_at
+                    .as_deref()
+                    .and_then(|t| gate::age_of_timestamp(t, now)),
+                _ => updated.map(|u| now.saturating_sub(u)),
+            };
+            let clock = claim::clock_name(read.as_ref());
+            return Ok(ClaimOutcome::Refused(format!(
+                "ERROR: task {} is claimed by {} (session '{}') and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old.",
+                task.id,
+                holder_assignee,
+                row_holder,
+                clock,
+                age.unwrap_or(0),
+                clock,
+                gate::STALE_AFTER_SECS / 60
+            )));
+        }
+        KernelClaimDecision::TakeoverStaleHolder => {
+            let stale = match (&read, row_holder.is_empty()) {
+                (_, false) => row_holder.clone(),
+                (Some(c), true) => c.holder.session_id.clone(),
+                (None, true) => String::new(),
+            };
+            // An ended claim did not go stale; the caller's own claim can be
+            // one, ended by something other than its session (mixed daemons).
+            let ended = matches!(
+                claim_state,
+                KernelClaimState::EndedOther | KernelClaimState::EndedByHolderSession
+            );
+            let release_reason = if stale.is_empty() {
+                "release: the holder never recorded a session".to_string()
+            } else if ended {
+                format!("release: the claim by session '{}' had ended", stale)
+            } else {
+                format!(
+                    "release: session '{}' went stale after {} minutes",
+                    stale,
+                    gate::STALE_AFTER_SECS / 60
+                )
+            };
+            took_over_worktree = worktree
+                .as_deref()
+                .filter(|w| !w.trim().is_empty())
+                .map(std::path::PathBuf::from);
+            // The stale holder's claim ends as stale, naming the caller who
+            // took it, before the release edge, which would otherwise record
+            // it as released.
+            claim::clear_holder(
+                task_obj_mut(&mut task.payload),
+                claim::EndReason::Stale,
+                &at,
+                Some(holder.clone()),
+                false,
+            );
+            // InProgress -> Open is a legal edge; taking over releases first
+            // rather than stealing the state, so both hops stay in history.
+            let release = Ctx {
+                reason: release_reason,
+                ..ctx.clone()
+            };
+            *task = apply(task, Status::Open, &release).map_err(|e| format!("ERROR: {}", e))?;
+            ctx.reason = format!(
+                "{} (took over a stale claim by {})",
+                ctx.reason, holder_assignee
+            );
+        }
+        // From open the machine moves the task; from blocked or done it
+        // refuses with the legal set, which teaches the machine.
+        KernelClaimDecision::ClaimFromOpen | KernelClaimDecision::DelegateToFsm => {}
+    }
+    *task = apply(task, Status::InProgress, &ctx).map_err(|e| format!("ERROR: {}", e))?;
+    // The claim is stamped with its own move, which a takeover's release
+    // precedes: read_claim takes a release after the claim for an older
+    // daemon's.
+    let at = task
+        .task_field("updated_at")
+        .and_then(Value::as_str)
+        .map_or(at, String::from);
+    let (scope_root, scope) = scope.await?;
+    let obj = task_obj_mut(&mut task.payload);
+    if !real {
+        claim::write_legacy_holder(
+            obj,
+            &session,
+            scope.branch.as_deref(),
+            scope.worktree.as_deref(),
+            assignee,
+            &at,
+        );
+        return Ok(ClaimOutcome::Claimed {
+            took_over_worktree,
+            scope_root,
+            scope,
+        });
+    }
+    // The caller's own legacy holder on an open row is not a previous holder:
+    // the claim starts fresh, keeping only the record before it.
+    let mut prior_history = Vec::new();
+    let current = match current {
+        Some(c) if c.legacy && c.holder.session_id == session => {
+            prior_history = c.history;
+            None
+        }
+        other => other,
+    };
+    let mut held = match current {
+        // The same session's live claim on an open task (unblocked, say)
+        // carries on from when it was claimed.
+        Some(mut c) if !c.legacy && c.ended.is_none() && c.holder.session_id == session => {
+            claim::revive(&mut c, &at);
+            c
+        }
+        Some(mut c) => {
+            let reason = if decision == KernelClaimDecision::TakeoverStaleHolder {
+                claim::EndReason::Stale
+            } else {
+                claim::EndReason::TakenOver
+            };
+            claim::replace_holder(&mut c, holder, &at, reason);
+            c.legacy = false;
+            c
+        }
+        None => claim::Claim {
+            holder,
+            worktree: None,
+            branch: None,
+            claimed_at: Some(at.clone()),
+            seen_at: Some(at),
+            ended: None,
+            history: prior_history,
+            legacy: false,
+        },
+    };
+    held.branch = scope.branch.clone();
+    held.worktree = scope.worktree.clone();
+    claim::write_claim(obj, &held, assignee);
+    Ok(ClaimOutcome::Claimed {
+        took_over_worktree,
+        scope_root,
+        scope,
+    })
+}
+
+/// The caller's scope, resolved and then judged like an explicit one.
+async fn judged_scope(
+    args: &Value,
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    surface: &str,
+) -> Result<(std::path::PathBuf, gate::GateScope), String> {
+    let (root, scope) = resolve_task_scope(args, store, namespace).await;
+    match scan_resolved_scope(&scope, surface) {
+        Some(rejection) => Err(rejection),
+        None => Ok((root, scope)),
+    }
 }
 
 /// A resolved scope is persisted exactly like an explicit one, so the
@@ -5947,206 +6284,95 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         );
     }
     let from = task.status();
-    let holder = task
-        .task_field("session_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let holder_assignee = task
-        .task_field("assignee")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-
-    let mut note = "claim".to_string();
-
-    let k_status = from.to_kernel();
-    let same_session = holder == session;
-    let mut age: Option<i64> = None;
-    if from == Status::InProgress && !same_session {
-        let now = chrono::Utc::now().timestamp();
-        age = gate::age_secs(
-            task.payload.metadata.get("task"),
-            &["updated_at", "created_at"],
-            now,
-        );
-        if age.is_none() {
-            tracing::warn!(
-                "task {} in_progress claim has missing/invalid updated_at timestamp; treating claim as stale",
-                id
-            );
-        }
-    }
-    // The worktree a stale holder claimed in; its session file still names
-    // the task under the old session until it is cleared after this claim.
-    let mut taken_over_worktree: Option<std::path::PathBuf> = None;
-    match evaluate_claim_decision(k_status, same_session, age, gate::STALE_AFTER_SECS) {
-        KernelClaimDecision::IdempotentSameSession => {
-            // Legacy rows written before attribution existed keep the holder
-            // but not the branch/worktree: backfill what is missing so the
-            // strict gate can judge them, persist it, and leave already
-            // attributed rows exactly as they are.
-            let (_, scope) = resolve_task_scope(&args, &store, &namespace).await;
-            if let Some(rejection) = scan_resolved_scope(&scope, "task_claim") {
-                return rejection;
-            }
-            let obj = task_obj_mut(&mut task.payload);
-            let branch_missing = obj
-                .get("branch")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true);
-            let worktree_missing = obj
-                .get("worktree")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().is_empty())
-                .unwrap_or(true);
-            let mut backfilled = false;
-            if branch_missing && scope.branch.is_some() {
-                obj.insert("branch".to_string(), json!(scope.branch));
-                backfilled = true;
-            }
-            if worktree_missing && scope.worktree.is_some() {
-                obj.insert("worktree".to_string(), json!(scope.worktree));
-                backfilled = true;
-            }
-            if backfilled {
-                if let Err(e) = save_task(
-                    &store,
-                    &namespace,
-                    &id,
-                    vector.clone(),
-                    task.payload.clone(),
-                )
-                .await
-                {
-                    return e;
-                }
-            }
-            // Refresh the session map even when the claim is idempotent: a
-            // missing/stale session-map entry (e.g. after cleanup race) must be
-            // restored so this session's context lookup resolves to its own task.
-            let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-            let registry_root = registry_project_root(&store, &namespace).await;
-            let session_root = if let Some(ref exp) = explicit_root {
-                scope
-                    .worktree
-                    .as_deref()
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| Some(resolve_session_root_dir(exp)))
-            } else {
-                registry_root.clone()
-            };
-            if let Some(root) = session_root {
-                if session_root_denied(
-                    &root,
-                    &namespace,
-                    registry_root.as_deref(),
-                    &session_home_dirs(),
-                )
-                .is_none()
-                {
-                    let golden = collect_golden_rules(&store, &namespace, None).await;
-                    refresh_active_session_file(
-                        &store,
-                        &root,
-                        &namespace,
-                        &golden,
-                        Some((&id, &task.payload)),
-                        None,
-                    )
-                    .await;
-                }
-            }
-            let mut body = json!({
-                "id": id,
-                "namespace": namespace,
-                "status": from.as_str(),
-                "claimed": true,
-                "note": "already claimed by this session",
-                "task": task_summary(&id, &task.payload, false),
-            });
-            // Unlike the notes, the holder may not have these yet: a ruling
-            // can be tied to the task after the first claim. A read: other
-            // claims need not wait for it.
-            drop(_claim_guard);
-            add_task_decisions(&mut body, &store, &namespace, &id).await;
-            return encode(&body);
-        }
-        KernelClaimDecision::RefuseLiveHolder => {
-            let age_val = age.unwrap_or(0);
-            return format!(
-                "ERROR: task {} is claimed by {} (session '{}') and that claim is live (last update {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself after {} minutes without an update.",
-                id,
-                holder_assignee,
-                holder,
-                age_val,
-                gate::STALE_AFTER_SECS / 60
-            );
-        }
-        KernelClaimDecision::TakeoverStaleHolder => {
-            let release_reason = if holder.is_empty() {
-                "release: the holder never recorded a session".to_string()
-            } else {
-                format!(
-                    "release: session '{}' went stale after {} minutes",
-                    holder,
-                    gate::STALE_AFTER_SECS / 60
-                )
-            };
-            let ctx = Ctx {
-                reason: release_reason,
-                extraction_edge_exists: false,
-                actor: assignee.clone(),
-                session: session.clone(),
-            };
-            // InProgress -> Open is a legal edge; taking over releases first
-            // rather than stealing the state, so both hops stay in history.
-            match apply(&task, Status::Open, &ctx) {
-                Ok(released) => task = released,
-                Err(e) => return format!("ERROR: {}", e),
-            }
-            taken_over_worktree = task
-                .task_field("worktree")
-                .and_then(|v| v.as_str())
-                .filter(|w| !w.trim().is_empty())
-                .map(std::path::PathBuf::from);
-            {
-                let obj = task_obj_mut(&mut task.payload);
-                obj.remove("assignee");
-                obj.remove("session_id");
-            }
-            note = format!("claim (took over a stale claim by {})", holder_assignee);
-        }
-        KernelClaimDecision::ClaimFromOpen => {}
-        KernelClaimDecision::DelegateToFsm => {
-            // No special-casing: apply() below returns the legal set from
-            // here, which teaches the machine instead of guessing intent.
-        }
-    }
-
     let ctx = Ctx {
-        reason: note,
+        reason: "claim".to_string(),
         extraction_edge_exists: false,
         actor: assignee.clone(),
         session: session.clone(),
     };
-    let claimed = match apply(&task, Status::InProgress, &ctx) {
-        Ok(moved) => moved,
-        Err(e) => return format!("ERROR: {}", e),
+    let holder = claim::Holder {
+        session_id: session.clone(),
+        agent_id: None,
     };
-    task = claimed;
-    let (scope_root, scope) = resolve_task_scope(&args, &store, &namespace).await;
-    if let Some(rejection) = scan_resolved_scope(&scope, "task_claim") {
-        return rejection;
-    }
-    {
-        let obj = task_obj_mut(&mut task.payload);
-        obj.insert("assignee".to_string(), json!(assignee));
-        obj.insert("session_id".to_string(), json!(session));
-        obj.insert("branch".to_string(), json!(scope.branch));
-        obj.insert("worktree".to_string(), json!(scope.worktree));
-    }
+    let now = chrono::Utc::now().timestamp();
+    // The worktree a stale holder claimed in; its session file still names
+    // the task under the old session until it is cleared after this claim.
+    let scope = judged_scope(&args, &store, &namespace, "task_claim");
+    let (taken_over_worktree, scope_root, scope) =
+        match claim_into(&mut task, holder, scope, Some(&assignee), &ctx, now).await {
+            Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
+            Ok(ClaimOutcome::Held { wrote, scope }) => {
+                if wrote {
+                    if let Err(e) = save_task(
+                        &store,
+                        &namespace,
+                        &id,
+                        vector.clone(),
+                        task.payload.clone(),
+                    )
+                    .await
+                    {
+                        return e;
+                    }
+                }
+                // Refresh the session map even when the claim is idempotent:
+                // a missing/stale session-map entry (e.g. after cleanup race)
+                // must be restored so this session's context lookup resolves
+                // to its own task.
+                let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+                let registry_root = registry_project_root(&store, &namespace).await;
+                let session_root = if let Some(ref exp) = explicit_root {
+                    scope
+                        .worktree
+                        .as_deref()
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| Some(resolve_session_root_dir(exp)))
+                } else {
+                    registry_root.clone()
+                };
+                if let Some(root) = session_root {
+                    if session_root_denied(
+                        &root,
+                        &namespace,
+                        registry_root.as_deref(),
+                        &session_home_dirs(),
+                    )
+                    .is_none()
+                    {
+                        let golden = collect_golden_rules(&store, &namespace, None).await;
+                        refresh_active_session_file(
+                            &store,
+                            &root,
+                            &namespace,
+                            &golden,
+                            Some((&id, &task.payload)),
+                            None,
+                        )
+                        .await;
+                    }
+                }
+                let mut body = json!({
+                    "id": id,
+                    "namespace": namespace,
+                    "status": from.as_str(),
+                    "claimed": true,
+                    "note": "already claimed by this session",
+                    "task": task_summary(&id, &task.payload, false),
+                    "claim": claim::view_of(task.payload.metadata.get("task"), now),
+                });
+                // Unlike the notes, the holder may not have these yet: a
+                // ruling can be tied to the task after the first claim. A
+                // read: other claims need not wait for it.
+                drop(_claim_guard);
+                add_task_decisions(&mut body, &store, &namespace, &id).await;
+                return encode(&body);
+            }
+            Ok(ClaimOutcome::Claimed {
+                took_over_worktree,
+                scope_root,
+                scope,
+            }) => (took_over_worktree, scope_root, scope),
+        };
 
     // No re-read guard here: the per-task claim lock above is held across
     // this save, so no claim-path writer can interleave between the load
@@ -6258,6 +6484,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         "claimed": true,
         "transition": { "from": from.as_str(), "to": "in_progress" },
         "task": task_summary(&id, &task.payload, true),
+        "claim": claim::view_of(task.payload.metadata.get("task"), now),
         "auto_retrieved_context": hits_json,
         "subagent_prompt_injection": subagent_prompt,
     });
@@ -6318,7 +6545,7 @@ pub async fn handle_task_update(
                 return format!(
                     "ERROR: unknown status '{}'. Valid here: open, in_progress, blocked (done only via neurostrata_task_complete).",
                     s
-                )
+                );
             }
         },
     };
@@ -6345,7 +6572,7 @@ pub async fn handle_task_update(
             n.as_i64()
         }
         Some(_) => {
-            return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string()
+            return "ERROR: 'priority' must be an integer from 0 to 4 (0 is highest).".to_string();
         }
     };
     let assignee = arg_str(&args, "assignee").map(|s| s.to_string());
@@ -6474,85 +6701,65 @@ pub async fn handle_task_update(
         extraction_edge_exists: false,
         actor: assignee
             .clone()
-            .or_else(|| {
-                task.task_field("assignee")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-            })
+            .or_else(|| task.claim_fields().assignee.map(String::from))
             .unwrap_or_else(|| "unknown".to_string()),
-        session: task
-            .task_field("session_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        session: task.claim_fields().session_id.unwrap_or("").to_string(),
     };
 
     let mut transition: Option<Value> = None;
     match target {
-        Some(to) if to != from => match apply(&task, to, &ctx) {
-            Ok(moved) => {
+        Some(to) if to != from => {
+            let caller_session = caller_session_id(arg_str(&args, "session_id"));
+            let claiming = from == Status::Open && to == Status::InProgress;
+            let unclaimed = claim::is_unheld(task.payload.metadata.get("task"));
+            let unassigned = claim::is_blank(task.claim_fields().assignee);
+            let new_assignee = if claiming && unclaimed && unassigned {
+                assignee.clone().or_else(|| caller_session.clone())
+            } else {
+                None
+            };
+            // Claiming through task_update must not hollow the machine: an
+            // InProgress task with no holder fails the Open/InProgress
+            // invariant, and task_update may be the only claim action a
+            // session makes. A scope is attributable only to a real new
+            // claim: an Open row with no holder and a caller-provided
+            // session. A row still claimed by another holder keeps that
+            // holder's attribution untouched.
+            if let (true, true, Some(session)) = (claiming, unclaimed, &caller_session) {
+                new_claim = true;
+                let scope = judged_scope(&args, &store, &namespace, "task_update");
+                let holder = claim::Holder {
+                    session_id: session.clone(),
+                    agent_id: None,
+                };
+                let now = chrono::Utc::now().timestamp();
+                match claim_into(&mut task, holder, scope, new_assignee.as_deref(), &ctx, now).await
+                {
+                    Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
+                    Ok(ClaimOutcome::Held { .. } | ClaimOutcome::Claimed { .. }) => {}
+                }
+            } else {
+                task = match apply(&task, to, &ctx) {
+                    Ok(moved) => moved,
+                    Err(e) => return format!("ERROR: {}", e),
+                };
                 // Unclaim releases the holder's marks with it (section 2).
                 if from == Status::InProgress && to == Status::Open {
-                    let mut moved = moved;
-                    let obj = task_obj_mut(&mut moved.payload);
-                    obj.remove("assignee");
-                    obj.remove("session_id");
-                    obj.remove("branch");
-                    obj.remove("worktree");
-                    task = moved;
+                    claim::clear_holder(
+                        task_obj_mut(&mut task.payload),
+                        claim::EndReason::Released,
+                        &machine::timestamp(),
+                        None,
+                        true,
+                    );
+                } else if let Some(a) = &new_assignee {
+                    // A transition without a session names an assignee but
+                    // claims nothing.
+                    claim::set_assignee(task_obj_mut(&mut task.payload), a);
                 }
-                // Claiming through task_update must not hollow the machine:
-                // an InProgress task with no holder fails the Open/InProgress
-                // invariant, and task_update may be the only claim action a
-                // session makes. So Open -> InProgress stamps the caller's
-                // claim while it moves.
-                else if from == Status::Open && to == Status::InProgress {
-                    let mut moved = moved;
-                    let caller_session = caller_session_id(arg_str(&args, "session_id"));
-                    let obj = task_obj_mut(&mut moved.payload);
-                    let unclaimed = obj
-                        .get("session_id")
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().is_empty())
-                        .unwrap_or(true);
-                    // A scope is attributable only to a real new session
-                    // claim: an Open row with no holder and a caller-provided
-                    // session. A holder-less transition stamps nothing, and a
-                    // row still claimed by another holder keeps that holder's
-                    // attribution untouched.
-                    let new_claim_local = unclaimed && caller_session.is_some();
-                    new_claim = new_claim_local;
-                    if unclaimed {
-                        if let Some(session) = &caller_session {
-                            obj.insert("session_id".to_string(), json!(session));
-                        }
-                        if obj
-                            .get("assignee")
-                            .and_then(Value::as_str)
-                            .map(|s| s.trim().is_empty())
-                            .unwrap_or(true)
-                        {
-                            if let Some(a) = assignee.clone().or_else(|| caller_session.clone()) {
-                                obj.insert("assignee".to_string(), json!(a));
-                            }
-                        }
-                    }
-                    if new_claim_local {
-                        let (_, scope) = resolve_task_scope(&args, &store, &namespace).await;
-                        if let Some(rejection) = scan_resolved_scope(&scope, "task_update") {
-                            return rejection;
-                        }
-                        obj.insert("branch".to_string(), json!(scope.branch));
-                        obj.insert("worktree".to_string(), json!(scope.worktree));
-                    }
-                    task = moved;
-                } else {
-                    task = moved;
-                }
-                transition = Some(json!({ "from": from.as_str(), "to": to.as_str() }));
             }
-            Err(e) => return format!("ERROR: {}", e),
-        },
+            transition = Some(json!({ "from": from.as_str(), "to": to.as_str() }));
+        }
         // A same-status note (or a plain progress note) is history, not a
         // transition: this is where the Breath prompt lands (section 6.5).
         _ if note.is_some() || rename_note.is_some() => {
@@ -6585,6 +6792,17 @@ pub async fn handle_task_update(
         None
     };
 
+    // The holder's own update keeps its lease; another session's does not.
+    if let Some(caller) = arg_str(&args, "session_id") {
+        let now = chrono::Utc::now().timestamp();
+        claim::touch(
+            task_obj_mut(&mut task.payload),
+            caller,
+            now,
+            &machine::timestamp(),
+        );
+    }
+
     // Field updates ride on whatever the transition produced.
     {
         let obj = task_obj_mut(&mut task.payload);
@@ -6598,8 +6816,8 @@ pub async fn handle_task_update(
         if let Some(p) = priority {
             obj.insert("priority".to_string(), json!(p));
         }
-        if let Some(a) = assignee {
-            obj.insert("assignee".to_string(), json!(a));
+        if let Some(a) = &assignee {
+            claim::set_assignee(obj, a);
         }
         if !add_labels.is_empty() {
             let mut labels: Vec<Value> = obj
@@ -6627,8 +6845,8 @@ pub async fn handle_task_update(
     // transition, or an Open row that retained another holder's attribution,
     // must not announce this caller's task.
     let effective_session = task
-        .task_field("session_id")
-        .and_then(Value::as_str)
+        .claim_fields()
+        .session_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let caller_session = arg_str(&args, "session_id")
@@ -6700,12 +6918,7 @@ pub async fn handle_task_update(
         .to_string();
     let session_for_receipt = arg_str(&args, "session_id")
         .map(String::from)
-        .unwrap_or_else(|| {
-            task.task_field("session_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        });
+        .unwrap_or_else(|| task.claim_fields().session_id.unwrap_or("").to_string());
     {
         let mut r = TASK_RECEIPTS.lock().unwrap_or_else(|e| e.into_inner());
         let binding =
@@ -6829,7 +7042,11 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
     }
     let retired = gate::is_retired(&task.payload.metadata, chrono::Utc::now().timestamp());
     label_history_row(&mut summary, &task.payload, retired);
-    let mut reply = json!({ "id": id, "namespace": namespace, "task": summary });
+    let lease = claim::view_of(
+        task.payload.metadata.get("task"),
+        chrono::Utc::now().timestamp(),
+    );
+    let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     encode(&reply)
 }
@@ -6852,7 +7069,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
                 return format!(
                     "ERROR: unknown status '{}'. Valid: open, in_progress, blocked, done.",
                     s
-                )
+                );
             }
         },
     };
@@ -6891,7 +7108,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
             return format!(
                 "ERROR: could not list tasks in '{}': {}. Check neurostrata_list_namespaces.",
                 namespace, e
-            )
+            );
         }
     };
     let statuses = task_statuses(&memories);
@@ -6908,12 +7125,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     }
     if let Some(who) = &assignee_filter {
         tasks.retain(|m| {
-            m.payload
-                .metadata
-                .get("task")
-                .and_then(|t| t.get("assignee"))
-                .and_then(|a| a.as_str())
-                == Some(who.as_str())
+            claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
         });
     }
     if !include_retired {
@@ -7267,14 +7479,14 @@ pub async fn handle_task_complete(
                     Some(t) => match check_title_redacted(t, &mut redactions) {
                         Ok(v) => v,
                         Err(e) => {
-                            return Err(format!("ERROR: follow_up_tasks[{}].title: {}", i, e))
+                            return Err(format!("ERROR: follow_up_tasks[{}].title: {}", i, e));
                         }
                     },
                     None => {
                         return Err(format!(
                             "ERROR: follow_up_tasks[{}] requires a non-empty 'title'.",
                             i
-                        ))
+                        ));
                     }
                 };
                 let description = item
@@ -7289,7 +7501,7 @@ pub async fn handle_task_complete(
                         return Err(format!(
                             "ERROR: follow_up_tasks[{}].task_type '{}' invalid.",
                             i, t
-                        ))
+                        ));
                     }
                 };
                 let priority = match item.get("priority") {
@@ -7303,7 +7515,7 @@ pub async fn handle_task_complete(
                         return Err(format!(
                             "ERROR: follow_up_tasks[{}].priority must be an integer 0-4.",
                             i
-                        ))
+                        ));
                     }
                 };
                 let labels = match string_list(item, "labels") {
@@ -7387,10 +7599,10 @@ pub async fn handle_task_complete(
                         return Err(format!(
                             "ERROR: no memory with id '{}' in namespace '{}' to link.",
                             link_id, namespace
-                        ))
+                        ));
                     }
                     Err(e) => {
-                        return Err(format!("ERROR: could not read memory '{}': {}", link_id, e))
+                        return Err(format!("ERROR: could not read memory '{}': {}", link_id, e));
                     }
                 };
             if effective_link_id == id {
@@ -7422,6 +7634,15 @@ pub async fn handle_task_complete(
                     effective_link_id
                 ));
             }
+            let now_ts = chrono::Utc::now().timestamp();
+            if gate::is_retired(&payload.metadata, now_ts)
+                || crate::store::ladybug::is_retired_at(&payload.metadata, now_ts)
+            {
+                return Err(format!(
+                    "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction.",
+                    effective_link_id
+                ));
+            }
             let declared = payload.metadata.get("extracted_from").cloned();
             let mut arr: Vec<Value> = match declared {
                 None => Vec::new(),
@@ -7430,7 +7651,7 @@ pub async fn handle_task_complete(
                     return Err(format!(
                         "ERROR: memory '{}' has a malformed 'extracted_from' (it must be an array of task ids).",
                         effective_link_id
-                    ))
+                    ));
                 }
             };
             // Capture the original payload before mutation so RowFingerprint CAS
@@ -7513,7 +7734,7 @@ pub async fn handle_task_complete(
                     return Err(format!(
                         "The `memory` argument needs a non-empty `content`: {}",
                         blocked_message(&id)
-                    ))
+                    ));
                 }
             };
             let memory_type = mem
@@ -7533,7 +7754,15 @@ pub async fn handle_task_complete(
                     )
                 }
             };
-            if gate::is_retired(&meta, chrono::Utc::now().timestamp()) {
+            // Caller-supplied exact_edge_targets must not suppress AC4 precheck.
+            // Only vault-sync sets this on its own rows.
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("exact_edge_targets");
+            }
+            let now_ts = chrono::Utc::now().timestamp();
+            if gate::is_retired(&meta, now_ts)
+                || crate::store::ladybug::is_retired_at(&meta, now_ts)
+            {
                 return Err(format!(
                     "BLOCKED (Lock 2): inline memory for task '{id}' is already retired or expired and cannot satisfy Lock 2 extraction."
                 ));
@@ -7646,6 +7875,12 @@ pub async fn handle_task_complete(
                 .await
             {
                 for ec in exact_candidates {
+                    let now_ts = chrono::Utc::now().timestamp();
+                    if gate::is_retired(&ec.payload.metadata, now_ts)
+                        || crate::store::ladybug::is_retired_at(&ec.payload.metadata, now_ts)
+                    {
+                        continue;
+                    }
                     // Reuse only a candidate whose canonical identity matches;
                     // a same-text row of a different type/location is not the
                     // requested lesson, so it is skipped (the lesson is written
@@ -7677,7 +7912,9 @@ pub async fn handle_task_complete(
             if let Some(candidate) = blocked_candidate {
                 return Err(format!(
                     "ERROR: extraction was blocked by dedup ({:?}). The lesson matches an existing memory '{}'. Retry neurostrata_task_complete with link_memory_id: \"{}\" instead of memory.content, or pass a materially different content.",
-                    crate::judgment::policy::DedupDecision::BlockedExact, candidate, candidate
+                    crate::judgment::policy::DedupDecision::BlockedExact,
+                    candidate,
+                    candidate
                 ));
             }
             if let Some(existing_id) = linked_existing {
@@ -7962,17 +8199,15 @@ pub async fn handle_task_complete(
 
     // The completing session travels into the "done" history entry: without
     // it the claim/exclusivity trail stops at the finish line.
-    let caller_session = caller_session.clone().or_else(|| {
-        task.task_field("session_id")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-    });
+    let caller_session = caller_session
+        .clone()
+        .or_else(|| task.claim_fields().session_id.map(String::from));
 
     // With the edge in place the ExtractionRequired guard is satisfied.
     let from_status = task.status();
     let actor = task
-        .task_field("assignee")
-        .and_then(|v| v.as_str())
+        .claim_fields()
+        .assignee
         .unwrap_or("unknown")
         .to_string();
     let ctx = Ctx {
@@ -7985,6 +8220,22 @@ pub async fn handle_task_complete(
         Ok(done) => done,
         Err(e) => return Err(format!("ERROR: {}", e)),
     };
+    // The holder's own completion is its last call on the lease.
+    if let Some(caller) = arg_str(&args, "session_id") {
+        claim::touch(
+            task_obj_mut(&mut completed.payload),
+            caller,
+            chrono::Utc::now().timestamp(),
+            &machine::timestamp(),
+        );
+    }
+    // The finished claim stays readable; the done row keeps the old fields,
+    // as on main, for the readers that list who finished it.
+    claim::end_held(
+        task_obj_mut(&mut completed.payload),
+        claim::EndReason::Completed,
+        &machine::timestamp(),
+    );
     if let Some(meta) = completed.payload.metadata.as_object_mut() {
         if let Some(t) = meta.get_mut("task").and_then(|v| v.as_object_mut()) {
             t.insert("resolution".to_string(), json!(resolution));
@@ -8249,8 +8500,8 @@ pub async fn handle_task_complete(
         .to_string();
     let session_for_receipt = caller_session.clone().unwrap_or_else(|| {
         completed
-            .task_field("session_id")
-            .and_then(|v| v.as_str())
+            .claim_fields()
+            .session_id
             .unwrap_or("")
             .to_string()
     });
@@ -8553,12 +8804,8 @@ pub fn snapshot_prefix(memories: &[SearchResult]) -> String {
     if !claimed.is_empty() {
         out.push_str("Claimed (finish or release before pushing):\n");
         for m in claimed {
-            let assignee = m
-                .payload
-                .metadata
-                .get("task")
-                .and_then(|t| t.get("assignee"))
-                .and_then(|v| v.as_str())
+            let assignee = claim::legacy_view_of(m.payload.metadata.get("task"))
+                .assignee
                 .unwrap_or("unknown");
             out.push_str(&format!(
                 "  - {} {} ({})\n",
@@ -13465,7 +13712,9 @@ exit 0
         let fields = build_dispatch_receipt(
             "evt-c15-worktree".to_string(),
             1,
-            "session-unmatched".to_string(),
+            // No session: a session holding nothing gets no task, so only a
+            // sessionless call takes the folder's task.
+            String::new(),
             ns.to_string(),
             "neurostrata_locate".to_string(),
             "q",
@@ -16694,10 +16943,7 @@ exit 0
         )
         .await;
 
-        // Age the claim past the staleness window.
-        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-        payload.metadata["task"]["updated_at"] = json!("2020-01-01T00:00:00Z");
-        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+        age_claim(&store, &id).await;
 
         let takeover = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
@@ -16728,6 +16974,624 @@ exit 0
             "the release says why: {:?}",
             history[1]["note"]
         );
+    }
+
+    async fn stored_task(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        let (_, payload) = store.get("MyProj", id).await.unwrap().unwrap();
+        payload.metadata["task"].clone()
+    }
+
+    /// Ages the claim past the staleness window: the task's last update and
+    /// the holder's `seen_at`, whichever the row's liveness follows.
+    async fn age_claim(store: &Arc<dyn VectorStore>, id: &str) {
+        edit_task(store, id, |t| {
+            t["updated_at"] = json!("2020-01-01T00:00:00Z");
+            if t["claim"].is_object() {
+                t["claim"]["seen_at"] = json!("2020-01-01T00:00:00Z");
+            }
+        })
+        .await;
+    }
+
+    async fn edit_task(store: &Arc<dyn VectorStore>, id: &str, edit: impl FnOnce(&mut Value)) {
+        let (vector, mut payload) = store.get("MyProj", id).await.unwrap().unwrap();
+        edit(&mut payload.metadata["task"]);
+        store.upsert("MyProj", id, vector, payload).await.unwrap();
+    }
+
+    fn secs_ago(stamp: &Value) -> i64 {
+        let at = chrono::DateTime::parse_from_rfc3339(stamp.as_str().expect("a timestamp"))
+            .expect("rfc3339");
+        chrono::Utc::now().timestamp() - at.timestamp()
+    }
+
+    fn stamp_secs_ago(secs: i64) -> Value {
+        let at = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp() - secs, 0)
+            .unwrap()
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        json!(at)
+    }
+
+    async fn read_task(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        let reply =
+            handle_task_get(json!({ "id": id, "namespace": "MyProj" }), store.clone()).await;
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    async fn claim_as(store: &Arc<dyn VectorStore>, id: &str, session: &str) -> String {
+        handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": format!("agent-{session}"),
+                    "session_id": session }),
+            store.clone(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_claim_writes_the_lease() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let reply: Value = serde_json::from_str(
+            &handle_task_claim(
+                json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a",
+                        "session_id": "ses_a", "branch": "feat/lease" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let task = stored_task(&store, &id).await;
+        let lease = &task["claim"];
+        assert_eq!(lease["holder"]["session_id"], "ses_a", "{task}");
+        assert!(lease["ended"].is_null(), "{task}");
+        assert_eq!(lease["branch"], "feat/lease");
+        assert_eq!(lease["branch"], task["branch"]);
+        assert_eq!(lease["worktree"], task["worktree"]);
+        assert_eq!(lease["claimed_at"], lease["seen_at"]);
+        assert!(secs_ago(&lease["seen_at"]) < 60, "{task}");
+        assert_eq!(lease["history"], json!([]), "{task}");
+        assert_eq!(task["session_id"], "ses_a");
+        assert_eq!(task["assignee"], "agent-a");
+        assert_eq!(reply["claim"]["holder"]["session_id"], "ses_a", "{reply}");
+        assert_eq!(reply["claim"]["live"], true, "{reply}");
+    }
+
+    /// Liveness follows the holder's `seen_at`: a note by another session
+    /// moves the task's `updated_at` but keeps no one's claim alive.
+    #[tokio::test]
+    async fn a_note_from_another_session_does_not_block_takeover() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let aged = stamp_secs_ago(2 * 3600);
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = aged.clone();
+            t["claim"]["claimed_at"] = aged.clone();
+            t["updated_at"] = aged.clone();
+        })
+        .await;
+        let note = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "looked at it",
+                    "session_id": "ses_c" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!note.starts_with("ERROR"), "{note}");
+        let task = stored_task(&store, &id).await;
+        // The note was saved: it is on the record and moved the task's clock...
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["note"], "looked at it", "{note} {task}");
+        assert!(secs_ago(&task["updated_at"]) < 60, "{note} {task}");
+        // ...and left the holder's lease where it was.
+        assert_eq!(task["claim"]["seen_at"], aged, "{task}");
+
+        let takeover = claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{takeover}");
+        assert_eq!(task["claim"]["history"][0]["holder"]["session_id"], "ses_a");
+        assert_eq!(task["claim"]["history"][0]["ended"]["reason"], "stale");
+    }
+
+    /// A refusal measures the claim by the clock that keeps it live: the
+    /// holder's last call, not the task's last update.
+    #[tokio::test]
+    async fn a_refusal_names_the_holders_last_call() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = stamp_secs_ago(1200);
+        })
+        .await;
+        let refused = claim_as(&store, &id, "ses_b").await;
+        assert!(refused.starts_with("ERROR"), "{refused}");
+        // A second can pass between the stamp and the refusal on a busy
+        // machine, so allow a few seconds over the stamped age.
+        let secs: u64 = refused
+            .split("the holder's last call was ")
+            .nth(1)
+            .and_then(|rest| rest.split("s ago").next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no holder's last call in: {refused}"));
+        assert!((1200..=1210).contains(&secs), "{refused}");
+        assert!(!refused.contains("without an update"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn the_holders_session_revives_its_ended_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let claimed_at = json!("2026-01-01T00:00:00Z");
+        // The holder's session ended while the task stayed in progress; an
+        // ended claim keeps no compatibility copy of the holder.
+        edit_task(&store, &id, |t| {
+            t["claim"]["claimed_at"] = claimed_at.clone();
+            t["claim"]["seen_at"] = stamp_secs_ago(600);
+            t["claim"]["ended"] = json!({
+                "reason": "session_ended",
+                "at": stamp_secs_ago(300),
+                "by": { "session_id": "ses_a" }
+            });
+            t.as_object_mut().unwrap().remove("session_id");
+        })
+        .await;
+
+        let reply = claim_as(&store, &id, "ses_a").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{reply}");
+        assert!(task["claim"]["ended"].is_null(), "{reply} {task}");
+        assert_eq!(task["claim"]["claimed_at"], claimed_at, "{task}");
+        assert!(secs_ago(&task["claim"]["seen_at"]) < 60, "{task}");
+        assert_eq!(task["claim"]["history"], json!([]), "{task}");
+        assert_eq!(task["session_id"], "ses_a", "{task}");
+    }
+
+    #[tokio::test]
+    async fn release_and_completion_end_the_claim_with_history() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "open",
+                    "note": "handing back", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "open", "{reply}");
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+        for key in ["assignee", "session_id", "branch", "worktree"] {
+            assert!(task.get(key).is_none(), "{key} stays after release: {task}");
+        }
+
+        // The released claim moves into history when the next holder claims.
+        claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        let lease = &task["claim"];
+        assert_eq!(lease["holder"]["session_id"], "ses_b", "{task}");
+        assert_eq!(lease["history"][0]["holder"]["session_id"], "ses_a");
+        assert_eq!(lease["history"][0]["ended"]["reason"], "released");
+
+        // Completion ends the claim and keeps it, and the compatibility
+        // copies stay on the done row as on main.
+        complete_with_lesson(&store, &id).await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "done", "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "completed", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        assert_eq!(task["claim"]["history"].as_array().unwrap().len(), 1);
+        assert_eq!(task["session_id"], "ses_b", "{task}");
+        assert_eq!(task["assignee"], "agent-ses_b", "{task}");
+    }
+
+    /// Reopening a done task and moving it back to in progress gives the
+    /// session a live lease again; the completed claim goes to history
+    /// instead of leaving the row on the task-update clock.
+    #[tokio::test]
+    async fn resuming_a_reopened_task_renews_the_lease() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        complete_with_lesson(&store, &id).await;
+        for (status, note) in [
+            ("open", "reopened: one more fix"),
+            ("in_progress", "resuming"),
+        ] {
+            let reply = handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "status": status,
+                        "note": note, "session_id": "ses_a" }),
+                emb(),
+                store.clone(),
+            )
+            .await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+        }
+        let task = stored_task(&store, &id).await;
+        let lease = &task["claim"];
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(lease["holder"]["session_id"], "ses_a", "{task}");
+        assert!(lease["ended"].is_null(), "{task}");
+        assert!(secs_ago(&lease["seen_at"]) < 60, "{task}");
+        assert_eq!(
+            lease["history"][0]["ended"]["reason"], "completed",
+            "{task}"
+        );
+        assert_eq!(read_task(&store, &id).await["claim"]["live"], true);
+
+        // Its liveness is the holder's lease again: another session's note
+        // does not keep an expired one alive.
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = stamp_secs_ago(2 * 3600);
+        })
+        .await;
+        handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "looked at it",
+                    "session_id": "ses_c" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let takeover = claim_as(&store, &id, "ses_b").await;
+        assert!(!takeover.starts_with("ERROR"), "{takeover}");
+        assert_eq!(
+            stored_task(&store, &id).await["claim"]["holder"]["session_id"],
+            "ses_b"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stale_takeover_records_the_stale_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        age_claim(&store, &id).await;
+        claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        let lease = &task["claim"];
+        assert_eq!(lease["holder"]["session_id"], "ses_b", "{task}");
+        assert!(lease["ended"].is_null(), "{task}");
+        assert_eq!(lease["claimed_at"], lease["seen_at"]);
+        assert!(secs_ago(&lease["claimed_at"]) < 60, "{task}");
+        assert_eq!(lease["history"][0]["holder"]["session_id"], "ses_a");
+        assert_eq!(lease["history"][0]["ended"]["reason"], "stale", "{task}");
+    }
+
+    /// The stale holder's record says who took the task over, for a caller
+    /// with a session and for one without.
+    #[tokio::test]
+    async fn a_stale_takeover_names_who_took_over() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        age_claim(&store, &id).await;
+        claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        let ended = &task["claim"]["history"][0]["ended"];
+        assert_eq!(ended["reason"], "stale", "{task}");
+        assert_eq!(ended["by"]["session_id"], "ses_b", "{task}");
+
+        let other = create_task(&store, "MyProj", "other work", 2).await;
+        claim_as(&store, &other, "ses_a").await;
+        age_claim(&store, &other).await;
+        let reply = claim_as(&store, &other, "unknown").await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &other).await;
+        let ended = &task["claim"]["ended"];
+        assert_eq!(ended["reason"], "stale", "{task}");
+        assert_eq!(ended["by"]["session_id"], "unknown", "{task}");
+    }
+
+    #[tokio::test]
+    async fn task_update_to_in_progress_writes_a_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let with_session = create_task(&store, "MyProj", "claimed by update", 2).await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": with_session, "status": "in_progress",
+                    "session_id": "ses_u", "assignee": "agent-u", "note": "starting" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let task = stored_task(&store, &with_session).await;
+        assert_eq!(
+            task["claim"]["holder"]["session_id"], "ses_u",
+            "{reply} {task}"
+        );
+        assert_eq!(task["claim"]["claimed_at"], task["claim"]["seen_at"]);
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+        assert_eq!(task["session_id"], "ses_u");
+        assert_eq!(task["assignee"], "agent-u");
+        // The move's history entry is the caller's, as on main.
+        let last = task["history"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["to"], "in_progress", "{task}");
+        assert_eq!(last["note"], "starting", "{task}");
+
+        let without = create_task(&store, "MyProj", "moved without a session", 2).await;
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": without, "status": "in_progress",
+                    "assignee": "agent-v" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let task = stored_task(&store, &without).await;
+        assert_eq!(task["status"], "in_progress", "{reply} {task}");
+        assert_eq!(task["assignee"], "agent-v");
+        assert!(task.get("claim").is_none(), "{task}");
+        assert!(task.get("session_id").is_none(), "{task}");
+    }
+
+    #[tokio::test]
+    async fn task_get_shows_the_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let read = read_task(&store, &id).await;
+        assert!(read["claim"].is_null(), "{read}");
+        assert!(read.get("claim").is_some(), "{read}");
+
+        claim_as(&store, &id, "ses_a").await;
+        let read = read_task(&store, &id).await;
+        let lease = &read["claim"];
+        assert_eq!(lease["holder"]["session_id"], "ses_a", "{read}");
+        assert_eq!(lease["live"], true, "{read}");
+        assert_eq!(lease["claimed_at"], lease["seen_at"], "{read}");
+        assert!(lease["ended"].is_null(), "{read}");
+        assert_eq!(lease["history"], json!([]), "{read}");
+        // The task summary is unchanged beside it.
+        assert_eq!(read["task"]["status"], "in_progress", "{read}");
+
+        age_claim(&store, &id).await;
+        assert_eq!(read_task(&store, &id).await["claim"]["live"], false);
+
+        handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "open",
+                    "note": "done for now", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["claim"]["live"], false, "{read}");
+        assert_eq!(read["claim"]["ended"]["reason"], "released", "{read}");
+    }
+
+    /// The holder's repeat claim renews `seen_at`, at most once per
+    /// `SEEN_AT_REFRESH_SECS`, and never moves `claimed_at`.
+    #[tokio::test]
+    async fn a_repeat_claim_by_the_holder_renews_seen_at() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let claimed_at = stamp_secs_ago(3 * 3600);
+        let recent = stamp_secs_ago(100);
+        edit_task(&store, &id, |t| {
+            t["claim"]["claimed_at"] = claimed_at.clone();
+            t["claim"]["seen_at"] = recent.clone();
+        })
+        .await;
+        let reply: Value = serde_json::from_str(&claim_as(&store, &id, "ses_a").await).unwrap();
+        assert_eq!(reply["note"], "already claimed by this session", "{reply}");
+        assert_eq!(reply["claim"]["holder"]["session_id"], "ses_a", "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["seen_at"], recent, "renewed too soon: {task}");
+
+        let due = stamp_secs_ago(super::claim::SEEN_AT_REFRESH_SECS + 100);
+        edit_task(&store, &id, |t| t["claim"]["seen_at"] = due.clone()).await;
+        claim_as(&store, &id, "ses_a").await;
+        let task = stored_task(&store, &id).await;
+        assert!(
+            secs_ago(&task["claim"]["seen_at"]) < 60,
+            "not renewed: {task}"
+        );
+        assert_eq!(task["claim"]["claimed_at"], claimed_at, "{task}");
+        assert_eq!(task["claim"]["history"], json!([]), "{task}");
+        assert_eq!(task["status"], "in_progress");
+    }
+
+    /// A row claimed before claim objects existed keeps main's rules until it
+    /// is claimed again: liveness by the task's last update, and a repeat
+    /// claim by its holder leaves the row as it is.
+    #[tokio::test]
+    async fn a_legacy_row_claims_as_on_main() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("in_progress");
+            t["assignee"] = json!("agent-a");
+            t["session_id"] = json!("ses_a");
+            t["branch"] = json!("feat/old");
+            t["worktree"] = json!("/old/tree");
+            t["updated_at"] = stamp_secs_ago(60);
+        })
+        .await;
+        let before = stored_task(&store, &id).await;
+
+        let repeat: Value = serde_json::from_str(&claim_as(&store, &id, "ses_a").await).unwrap();
+        assert_eq!(
+            repeat["note"], "already claimed by this session",
+            "{repeat}"
+        );
+        assert_eq!(repeat["claim"]["holder"]["session_id"], "ses_a", "{repeat}");
+        assert_eq!(stored_task(&store, &id).await, before);
+
+        let refused = claim_as(&store, &id, "ses_b").await;
+        assert!(refused.starts_with("ERROR:"), "{refused}");
+        assert!(refused.contains("claimed by agent-a"), "{refused}");
+        assert_eq!(stored_task(&store, &id).await, before);
+
+        edit_task(&store, &id, |t| t["updated_at"] = stamp_secs_ago(2 * 3600)).await;
+        let takeover = claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["session_id"], "ses_b", "{takeover} {task}");
+        assert_eq!(task["assignee"], "agent-ses_b");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        assert_eq!(task["claim"]["history"][0]["holder"]["session_id"], "ses_a");
+        assert_eq!(task["claim"]["history"][0]["ended"]["reason"], "stale");
+    }
+
+    /// An older daemon claims through the fields only: a released claim
+    /// object beside them does not make that live claim takeable.
+    #[tokio::test]
+    async fn a_field_only_claim_beside_an_ended_object_is_refused() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "status": "open",
+                    "note": "handing back", "session_id": "ses_a" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("in_progress");
+            t["assignee"] = json!("agent-c");
+            t["session_id"] = json!("ses_c");
+            t["updated_at"] = stamp_secs_ago(60);
+        })
+        .await;
+        let refused = claim_as(&store, &id, "ses_b").await;
+        assert!(refused.starts_with("ERROR:"), "{refused}");
+        assert!(refused.contains("claimed by agent-c"), "{refused}");
+        let repeat: Value = serde_json::from_str(&claim_as(&store, &id, "ses_c").await).unwrap();
+        assert_eq!(
+            repeat["note"], "already claimed by this session",
+            "{repeat}"
+        );
+        assert_eq!(repeat["claim"]["holder"]["session_id"], "ses_c", "{repeat}");
+        assert_eq!(
+            repeat["claim"]["history"][0]["holder"]["session_id"],
+            "ses_a"
+        );
+    }
+
+    /// The holder's own note renews its lease once due; another session's
+    /// note never does.
+    #[tokio::test]
+    async fn the_holders_own_note_renews_seen_at() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let old = stamp_secs_ago(super::claim::SEEN_AT_REFRESH_SECS + 1);
+        edit_task(&store, &id, |t| t["claim"]["seen_at"] = old.clone()).await;
+        let note = |session: &'static str| {
+            handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "note": "progress",
+                        "session_id": session }),
+                emb(),
+                store.clone(),
+            )
+        };
+        note("ses_c").await;
+        assert_eq!(stored_task(&store, &id).await["claim"]["seen_at"], old);
+        note("ses_a").await;
+        let task = stored_task(&store, &id).await;
+        assert!(
+            secs_ago(&task["claim"]["seen_at"]) < 60,
+            "not renewed: {task}"
+        );
+    }
+
+    /// Only an in-progress row's claim is live: a legacy done row that still
+    /// names its holder shows it, not live.
+    #[tokio::test]
+    async fn a_done_rows_claim_is_not_live() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        edit_task(&store, &id, |t| {
+            t["status"] = json!("done");
+            t["session_id"] = json!("ses_a");
+            t["updated_at"] = stamp_secs_ago(60);
+        })
+        .await;
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["claim"]["holder"]["session_id"], "ses_a", "{read}");
+        assert_eq!(read["claim"]["live"], false, "{read}");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_session_claims_as_on_main_without_a_claim_object() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        handle_task_claim(
+            json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "unknown" }),
+            store.clone(),
+        )
+        .await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["session_id"], "unknown", "{task}");
+        assert_eq!(task["assignee"], "agent-a");
+        assert!(task.get("claim").is_none(), "{task}");
+    }
+
+    /// A caller without a session is judged by the same clock as any other:
+    /// the claim object's `seen_at`, not the task's last update.
+    #[tokio::test]
+    async fn a_sessionless_claim_follows_the_holders_seen_at() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        // The holder renewed its lease; the task row is two hours old.
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = stamp_secs_ago(100);
+            t["updated_at"] = stamp_secs_ago(2 * 3600);
+        })
+        .await;
+        let before = stored_task(&store, &id).await;
+        let refused = claim_as(&store, &id, "unknown").await;
+        assert!(refused.starts_with("ERROR:"), "{refused}");
+        assert!(refused.contains("claimed by agent-ses_a"), "{refused}");
+        assert_eq!(stored_task(&store, &id).await, before);
+
+        // Another session's note keeps the row fresh, but the lease expired.
+        edit_task(&store, &id, |t| {
+            t["claim"]["seen_at"] = stamp_secs_ago(2 * 3600);
+            t["updated_at"] = stamp_secs_ago(60);
+        })
+        .await;
+        let takeover = claim_as(&store, &id, "unknown").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{takeover} {task}");
+        assert_eq!(task["session_id"], "unknown", "{takeover} {task}");
+        assert_eq!(task["assignee"], "agent-unknown", "{task}");
+    }
+
+    /// A caller without a session writes main's fields, and the claim
+    /// object's record of earlier holders stays.
+    #[tokio::test]
+    async fn a_sessionless_takeover_keeps_the_claim_history() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        age_claim(&store, &id).await;
+        let takeover = claim_as(&store, &id, "unknown").await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["session_id"], "unknown", "{takeover} {task}");
+        let read = read_task(&store, &id).await;
+        let lease = &read["claim"];
+        assert_eq!(lease["holder"]["session_id"], "unknown", "{read}");
+        assert_eq!(
+            lease["history"][0]["holder"]["session_id"], "ses_a",
+            "{read}"
+        );
+        assert_eq!(lease["history"][0]["ended"]["reason"], "stale", "{read}");
+
+        // The next session's claim carries the whole record on.
+        age_claim(&store, &id).await;
+        let next = claim_as(&store, &id, "ses_b").await;
+        let task = stored_task(&store, &id).await;
+        let lease = &task["claim"];
+        assert_eq!(lease["holder"]["session_id"], "ses_b", "{next} {task}");
+        let history = lease["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2, "{task}");
+        assert_eq!(history[0]["holder"]["session_id"], "ses_a");
+        assert_eq!(history[1]["holder"]["session_id"], "unknown");
+        assert_eq!(history[1]["ended"]["reason"], "stale");
     }
 
     /// Claims are exclusive per session, so the session holding a task wrote
@@ -16813,9 +17677,7 @@ exit 0
         let list_sizes = (text.len(), full_text.len());
 
         // A fresh claim by a new session after the holder went stale: whole.
-        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-        payload.metadata["task"]["updated_at"] = json!("2020-01-01T00:00:00Z");
-        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+        age_claim(&store, &id).await;
         let text = handle_task_claim(
             json!({ "namespace": "MyProj", "id": id, "assignee": "agent-b", "session_id": "ses_b" }),
             store.clone(),
@@ -16957,10 +17819,7 @@ exit 0
         claim("ses_a", &old).await;
         assert_eq!(session(&old)["task_id"], json!(id), "{}", session(&old));
 
-        // Age the claim past the staleness window.
-        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
-        payload.metadata["task"]["updated_at"] = json!("2020-01-01T00:00:00Z");
-        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+        age_claim(&store, &id).await;
 
         let takeover = claim("ses_b", &new).await;
         assert!(takeover.contains("in_progress"), "{}", takeover);
@@ -19953,6 +20812,102 @@ exit 0
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0].as_str(), Some(mem_id.as_str()));
         assert_eq!(status_of(&store, "MyProj", &id).await, Status::Done);
+    }
+
+    /// Lock 2 (Path 2): linking a retired or superseded memory must not satisfy extraction.
+    #[tokio::test]
+    async fn task_complete_rejects_retired_or_superseded_linked_memory() {
+        let store = store_with_namespace("MyProj").await;
+
+        // Retired by past valid_to.
+        let id_retired = create_task(&store, "MyProj", "work a", 2).await;
+        claim(&store, &id_retired).await;
+        let retired_mem =
+            put_decision(&store, "fact", "retired lesson", json!({ "valid_to": 1 })).await;
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id_retired,
+                "reason": "done",
+                "link_memory_id": retired_mem
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("retired linked memory must be rejected");
+        assert!(
+            err.contains("BLOCKED (Lock 2)"),
+            "expected Lock 2 block, got: {err}"
+        );
+        assert_eq!(
+            status_of(&store, "MyProj", &id_retired).await,
+            Status::InProgress
+        );
+
+        // Superseded by non-empty superseded_by.
+        let id_superseded = create_task(&store, "MyProj", "work b", 2).await;
+        claim(&store, &id_superseded).await;
+        let superseded_mem = put_decision(
+            &store,
+            "fact",
+            "superseded lesson",
+            json!({ "superseded_by": "mem-newer" }),
+        )
+        .await;
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id_superseded,
+                "reason": "done",
+                "link_memory_id": superseded_mem
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("superseded linked memory must be rejected");
+        assert!(
+            err.contains("BLOCKED (Lock 2)"),
+            "expected Lock 2 block, got: {err}"
+        );
+        assert_eq!(
+            status_of(&store, "MyProj", &id_superseded).await,
+            Status::InProgress
+        );
+
+        // Inline memory carrying superseded_by (no valid_to) must also be rejected.
+        let id_inline = create_task(&store, "MyProj", "work c", 2).await;
+        claim(&store, &id_inline).await;
+        let err = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id_inline,
+                "reason": "done",
+                "memory": {
+                    "content": "inline superseded lesson",
+                    "metadata": { "superseded_by": "other" }
+                }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect_err("inline superseded memory must be rejected");
+        assert!(
+            err.contains("BLOCKED (Lock 2)"),
+            "expected Lock 2 block for inline superseded_by, got: {err}"
+        );
+        assert_eq!(
+            status_of(&store, "MyProj", &id_inline).await,
+            Status::InProgress
+        );
     }
 
     /// Writes a decision row with the given metadata; returns its id.
@@ -23424,7 +24379,9 @@ exit 0
         assert_eq!(conflicts[0]["existing"], json!("always use podman"));
         assert_eq!(
             conflicts[0]["suggestion"],
-            json!("JavaScript/TypeScript project: install from the lockfile and keep the package scripts (test, lint) green before pushing.")
+            json!(
+                "JavaScript/TypeScript project: install from the lockfile and keep the package scripts (test, lint) green before pushing."
+            )
         );
         assert_eq!(parsed["tasks_created"], json!([]));
         assert_eq!(

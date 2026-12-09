@@ -602,7 +602,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no update for 60 minutes) is released and taken over. The reply lists the memories tied to the task in task_decisions, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. The reply lists the memories tied to the task in task_decisions, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -4156,16 +4156,6 @@ fn receipt_session(args: Option<&Value>) -> String {
     .unwrap_or_else(crate::task::current_session_id)
 }
 
-/// The snapshot's line for a task the caller does not hold: the folder's
-/// latest in-progress task, shown because the caller holds none
-/// (`resolve::fallback_allowed`).
-fn fallback_task_notice(task_id: &str) -> String {
-    format!(
-        "Active task: {task_id} is the folder's latest task, held by another session; \
-         claim or create your own before editing."
-    )
-}
-
 /// Stamp one graph-first lookup on the caller's own in-progress task.
 ///
 /// The shared recorder attributes a lookup to the lowest-id in-progress row in
@@ -4190,8 +4180,15 @@ async fn record_graph_query_for_caller_root(
         return;
     }
     // Legacy queries[] row (+ test ledger entry) without a counter bump.
-    crate::task::record_legacy_query_path(store, namespace, tool_name, query_hint, caller_root)
-        .await;
+    crate::task::record_session_query_path(
+        store,
+        namespace,
+        tool_name,
+        query_hint,
+        caller_root,
+        caller_session,
+    )
+    .await;
 
     let ns = resolve_namespace(store, namespace).await;
     let Ok(rows) = store.list(&ns, None, Some("task")).await else {
@@ -4204,17 +4201,22 @@ async fn record_graph_query_for_caller_root(
             && crate::task::gate::task_status(r) == crate::task::machine::Status::InProgress
     };
     let root = caller_root.map(str::trim).filter(|s| !s.is_empty());
-    // A lookup that names its session is credited to that session's task
-    // (the one resolver); without a session: root > lowest-id fallback.
+    // A lookup that names its session is credited to that session's own task
+    // (the one resolver), or to none; without a session: root > lowest id.
+    // The last tier keeps the one-task (no worktree stamped) case working.
     let session = crate::task::caller_session_id(caller_session);
     let chosen = match session.as_deref() {
         Some(session_id) => {
             let caller = crate::task::resolve::Caller {
                 session_id,
                 folder: root,
+                agent_id: None,
             };
-            crate::task::resolve::active_task_for(&rows, &caller, now, &is_active)
-                .map(|resolved| resolved.row)
+            let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
+            if let Some(row) = own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now)) {
+                crate::task::resolve::renew_seen_at(store, &ns, &row.id, session_id, now).await;
+            }
+            own
         }
         None => root
             .and_then(|w| {
@@ -5781,6 +5783,12 @@ async fn handle_add_memory(
         return rejection.to_string();
     }
 
+    // Caller-supplied exact_edge_targets must not suppress AC4 precheck.
+    // Only vault-sync sets this on its own rows.
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.remove("exact_edge_targets");
+    }
+
     if let Some(locations) = arguments.get("locations").and_then(|l| l.as_array()) {
         let (first_path, first_lines) = first_location(locations);
         location = first_path;
@@ -7125,9 +7133,10 @@ async fn get_snapshot_reading(
     let golden_rules =
         crate::task::collect_golden_rules(&store, namespace, Some(&all_memories)).await;
     let golden_section = crate::task::format_golden_rules_section(&golden_rules);
-    // Set when the caller holds no task and is shown the folder's latest one:
-    // the reply says so, so the session never reads it as its own claim.
-    let mut fallback_task_line = String::new();
+    // A session is shown where its own work stopped: the latest handoff of
+    // the tasks it holds (one it inherited on `/clear` included) and of the
+    // folder's tasks whose claim ended. Absent without a session.
+    let mut handoffs_line = String::new();
     if let Some(root_str) = &inferred_root {
         let is_active = |m: &SearchResult| {
             m.payload.memory_type == "task"
@@ -7138,25 +7147,38 @@ async fn get_snapshot_reading(
                     .and_then(|v| v.as_str())
                     == Some("in_progress")
         };
+        if let Some(session) = session_id.as_deref() {
+            let handoffs =
+                crate::task::session_events::handoffs_for(&all_memories, session, root_str);
+            handoffs_line = format!(
+                "handoffs: {}",
+                serde_json::to_string(&handoffs).unwrap_or_else(|_| "[]".to_string())
+            );
+        }
         let active_task = match session_id.as_deref() {
             Some(session) => {
                 let caller = crate::task::resolve::Caller {
                     session_id: session,
                     folder: Some(root_str),
+                    agent_id: arguments
+                        .get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|a| !a.is_empty()),
                 };
                 // The session file is this folder's: it names only a task
                 // claimed here, even when the caller holds one elsewhere.
                 let here = |m: &SearchResult| {
                     is_active(m) && crate::task::gate::task_in_worktree(m, root_str)
                 };
-                crate::task::resolve::active_task_for(&all_memories, &caller, now, here).map(
-                    |resolved| {
-                        if resolved.held_by_another {
-                            fallback_task_line = fallback_task_notice(&resolved.row.id);
-                        }
-                        resolved.row.id.clone()
-                    },
-                )
+                let own = crate::task::resolve::active_task_for(&all_memories, &caller, here);
+                if let Some(row) =
+                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now))
+                {
+                    crate::task::resolve::renew_seen_at(&store, namespace, &row.id, session, now)
+                        .await;
+                }
+                own.map(|row| row.id.clone())
             }
             None => crate::task::active_task_for_root(&all_memories, root_str, is_active)
                 .map(|m| m.id.clone()),
@@ -7352,52 +7374,17 @@ async fn get_snapshot_reading(
     let doctor_ran = doctor_rows.is_some();
     let doctor_read_failed = trigger && !doctor_ran;
     if let Some(all_memories) = doctor_rows {
-        let known =
-            crate::store::ladybug::KnownIds::new(all_memories.iter().map(|m| m.id.as_str()));
+        let targets =
+            crate::diagnostic::classify::classify_namespace_targets(namespace, &all_memories);
         let mut unqualified_ingested = 0usize;
-        let mut resolvable = 0usize;
-        let mut missing = 0usize;
-        let mut missing_samples: Vec<String> = Vec::new();
         for m in all_memories.iter() {
             if m.payload.user_id == "auto-ingestor"
                 && !crate::parser::ingest::is_qualified(namespace, &m.id)
             {
                 unqualified_ingested += 1;
             }
-            let exact_row = crate::store::ladybug::has_exact_edge_targets(&m.payload.metadata);
-            for edge in crate::store::ladybug::edge_specs(&m.payload.metadata) {
-                if exact_row {
-                    if crate::parser::ingest::exact_target_match(
-                        namespace,
-                        &edge.target_id,
-                        |candidate| known.contains(candidate),
-                    )
-                    .is_none()
-                    {
-                        missing += 1;
-                        missing_samples.push(edge.target_id.clone());
-                    }
-                    continue;
-                }
-                if known.contains(&edge.target_id) {
-                    continue;
-                }
-                match known.resolve(&edge.target_id) {
-                    Some(ref resolved)
-                        if crate::parser::ingest::is_stored_plain_target(
-                            namespace,
-                            exact_row,
-                            &edge.target_id,
-                            resolved,
-                        ) => {}
-                    Some(_) => resolvable += 1,
-                    None => {
-                        missing += 1;
-                        missing_samples.push(edge.target_id.clone());
-                    }
-                }
-            }
         }
+        let mut missing_samples = targets.orphaned_targets.clone();
         // The three smallest, so the sample does not depend on which read
         // the doctor used or the order the store returned its rows.
         missing_samples.sort();
@@ -7431,16 +7418,16 @@ async fn get_snapshot_reading(
                 unqualified_ingested
             ));
         }
-        if resolvable > 0 {
+        if targets.declared > 0 {
             findings.push(format!(
                 "  resolvable declared targets (older form): {}",
-                resolvable
+                targets.declared
             ));
         }
-        if missing > 0 {
+        if targets.orphaned > 0 {
             findings.push(format!(
                 "  declared targets matching nothing: {} (e.g. {})",
-                missing,
+                targets.orphaned,
                 missing_samples.join(", ")
             ));
         }
@@ -7783,8 +7770,8 @@ async fn get_snapshot_reading(
         crate::task::snapshot_readiness::render_readiness_section(&readiness_input);
 
     let mut parts: Vec<String> = vec![task_head.to_string()];
-    if !fallback_task_line.is_empty() {
-        parts.push(fallback_task_line);
+    if !handoffs_line.is_empty() {
+        parts.push(handoffs_line);
     }
     if !hooks_line.is_empty() {
         parts.push(hooks_line.clone());
@@ -11716,11 +11703,8 @@ async fn handle_supersede_memory(
             .and_then(|t| t.get("status"))
             .and_then(|s| s.as_str())
             == Some("in_progress");
-    let claim_assignee = old_payload
-        .metadata
-        .get("task")
-        .and_then(|t| t.get("assignee"))
-        .and_then(|a| a.as_str())
+    let claim_assignee = crate::task::claim::legacy_view_of(old_payload.metadata.get("task"))
+        .assignee
         .unwrap_or("unknown")
         .to_string();
 
@@ -11731,6 +11715,18 @@ async fn handle_supersede_memory(
     let mut carried: Vec<String> = Vec::new();
     let mut new_payload = old_payload.clone();
     new_payload.content = content.to_string();
+    // Caller-supplied exact_edge_targets must not suppress AC4 precheck.
+    // Preserve vault-synced rows' exact-edge marker; strip otherwise.
+    let preserve_exact_edge_targets = old_payload
+        .metadata
+        .get("vault_source")
+        .and_then(|v| v.as_bool())
+        == Some(true);
+    if !preserve_exact_edge_targets {
+        if let Some(obj) = new_payload.metadata.as_object_mut() {
+            obj.remove("exact_edge_targets");
+        }
+    }
     // Locations follow the same wholesale semantics as the pointers below
     // (guinea-pig Option 1: a replacement replaces everything).
     let mut locations_wrote_governs = false;
@@ -14512,25 +14508,23 @@ async fn handle_guard_validate(
                     let caller = crate::task::resolve::Caller {
                         session_id,
                         folder: caller_worktree,
+                        agent_id: arguments
+                            .get("agent_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty()),
                     };
                     named_row
                         .filter(|m| {
                             crate::task::resolve::accepts_named(
                                 &memories,
                                 &caller,
-                                now,
                                 in_progress,
                                 &m.id,
                             )
                         })
                         .or_else(|| {
-                            crate::task::resolve::active_task_for(
-                                &memories,
-                                &caller,
-                                now,
-                                in_progress,
-                            )
-                            .map(|resolved| resolved.row)
+                            crate::task::resolve::active_task_for(&memories, &caller, in_progress)
                         })
                 }
                 None => named_row.or_else(|| {
@@ -14541,6 +14535,20 @@ async fn handle_guard_validate(
                     })
                 }),
             };
+            // The holder's own guard call keeps its lease.
+            if let (Some(session_id), Some(row)) = (caller_session, active_task_row) {
+                let caller = crate::task::resolve::Caller {
+                    session_id,
+                    folder: caller_worktree,
+                    agent_id: None,
+                };
+                if crate::task::resolve::renewal_due(row, &caller, now) {
+                    crate::task::resolve::renew_seen_at(
+                        &store, &namespace, &row.id, session_id, now,
+                    )
+                    .await;
+                }
+            }
             let active_task_id = active_task_row.map(|m| m.id.as_str());
             let session_id = arguments
                 .get("session_id")
@@ -14552,10 +14560,7 @@ async fn handle_guard_validate(
             // preflight passes when an InProgress task exists in the namespace.
             let effective_session_id: String = if session_id.is_empty() || session_id == "unknown" {
                 active_task_row
-                    .and_then(|m| m.payload.metadata.get("task"))
-                    .and_then(|t| t.get("session_id"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.trim().is_empty())
+                    .and_then(crate::task::claim::holder_session)
                     .map(String::from)
                     .unwrap_or_default()
             } else {
@@ -22416,6 +22421,81 @@ mod tests {
         assert!(reply.contains("missing"), "{}", reply);
     }
 
+    /// Regression (Sourcery PRRT_kwDOSGVZFM7BeGng): caller-supplied
+    /// `exact_edge_targets` must be stripped so AC4 still classifies a fixable
+    /// declared target as declared (blocking), not orphaned.
+    #[tokio::test]
+    async fn add_memory_strips_caller_exact_edge_targets_so_ac4_catches_declared_target() {
+        let dir = std::env::temp_dir().join(format!("ns-add-exact-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("probe").await.expect("create the schema");
+
+        // Seed a generation-qualified ingested node so the unqualified target is
+        // resolvable but not a stored plain/exact-edge materialized row.
+        let node_id = "probe::7::src/lib.rs";
+        let node_payload = MemoryPayload {
+            content: "fn lib()".to_string(),
+            user_id: "auto-ingestor".to_string(),
+            memory_type: "file".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({}),
+        };
+        let vector = Arc::new(StubEmbedder).embed("fn lib()").await.unwrap();
+        store
+            .upsert("probe", node_id, vector, node_payload)
+            .await
+            .expect("seed node");
+
+        let reply = handle_add_memory(
+            serde_json::json!({
+                "content": "rule governing lib",
+                "namespace": "probe",
+                "metadata": {
+                    "governs": ["probe::src/lib.rs"],
+                    "exact_edge_targets": true
+                }
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.contains("Memory ID:"), "{}", reply);
+        let mem_id = reply
+            .lines()
+            .find_map(|l| l.strip_prefix("Memory ID: "))
+            .expect("memory id in reply")
+            .trim()
+            .to_string();
+
+        let (_, saved) = store.get("probe", &mem_id).await.unwrap().unwrap();
+        assert!(
+            saved.metadata.get("exact_edge_targets").is_none(),
+            "caller-supplied exact_edge_targets must be stripped: {:?}",
+            saved.metadata
+        );
+
+        let all = store.list("probe", None, None).await.unwrap();
+        let targets = crate::diagnostic::classify::classify_namespace_targets("probe", &all);
+        // Caller flag stripped; system may materialize the edge itself, but the
+        // target must never be misclassified as orphaned/lost by AC4.
+        assert_eq!(
+            targets.orphaned, 0,
+            "must not be misclassified orphaned: {:?}",
+            targets
+        );
+        assert!(
+            targets.declared == 1 || targets.materialized == 1,
+            "AC4 must catch target (declared or system-materialized), not lose it: {:?}",
+            targets
+        );
+    }
+
     /// End to end through the handlers an agent calls: a ruling note gets the
     /// nudge, the memory the nudge asks for is saved with add_memory, and
     /// completing the task it waits on lists that memory.
@@ -28550,6 +28630,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_doctor_does_not_report_a_stored_plain_target() {
+        let dir = std::env::temp_dir().join(format!("ns-snap-doc-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init("ns").await.expect("create the schema");
+
+        // Ingested node (generation-qualified id).
+        let node = crate::traits::MemoryPayload {
+            content: "fn x()".to_string(),
+            user_id: "auto-ingestor".to_string(),
+            memory_type: "file".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({}),
+        };
+        let vec = Arc::new(StubEmbedder).embed("fn x()").await.unwrap();
+        store
+            .upsert("ns", "ns::3::src/x.rs", vec, node)
+            .await
+            .unwrap();
+
+        // Rule points at the plain own-namespace target (stored form).
+        let rule = crate::traits::MemoryPayload {
+            content: "governs x".to_string(),
+            user_id: "agent".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "governs": ["ns::src/x.rs"] }),
+        };
+        let vec2 = Arc::new(StubEmbedder).embed("governs x").await.unwrap();
+        store.upsert("ns", "rule-1", vec2, rule).await.unwrap();
+
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "ns" }), store)
+            .await
+            .expect("snapshot");
+        assert!(
+            !text.contains("resolvable declared targets (older form)"),
+            "plain stored target must not be reported as resolvable declared: {text}"
+        );
+        assert!(
+            !text.contains("declared targets matching nothing"),
+            "plain stored target must not be reported as missing: {text}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_domain_tagged_row_already_in_the_top_five_is_not_duplicated() {
         let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
 
@@ -31943,12 +32073,10 @@ mod context_plan_tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
-    /// A session that holds no task is shown the folder's latest one (#511),
-    /// and the snapshot says another session holds it, never that the caller
-    /// does. The holder's own snapshot and a call with no session carry no
-    /// such line.
+    /// A session that holds no task is shown none: the folder's latest task
+    /// is another session's, and no line offers it as a fallback.
     #[tokio::test]
-    async fn snapshot_labels_a_fallback_task_as_held_by_another_session() {
+    async fn snapshot_names_no_task_to_a_session_holding_nothing() {
         use crate::traits::MemoryPayload;
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
@@ -31992,13 +32120,157 @@ mod context_plan_tests {
             }
             handle_get_snapshot(args, store.clone())
         };
-        let label = "task-a is the folder's latest task, held by another session";
         let other = snapshot(Some("ses-new")).await.expect("snapshot");
-        assert!(other.contains(label), "{other}");
-        let holder = snapshot(Some("ses-a")).await.expect("snapshot");
-        assert!(!holder.contains("held by another session"), "{holder}");
-        let unnamed = snapshot(None).await.expect("snapshot");
-        assert!(!unnamed.contains("held by another session"), "{unnamed}");
+        assert!(!other.contains("Active task: task-a"), "{other}");
+        assert!(!other.contains("held by another session"), "{other}");
+        let file = std::fs::read_to_string(root.join(".NeuroStrata/active_session.json"))
+            .unwrap_or_default();
+        let sessions = serde_json::from_str::<serde_json::Value>(&file)
+            .ok()
+            .and_then(|f| f.get("sessions").cloned());
+        assert!(
+            sessions.as_ref().and_then(|s| s.get("ses-new")).is_none(),
+            "{file}"
+        );
+    }
+
+    /// A snapshot seeded with in-progress tasks in `root`, each with a claim
+    /// object `(id, holder session, ended, handoff note)`.
+    async fn handoff_snapshot_store(
+        root: &std::path::Path,
+        tasks: &[(&str, &str, bool, &str)],
+    ) -> Arc<dyn crate::traits::VectorStore> {
+        use crate::traits::MemoryPayload;
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(root.parent().unwrap().join("db"), 4)
+                .expect("open temp database"),
+        );
+        store.init("probe").await.expect("init namespace");
+        let now = crate::task::machine::timestamp();
+        for (id, session, ended, note) in tasks {
+            let mut task = serde_json::Map::new();
+            task.insert("status".into(), serde_json::json!("in_progress"));
+            task.insert("updated_at".into(), serde_json::json!(now));
+            task.insert(
+                "history".into(),
+                serde_json::json!([{ "from": "in_progress", "to": "in_progress",
+                    "at": now, "by": "agent", "session": session, "note": note }]),
+            );
+            let mut c = crate::task::claim::Claim {
+                holder: crate::task::claim::Holder {
+                    session_id: session.to_string(),
+                    agent_id: None,
+                },
+                worktree: Some(root.to_string_lossy().into_owned()),
+                branch: None,
+                claimed_at: Some(now.clone()),
+                seen_at: Some(now.clone()),
+                ended: None,
+                history: vec![],
+                legacy: false,
+            };
+            if *ended {
+                crate::task::claim::end_claim(
+                    &mut c,
+                    crate::task::claim::EndReason::SessionEnded,
+                    &now,
+                    None,
+                    None,
+                );
+            }
+            crate::task::claim::write_claim(&mut task, &c, Some("agent"));
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: format!("title {id}"),
+                        user_id: "tester".to_string(),
+                        memory_type: "task".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: serde_json::json!({ "task": serde_json::Value::Object(task) }),
+                    },
+                )
+                .await
+                .expect("seed task");
+        }
+        store
+    }
+
+    async fn snapshot_handoffs(
+        store: &Arc<dyn crate::traits::VectorStore>,
+        root: &std::path::Path,
+        session: &str,
+    ) -> Vec<serde_json::Value> {
+        let text = handle_get_snapshot(
+            serde_json::json!({
+                "namespace": "probe",
+                "project_root": root.to_string_lossy(),
+                "session_id": session,
+            }),
+            store.clone(),
+        )
+        .await
+        .expect("snapshot");
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("handoffs: "))
+            .unwrap_or_else(|| panic!("no handoffs line: {text}"));
+        serde_json::from_str::<Vec<serde_json::Value>>(line).unwrap()
+    }
+
+    fn handoff_root() -> (tempfile::TempDir, std::path::PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = dunce::canonicalize(tmp.path()).unwrap().join("repo");
+        std::fs::create_dir_all(root.join(".NeuroStrata")).unwrap();
+        (tmp, root)
+    }
+
+    /// x3oh: after `/clear` the new session holds its predecessor's task and
+    /// is shown the handoff written there.
+    #[tokio::test]
+    async fn snapshot_shows_the_handoff_the_session_inherited() {
+        let (_tmp, root) = handoff_root();
+        let note = "handoff (clear, 2026-12-08T10:00:00Z): status in_progress.";
+        let store = handoff_snapshot_store(&root, &[("task-a", "ses-new", false, note)]).await;
+        let handoffs = snapshot_handoffs(&store, &root, "ses-new").await;
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(handoffs[0]["task_id"], serde_json::json!("task-a"));
+        assert_eq!(handoffs[0]["reason"], serde_json::json!("clear"));
+        assert_eq!(handoffs[0]["note"], serde_json::json!(note));
+        assert_eq!(handoffs[0]["title"], serde_json::json!("title task-a"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_hides_handoffs_of_tasks_another_live_session_holds() {
+        let (_tmp, root) = handoff_root();
+        let note = "handoff (compact, 2026-12-08T10:00:00Z): status in_progress.";
+        let store = handoff_snapshot_store(&root, &[("task-a", "ses-a", false, note)]).await;
+        assert!(snapshot_handoffs(&store, &root, "ses-b").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_shows_handoffs_of_ended_claims() {
+        let (_tmp, root) = handoff_root();
+        let note = "handoff (prompt_input_exit, 2026-12-08T10:00:00Z): status in_progress.";
+        let store = handoff_snapshot_store(&root, &[("task-a", "ses-a", true, note)]).await;
+        let handoffs = snapshot_handoffs(&store, &root, "ses-b").await;
+        assert_eq!(handoffs.len(), 1, "{handoffs:?}");
+        assert_eq!(
+            handoffs[0]["reason"],
+            serde_json::json!("prompt_input_exit")
+        );
+        // A call with no session gets no handoffs field.
+        let text = handle_get_snapshot(
+            serde_json::json!({ "namespace": "probe", "project_root": root.to_string_lossy() }),
+            store.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!text.contains("handoffs: "), "{text}");
     }
 
     /// A snapshot refreshes a detected harness using the namespace the caller

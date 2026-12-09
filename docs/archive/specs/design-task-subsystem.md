@@ -436,6 +436,85 @@ a claim. The release is an explicit act: `neurostrata_task_update` with
 Open` unclaim edge), and the supersede reply names the successor id and that
 call, so the claim is released deliberately rather than by accident.
 
+### 5.3.1 The claim object
+
+A claim is one structured object at `metadata.task.claim`, written by
+`task_claim` and kept by `task_update` and `task_complete`
+(`src/task/claim.rs`). Its fields:
+
+| Field        | Meaning                                                                                                                                                                                              |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `holder`     | `session_id`, plus `agent_id` when a subagent holds it                                                                                                                                               |
+| `worktree`   | worktree the claim was taken in                                                                                                                                                                      |
+| `branch`     | branch the claim was taken on                                                                                                                                                                        |
+| `claimed_at` | when this holder took the task                                                                                                                                                                       |
+| `seen_at`    | the holder's own last call                                                                                                                                                                           |
+| `ended`      | absent while held; else `reason` (`released`, `completed`, `stale`, `taken_over`, `handed_over`, `session_ended`), `at`, and `by`/`note` when set |
+| `history`    | earlier holders, oldest first, each with `holder`, `claimed_at` and how it `ended`                                                                                                                   |
+
+**Liveness.** A claim is live when its holder's own `seen_at` is younger than
+`gate::STALE_AFTER_SECS` (3600 s). The holder's own calls renew `seen_at`,
+at most once per 300 s (`SEEN_AT_REFRESH_SECS`): `task_claim`, `task_update`
+and `task_complete`, and every call the daemon credits to the holder's task
+(a lookup, `get_snapshot`, the edit guard, a tool receipt). A note from
+another session never renews it.
+
+**Legacy rows.** A row with only the old fields reads as a claim with unknown
+`claimed_at` and `seen_at`. It is judged by the task's `updated_at` and the
+holder's calls do not renew it. Holder checks do not apply to it until it is
+claimed again.
+
+**Callers with no session id** write the old fields only, as before:
+`task_claim` still refuses an absent or empty `session_id` and treats
+`"unknown"` as none; `task_update` and `task_complete` treat absent, empty
+and `"unknown"` as none. Their claim is judged by the same liveness as any
+other (a claim object's `seen_at`), and a claim object already on the row
+stays as the record of earlier holders; a live one is ended as taken over.
+
+**Decisions.** Whether a claim call takes, renews, revives, hands over or
+refuses is one pure function of
+the caller's relation to the holder (holder, other, none; a caller is the
+holder when the session ids match, whatever the agent id) and the claim's
+state (live, stale, ended). It lives in `src/formal_kernel.rs`
+(`evaluate_claim_decision`), with Lean theorems in
+`proofs/NeuroStrata/TaskClaim.lean` and one parity row per branch in
+`tests/lean_parity_test.rs`. The holder's own session revives a claim its own
+session end closed (`ReviveOwnEnded`), unless another session has claimed the
+task since; any call it makes that the daemon credits to the task revives it
+too. Another session's live claim is refused until it goes stale or the
+holder releases it. An explicit takeover is not part of this change.
+
+**How a claim ends.** Release ends it `released`. Completion ends it
+`completed`; a done row keeps the old fields as before. A takeover of a stale
+holder archives that holder in `history` as `stale`. A session's end ends its
+claims `session_ended`, and a handover ends them `handed_over`.
+
+**Session end and handover.** The harness plugins report a session's start,
+end and compaction to `POST /session/event` (`src/task/session_events.rs`).
+End writes a handoff note on each task the session holds (status, an excerpt
+of the last assistant message, the paths the session looked up) and ends its
+claims; compaction writes the note and keeps the claims. A start that names
+the session it replaces (`replaces`; on `/clear` the plugin can tell) moves
+that session's claims in the folder to the new session, keeping the agent id.
+A claim the old session's own end closed moves only within
+`HANDOVER_GRACE_SECS` (60 s) of that end (`handover_allowed` in
+`src/formal_kernel.rs`, with its Lean theorems); a claim another session has
+taken since, or one ended another way, never moves. Codex ends the old
+session only after the next prompt, so its start carries `replaced_ended`
+and the daemon writes the old session's handoff before the handover.
+
+**Which task a call counts toward.** A call counts toward a task its session
+holds: first a claim in the caller's folder, then one anywhere; within each,
+a subagent's own claim before its session's, and the latest claim on a tie.
+A session that holds nothing gets no task: there is no folder-wide fallback,
+because the handover gives a session after `/clear` its predecessor's
+claims.
+
+**Compatibility copy.** `assignee`, `session_id`, `branch` and `worktree` on
+`metadata.task` remain only for the push gate and older readers. They are a
+copy of the claim, read and written only in `src/task/claim.rs`; the test
+`the_compatibility_fields_are_touched_only_in_claim_rs` enforces it.
+
 The counts describe the namespace's task rows, retired ones included and
 counted apart in `counts.retired`; the violations describe the live ones.
 

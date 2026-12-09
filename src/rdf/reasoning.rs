@@ -1712,7 +1712,16 @@ fn audit_eq_trans(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         };
         for ax2 in g.triples_with_pred(OWL_SAME_AS) {
             if ax2.subject == mid && ax2.object == t.object {
-                cand.push(vec![ax1.clone(), ax2.clone()]);
+                // A cyclic trans step would leave its premises unavailable in
+                // the certificate order. A chain is safe when it is grounded
+                // in base facts, or when its intermediate sorts strictly
+                // between the endpoints: every premise is then strictly
+                // shorter than the conclusion it proves, so dependencies
+                // cannot loop back.
+                let grounded = g.is_base(&nt_triple(ax1)) && g.is_base(&nt_triple(ax2));
+                if grounded || trans_intermediate_is_between(&t.subject, &ax1.object, &t.object) {
+                    cand.push(vec![ax1.clone(), ax2.clone()]);
+                }
             }
         }
     }
@@ -2383,12 +2392,64 @@ fn is_rdfs_profile_rule(rule: &Owl2RlRuleId) -> bool {
     )
 }
 
+/// Whether the intermediate of a would-be `eq-trans` step sorts strictly
+/// between its endpoints. Such a step strictly decreases the span it covers,
+/// so chained steps cannot depend on each other in a cycle.
+fn trans_intermediate_is_between(
+    subject: &oxrdf::NamedOrBlankNode,
+    mid: &oxrdf::Term,
+    object: &oxrdf::Term,
+) -> bool {
+    let (Some(mid_nb), Some(object_nb)) = (term_to_nb(mid), term_to_nb(object)) else {
+        return false;
+    };
+    let s = nt_subject(subject);
+    let m = nt_subject(&mid_nb);
+    let o = nt_subject(&object_nb);
+    (s < m && m < o) || (o < m && m < s)
+}
+
+/// Record one candidate inferred triple unless it already exists, failing
+/// closed as soon as the remaining inferred budget is spent. The budget check
+/// runs before insertion, so a combinatorial rule cannot collect every pair
+/// before the caller notices the limit.
+fn push_bounded_candidate(
+    out: &mut BTreeMap<String, oxrdf::Triple>,
+    existing: &HashSet<String>,
+    triple: oxrdf::Triple,
+    remaining_budget: usize,
+    max_inferred_triples: usize,
+    inferred_len: usize,
+) -> Result<(), ReasoningMaterializeError> {
+    let nt = nt_triple(&triple);
+    if existing.contains(&nt) || out.contains_key(&nt) {
+        return Ok(());
+    }
+    if out.len() >= remaining_budget {
+        return Err(ReasoningMaterializeError::InferredLimitExceeded {
+            max: max_inferred_triples,
+            actual: inferred_len.saturating_add(out.len()).saturating_add(1),
+        });
+    }
+    out.insert(nt, triple);
+    Ok(())
+}
+
 /// Deterministic `owl:sameAs` post-pass for `prp-fp`/`prp-ifp`.
 ///
-/// The upstream reasoner does not emit these entailments, so the adapter
-/// injects the missing conclusions itself before the audit fixpoint. Returns
-/// only triples not already present, sorted by canonical N-Triples.
-fn same_as_post_pass(g: &AuditGraph, existing: &HashSet<String>) -> Vec<oxrdf::Triple> {
+/// The upstream reasoner's rule coverage is an external dependency, so the
+/// adapter re-derives these entailments itself before the audit fixpoint.
+/// Both directions of each equality are emitted: `owl:sameAs` is symmetric,
+/// and emitting only the canonical orientation would leave the reverse fact
+/// uncertifiable. Returns only triples not already present, sorted by
+/// canonical N-Triples, and stops as soon as `remaining_budget` is exhausted.
+fn same_as_post_pass(
+    g: &AuditGraph,
+    existing: &HashSet<String>,
+    remaining_budget: usize,
+    max_inferred_triples: usize,
+    inferred_len: usize,
+) -> Result<Vec<oxrdf::Triple>, ReasoningMaterializeError> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
 
     // prp-fp: a functional property maps one subject to at most one value.
@@ -2415,15 +2476,15 @@ fn same_as_post_pass(g: &AuditGraph, existing: &HashSet<String>) -> Vec<oxrdf::T
                 if y1 == y2 {
                     continue;
                 }
-                let (s, o) = if nt_subject(&y1) <= nt_subject(&y2) {
-                    (y1.clone(), y2.clone())
-                } else {
-                    (y2.clone(), y1.clone())
-                };
-                let triple = oxrdf::Triple::new(s, iri(OWL_SAME_AS), nb_to_term(&o));
-                let nt = nt_triple(&triple);
-                if !existing.contains(&nt) {
-                    out.entry(nt).or_insert(triple);
+                for (s, o) in [(&y1, &y2), (&y2, &y1)] {
+                    push_bounded_candidate(
+                        &mut out,
+                        existing,
+                        oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
+                        remaining_budget,
+                        max_inferred_triples,
+                        inferred_len,
+                    )?;
                 }
             }
         }
@@ -2444,21 +2505,211 @@ fn same_as_post_pass(g: &AuditGraph, existing: &HashSet<String>) -> Vec<oxrdf::T
                 if m1.object != m2.object || m1.subject == m2.subject {
                     continue;
                 }
-                let (s, o) = if nt_subject(&m1.subject) <= nt_subject(&m2.subject) {
-                    (m1.subject.clone(), m2.subject.clone())
-                } else {
-                    (m2.subject.clone(), m1.subject.clone())
-                };
-                let triple = oxrdf::Triple::new(s, iri(OWL_SAME_AS), nb_to_term(&o));
-                let nt = nt_triple(&triple);
-                if !existing.contains(&nt) {
-                    out.entry(nt).or_insert(triple);
+                for (s, o) in [(&m1.subject, &m2.subject), (&m2.subject, &m1.subject)] {
+                    push_bounded_candidate(
+                        &mut out,
+                        existing,
+                        oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
+                        remaining_budget,
+                        max_inferred_triples,
+                        inferred_len,
+                    )?;
                 }
             }
         }
     }
 
-    out.into_values().collect()
+    Ok(out.into_values().collect())
+}
+
+/// Union-find helpers for the equality post-pass.
+fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let (ra, rb) = (uf_find(parent, a), uf_find(parent, b));
+    if ra != rb {
+        if ra < rb {
+            parent[rb] = ra;
+        } else {
+            parent[ra] = rb;
+        }
+    }
+}
+
+/// Close the generated `owl:sameAs` facts over the OWL 2 RL equality rules
+/// (`eq-sym`, `eq-trans`, `eq-rep-s`, `eq-rep-p`, `eq-rep-o`).
+///
+/// `prp-fp`/`prp-ifp` only conclude `owl:sameAs`; without this pass the
+/// replacement consequences (and the reverse equality) never enter the
+/// closure or the certificate. Only equivalence classes touched by a
+/// non-base equality edge are expanded, keeping the pass proportional to the
+/// generated facts. Equality triples are emitted in one canonical direction
+/// per pair; the audit's symmetric handling of `owl:sameAs` still certifies
+/// replacement in both directions, and the pass stays acyclic by preferring
+/// span-decreasing `eq-trans` chains. Every generated triple is bounded by
+/// `remaining_budget` before it is collected.
+fn equality_closure_post_pass(
+    g: &AuditGraph,
+    existing: &HashSet<String>,
+    remaining_budget: usize,
+    max_inferred_triples: usize,
+    inferred_len: usize,
+) -> Result<Vec<oxrdf::Triple>, ReasoningMaterializeError> {
+    let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+
+    // Index every owl:sameAs participant deterministically and union the edges.
+    let mut key_index: BTreeMap<String, usize> = BTreeMap::new();
+    let mut terms: Vec<oxrdf::Term> = Vec::new();
+    let mut parent: Vec<usize> = Vec::new();
+    let mut edges: Vec<(usize, usize, bool)> = Vec::new();
+    for t in g.triples_with_pred(OWL_SAME_AS) {
+        let s_term = nb_to_term(&t.subject);
+        let Some(o_nb) = term_to_nb(&t.object) else {
+            continue;
+        };
+        let o_term = nb_to_term(&o_nb);
+        let mut intern = |term: oxrdf::Term, terms: &mut Vec<oxrdf::Term>| {
+            let key = term.to_string();
+            if let Some(&i) = key_index.get(&key) {
+                return i;
+            }
+            let i = terms.len();
+            terms.push(term);
+            parent.push(i);
+            key_index.insert(key, i);
+            i
+        };
+        let si = intern(s_term, &mut terms);
+        let oi = intern(o_term, &mut terms);
+        edges.push((si, oi, g.is_base(&nt_triple(t))));
+    }
+    for (s, o, _) in &edges {
+        uf_union(&mut parent, *s, *o);
+    }
+
+    // Group members per equivalence class, ordered deterministically.
+    let mut classes: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..terms.len() {
+        let root = uf_find(&mut parent, i);
+        classes.entry(root).or_default().push(i);
+    }
+    // Only classes joined by a generated (non-base) equality edge can gain
+    // new consequences; base classes are already closed by the reasoner.
+    let mut active: BTreeSet<usize> = BTreeSet::new();
+    for (s, _, is_base) in &edges {
+        if !*is_base {
+            active.insert(uf_find(&mut parent, *s));
+        }
+    }
+
+    for root in active {
+        let Some(members) = classes.get(&root) else {
+            continue;
+        };
+        if members.len() < 2 {
+            continue;
+        }
+        let mut members = members.clone();
+        members.sort_by_key(|&i| terms[i].to_string());
+
+        // Equality closure: one canonical direction per unordered pair.
+        for i in 0..members.len() {
+            for j in i + 1..members.len() {
+                let Some(s) = term_to_nb(&terms[members[i]]) else {
+                    continue;
+                };
+                let o = terms[members[j]].clone();
+                push_bounded_candidate(
+                    &mut out,
+                    existing,
+                    oxrdf::Triple::new(s, iri(OWL_SAME_AS), o),
+                    remaining_budget,
+                    max_inferred_triples,
+                    inferred_len,
+                )?;
+            }
+        }
+
+        // Replacement consequences for every unordered pair, applied in both
+        // directions: the audit accepts either orientation of the equality
+        // premise, so one stored direction certifies both substitutions.
+        for i in 0..members.len() {
+            for j in i + 1..members.len() {
+                let ti = terms[members[i]].clone();
+                let tj = terms[members[j]].clone();
+                let (Some(ni), Some(nj)) = (term_to_nb(&ti), term_to_nb(&tj)) else {
+                    continue;
+                };
+                for (from, to) in [(&ni, &nj), (&nj, &ni)] {
+                    let from_term = nb_to_term(from);
+                    let emit = |triple: oxrdf::Triple,
+                                out: &mut BTreeMap<String, oxrdf::Triple>|
+                     -> Result<(), ReasoningMaterializeError> {
+                        // Reflexive sameAs carries no information and only
+                        // feeds cyclic equality proofs.
+                        let reflexive_same_as = triple.predicate.as_str() == OWL_SAME_AS
+                            && nb_to_term(&triple.subject) == triple.object;
+                        if reflexive_same_as {
+                            return Ok(());
+                        }
+                        push_bounded_candidate(
+                            out,
+                            existing,
+                            triple,
+                            remaining_budget,
+                            max_inferred_triples,
+                            inferred_len,
+                        )
+                    };
+                    // eq-rep-s
+                    let subject_triples: Vec<oxrdf::Triple> =
+                        g.triples_with_subject(from).cloned().collect();
+                    for m in subject_triples {
+                        emit(
+                            oxrdf::Triple::new(to.clone(), m.predicate, m.object),
+                            &mut out,
+                        )?;
+                    }
+                    // eq-rep-o
+                    let object_triples: Vec<oxrdf::Triple> = g
+                        .all
+                        .iter()
+                        .filter(|m| m.object == from_term)
+                        .cloned()
+                        .collect();
+                    for m in object_triples {
+                        emit(
+                            oxrdf::Triple::new(m.subject, m.predicate, nb_to_term(to)),
+                            &mut out,
+                        )?;
+                    }
+                    // eq-rep-p
+                    if let (
+                        oxrdf::NamedOrBlankNode::NamedNode(pf),
+                        oxrdf::NamedOrBlankNode::NamedNode(pt),
+                    ) = (from, to)
+                    {
+                        let predicate_triples: Vec<oxrdf::Triple> =
+                            g.triples_with_pred(pf.as_str()).cloned().collect();
+                        for m in predicate_triples {
+                            emit(
+                                oxrdf::Triple::new(m.subject, pt.clone(), m.object),
+                                &mut out,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out.into_values().collect())
 }
 
 /// Post-filter a full OWL 2 RL closure down to the RDFS profile.
@@ -2806,21 +3057,44 @@ impl ReasoningAdapter {
         // point and let the audit certify them. The RDFS profile excludes every
         // OWL-only rule, so the post-pass runs for OWL RL only.
         if profile == ReasoningProfile::OwlRl {
+            // The upstream reasoner emits neither `prp-fp`/`prp-ifp` sameAs
+            // conclusions nor the equality consequences of injecting them.
+            // Run both passes to a fixpoint, always bounded by the remaining
+            // inferred budget so combinatorial pair generation stops early.
             loop {
                 let mut all = base_triples.to_vec();
                 all.extend(inferred.iter().cloned());
                 let graph = AuditGraph::new_with_base(all, base_triples.to_vec());
                 let existing: HashSet<String> = graph.all.iter().map(nt_triple).collect();
-                let extra = same_as_post_pass(&graph, &existing);
+                let remaining = max_inferred_triples.saturating_sub(inferred.len());
+                let same_as = same_as_post_pass(
+                    &graph,
+                    &existing,
+                    remaining,
+                    max_inferred_triples,
+                    inferred.len(),
+                )?;
+
+                let mut closure_all = graph.all.clone();
+                closure_all.extend(same_as.iter().cloned());
+                let closure_graph = AuditGraph::new_with_base(closure_all, base_triples.to_vec());
+                let mut closure_existing = existing;
+                closure_existing.extend(same_as.iter().map(nt_triple));
+                let remaining = max_inferred_triples
+                    .saturating_sub(inferred.len())
+                    .saturating_sub(same_as.len());
+                let equality = equality_closure_post_pass(
+                    &closure_graph,
+                    &closure_existing,
+                    remaining,
+                    max_inferred_triples,
+                    inferred.len() + same_as.len(),
+                )?;
+
+                let mut extra = same_as;
+                extra.extend(equality);
                 if extra.is_empty() {
                     break;
-                }
-                let new_len = inferred.len() + extra.len();
-                if new_len > max_inferred_triples {
-                    return Err(ReasoningMaterializeError::InferredLimitExceeded {
-                        max: max_inferred_triples,
-                        actual: new_len,
-                    });
                 }
                 inferred.extend(extra);
                 inferred.sort_by_key(nt_triple);
@@ -3673,6 +3947,108 @@ mod tests {
             .iter()
             .any(|s| s.rule == Owl2RlRuleId::PrpIfp && s.conclusion == nt_triple(&want)));
         all_inferred_are_certified(&out);
+    }
+
+    #[test]
+    fn functional_property_same_as_stops_at_max_inferred_triples_limit() {
+        let p = "http://ex.org/p";
+        let mut triples = vec![ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY)];
+        for i in 0..20 {
+            triples.push(ex_tb(
+                "http://ex.org/x",
+                p,
+                &format!("http://ex.org/v{i:02}"),
+            ));
+        }
+        // 20 values are 190 unordered pairs, i.e. 380 directed owl:sameAs
+        // facts: far past the budget. The pass must stop while generating,
+        // not collect every pair and reject afterwards.
+        let base = triples.clone();
+        let graph = AuditGraph::new_with_base(triples, base);
+        let existing: HashSet<String> = HashSet::new();
+        let err = same_as_post_pass(&graph, &existing, 10, 10, 0)
+            .expect_err("sameAs pair generation must stop at the inferred limit");
+        match err {
+            ReasoningMaterializeError::InferredLimitExceeded { max, actual } => {
+                assert_eq!(max, 10);
+                assert_eq!(
+                    actual, 11,
+                    "the pass must fail on the first over-budget triple"
+                );
+            }
+            other => panic!("expected InferredLimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn functional_property_same_as_closes_over_eq_sym_and_eq_rep() {
+        let p = "http://ex.org/p";
+        let a = "http://ex.org/a";
+        let b = "http://ex.org/b";
+        let label = "http://ex.org/label";
+        let alpha = || oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("Alpha"));
+        let base = vec![
+            ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x", p, a),
+            ex_tb("http://ex.org/x", p, b),
+            oxrdf::Triple::new(iri(a), iri(label), alpha()),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("equality closure of prp-fp sameAs must certify");
+        let a_same_b = ex_tb(a, OWL_SAME_AS, b);
+        let b_same_a = ex_tb(b, OWL_SAME_AS, a);
+        let b_label = oxrdf::Triple::new(iri(b), iri(label), alpha());
+        assert!(
+            out.inferred_triples.contains(&a_same_b),
+            "prp-fp must entail owl:sameAs between the two values"
+        );
+        assert!(
+            out.inferred_triples.contains(&b_same_a),
+            "eq-sym must reverse the generated owl:sameAs"
+        );
+        assert!(
+            out.inferred_triples.contains(&b_label),
+            "eq-rep-s must substitute the equal subject"
+        );
+        assert!(out
+            .certificate
+            .steps
+            .iter()
+            .any(|s| s.rule == Owl2RlRuleId::EqRepS && s.conclusion == nt_triple(&b_label)));
+        all_inferred_are_certified(&out);
+
+        // Direct drive of the equality closure: the reverse equality is
+        // already inferred upstream, so the closure must add the missing
+        // forward direction and the subject-substitution consequence.
+        let reverse = ex_tb(b, OWL_SAME_AS, a);
+        let mut triples = base.clone();
+        triples.push(reverse);
+        let graph = AuditGraph::new_with_base(triples.clone(), base.clone());
+        let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
+        let closed = equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0)
+            .expect("equality closure must stay within budget");
+        assert!(
+            closed.contains(&a_same_b),
+            "eq-sym must close the reverse owl:sameAs: {closed:?}"
+        );
+        assert!(
+            closed.contains(&b_label),
+            "eq-rep-s must substitute the equal subject: {closed:?}"
+        );
+
+        // Every generated equality consequence must be reconstructible by the
+        // certificate audit, or the whole materialization would fail closed.
+        let mut full = graph.all.clone();
+        full.extend(closed.iter().cloned());
+        let audit = AuditGraph::new_with_base(full, base);
+        for t in &closed {
+            assert!(
+                audit_step(&audit, t).is_some(),
+                "generated equality consequence must be certifiable: {}",
+                nt_triple(t)
+            );
+        }
     }
 
     #[test]

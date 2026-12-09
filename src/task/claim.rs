@@ -1,0 +1,1491 @@
+//! The task claim as a lease object stored at `metadata.task.claim`.
+//!
+//! The old flat fields (`assignee`, `session_id`, `branch`, `worktree`) stay
+//! only as compatibility copies for the push gate and older readers. This
+//! module is the single reader and writer of them.
+
+use super::gate::{age_of_timestamp, age_secs, STALE_AFTER_SECS};
+use crate::formal_kernel::{KernelClaimState, KernelHolderRelation};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+/// A holder's repeat claim renews `seen_at` at most this often, so a busy
+/// holder does not rewrite its row on every call.
+pub const SEEN_AT_REFRESH_SECS: i64 = 300;
+
+/// Who holds a claim. A caller is the holder when the session ids match.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Holder {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+// HandedOver and SessionEnded are written once hand over and session end
+// record their reason; until then only tests and older rows carry them.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    Released,
+    Completed,
+    HandedOver,
+    SessionEnded,
+    Stale,
+    TakenOver,
+}
+
+/// How a claim ended. `by` names who ended it: set for `TakenOver`, `HandedOver`
+/// and a `Stale` takeover; `note` only for `HandedOver`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ended {
+    pub reason: EndReason,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<Holder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PastClaim {
+    pub holder: Holder,
+    #[serde(default)]
+    pub claimed_at: Option<String>,
+    pub ended: Ended,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Claim {
+    pub holder: Holder,
+    #[serde(default)]
+    pub worktree: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub claimed_at: Option<String>,
+    #[serde(default)]
+    pub seen_at: Option<String>,
+    #[serde(default)]
+    pub ended: Option<Ended>,
+    #[serde(default)]
+    pub history: Vec<PastClaim>,
+    /// Read from the old fields; never serialized.
+    #[serde(skip)]
+    pub legacy: bool,
+}
+
+/// Reads the claim object, else a legacy row with a non-empty `session_id`.
+/// A `claim` object that does not deserialize is logged and then treated as
+/// absent, so a corrupt row keeps main's behavior through the old fields.
+pub fn read_claim(task: &Value) -> Option<Claim> {
+    let view = legacy_view(task);
+    let field = view.session_id.filter(|s| !s.is_empty());
+    let mut history = Vec::new();
+    if let Some(c) = task.get("claim").filter(|c| !c.is_null()) {
+        let object = serde_json::from_value::<Claim>(c.clone());
+        match object.map(|claim| ended_since(task, claim)) {
+            // An older daemon releases, completes and claims through the old
+            // fields only, so the fields and the task's moves are newer than
+            // an object they contradict.
+            Ok(mut claim) => match field {
+                // No holder in the fields: a live object was released.
+                None => {
+                    if claim.ended.is_none() {
+                        let at = claim.seen_at.clone().unwrap_or_default();
+                        end_claim(&mut claim, EndReason::Released, &at, None, None);
+                    }
+                    return Some(claim);
+                }
+                // The same session, unless the object ended while the task is
+                // still in progress: this daemon never writes that, so an
+                // older daemon re-claimed through the fields (a done row keeps
+                // its ended `completed` object beside the fields).
+                Some(s)
+                    if s == claim.holder.session_id
+                        && (claim.ended.is_none()
+                            || task.get("status").and_then(Value::as_str)
+                                != Some("in_progress")) =>
+                {
+                    return Some(claim)
+                }
+                // Another session (or the same one, as above) claimed through
+                // the fields: it holds the task by main's rules, and the
+                // object's record is kept.
+                Some(s) => {
+                    // A holder the object still names as live was replaced
+                    // by the fields' holder; when is unknown, so its last
+                    // sighting stands in, as for a release above.
+                    let ended = claim.ended.take().unwrap_or_else(|| Ended {
+                        reason: EndReason::TakenOver,
+                        at: claim.seen_at.clone().unwrap_or_default(),
+                        by: Some(Holder {
+                            session_id: s.to_string(),
+                            agent_id: None,
+                        }),
+                        note: None,
+                    });
+                    archive(&mut claim, ended);
+                    history = claim.history;
+                }
+            },
+            Err(e) => tracing::warn!("task claim object is unreadable, using legacy fields: {e}"),
+        }
+    }
+    let sid = view.session_id.filter(|s| !s.is_empty())?;
+    Some(Claim {
+        holder: Holder {
+            session_id: sid.to_string(),
+            agent_id: None,
+        },
+        worktree: view.worktree.map(str::to_string),
+        branch: view.branch.map(str::to_string),
+        claimed_at: None,
+        seen_at: None,
+        ended: None,
+        history,
+        legacy: true,
+    })
+}
+
+/// `claim` ended at the first release or completion among the task's moves
+/// after it was claimed: this daemon ends a live object on both, so one
+/// found beside a live object was an older daemon's, which leaves the object
+/// as it was.
+fn ended_since(task: &Value, mut claim: Claim) -> Claim {
+    if claim.ended.is_some() {
+        return claim;
+    }
+    let secs = |t: &str| {
+        chrono::DateTime::parse_from_rfc3339(t)
+            .ok()
+            .map(|d| d.timestamp())
+    };
+    let since = claim
+        .claimed_at
+        .as_deref()
+        .or(claim.seen_at.as_deref())
+        .and_then(secs);
+    let moves = task.get("history").and_then(Value::as_array);
+    claim.ended = moves.into_iter().flatten().find_map(|m| {
+        let s = |k: &str| m.get(k).and_then(Value::as_str);
+        let reason = match (s("from")?, s("to")?) {
+            ("in_progress", "open") => EndReason::Released,
+            ("in_progress", "done") => EndReason::Completed,
+            _ => return None,
+        };
+        let at = s("at")?;
+        since
+            .is_none_or(|since| secs(at).is_some_and(|t| t > since))
+            .then(|| Ended {
+                reason,
+                at: at.into(),
+                by: None,
+                note: None,
+            })
+    });
+    claim
+}
+
+pub struct LegacyView<'a> {
+    pub assignee: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub worktree: Option<&'a str>,
+}
+
+/// The only reader of the four old fields.
+pub fn legacy_view(task: &Value) -> LegacyView<'_> {
+    let s = |k: &str| task.get(k).and_then(Value::as_str);
+    LegacyView {
+        assignee: s("assignee"),
+        session_id: s("session_id"),
+        branch: s("branch"),
+        worktree: s("worktree"),
+    }
+}
+
+/// [`legacy_view`] of an optional task object; a missing one reads as empty.
+pub fn legacy_view_of(task: Option<&Value>) -> LegacyView<'_> {
+    match task {
+        Some(t) => legacy_view(t),
+        None => LegacyView {
+            assignee: None,
+            session_id: None,
+            branch: None,
+            worktree: None,
+        },
+    }
+}
+
+/// The branch and worktree `task` was claimed in, each `None` when empty.
+/// A live or legacy claim's come from the compatibility copy. An ended claim
+/// keeps no copy ([`write_claim`]), so its own record supplies them: a task
+/// left in progress by its session's end still belongs to that worktree, and
+/// the push gate must not read it as unattributed.
+pub fn scope_of(task: Option<&Value>) -> (Option<String>, Option<String>) {
+    let keep = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_owned);
+    let fields = legacy_view_of(task);
+    let (branch, worktree) = (keep(fields.branch), keep(fields.worktree));
+    if branch.is_some() || worktree.is_some() {
+        return (branch, worktree);
+    }
+    match task.and_then(read_claim) {
+        Some(c) if !c.legacy && c.ended.is_some() => {
+            (keep(c.branch.as_deref()), keep(c.worktree.as_deref()))
+        }
+        _ => (None, None),
+    }
+}
+
+/// Whether `session` names a session: absent, empty and `"unknown"` do not,
+/// and such a caller keeps main's code path.
+pub fn is_session(session: Option<&str>) -> bool {
+    session.is_some_and(|s| !s.is_empty() && s != "unknown")
+}
+
+/// Whether a compatibility value is missing or only whitespace.
+pub fn is_blank(value: Option<&str>) -> bool {
+    value.is_none_or(|s| s.trim().is_empty())
+}
+
+/// The session that holds `task` now, trimmed; `None` when no session holds
+/// it. Read from the compatibility copy, not the claim object: [`write_claim`]
+/// keeps it in step, a release or end clears it, and it costs no parse on
+/// every listed row.
+pub fn holder_of(task: Option<&Value>) -> Option<&str> {
+    legacy_view_of(task)
+        .session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// [`holder_of`] a search row's task.
+pub fn holder_session(row: &crate::traits::SearchResult) -> Option<&str> {
+    holder_of(row.payload.metadata.get("task"))
+}
+
+/// Whether `session` holds the row's task.
+pub fn held_by(row: &crate::traits::SearchResult, session: &str) -> bool {
+    holder_session(row) == Some(session)
+}
+
+/// Main's holder write for a caller without a session: the four fields as
+/// main stamped them (a missing scope part stored as `null`), so the row
+/// reads as a legacy claim. An existing `claim` object stays as the record
+/// of earlier holders: a live one is ended as taken over by the caller, and
+/// [`read_claim`] carries its history beside the fields.
+pub fn write_legacy_holder(
+    task: &mut Map<String, Value>,
+    session: &str,
+    branch: Option<&str>,
+    worktree: Option<&str>,
+    assignee: Option<&str>,
+    at: &str,
+) {
+    // The caller's own legacy claim (a backfill) is not taken over.
+    if holder_of(Some(&Value::Object(task.clone()))) != Some(session) {
+        let by = Holder {
+            session_id: session.into(),
+            agent_id: None,
+        };
+        end_object(task, EndReason::TakenOver, at, Some(by));
+    }
+    if let Some(a) = assignee {
+        task.insert("assignee".into(), json!(a));
+    }
+    task.insert("session_id".into(), json!(session));
+    task.insert("branch".into(), json!(branch));
+    task.insert("worktree".into(), json!(worktree));
+}
+
+/// Whether the row has no holder to keep: no holder session in the old
+/// fields, or only the copy a done row keeps of its ended claim (who
+/// finished it). Reopening and resuming such a row is a new claim.
+pub fn is_unheld(task: Option<&Value>) -> bool {
+    let Some(t) = task else {
+        return true;
+    };
+    is_blank(legacy_view(t).session_id)
+        || read_claim(t).is_some_and(|c| !c.legacy && c.ended.is_some())
+}
+
+/// Sets `assignee` alone: an assignment that does not change who holds the
+/// claim (a compatibility copy, not part of `claim`).
+pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {
+    task.insert("assignee".into(), json!(assignee));
+}
+
+/// Ends the live claim with `reason` and leaves the old fields as they are:
+/// completion keeps them on the done row, as main does. A row without a
+/// `claim` object is left unchanged, and an ended claim keeps its reason.
+pub fn end_held(task: &mut Map<String, Value>, reason: EndReason, at: &str) {
+    end_object(task, reason, at, None);
+}
+
+/// Ends the claim [`read_claim`] reconciles, not the stored object: an older
+/// daemon's holder in the fields is the one that ends, and the object's
+/// record goes with it. A row whose fields are its only record (no readable
+/// object) keeps no object.
+fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Option<Holder>) {
+    let Some(mut claim) = read_claim(&Value::Object(task.clone())) else {
+        return;
+    };
+    if claim.legacy && claim.history.is_empty() {
+        return;
+    }
+    if claim.ended.is_none() {
+        end_claim(&mut claim, reason, at, by, None);
+    }
+    task.insert(
+        "claim".into(),
+        serde_json::to_value(&claim).expect("claim serializes"),
+    );
+}
+
+/// Takes the holder off the row: a live `claim` object is ended with
+/// `reason` (and `by`, the caller taking over), and `assignee` and
+/// `session_id` go. `branch` and `worktree` go too when `drop_scope`; the
+/// machine's InProgress -> Open edge keeps them, as on main, and the release
+/// handlers drop them. A row without a `claim` object only loses the fields.
+pub fn clear_holder(
+    task: &mut Map<String, Value>,
+    reason: EndReason,
+    at: &str,
+    by: Option<Holder>,
+    drop_scope: bool,
+) {
+    end_object(task, reason, at, by);
+    task.remove("assignee");
+    task.remove("session_id");
+    if drop_scope {
+        task.remove("branch");
+        task.remove("worktree");
+    }
+}
+
+/// The only writer: stores `claim` and keeps the four old fields (compatibility
+/// copies of `claim`) in step. An ended claim removes `session_id`, `branch`
+/// and `worktree`. `assignee: None` leaves any existing assignee untouched.
+pub fn write_claim(task: &mut Map<String, Value>, claim: &Claim, assignee: Option<&str>) {
+    // Plain structs of strings and enums: serialization cannot fail, and a
+    // silent Null would desync `claim` from the compatibility fields.
+    task.insert(
+        "claim".into(),
+        serde_json::to_value(claim).expect("claim serializes"),
+    );
+    if let Some(a) = assignee {
+        task.insert("assignee".into(), json!(a));
+    }
+    if claim.ended.is_none() {
+        task.insert("session_id".into(), json!(claim.holder.session_id));
+        for (k, v) in [("branch", &claim.branch), ("worktree", &claim.worktree)] {
+            match v {
+                Some(v) => task.insert(k.into(), json!(v)),
+                None => task.remove(k),
+            };
+        }
+    } else {
+        for k in ["session_id", "branch", "worktree"] {
+            task.remove(k);
+        }
+    }
+}
+
+/// Liveness of the claim. A legacy claim follows the task `updated_at` rule;
+/// any other claim follows its own `seen_at`.
+///
+/// `EndedByHolderSession` (the holder's own session revives its claim,
+/// `ReviveOwnEnded`) needs an end with reason `SessionEnded`, which nothing
+/// writes yet: the branch is inert until session end is recorded with the
+/// /clear handover (session ownership plan 4). Every end written today
+/// (released, completed, stale, taken over) reads as `EndedOther`.
+pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
+    if claim.legacy {
+        return by_task_update(task_updated_at, now);
+    }
+    if let Some(e) = &claim.ended {
+        let own = e.reason == EndReason::SessionEnded
+            && e.by
+                .as_ref()
+                .is_none_or(|b| b.session_id == claim.holder.session_id);
+        return if own {
+            KernelClaimState::EndedByHolderSession
+        } else {
+            KernelClaimState::EndedOther
+        };
+    }
+    match claim
+        .seen_at
+        .as_deref()
+        .and_then(|t| age_of_timestamp(t, now))
+    {
+        Some(a) if a <= STALE_AFTER_SECS => KernelClaimState::Live,
+        _ => KernelClaimState::Stale,
+    }
+}
+
+/// Liveness of whatever the row holds: [`state`] of its claim, else main's
+/// rule (the task's last update; a missing one is stale). Every caller,
+/// with or without a session, is judged by this one clock.
+pub fn liveness(claim: Option<&Claim>, task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
+    match claim {
+        Some(c) => state(c, task_updated_at, now),
+        None => by_task_update(task_updated_at, now),
+    }
+}
+
+/// The clock [`liveness`] reads, named for messages: a reply that said "no
+/// update" would send a caller waiting on the wrong one.
+pub fn clock_name(claim: Option<&Claim>) -> &'static str {
+    match claim {
+        Some(c) if !c.legacy => "the holder's last call",
+        _ => "the task's last update",
+    }
+}
+
+fn by_task_update(task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
+    match task_updated_at {
+        Some(u) if now.saturating_sub(u) <= STALE_AFTER_SECS => KernelClaimState::Live,
+        _ => KernelClaimState::Stale,
+    }
+}
+
+/// When the task was last updated, from `updated_at` (else `created_at`): the
+/// input [`state`] judges a legacy claim by.
+pub fn updated_at_of(task: Option<&Value>, now: i64) -> Option<i64> {
+    age_secs(task, &["updated_at", "created_at"], now).map(|age| now.saturating_sub(age))
+}
+
+/// Whether the holder's repeat claim renews `seen_at`: once it is
+/// `SEEN_AT_REFRESH_SECS` old, or missing or unreadable.
+pub fn seen_at_due(claim: &Claim, now: i64) -> bool {
+    claim
+        .seen_at
+        .as_deref()
+        .and_then(|t| age_of_timestamp(t, now))
+        .is_none_or(|age| age >= SEEN_AT_REFRESH_SECS)
+}
+
+/// Relation of the caller's session to the holder; the agent id is ignored so
+/// a subagent of the holder session counts as the holder.
+pub fn relation_of(claim: Option<&Claim>, caller_session: Option<&str>) -> KernelHolderRelation {
+    let Some(c) = claim.filter(|c| !c.holder.session_id.is_empty()) else {
+        return KernelHolderRelation::Unheld;
+    };
+    match caller_session {
+        Some(s) if is_session(Some(s)) && s == c.holder.session_id => KernelHolderRelation::Caller,
+        _ => KernelHolderRelation::Other,
+    }
+}
+
+/// Marks the claim ended; the ended holder stays in `holder` until replaced.
+pub fn end_claim(
+    claim: &mut Claim,
+    reason: EndReason,
+    at: &str,
+    by: Option<Holder>,
+    note: Option<String>,
+) {
+    claim.ended = Some(Ended {
+        reason,
+        at: at.into(),
+        by,
+        note,
+    });
+}
+
+fn archive(claim: &mut Claim, ended: Ended) {
+    claim.history.push(PastClaim {
+        holder: claim.holder.clone(),
+        claimed_at: claim.claimed_at.clone(),
+        ended,
+    });
+}
+
+/// Moves the claim to `to`, recording the previous holder as handed over.
+// Called once the hand-over tool lands; tested here so its record is fixed.
+#[allow(dead_code)]
+pub fn hand_over(claim: &mut Claim, to: Holder, at: &str, note: String) {
+    let ended = Ended {
+        reason: EndReason::HandedOver,
+        at: at.into(),
+        by: Some(to.clone()),
+        note: Some(note),
+    };
+    archive(claim, ended);
+    install(claim, to, at);
+}
+
+/// Archives the current holder and installs `new` as the live holder. An
+/// existing `ended` is kept as the archived reason (`reason` is then ignored).
+pub fn replace_holder(claim: &mut Claim, new: Holder, at: &str, reason: EndReason) {
+    let ended = claim.ended.take().unwrap_or(Ended {
+        reason,
+        at: at.into(),
+        by: Some(new.clone()),
+        note: None,
+    });
+    archive(claim, ended);
+    install(claim, new, at);
+}
+
+fn install(claim: &mut Claim, holder: Holder, at: &str) {
+    claim.holder = holder;
+    claim.claimed_at = Some(at.into());
+    claim.seen_at = Some(at.into());
+    claim.ended = None;
+}
+
+/// Clears `ended` and renews `seen_at`, keeping `claimed_at`.
+pub fn revive(claim: &mut Claim, at: &str) {
+    claim.ended = None;
+    claim.seen_at = Some(at.into());
+}
+
+/// The `claim` field of the `task_claim` and `task_get` replies: the claim
+/// as [`claim_view`] shows it, or `null` when the row has none.
+pub fn view_of(task: Option<&Value>, now: i64) -> Value {
+    let Some(c) = task.and_then(read_claim) else {
+        return Value::Null;
+    };
+    // Only an in-progress task is held; a blocked or done row's claim is not live.
+    let in_progress =
+        task.and_then(|t| t.get("status")).and_then(Value::as_str) == Some("in_progress");
+    let st = if in_progress {
+        state(&c, updated_at_of(task, now), now)
+    } else {
+        KernelClaimState::Stale
+    };
+    claim_view(&c, st)
+}
+
+/// The holder's own call keeps its lease: renews `seen_at` when `session`
+/// holds the live claim object and the renewal is due. Another session, a
+/// legacy row, or an ended claim changes nothing. Returns whether it wrote.
+pub fn touch(task: &mut Map<String, Value>, session: &str, now: i64, at: &str) -> bool {
+    if !is_session(Some(session)) {
+        return false;
+    }
+    let Some(mut c) = read_claim(&Value::Object(task.clone())) else {
+        return false;
+    };
+    if c.legacy || c.ended.is_some() || c.holder.session_id != session || !seen_at_due(&c, now) {
+        return false;
+    }
+    c.seen_at = Some(at.into());
+    write_claim(task, &c, None);
+    true
+}
+
+/// `{holder, live, claimed_at, seen_at, ended, history}` for `task_get`.
+pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
+    json!({
+        "holder": c.holder,
+        "live": state == KernelClaimState::Live,
+        "claimed_at": c.claimed_at,
+        "seen_at": c.seen_at,
+        "ended": c.ended,
+        "history": c.history,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn ts(offset_secs: i64) -> String {
+        chrono::DateTime::from_timestamp(NOW - offset_secs, 0)
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    fn holder(s: &str) -> Holder {
+        Holder {
+            session_id: s.into(),
+            agent_id: None,
+        }
+    }
+
+    fn claim(seen_ago: i64) -> Claim {
+        Claim {
+            holder: holder("A"),
+            worktree: Some("/w".into()),
+            branch: Some("b".into()),
+            claimed_at: Some(ts(seen_ago)),
+            seen_at: Some(ts(seen_ago)),
+            ended: None,
+            history: vec![],
+            legacy: false,
+        }
+    }
+
+    #[test]
+    fn a_legacy_row_reads_as_a_claim_without_times() {
+        let row = json!({"assignee": "me", "session_id": "S1", "branch": "b", "worktree": "/w"});
+        let c = read_claim(&row).unwrap();
+        assert!(c.legacy);
+        assert_eq!(c.holder.session_id, "S1");
+        assert_eq!(c.seen_at, None);
+        assert_eq!(c.claimed_at, None);
+        assert!(read_claim(&json!({"assignee": "me", "session_id": ""})).is_none());
+        assert!(read_claim(&json!({})).is_none());
+    }
+
+    /// An older daemon claims through the old fields only: a live holder the
+    /// object still names was replaced, and stays on the record.
+    #[test]
+    fn an_older_daemons_takeover_keeps_the_live_holder_in_history() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        task.insert("session_id".into(), json!("B"));
+        let c = read_claim(&Value::Object(task)).unwrap();
+        assert!(c.legacy);
+        assert_eq!(c.holder, holder("B"));
+        assert_eq!(c.history.len(), 1, "{:?}", c.history);
+        assert_eq!(c.history[0].holder, holder("A"));
+        assert_eq!(c.history[0].claimed_at, Some(ts(10)));
+        assert_eq!(c.history[0].ended.reason, EndReason::TakenOver);
+        assert_eq!(c.history[0].ended.by, Some(holder("B")));
+    }
+
+    #[test]
+    fn a_note_by_another_session_does_not_keep_a_claim_live() {
+        let c = claim(2 * 3600);
+        // task updated 1 minute ago by someone else's note
+        assert_eq!(state(&c, Some(NOW - 60), NOW), KernelClaimState::Stale);
+        assert_eq!(
+            state(&claim(60), Some(NOW - 7200), NOW),
+            KernelClaimState::Live
+        );
+    }
+
+    #[test]
+    fn a_legacy_claim_keeps_the_task_update_rule() {
+        let c = read_claim(&json!({"session_id": "S1"})).unwrap();
+        assert_eq!(state(&c, Some(NOW - 60), NOW), KernelClaimState::Live);
+        assert_eq!(state(&c, Some(NOW - 7200), NOW), KernelClaimState::Stale);
+        assert_eq!(state(&c, None, NOW), KernelClaimState::Stale);
+    }
+
+    #[test]
+    fn an_ended_claim_is_never_live() {
+        let mut c = claim(10);
+        end_claim(&mut c, EndReason::SessionEnded, &ts(5), None, None);
+        assert_eq!(state(&c, None, NOW), KernelClaimState::EndedByHolderSession);
+        end_claim(
+            &mut c,
+            EndReason::SessionEnded,
+            &ts(5),
+            Some(holder("B")),
+            None,
+        );
+        assert_eq!(state(&c, None, NOW), KernelClaimState::EndedOther);
+        end_claim(&mut c, EndReason::Released, &ts(5), None, None);
+        assert_eq!(state(&c, None, NOW), KernelClaimState::EndedOther);
+    }
+
+    #[test]
+    fn a_subagent_of_the_holder_is_the_holder() {
+        let c = claim(10);
+        assert_eq!(
+            relation_of(Some(&c), Some("A")),
+            KernelHolderRelation::Caller
+        );
+        assert_eq!(
+            relation_of(Some(&c), Some("B")),
+            KernelHolderRelation::Other
+        );
+        assert_eq!(relation_of(Some(&c), None), KernelHolderRelation::Other);
+        assert_eq!(
+            relation_of(Some(&c), Some("unknown")),
+            KernelHolderRelation::Other
+        );
+        assert_eq!(relation_of(None, Some("A")), KernelHolderRelation::Unheld);
+    }
+
+    #[test]
+    fn hand_over_records_the_previous_holder() {
+        let mut c = claim(100);
+        let claimed = c.claimed_at.clone();
+        hand_over(&mut c, holder("B"), &ts(0), "pass on".into());
+        assert_eq!(c.holder.session_id, "B");
+        assert_eq!(c.seen_at, Some(ts(0)));
+        assert!(c.ended.is_none());
+        assert_eq!(c.history.len(), 1);
+        let p = &c.history[0];
+        assert_eq!(p.holder.session_id, "A");
+        assert_eq!(p.claimed_at, claimed);
+        assert_eq!(p.ended.reason, EndReason::HandedOver);
+        assert_eq!(p.ended.by.as_ref().unwrap().session_id, "B");
+        assert_eq!(p.ended.note.as_deref(), Some("pass on"));
+    }
+
+    #[test]
+    fn write_claim_keeps_the_legacy_fields_in_step() {
+        let mut task = Map::new();
+        let mut c = claim(10);
+        write_claim(&mut task, &c, Some("me"));
+        assert_eq!(task["session_id"], "A");
+        assert_eq!(task["branch"], "b");
+        assert_eq!(task["worktree"], "/w");
+        assert_eq!(task["assignee"], "me");
+        assert!(task["claim"].get("legacy").is_none());
+        let back = read_claim(&Value::Object(task.clone())).unwrap();
+        assert!(!back.legacy);
+        assert_eq!(back, c);
+        end_claim(&mut c, EndReason::Released, &ts(1), None, None);
+        write_claim(&mut task, &c, None);
+        assert!(task.get("session_id").is_none());
+        assert!(task.get("branch").is_none());
+        assert!(task.get("worktree").is_none());
+        assert_eq!(task["assignee"], "me");
+        assert!(task["claim"]["ended"].is_object());
+    }
+
+    #[test]
+    fn an_end_by_the_holders_own_session_is_ended_by_holder_session() {
+        let mut c = claim(10);
+        end_claim(
+            &mut c,
+            EndReason::SessionEnded,
+            &ts(5),
+            Some(holder("A")),
+            None,
+        );
+        assert_eq!(state(&c, None, NOW), KernelClaimState::EndedByHolderSession);
+    }
+
+    #[test]
+    fn replace_holder_archives_and_installs() {
+        let mut c = claim(100);
+        replace_holder(&mut c, holder("B"), &ts(0), EndReason::Stale);
+        assert_eq!(c.holder.session_id, "B");
+        assert_eq!(c.history[0].ended.reason, EndReason::Stale);
+        assert!(c.ended.is_none());
+        assert_eq!(c.seen_at, Some(ts(0)));
+        end_claim(&mut c, EndReason::Released, &ts(0), None, None);
+        replace_holder(&mut c, holder("C"), &ts(0), EndReason::TakenOver);
+        assert_eq!(c.history[1].holder.session_id, "B");
+        assert_eq!(c.history[1].ended.reason, EndReason::Released);
+        assert_eq!(c.holder.session_id, "C");
+    }
+
+    #[test]
+    fn revive_clears_ended_and_keeps_claimed_at() {
+        let mut c = claim(100);
+        let claimed = c.claimed_at.clone();
+        end_claim(&mut c, EndReason::Released, &ts(50), None, None);
+        revive(&mut c, &ts(0));
+        assert!(c.ended.is_none());
+        assert_eq!(c.seen_at, Some(ts(0)));
+        assert_eq!(c.claimed_at, claimed);
+    }
+
+    #[test]
+    fn a_malformed_or_absent_seen_at_is_stale() {
+        let mut c = claim(10);
+        c.seen_at = Some("not a time".into());
+        assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
+        c.seen_at = None;
+        assert_eq!(state(&c, Some(NOW), NOW), KernelClaimState::Stale);
+    }
+
+    #[test]
+    fn fields_that_contradict_the_object_win() {
+        let mut task = Map::new();
+        let mut c = claim(10);
+        c.history.push(PastClaim {
+            holder: holder("Z"),
+            claimed_at: None,
+            ended: Ended {
+                reason: EndReason::Stale,
+                at: ts(500),
+                by: None,
+                note: None,
+            },
+        });
+        write_claim(&mut task, &c, Some("me"));
+        // An older daemon claimed for C through the fields only.
+        task.insert("session_id".into(), json!("C"));
+        let read = read_claim(&Value::Object(task.clone())).unwrap();
+        assert!(read.legacy);
+        assert_eq!(read.holder.session_id, "C");
+        assert_eq!(read.history.len(), 2);
+        assert_eq!(read.history[0].holder.session_id, "Z");
+        // The live holder that C replaced stays on record.
+        assert_eq!(read.history[1].holder.session_id, "A");
+        assert_eq!(read.history[1].ended.reason, EndReason::TakenOver);
+
+        // An ended object stays on record when the fields name C.
+        end_claim(&mut c, EndReason::Released, &ts(5), None, None);
+        write_claim(&mut task, &c, None);
+        task.insert("session_id".into(), json!("C"));
+        let read = read_claim(&Value::Object(task.clone())).unwrap();
+        assert_eq!(read.holder.session_id, "C");
+        assert_eq!(read.history.len(), 2);
+        assert_eq!(read.history[1].holder.session_id, "A");
+        assert_eq!(read.history[1].ended.reason, EndReason::Released);
+
+        // A live object with no holder in the fields was released.
+        let mut live = Map::new();
+        write_claim(&mut live, &claim(10), None);
+        live.remove("session_id");
+        let read = read_claim(&Value::Object(live)).unwrap();
+        assert_eq!(read.ended.unwrap().reason, EndReason::Released);
+    }
+
+    #[test]
+    fn an_older_daemons_reclaim_by_the_same_session_is_not_taken_over() {
+        use crate::formal_kernel::{
+            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+        };
+        // A released on this daemon; an older daemon then claimed for A again
+        // through the fields only, so the object is ended but the task is held.
+        let mut task = Map::new();
+        let mut c = claim(4000);
+        end_claim(&mut c, EndReason::Released, &ts(3900), None, None);
+        write_claim(&mut task, &c, Some("me"));
+        task.insert("status".into(), json!("in_progress"));
+        task.insert("session_id".into(), json!("A"));
+        let row = Value::Object(task.clone());
+        let read = read_claim(&row).unwrap();
+        assert!(read.legacy, "the fields' claim is read by main's rule");
+        assert_eq!(read.holder.session_id, "A");
+        assert!(read.ended.is_none());
+        assert_eq!(read.history.len(), 1);
+        assert_eq!(read.history[0].ended.reason, EndReason::Released);
+        // Live by main's rule (task updated a minute ago): B is refused.
+        let st = state(&read, Some(NOW - 60), NOW);
+        assert_eq!(st, KernelClaimState::Live);
+        let rel = relation_of(Some(&read), Some("B"));
+        assert_eq!(
+            evaluate_claim_decision(KernelTaskStatus::InProgress, rel, st),
+            KernelClaimDecision::RefuseLiveHolder
+        );
+
+        // A done row keeps its ended `completed` object beside the kept fields.
+        let mut done = Map::new();
+        let mut c = claim(10);
+        write_claim(&mut done, &c, Some("me"));
+        end_claim(&mut c, EndReason::Completed, &ts(5), None, None);
+        done.insert("claim".into(), serde_json::to_value(&c).unwrap());
+        done.insert("status".into(), json!("done"));
+        let read = read_claim(&Value::Object(done)).unwrap();
+        assert!(!read.legacy);
+        assert_eq!(read.ended.unwrap().reason, EndReason::Completed);
+    }
+
+    fn moved(task: &mut Map<String, Value>, from: &str, to: &str, ago: i64) {
+        let entry =
+            json!({"from": from, "to": to, "at": ts(ago), "by": "x", "session": "A", "note": ""});
+        let mut history = task
+            .get("history")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        history.push(entry);
+        task.insert("history".into(), Value::Array(history));
+        task.insert("status".into(), json!(to));
+        task.insert("updated_at".into(), json!(ts(ago)));
+    }
+
+    /// An older daemon released A's live claim and claimed it again for A
+    /// through the old fields: the object's clock is the old lease's, so the
+    /// fresh claim is judged by the task's update, as main judges it.
+    #[test]
+    fn an_older_daemons_release_and_reclaim_by_the_same_session_is_a_new_claim() {
+        use crate::formal_kernel::{
+            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+        };
+        let mut task = Map::new();
+        moved(&mut task, "open", "in_progress", 7200);
+        write_claim(&mut task, &claim(7200), Some("me"));
+        moved(&mut task, "in_progress", "open", 120);
+        moved(&mut task, "open", "in_progress", 60);
+        let read = read_claim(&Value::Object(task)).unwrap();
+        assert!(read.legacy, "{read:?}");
+        assert_eq!(read.holder, holder("A"));
+        assert_eq!(read.history.len(), 1, "{:?}", read.history);
+        assert_eq!(read.history[0].ended.reason, EndReason::Released);
+        assert_eq!(read.history[0].ended.at, ts(120));
+        let st = state(&read, Some(NOW - 60), NOW);
+        assert_eq!(
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                relation_of(Some(&read), Some("B")),
+                st
+            ),
+            KernelClaimDecision::RefuseLiveHolder
+        );
+    }
+
+    /// An older daemon finished A's live claim: the done row's claim ended as
+    /// completed then, so reopening it is a new claim.
+    #[test]
+    fn an_older_daemons_completion_ends_the_live_object() {
+        let mut task = Map::new();
+        moved(&mut task, "open", "in_progress", 7200);
+        write_claim(&mut task, &claim(7200), Some("me"));
+        moved(&mut task, "in_progress", "done", 30);
+        let row = Value::Object(task);
+        let read = read_claim(&row).unwrap();
+        assert!(!read.legacy);
+        let ended = read.ended.unwrap();
+        assert_eq!(ended.reason, EndReason::Completed);
+        assert_eq!(ended.at, ts(30));
+        assert!(is_unheld(Some(&row)));
+    }
+
+    /// The holder this daemon's own claim installed is not ended by the
+    /// release that came before it (a takeover releases, then claims).
+    #[test]
+    fn a_release_before_the_claim_does_not_end_it() {
+        let mut task = Map::new();
+        moved(&mut task, "open", "in_progress", 7200);
+        moved(&mut task, "in_progress", "open", 10);
+        moved(&mut task, "open", "in_progress", 10);
+        write_claim(&mut task, &claim(10), Some("me"));
+        let read = read_claim(&Value::Object(task)).unwrap();
+        assert!(!read.legacy);
+        assert!(read.ended.is_none());
+        assert!(read.history.is_empty());
+    }
+
+    /// An older daemon replaced A with B through the fields: ending the
+    /// claim ends B's, and A's takeover stays on record.
+    #[test]
+    fn ending_a_claim_ends_the_fields_holder_and_keeps_the_takeover() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        task.insert("session_id".into(), json!("B"));
+        let mut released = task.clone();
+        clear_holder(&mut released, EndReason::Released, &ts(0), None, true);
+        let read = read_claim(&Value::Object(released)).unwrap();
+        assert_eq!(read.holder, holder("B"));
+        assert_eq!(read.ended.as_ref().unwrap().reason, EndReason::Released);
+        assert_eq!(read.history.len(), 1, "{:?}", read.history);
+        assert_eq!(read.history[0].holder, holder("A"));
+        assert_eq!(read.history[0].ended.reason, EndReason::TakenOver);
+
+        let mut done = task.clone();
+        done.insert("status".into(), json!("done"));
+        end_held(&mut done, EndReason::Completed, &ts(0));
+        let read = read_claim(&Value::Object(done)).unwrap();
+        assert!(!read.legacy);
+        assert_eq!(read.holder, holder("B"));
+        assert_eq!(read.ended.as_ref().unwrap().reason, EndReason::Completed);
+        assert_eq!(read.history[0].holder, holder("A"));
+
+        // A caller without a session taking over keeps B on record too.
+        let mut taken = task;
+        write_legacy_holder(&mut taken, "C", None, None, None, &ts(0));
+        let read = read_claim(&Value::Object(taken)).unwrap();
+        assert_eq!(read.holder, holder("C"));
+        let past: Vec<_> = read
+            .history
+            .iter()
+            .map(|p| p.holder.session_id.as_str())
+            .collect();
+        assert_eq!(past, ["A", "B"], "{:?}", read.history);
+        assert_eq!(read.history[1].ended.reason, EndReason::TakenOver);
+        assert_eq!(read.history[1].ended.by, Some(holder("C")));
+    }
+
+    /// A sessionless caller backfilling its own legacy claim does not end it.
+    #[test]
+    fn a_legacy_holders_own_backfill_keeps_its_claim() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        task.insert("session_id".into(), json!("B"));
+        task.insert("status".into(), json!("in_progress"));
+        write_legacy_holder(&mut task, "B", Some("b2"), Some("/w2"), None, &ts(0));
+        let read = read_claim(&Value::Object(task)).unwrap();
+        assert!(read.legacy);
+        assert!(read.ended.is_none());
+        assert_eq!(read.holder, holder("B"));
+        assert_eq!(read.history.len(), 1, "{:?}", read.history);
+    }
+
+    #[test]
+    fn a_malformed_seen_at_lets_another_session_take_over() {
+        use crate::formal_kernel::{
+            evaluate_claim_decision, KernelClaimDecision, KernelTaskStatus,
+        };
+        let mut task = Map::new();
+        let mut c = claim(10);
+        c.seen_at = Some("not a time".into());
+        write_claim(&mut task, &c, None);
+        let read = read_claim(&Value::Object(task)).unwrap();
+        // The task's own update time does not keep a claim object live.
+        let st = state(&read, Some(NOW), NOW);
+        assert_eq!(st, KernelClaimState::Stale);
+        assert_eq!(
+            evaluate_claim_decision(
+                KernelTaskStatus::InProgress,
+                relation_of(Some(&read), Some("B")),
+                st
+            ),
+            KernelClaimDecision::TakeoverStaleHolder
+        );
+    }
+
+    #[test]
+    fn touch_renews_only_the_holders_due_lease() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(SEEN_AT_REFRESH_SECS + 1), None);
+        assert!(!touch(&mut task, "B", NOW, &ts(0)));
+        assert!(touch(&mut task, "A", NOW, &ts(0)));
+        assert_eq!(task["claim"]["seen_at"], json!(ts(0)));
+        assert!(!touch(&mut task, "A", NOW, &ts(0)), "not due again");
+    }
+
+    /// #598's holder read: a padded id is the session it names, and a blank
+    /// or missing one is no holder.
+    #[test]
+    fn the_holder_session_is_trimmed_and_blank_is_unheld() {
+        let padded = json!({ "session_id": " ses-a " });
+        assert_eq!(holder_of(Some(&padded)), Some("ses-a"));
+        assert_eq!(holder_of(Some(&json!({ "session_id": "  " }))), None);
+        assert_eq!(holder_of(Some(&json!({}))), None);
+        assert_eq!(holder_of(None), None);
+    }
+
+    #[test]
+    fn legacy_view_ignores_non_string_fields() {
+        let row = json!({"session_id": 5, "branch": null, "assignee": "me"});
+        let v = legacy_view(&row);
+        assert_eq!(v.session_id, None);
+        assert_eq!(v.branch, None);
+        assert_eq!(v.assignee, Some("me"));
+    }
+
+    /// Blanks comments and, in `skeleton`, the contents of string and char
+    /// literals, keeping every char position; returns `(text, skeleton)`.
+    fn lex(src: &str) -> (Vec<char>, Vec<char>) {
+        let c: Vec<char> = src.chars().collect();
+        let mut text = c.clone();
+        let mut skel = c.clone();
+        let blank = |v: &mut Vec<char>, from: usize, to: usize| {
+            for ch in &mut v[from..to] {
+                if *ch != '\n' {
+                    *ch = ' ';
+                }
+            }
+        };
+        let ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+        let mut i = 0;
+        while i < c.len() {
+            if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+                let end = c[i..]
+                    .iter()
+                    .position(|&x| x == '\n')
+                    .map_or(c.len(), |p| i + p);
+                blank(&mut text, i, end);
+                blank(&mut skel, i, end);
+                i = end;
+            } else if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                let (mut depth, mut j) = (1, i + 2);
+                while j < c.len() && depth > 0 {
+                    if c[j] == '/' && c.get(j + 1) == Some(&'*') {
+                        depth += 1;
+                        j += 1;
+                    } else if c[j] == '*' && c.get(j + 1) == Some(&'/') {
+                        depth -= 1;
+                        j += 1;
+                    }
+                    j += 1;
+                }
+                let j = j.min(c.len());
+                blank(&mut text, i, j);
+                blank(&mut skel, i, j);
+                i = j;
+            } else if c[i] == 'r'
+                && (i == 0 || !ident(c[i - 1]) || (c[i - 1] == 'b' && (i < 2 || !ident(c[i - 2]))))
+                && matches!(c.get(i + 1), Some('#') | Some('"'))
+            {
+                let mut j = i + 1;
+                let mut hashes = 0;
+                while c.get(j) == Some(&'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if c.get(j) != Some(&'"') {
+                    i += 1;
+                    continue;
+                }
+                let start = j + 1;
+                let mut k = start;
+                while k < c.len() {
+                    if c[k] == '"' && (0..hashes).all(|h| c.get(k + 1 + h) == Some(&'#')) {
+                        break;
+                    }
+                    k += 1;
+                }
+                blank(&mut skel, start, k.min(c.len()));
+                i = k + 1 + hashes;
+            } else if c[i] == '"' {
+                let mut k = i + 1;
+                while k < c.len() && c[k] != '"' {
+                    if c[k] == '\\' {
+                        k += 1;
+                    }
+                    k += 1;
+                }
+                blank(&mut skel, i + 1, k.min(c.len()));
+                i = k + 1;
+            } else if c[i] == '\'' {
+                let close = if c.get(i + 1) == Some(&'\\') {
+                    // The escaped char may itself be a quote, as in '\''.
+                    c[(i + 3).min(c.len())..]
+                        .iter()
+                        .position(|&x| x == '\'')
+                        .map(|p| i + 3 + p)
+                } else if c.get(i + 2) == Some(&'\'') {
+                    Some(i + 2)
+                } else {
+                    None // a lifetime
+                };
+                match close {
+                    Some(end) => {
+                        blank(&mut skel, i + 1, end);
+                        i = end + 1;
+                    }
+                    None => i += 1,
+                }
+            } else {
+                i += 1;
+            }
+        }
+        (text, skel)
+    }
+
+    /// Source text with comments and `#[cfg(test)]` items blanked: tests may
+    /// build and inspect rows in the old shape to prove compatibility.
+    fn production_code(src: &str) -> String {
+        let (mut text, skel) = lex(src);
+        let marker: Vec<char> = "#[cfg(test)]".chars().collect();
+        let mut i = 0;
+        while i + marker.len() <= skel.len() {
+            if skel[i..i + marker.len()] != marker[..] {
+                i += 1;
+                continue;
+            }
+            let mut j = i + marker.len();
+            let mut depth = 0usize;
+            while j < skel.len() {
+                match skel[j] {
+                    ';' if depth == 0 => break,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let end = (j + 1).min(text.len());
+            for ch in &mut text[i..end] {
+                if *ch != '\n' {
+                    *ch = ' ';
+                }
+            }
+            i = end;
+        }
+        text.into_iter().collect()
+    }
+
+    fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Map accesses with one of the four keys on maps that are not task rows,
+    /// by file, as `receiver.method("key")` with whitespace removed.
+    const NOT_TASK_ROWS: &[(&str, &str, &str)] = &[
+        (
+            "src/server.rs",
+            r#"arguments.get("session_id")"#,
+            "tool arguments",
+        ),
+        (
+            "src/server.rs",
+            r#"arguments.get("worktree")"#,
+            "tool arguments",
+        ),
+        (
+            "src/server.rs",
+            r#"a.get("worktree")"#,
+            "tool arguments (args_ref), the caller root",
+        ),
+        (
+            "src/server.rs",
+            r#"a.get("session_id")"#,
+            "tool arguments (receipt_session), the caller's own session",
+        ),
+        (
+            "src/task/session_events.rs",
+            r#"query.get("session_id")"#,
+            "a queries[] row of the session ledger (session_queries.json)",
+        ),
+        (
+            "src/synaptic_mesh/attention.rs",
+            r#"arguments.get("session_id")"#,
+            "tool arguments of a recorded MCP call",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"value.get("session_id")"#,
+            "session file (active_session.json)",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"active.get("session_id")"#,
+            "session file (active_session.json)",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"active.insert("session_id")"#,
+            "session file (active_session.json)",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"active.remove("session_id")"#,
+            "session file (active_session.json)",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"claim_scan.insert("assignee")"#,
+            "secret scan of task_claim's arguments",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"claim_scan.insert("session_id")"#,
+            "secret scan of task_claim's arguments",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"payload.insert("assignee")"#,
+            "secret scan of task_update's arguments",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"payload.insert("session_id")"#,
+            "secret scan of task_update's arguments",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"payload.insert("branch")"#,
+            "secret scan of task_update's arguments and of the resolved scope",
+        ),
+        (
+            "src/task/mod.rs",
+            r#"payload.insert("worktree")"#,
+            "secret scan of task_update's arguments and of the resolved scope",
+        ),
+    ];
+
+    /// `"key": "value"` literals with one of the four keys that are not
+    /// task-row writes, by file, whitespace removed.
+    const NOT_ROW_WRITES: &[(&str, &str, &str)] = &[
+        (
+            "src/task/gate.rs",
+            r#""assignee":"agent-self""#,
+            "gate self-test fixture: a row in main's shape the gate must still judge",
+        ),
+        (
+            "src/task/mod.rs",
+            r#""assignee":"this-session""#,
+            "task_claim arguments in the setup instructions",
+        ),
+        (
+            "src/task/mod.rs",
+            r#""session_id":"this-session""#,
+            "task_claim arguments in the setup instructions",
+        ),
+    ];
+
+    /// Functions whose `(receiver, "key")` call reads a tool call's
+    /// arguments, not a task row.
+    const ARGUMENT_READERS: &[&str] = &["arg_str", "required_str"];
+
+    /// The holder helpers. A function or closure of that name outside
+    /// claim.rs is a second copy of who holds a task (as #598's resolver and
+    /// the guard once had).
+    const HOLDER_HELPERS: &str = "holder_of|holder_session|held_by|row_session|row_holder";
+
+    /// Every task-row access to the compatibility fields in `code`, the
+    /// production code of the file at `rel`, as `rel:line: access`.
+    fn field_sites(rel: &str, code: &str) -> Vec<String> {
+        const KEYS: &str = "assignee|session_id|branch|worktree";
+        // A map access with a literal key (`t.get("session_id")`, also split
+        // over lines), the task accessor, the summary's field reader, and
+        // index or pointer access.
+        let method = regex::Regex::new(&format!(
+            r#"(\w+|\))\s*\.\s*(get|get_mut|remove|insert|contains_key|entry)\(\s*"({KEYS})""#
+        ))
+        .unwrap();
+        let helper = regex::Regex::new(&format!(
+            r#"\b(task_field|field)\(\s*"({KEYS})"|\[\s*"({KEYS})"\s*\]|\bpointer(_mut)?\(\s*"/task/({KEYS})""#
+        ))
+        .unwrap();
+        // Any per-row helper that takes the key as its second argument
+        // (`task_meta_str(r, "session_id")`), unless it reads arguments.
+        let keyed =
+            regex::Regex::new(&format!(r#"\b(\w+)\(\s*[^,()]+,\s*"({KEYS})"\s*[,)]"#)).unwrap();
+        let copy = regex::Regex::new(&format!(
+            r#"\bfn\s+({HOLDER_HELPERS})\b|\blet\s+({HOLDER_HELPERS})\s*=\s*(move\s*)?\|"#
+        ))
+        .unwrap();
+        // A row written as a literal: `"session_id": "..."`.
+        let literal = regex::Regex::new(&format!(r#""({KEYS})"\s*:\s*"[^"]*""#)).unwrap();
+        let line_of = |at: usize| code[..at].matches('\n').count() + 1;
+        let compact = |m: regex::Match<'_>| m.as_str().split_whitespace().collect::<String>();
+        let mut sites = Vec::new();
+        for m in method.find_iter(code) {
+            let access = format!("{})", compact(m));
+            if NOT_TASK_ROWS
+                .iter()
+                .any(|(file, allowed, _)| *file == rel && *allowed == access)
+            {
+                continue;
+            }
+            sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
+        }
+        for m in helper.find_iter(code).chain(copy.find_iter(code)) {
+            sites.push(format!("{rel}:{}: {}", line_of(m.start()), compact(m)));
+        }
+        for c in keyed.captures_iter(code) {
+            if ARGUMENT_READERS.contains(&&c[1]) {
+                continue;
+            }
+            let m = c.get(0).unwrap();
+            sites.push(format!("{rel}:{}: {}", line_of(m.start()), compact(m)));
+        }
+        for m in literal.find_iter(code) {
+            let access = compact(m);
+            if NOT_ROW_WRITES
+                .iter()
+                .any(|(file, allowed, _)| *file == rel && *allowed == access)
+            {
+                continue;
+            }
+            sites.push(format!("{rel}:{}: {access}", line_of(m.start())));
+        }
+        sites
+    }
+
+    #[test]
+    fn the_compatibility_fields_are_touched_only_in_claim_rs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        rust_files(&root.join("src"), &mut files);
+        let mut sites = Vec::new();
+        for path in files {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == "src/task/claim.rs" {
+                continue;
+            }
+            let code = production_code(&std::fs::read_to_string(&path).unwrap());
+            sites.extend(field_sites(&rel, &code));
+        }
+        assert!(
+            sites.is_empty(),
+            "task-row access to the compatibility fields, or a copy of a holder \
+             helper, outside claim.rs; use holder_session/held_by/read_claim/\
+             legacy_view/write_claim:\n{}",
+            sites.join("\n")
+        );
+    }
+
+    /// The scan finds #598's old shapes of a holder read and leaves argument
+    /// reads alone.
+    #[test]
+    fn the_field_scan_finds_holder_reads_and_helper_copies() {
+        let found = |code: &str| field_sites("src/x.rs", code);
+        for code in [
+            r#"t.get("session_id")"#,
+            r#"task_meta_str(r, "session_id")"#,
+            r#"task_meta(r, "assignee")"#,
+            r#"fn holder_session(row: &SearchResult) -> Option<&str> { None }"#,
+            r#"fn held_by(row: &SearchResult, caller: &Caller<'_>) -> bool { false }"#,
+            r#"let held_by = |m: &SearchResult, s: &str| false;"#,
+        ] {
+            assert_eq!(found(code).len(), 1, "{code}");
+        }
+        for code in [
+            r#"arg_str(&args, "session_id")"#,
+            r#"required_str(&args, "session_id")"#,
+            r#"task_meta_str(r, "updated_at")"#,
+            r#"claim::held_by(r, caller.session_id)"#,
+        ] {
+            assert!(found(code).is_empty(), "{code}");
+        }
+    }
+
+    #[test]
+    fn the_source_scan_skips_tests_comments_and_strings() {
+        let src = "fn a(t: &V) { t.get(\"x\"); } // t.get(\"session_id\")\n\
+                   #[cfg(test)]\nmod tests { fn b() { let c = '{'; t.get(\"session_id\"); } }\n\
+                   /* t.get(\"session_id\") */ fn c<'a>() { let s = \"}\"; t.get(\"session_id\"); }\n\
+                   #[cfg(test)]\nfn d() { let q = ('\\'','{'); t[\"worktree\"]; }\n\
+                   fn e() { t[\"branch\"]; }";
+        let code = production_code(src);
+        assert_eq!(code.matches("session_id").count(), 1);
+        assert!(code.contains("t.get(\"session_id\"); }"));
+        // The escaped quote does not hide the `{` after it, so the test item
+        // ends where it should.
+        assert!(!code.contains("worktree"));
+        assert!(code.contains("t[\"branch\"]"));
+    }
+
+    #[test]
+    fn clear_holder_ends_the_claim_and_keeps_the_scope_unless_asked() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        clear_holder(&mut task, EndReason::Released, &ts(0), None, false);
+        assert!(task.get("assignee").is_none());
+        assert!(task.get("session_id").is_none());
+        assert_eq!(task["branch"], "b");
+        assert_eq!(task["worktree"], "/w");
+        assert_eq!(task["claim"]["ended"]["reason"], "released");
+        // An ended claim keeps its first reason.
+        clear_holder(&mut task, EndReason::Stale, &ts(0), None, true);
+        assert_eq!(task["claim"]["ended"]["reason"], "released");
+        assert!(task.get("branch").is_none());
+        assert!(task.get("worktree").is_none());
+
+        let mut legacy = json!({"assignee": "me", "session_id": "S", "branch": "b"})
+            .as_object()
+            .unwrap()
+            .clone();
+        clear_holder(&mut legacy, EndReason::Released, &ts(0), None, false);
+        assert_eq!(Value::Object(legacy), json!({"branch": "b"}));
+    }
+
+    #[test]
+    fn claim_view_shows_holder_liveness_and_history() {
+        let mut c = claim(10);
+        hand_over(&mut c, holder("B"), &ts(0), "n".into());
+        let v = claim_view(&c, KernelClaimState::Live);
+        assert_eq!(v["holder"]["session_id"], "B");
+        assert_eq!(v["live"], true);
+        assert_eq!(v["history"].as_array().unwrap().len(), 1);
+        assert!(v["ended"].is_null());
+    }
+}

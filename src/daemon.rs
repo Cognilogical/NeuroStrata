@@ -1409,6 +1409,7 @@ pub(crate) async fn start_daemon_on(
         .route("/set-metadata", post(handle_set_metadata))
         .route("/validate", post(handle_validate))
         .route("/mcp", post(handle_mcp))
+        .route("/session/event", post(handle_http_session_event))
         .route("/backup", post(handle_backup))
         .route("/export-graph", post(handle_export_graph))
         .route("/tasks/import", post(handle_tasks_import))
@@ -3001,6 +3002,22 @@ async fn handle_http_insights(
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
     )
+}
+
+/// A harness plugin's session lifecycle report (start, end, compaction).
+/// Not an MCP tool: agents never call it, the plugin's hooks do. The body is
+/// read leniently, so a report with missing or odd fields is skipped with a
+/// reason instead of failing the hook that sent it.
+async fn handle_http_session_event(
+    State(state): State<AppState>,
+    Json(req): Json<serde_json::Value>,
+) -> impl axum::response::IntoResponse {
+    let event = crate::task::session_events::SessionEvent::from_json(&req);
+    let reply =
+        crate::task::session_events::handle_session_event(event, state.vector_store.clone()).await;
+    let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
+        .unwrap_or(axum::http::StatusCode::OK);
+    (status, axum::Json(reply))
 }
 
 async fn handle_http_taxonomy(

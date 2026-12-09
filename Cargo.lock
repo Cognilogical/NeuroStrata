@@ -3470,9 +3470,9 @@ dependencies = [
 
 [[package]]
 name = "rbe"
-version = "0.3.39"
+version = "0.3.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40445a204ffc1ba44e75727dcaf515631c9d79ed7bd2cbb332765c5ebd1f383c"
+checksum = "1596295de4b46155cf0463ab536949bed71d05d490847e4afadbd9dd9df9f7d3"
 dependencies = [
  "either",
  "hashbag",
@@ -3700,9 +3700,9 @@ dependencies = [
 
 [[package]]
 name = "rudof_iri"
-version = "0.3.43"
+version = "0.3.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5075fa770dea286754b818e63d0b19f092bac2f4d5559fc57943aeef12e50a46"
+checksum = "857c93d12bb3544c27591f5a37fbfb1d1ff7f2528d648e08fc23510fe754def9"
 dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.3",
@@ -4222,6 +4222,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "shape_path"
+version = "0.3.42"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df98ac1eff3f9191b0aa19521c62d1245c17df63bc1233ba0d59c4488ab52851"
+dependencies = [
+ "nom 8.0.0",
+ "nom_locate",
+ "prefixmap",
+ "rudof_iri",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4232,9 +4247,9 @@ dependencies = [
 
 [[package]]
 name = "shex_ast"
-version = "0.3.39"
+version = "0.3.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62b21630f2c78d5874d651b6a04bf8c27eb4a89687d451269f60ca1289e069a7"
+checksum = "9c73531ce9eb54fffc3a1a64ac7f80462859b1ff1989be90bc61e0ed7e82e279"
 dependencies = [
  "colored",
  "const_format",
@@ -4256,6 +4271,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "shape_path",
  "tabled",
  "term_size",
  "thiserror 2.0.21",
@@ -4265,9 +4281,9 @@ dependencies = [
 
 [[package]]
 name = "shex_validation"
-version = "0.3.39"
+version = "0.3.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62f41f30b64ab90e2d3489922d071c167b5d5edaa9dd7e018e18ba92348d4c52"
+checksum = "19052fd64f1962c2439ddcd07ac89a85f259e135813ec4c9ac89588bfaf1428a"
 dependencies = [
  "colored",
  "either",
@@ -4283,6 +4299,7 @@ dependencies = [
  "rudof_typing",
  "serde",
  "serde_json",
+ "shape_path",
  "shex_ast",
  "stacker",
  "termtree",

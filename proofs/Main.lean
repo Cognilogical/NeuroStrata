@@ -102,12 +102,19 @@ def main : IO Unit := do
             IO.println s!"MESH_MERGE|{l.asStr}|{c.asStr}|{boolToStr sameSup}|{boolToStr contentChanged}|{boolToStr concurrent}|{tag}"
   for (c, m) in [(1, 2), (2, 2), (3, 2)] do
     IO.println s!"EPOCH_GATE|{c}|{m}|{epochGate c m |>.asTag}"
-  let ageCases : List (String × Option Int) := [("none", none), ("live", some 1800), ("stale", some 3601)]
+  let relations : List HolderRelation := [.unheld, .caller, .other]
+  let claimStates : List ClaimState := [.live, .endedByHolderSession, .endedOther, .stale]
   for s in statuses do
-    for sameSession in [false, true] do
-      for (ageLabel, ageVal) in ageCases do
-        let tag := evaluateClaim s sameSession ageVal 3600 |>.asTag
-        IO.println s!"TASK_CLAIM|{s.asStr}|{boolToStr sameSession}|{ageLabel}|{tag}"
+    for r in relations do
+      for cs in claimStates do
+        let tag := evaluateClaim s r cs |>.asTag
+        IO.println s!"TASK_CLAIM|{s.asStr}|{r.asStr}|{cs.asStr}|{tag}"
+  for cs in claimStates do
+    for secs in ([none, some 0, some 60, some 61] : List (Option Int)) do
+      let secsStr := match secs with
+        | none => "none"
+        | some n => toString n
+      IO.println s!"HANDOVER|{cs.asStr}|{secsStr}|60|{boolToStr (handoverAllowed cs secs 60)}"
   for perm in [false, true] do
     for shareable in [false, true] do
       for counter in [false, true] do
