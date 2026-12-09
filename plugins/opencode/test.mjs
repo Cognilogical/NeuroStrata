@@ -1553,7 +1553,11 @@ test('a subagent is mapped while the daemon has not answered an earlier session 
       const rpc = body ? JSON.parse(body) : {}
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(
-        JSON.stringify({ jsonrpc: '2.0', id: rpc.id ?? 1, result: { tools: [] } })
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: rpc.id ?? 1,
+          result: { tools: [] }
+        })
       )
     })
   })
@@ -1591,8 +1595,16 @@ test('a subagent is mapped while the daemon has not answered an earlier session 
       new Promise((r) => setTimeout(() => r(false), 1000))
     ])
     assert.ok(taken, 'the watcher waited on the start report')
-    const args = { id: 'task-parent', namespace: 'SlowReportNs', status: 'blocked' }
-    await before({ tool: 'neurostrata_task_update', args, sessionID: 'ses_child' })
+    const args = {
+      id: 'task-parent',
+      namespace: 'SlowReportNs',
+      status: 'blocked'
+    }
+    await before({
+      tool: 'neurostrata_task_update',
+      args,
+      sessionID: 'ses_child'
+    })
     assert.equal(args.session_id, 'ses_top')
     assert.equal(args.agent_id, 'ses_child')
   } finally {
@@ -1636,11 +1648,15 @@ test('a reloaded plugin still maps a subagent that was already running', async (
     return [args.session_id, args.agent_id]
   }
   const kept = () =>
-    JSON.parse(readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8'))
-      .session_parents
+    JSON.parse(
+      readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
+    ).session_parents
   try {
     await load([
-      { type: 'session.created', data: { sessionID: 'ses_top', location: here } },
+      {
+        type: 'session.created',
+        data: { sessionID: 'ses_top', location: here }
+      },
       {
         type: 'session.created',
         data: { sessionID: 'ses_child', parentID: 'ses_top', location: here }
@@ -1654,7 +1670,10 @@ test('a reloaded plugin still maps a subagent that was already running', async (
 
     // A deleted child is forgotten, in memory and in the file.
     before = await load([
-      { type: 'session.deleted', data: { sessionID: 'ses_child', location: here } }
+      {
+        type: 'session.deleted',
+        data: { sessionID: 'ses_child', location: here }
+      }
     ])
     assert.deepEqual(await stamp(before, 'ses_child'), ['ses_child', undefined])
     assert.deepEqual(kept(), {})

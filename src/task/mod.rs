@@ -17475,7 +17475,11 @@ exit 0
             "{task}"
         );
         let notes = history_notes(&task);
-        assert_eq!(notes[notes.len() - 2..], ["seen it", "still going"], "{task}");
+        assert_eq!(
+            notes[notes.len() - 2..],
+            ["seen it", "still going"],
+            "{task}"
+        );
     }
 
     #[tokio::test]
