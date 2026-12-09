@@ -288,7 +288,7 @@ Read-only upgrade and schema consistency audit across one or all namespaces, wit
 neurostrata-mcp doctor [--namespace <ns>]
 ```
 
-Rule targets are stored as `ns::path`, without an ingest generation, so a rule stays on its file across re-ingests and from every worktree. `doctor` counts a stored `ns::path` target as present when it resolves to that same path. A namespace-qualified target never resolves by the end of its path, so one whose file is gone counts as matching nothing. A plain target on a row with exact targets (vault notes bind only the literal id) counts as resolvable. The `task_complete` precheck uses the same rule. `normalize-metadata` rewrites a generation-pinned `ns::G::path` target in `related_to`, `contained_by`, `governs`, `extracted_from` or `depends_on` to `ns::path`, as the post-ingest pass does. It leaves rows with exact targets (vault notes) and rows imported through the mesh unchanged.
+Rule targets are stored as `ns::path`, without an ingest generation, so a rule stays on its file across re-ingests and from every worktree. `doctor` counts a stored `ns::path` target as present when it resolves to that same path (including on exact-target vault rows). A namespace-qualified target never resolves by the end of its path, so one whose file is gone counts as matching nothing. A plain target on a row with exact targets (vault notes bind only the literal id) counts as resolvable. The `task_complete` precheck uses the same rule. `normalize-metadata` rewrites a generation-pinned `ns::G::path` target in `related_to`, `contained_by`, `governs`, `extracted_from` or `depends_on` to `ns::path`, as the post-ingest pass does. It leaves rows with exact targets (vault notes) and rows imported through the mesh unchanged.
 
 ### `bus-metrics`
 

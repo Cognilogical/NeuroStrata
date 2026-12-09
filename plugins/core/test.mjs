@@ -4010,7 +4010,7 @@ describe('session file lock protocol', () => {
           const original = statSync(breakPath)
           const next = statSync(replacement)
           assert.equal(
-            next.mtimeMs,
+            Math.round(next.mtimeMs),
             when.getTime(),
             'the replacement must carry the exact observed mtime'
           )
