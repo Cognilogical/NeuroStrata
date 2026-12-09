@@ -4,6 +4,11 @@
 //!   maps it to one (legacy suffix / qualified-id normalization). A resolvable
 //!   declared target is *fixable* and therefore blocking for AC4.
 //! - Orphaned: resolvable by nothing — warning only, non-blocking.
+//!
+//! Exact-row semantics are derived from verified vault/system provenance on the
+//! source row (`vault_source == true` via `has_exact_edge_targets`), never from a
+//! caller-supplied bool/flag. An exact (vault) row binds only the literal id or
+//! its own-namespace-stripped alias; it never suffix/legacy-resolves.
 
 use crate::store::ladybug::{edge_specs, has_exact_edge_targets, KnownIds};
 
@@ -15,7 +20,8 @@ pub enum TargetClass {
 }
 
 /// Classify one declared target against the known id set, deriving exact-row
-/// semantics from the source row's metadata (never from a caller-supplied bool).
+/// semantics from the source row's verified vault/system provenance metadata
+/// (never from a caller-supplied flag).
 pub fn classify_target(
     known: &KnownIds<'_>,
     namespace: &str,
@@ -24,7 +30,7 @@ pub fn classify_target(
 ) -> TargetClass {
     let exact_row = has_exact_edge_targets(row_metadata);
     if exact_row {
-        // An exact-target row binds only the literal id or its
+        // Exact (vault-provenance) row: bind only the literal id or its
         // own-namespace-stripped alias (`exact_target_match`), never a
         // generation node or suffix match. Anything else is orphaned (deferred
         // until its exact peer is imported), not a fixable declared target.
@@ -102,6 +108,7 @@ pub fn classify_namespace_targets(
                     } else {
                         summary.declared_targets.push(edge.target_id.clone());
                     }
+                    // Keep the raw declared target for doctor/CLI reporting.
                     summary.raw_declared_targets.push(edge.target_id.clone());
                 }
                 TargetClass::Orphaned => {
@@ -223,6 +230,19 @@ mod tests {
     #[test]
     fn classify_target_exact_row_plain_target_is_orphaned() {
         let known = KnownIds::new(["ns::3::src/x.rs"]);
+        // Exact-row semantics require verified vault provenance alongside the
+        // marker: a vault row binds only the literal id or its stripped alias.
+        assert_eq!(
+            classify_target(
+                &known,
+                "ns",
+                &serde_json::json!({ "exact_edge_targets": true, "vault_source": true }),
+                "ns::src/x.rs"
+            ),
+            TargetClass::Orphaned
+        );
+        // The marker alone is not provenance: without `vault_source` the row is
+        // not exact, so the plain target resolves to the generation node.
         assert_eq!(
             classify_target(
                 &known,
@@ -230,7 +250,7 @@ mod tests {
                 &serde_json::json!({ "exact_edge_targets": true }),
                 "ns::src/x.rs"
             ),
-            TargetClass::Orphaned
+            TargetClass::Materialized
         );
     }
 
@@ -309,6 +329,7 @@ mod tests {
                 serde_json::json!({
                     "governs": ["ns::src/x.rs"],
                     "exact_edge_targets": true,
+                    "vault_source": true,
                 }),
             ),
         ];
@@ -316,6 +337,24 @@ mod tests {
         assert_eq!(s.materialized, 0);
         assert_eq!(s.declared, 0);
         assert_eq!(s.orphaned, 1);
+
+        // Without verified vault provenance the marker does not make an exact
+        // row: the plain target resolves to the generation node.
+        let memories = [
+            row("ns::3::src/x.rs", "auto-ingestor", serde_json::json!({})),
+            row(
+                "note-1",
+                "agent",
+                serde_json::json!({
+                    "governs": ["ns::src/x.rs"],
+                    "exact_edge_targets": true,
+                }),
+            ),
+        ];
+        let s = classify_namespace_targets("ns", &memories);
+        assert_eq!(s.materialized, 1);
+        assert_eq!(s.declared, 0);
+        assert_eq!(s.orphaned, 0);
     }
 
     #[test]
