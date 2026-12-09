@@ -3556,11 +3556,17 @@ mod tests {
         );
         assert!(rdfs.certificate.disjointness_violations.is_empty());
         let summary = rdfs.materialization_summary();
-        assert!(summary.contains("profile=rdfs"), "{summary}");
-        assert!(summary.contains("materialization=rdfs"), "{summary}");
+        assert!(
+            summary.contains("profile=rdfs"),
+            "summary must include profile=rdfs"
+        );
+        assert!(
+            summary.contains("materialization=rdfs"),
+            "summary must include materialization=rdfs"
+        );
         assert!(
             summary.contains("profile_restricts_closure=true"),
-            "{summary}"
+            "summary must include profile_restricts_closure=true"
         );
         all_inferred_are_certified(&rdfs);
 
@@ -3571,11 +3577,17 @@ mod tests {
             .inferred_triples
             .contains(&ex_tb("http://ex.org/a", p, "http://ex.org/d")));
         let summary = owl.materialization_summary();
-        assert!(summary.contains("profile=owl-rl"), "{summary}");
-        assert!(summary.contains("materialization=owl-rl"), "{summary}");
+        assert!(
+            summary.contains("profile=owl-rl"),
+            "summary must include profile=owl-rl"
+        );
+        assert!(
+            summary.contains("materialization=owl-rl"),
+            "summary must include materialization=owl-rl"
+        );
         assert!(
             summary.contains("profile_restricts_closure=false"),
-            "{summary}"
+            "summary must include profile_restricts_closure=false"
         );
     }
 
