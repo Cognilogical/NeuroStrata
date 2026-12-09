@@ -11633,6 +11633,94 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
+  it('golden: a subagent gets a changed rule but never marks it sent', async () => {
+    const { root, scope, path } = setup('ns-gr-sub-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const sub = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { subagent: true }
+      )
+      assert.match(sub, /never skip the gate/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        after.golden_injected_fingerprint,
+        before.golden_injected_fingerprint
+      )
+      assert.equal(
+        after.last_injected_fingerprint,
+        before.last_injected_fingerprint
+      )
+      assert.equal(
+        await mod.workingSetInjection(
+          scope,
+          { changed: false },
+          { subagent: true }
+        ),
+        ''
+      )
+      const main = await mod.workingSetInjection(scope, { changed: true })
+      assert.match(main, /never skip the gate/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: marking rules sent keeps roots another writer added', async () => {
+    const { root, scope, path } = setup('ns-gr-lock-')
+    try {
+      const mod = await import('./dist/index.js')
+      const orig = mod.loadWorkingSet
+      // Another hook writes a root after this call's load, before its write.
+      const extra = wsNode('file:late.ts', 'file', { path: 'late.ts' })
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.roots = [...parent.working_set.roots, extra]
+      let text = ''
+      const run = mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      text = await run
+      assert.match(text, /always claim first/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.ok(
+        saved.roots.some((r) => r.id === 'file:late.ts'),
+        'late root survived'
+      )
+      assert.notEqual(saved.golden_injected_fingerprint, '0'.repeat(64))
+      void orig
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: session start with an unchanged cycle uses the cycle frame', async () => {
+    const { root, scope } = setup('ns-gr-cycleframe-')
+    try {
+      const mod = await import('./dist/index.js')
+      const text = await mod.workingSetInjection(
+        scope,
+        { changed: false, frame: '[NeuroStrata Working Set] CYCLE-FRAME\n', fingerprint: 'f'.repeat(64) },
+        { sessionStart: true }
+      )
+      assert.match(text, /CYCLE-FRAME/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('golden: session start carries the rules even when the frame is unchanged', async () => {
     const { root, scope } = setup('ns-gr-start-')
     try {

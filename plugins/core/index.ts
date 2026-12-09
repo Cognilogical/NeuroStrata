@@ -6421,27 +6421,78 @@ export async function runWorkingSetToolCycle(input: {
  * Decide what a hook appends for the working-set frame. Golden Rule text is
  * sent whole at session start and again only when the rule lines themselves
  * change; every other changed frame omits the rules section.
+ *
+ * A subagent shares its parent's session id, so it must never take the only
+ * copy of a changed rule: with `subagent` it gets the full frame on a changed
+ * cycle, records nothing, and gets '' otherwise.
  */
 export async function workingSetInjection(
   scope: WorkingSetScope,
-  cycle: { changed: boolean },
-  options?: { sessionStart?: boolean }
+  cycle: { changed: boolean; frame?: string; fingerprint?: string },
+  options?: { sessionStart?: boolean; subagent?: boolean }
 ): Promise<string> {
   const active = wsScope(scope)
   if (!active) return ''
-  if (!options?.sessionStart && !cycle.changed) return ''
+  const sessionStart = !!options?.sessionStart && !options?.subagent
+  if (!sessionStart && !cycle.changed) return ''
   const state = await loadWorkingSet(active)
   const parent = wsActiveParent(active)
   const full = renderWorkingSetFrame(state, parent)
+  const fullText =
+    typeof cycle.frame === 'string' && cycle.frame !== ''
+      ? cycle.frame
+      : full.text
+  const fullFingerprint =
+    typeof cycle.fingerprint === 'string' && cycle.frame
+      ? cycle.fingerprint
+      : full.fingerprint
+  if (options?.subagent) return fullText
   if (
-    !options?.sessionStart &&
+    !sessionStart &&
     full.goldenFingerprint === state.golden_injected_fingerprint
   )
     return renderWorkingSetFrame(state, parent, { omitGoldenRules: true }).text
-  state.golden_injected_fingerprint = full.goldenFingerprint
-  if (options?.sessionStart) state.last_injected_fingerprint = full.fingerprint
-  await persistWorkingSet(active, state)
-  return full.text
+  await persistInjectionMarks(
+    active,
+    full.goldenFingerprint,
+    sessionStart ? fullFingerprint : null,
+    state
+  )
+  return fullText
+}
+
+/**
+ * Write only the injection fingerprints inside the session file lock, so a
+ * parallel hook's roots and touches survive.
+ */
+async function persistInjectionMarks(
+  scope: WorkingSetScope,
+  golden: string,
+  last: string | null,
+  fallback: WorkingSetState
+): Promise<void> {
+  const active = wsScope(scope)
+  if (active === null || isHomeWithoutGit(active.projectRoot)) return
+  mutateSessionFileLocked(
+    active.projectRoot,
+    join(active.projectRoot, '.NeuroStrata', 'active_session.json'),
+    (current) => {
+      const parent = current ?? {}
+      const base = (parent.working_set ?? fallback) as WorkingSetState
+      const next = wsValidateState(
+        {
+          ...base,
+          golden_injected_fingerprint: golden,
+          ...(last === null ? {} : { last_injected_fingerprint: last })
+        },
+        active
+      )
+      if (next === null) return parent
+      parent.working_set = next
+      return parent
+    },
+    WORKING_SET_MAX_ACTIVE_SESSION_BYTES
+  )
 }
 
 // Tool output (stdout / file contents) is not user or assistant speech: intent
