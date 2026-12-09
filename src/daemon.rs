@@ -437,6 +437,8 @@ struct AppState {
     operator_token: String,
     /// The watch service for daemon watch composition and HTTP parity shims.
     watch: Arc<crate::ingest_watch::IngestWatchService>,
+    /// What a file touch has already sent each session, per epoch.
+    delivered: crate::context::delivered::DeliveredLedger,
 }
 
 #[derive(Deserialize)]
@@ -1431,6 +1433,7 @@ pub(crate) async fn start_daemon_on(
         daemon_token: daemon_token.clone(),
         operator_token: operator_token.clone(),
         watch: watch_service.clone(),
+        delivered: crate::context::delivered::DeliveredLedger::default(),
     };
 
     // Start the watch service (load registry, canonicalize roots, activate notify watchers)
@@ -2455,6 +2458,7 @@ async fn handle_mcp(
             state.deduplication_checker.clone(),
             state.bus.clone(),
             Some(state.watch.clone()),
+            state.delivered.clone(),
             principal,
         )
         .await;
@@ -5389,6 +5393,7 @@ mod tests {
             daemon_token: "test-daemon-token".to_string(),
             operator_token: "test-operator-token".to_string(),
             watch: watch_service,
+            delivered: crate::context::delivered::DeliveredLedger::default(),
         }
     }
 

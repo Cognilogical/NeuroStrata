@@ -758,7 +758,6 @@ export interface CodeModeInspection {
  * each matched call's own argument slice.
  */
 export declare function inspectCodeModeExecution(code: string): CodeModeInspection;
-export declare const PREFETCH_LRU_CAP = 128;
 /**
  * The max_chars sent with a file-touch lookup: the daemon returns memories
  * whole, and pointers for the rest, within this size; nothing is cut. Claude
@@ -767,20 +766,6 @@ export declare const PREFETCH_LRU_CAP = 128;
  * 2,770 characters in the recall baseline.
  */
 export declare const PREFETCH_MAX_CHARS = 6500;
-export declare const prefetchedPaths: Map<string, number>;
-export declare const injectedMemoryIds: Set<string>;
-/**
- * One prefetch invocation's delivery bookkeeping: the ids it claimed
- * ownership of and the subset whose snippet it actually returned. The
- * record object itself is the invocation's handle -- callers pass it back
- * to confirmPrefetchDelivery / restorePrefetchDelivery so a settle always
- * settles the record its own prefetch created.
- */
-export interface PrefetchDeliveryHandle {
-    readonly claimed: readonly string[];
-    readonly delivered: readonly string[];
-}
-export declare const pendingIdOwners: Map<string, number>;
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
@@ -788,40 +773,63 @@ export interface FileMemoryHit {
     content: string;
 }
 export declare function parseFileMemoryHits(text: string): FileMemoryHit[];
+/** The governing memories of one touched file, as a file touch shows them. */
+export interface FileRecall {
+    path: string;
+    /** The name the block is shown under: the daemon's resolved_path. */
+    label: string;
+    snippets: string[];
+    /** The file-touch call that recorded it as sent. */
+    request?: string;
+}
 /**
- * Recall governing memories for a touched file. LRU path dedup (no re-query within the
- * window) and injectedMemoryIds dedup (each memory injected once per session).
- * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
+ * Recall the governing memories of the files one tool call touches: one
+ * neurostrata_context_plan file_touch call. The daemon looks each file up as
+ * neurostrata_memories_for_file does (no AST line) and leaves out what this
+ * session, or `agentId`'s context, already got this epoch. On an error or a
+ * timeout nothing is shown and the request is given back (forget_request),
+ * because the daemon may still finish it and record memories never shown.
  */
-export declare function prefetchMemoriesForFile(namespace: string, filePath: string, opts?: {
+export declare function prefetchMemoriesForFiles(namespace: string, filePaths: string[], opts?: {
     recordLedgerDir?: string;
     projectRoot?: string;
+    sessionId?: string | null;
+    agentId?: string | null;
+    /** A CLI hook runs in a new process per event: without a session id its
+     *  call is stateless, as a plain memories_for_file lookup is. */
+    cliHook?: boolean;
+}): Promise<FileRecall[]>;
+/**
+ * [`prefetchMemoriesForFiles`] for one file: its snippets, confirmed as
+ * delivered since they go to the caller.
+ * `opts.resolved.path` receives the daemon's `resolved_path`, the recall label.
+ */
+export declare function prefetchMemoriesForFile(namespace: string, filePath: string, opts?: Parameters<typeof prefetchMemoriesForFiles>[2] & {
     resolved?: {
         path?: string;
     };
-    delivery?: {
-        handle?: PrefetchDeliveryHandle;
-    };
 }): Promise<string[]>;
+/** The recall block of a file touch: one section per file with snippets. */
+export declare function formatFileTouchRecallBlocks(recalls: FileRecall[]): string;
 /**
  * Mark a prefetch as delivered: its memories were handed to the caller, so the
  * dedup state stays and a later touch of the same file does not re-inject
  * them.
  */
-export declare function confirmPrefetchDelivery(namespace: string, filePath: string, handle?: PrefetchDeliveryHandle): void;
+export declare function confirmPrefetchDelivery(namespace: string, filePath: string, request?: string): void;
 /**
- * Roll back the dedup state of a prefetch whose recall was never delivered
- * (the guard denied the edit). The path is un-marked and the memory ids the
- * prefetch consumed are returned, so the allowed retry still sees the
- * governing rules.
+ * Give back the memories a prefetch recorded as sent when its recall was
+ * never delivered (the guard denied the edit), so the allowed retry still
+ * sees the governing rules.
  */
-export declare function restorePrefetchDelivery(namespace: string, filePath: string, handle?: PrefetchDeliveryHandle): void;
+export declare function restorePrefetchDelivery(namespace: string, filePath: string, request?: string): Promise<void>;
 /**
- * Release a warm prefetch claim without pinning delivered ids as
- * caller-confirmed. Keeps the path cache so subagent prompt warming can still
- * reuse it, but frees owner counts so future real deliveries are not blocked.
+ * Tell the daemon how a session's context (re)started: `startup`, `clear`
+ * and `compact` start a new epoch, so every memory is sent again; `resume`
+ * keeps the current one. Fail-soft: a new epoch the daemon did not get is
+ * kept and sent with the session's next file touch.
  */
-export declare function releasePrefetchDelivery(namespace: string, filePath: string, handle?: PrefetchDeliveryHandle): void;
+export declare function handleSessionStartEvent(event: Record<string, unknown>): Promise<void>;
 export declare function formatFileTouchRecallBlock(filePath: string, snippets: string[]): string;
 export declare const SUBAGENT_CONTEXT_MARKER = "### NeuroStrata Task & Graph Context";
 export declare function isReadOnlySubagentAgent(agentId?: string | null): boolean;
@@ -886,6 +894,8 @@ export declare function getTrackingState(worktree?: string | null): {
  *  it reports buffer-pool / RSS pressure. Memory payloads and tool-result
  *  rows never carry it, so matching it can never misfire on user content. */
 export declare const DAEMON_MEMORY_ADVICE_MARKER = "NEUROSTRATA_ADVICE[daemon_memory]";
+/** Undelivered file-touch entries the plugin still holds. */
+export declare function pendingPrefetchCountForTesting(): number;
 export declare function resetAdvisoryStateForTesting(): void;
 /** Drain the live client's pending advisory (if any). Returns-and-clears. */
 export declare function flushPendingDaemonAdvisory(): string | null;
@@ -929,6 +939,9 @@ export declare function sessionPromptHandler(event: any, config: ResolvedConfig)
 export declare function sessionCompactionHandler(event: any, config: ResolvedConfig): Promise<void>;
 export declare const pendingRecallBlocks: string[];
 export declare const pendingRecallByCall: Map<string, string>;
+/** The files a tool call touches: its one path field, else every file its
+ *  patch text names. */
+export declare function extractFilePaths(args: Record<string, unknown>, altArgs?: Record<string, unknown>, rawPatch?: unknown): string[];
 /**
  * Tool-name extraction for execute.after events. OpenCode V2 passes
  * `event.name`; V1 / Claude / Hermes pass `event.tool` / `event.tool_name`.

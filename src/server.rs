@@ -153,6 +153,7 @@ pub async fn process_mcp_request_with_watch(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<crate::events::ThalamicBus>,
     watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
 ) -> Value {
     _with_watch(
         request,
@@ -162,6 +163,7 @@ pub async fn process_mcp_request_with_watch(
         deduplication_checker,
         bus,
         watch,
+        delivered,
     )
     .await
 }
@@ -174,6 +176,7 @@ pub async fn process_mcp_request_with_watch_and_principal(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<crate::events::ThalamicBus>,
     watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
     authenticated_principal: String,
 ) -> Value {
     REQUEST_AUTHENTICATED_PRINCIPAL
@@ -186,6 +189,7 @@ pub async fn process_mcp_request_with_watch_and_principal(
                 deduplication_checker,
                 bus,
                 watch,
+                delivered,
             )
             .await
         })
@@ -211,6 +215,8 @@ pub async fn process_mcp_request(
         deduplication_checker,
         bus,
         None,
+        // No daemon behind this wrapper, so nothing outlives the call.
+        crate::context::delivered::DeliveredLedger::default(),
     )
     .await
 }
@@ -223,6 +229,7 @@ async fn _with_watch(
     deduplication_checker: Option<Arc<crate::judgment::DeduplicationChecker>>,
     bus: Arc<crate::events::ThalamicBus>,
     watch: Option<Arc<crate::ingest_watch::IngestWatchService>>,
+    delivered: crate::context::delivered::DeliveredLedger,
 ) -> Value {
     let id = request.id.clone();
     // Echo the negotiated JSON-RPC version so a malformed envelope is visible
@@ -1324,7 +1331,7 @@ async fn _with_watch(
                                 "query": { "type": "string", "description": "Optional search query. Without one (absent or blank) no search runs: the plan holds the requested files' governing rules, facts and procedures, plus memories that cite the files in refs or location." },
                                 "include_code_ast": { "type": "boolean", "default": false, "description": "Let ingested code and document rows (code_ast, doc_section) fill the plan as search hits. Off by default; has no effect without a query." },
                                 "file_path": { "type": "string", "description": "Optional governed file path." },
-                                "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths." },
+                                "files": { "type": "array", "items": { "type": "string" }, "description": "Optional governed file paths. With trigger file_touch: the files the tool call touches, as neurostrata_memories_for_file takes a path." },
                                 "max_items": { "type": "integer", "description": "Max items (default 10). Rules that govern the requested files are dealt first, one per file in turns, each sent whole; a rule that does not fit is listed in not_shown as a pointer to fetch with neurostrata_get_memory." },
                                 "max_bytes": { "type": "integer", "description": "Approx byte budget (converted to tokens at ~4 bytes/token; defaults to max_items * 1024 bytes). Governing rules and search hits share it; nothing is cut, a rule that does not fit becomes a pointer in not_shown." },
                                 "exclude_stale": { "type": "boolean", "default": false, "description": "Exclude memories marked stale from the context plan." },
@@ -1336,7 +1343,14 @@ async fn _with_watch(
                                 "turn_tokens_used": { "type": "integer", "description": "Tokens already used in the current turn budget (alias accepted with turn_used)." },
                                 "session_tokens_used": { "type": "integer", "description": "Tokens already used in the current session budget (alias accepted with session_used)." },
                                 "deny_egress": { "type": "boolean", "description": "When true, restrict planning to local-only context (no external egress)." },
-                                "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." }
+                                "format": { "type": "string", "enum": ["json", "text"], "description": "Output format." },
+                                "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only namespace, files, max_bytes and the session fields below are read." },
+                                "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
+                                "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
+                                "epoch_start": { "type": "string", "enum": ["startup", "clear", "compact", "resume"], "description": "file_touch only: how the session (re)started. startup, clear and compact begin a new epoch, which forgets what was delivered; resume keeps it." },
+                                "forget_delivered": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: delivery_key values the agent never got (the guard denied the call); they are sent again." },
+                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it." },
+                                "forget_request": { "type": "string", "description": "file_touch only: a request_id whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
                             },
                             "required": ["namespace"]
                         }
@@ -2102,8 +2116,13 @@ async fn _with_watch(
                                 handle_export_wasm_snapshot(&arguments, store.clone()).await;
                         }
                         "neurostrata_context_plan" => {
-                            result_text =
-                                handle_context_plan(&arguments, emb.clone(), store.clone()).await;
+                            result_text = if arguments.get("trigger").and_then(|v| v.as_str())
+                                == Some("file_touch")
+                            {
+                                file_touch_plan(&arguments, &store, &delivered).await
+                            } else {
+                                handle_context_plan(&arguments, emb.clone(), store.clone()).await
+                            };
                         }
                         "neurostrata_action" => {
                             result_text =
@@ -2215,7 +2234,18 @@ async fn _with_watch(
                     // in-scope graph/ontology tool, derived from the REAL
                     // outcome the handler just returned — never a hardcoded
                     // success/0/[]. GRAPH_TOOLS is the single source of truth,
-                    // so all eight tools get identical coverage.
+                    // so all eight tools get identical coverage. A file touch
+                    // records the memories_for_file receipt it replaces, so
+                    // what it sent whole still earns reflection credit.
+                    let file_touch_text = (name == "neurostrata_context_plan"
+                        && params.pointer("/arguments/trigger").and_then(Value::as_str)
+                            == Some("file_touch"))
+                    .then(|| crate::task::tool_receipts::file_touch_receipt_text(&result_text))
+                    .flatten();
+                    let (name, receipt_text) = match &file_touch_text {
+                        Some(text) => ("neurostrata_memories_for_file", text.as_str()),
+                        None => (name, result_text.as_str()),
+                    };
                     if crate::task::snapshot_readiness::GRAPH_TOOLS.contains(&name) {
                         // `arguments` was moved into the handler; read the
                         // original params value instead.
@@ -2278,11 +2308,11 @@ async fn _with_watch(
                                         ns.clone(),
                                         name.to_string(),
                                         query_raw,
-                                        &result_text,
+                                        receipt_text,
                                         error_response.is_some(),
                                         dispatch_started.elapsed().as_millis() as u64,
                                     ),
-                                    &result_text,
+                                    receipt_text,
                                 );
                                 // Task 11 Fix 2b: a failed taxonomy call carries no
                                 // handler `operation`, so recover the requested op
@@ -2325,7 +2355,12 @@ async fn _with_watch(
                             | "neurostrata_chat_ask"
                             | "neurostrata_context_plan"
                             | "neurostrata_provenance_for"
-                    ) {
+                    ) && params.pointer("/arguments/trigger").and_then(Value::as_str)
+                        != Some("file_touch")
+                    {
+                        // A file touch records each file it looks up, as
+                        // memories_for_file does; its control calls record
+                        // nothing.
                         // Legacy `queries[]` compatibility for tools that used
                         // to be recorded here but are outside GRAPH_TOOLS.
                         // `record_graph_query_with_root` is now legacy-only —
@@ -3127,6 +3162,285 @@ async fn handle_context_plan(
     } else {
         serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".into())
     }
+}
+
+/// The size bound of a file-touch reply when the call gives no `max_bytes`,
+/// in characters as `split_whole_within` counts them. Claude Code replaces a
+/// hook string over 10,000 characters with a 2,000-character preview.
+const FILE_TOUCH_MAX_CHARS: usize = 6500;
+/// The most files one file-touch call looks up.
+const FILE_TOUCH_MAX_FILES: usize = 6;
+/// The room kept for the one line naming what a file-touch reply left out.
+const FILE_TOUCH_OVERFLOW_CHARS: usize = 400;
+
+/// `neurostrata_context_plan` with `trigger: "file_touch"`: the governing
+/// memories of the files one tool call touches. Each file is looked up as
+/// `neurostrata_memories_for_file` looks up a path (default types, limit 5,
+/// no AST neighborhood) and recorded as that lookup is. With `session_id`,
+/// what the session already holds this epoch is left out and named in
+/// `already_delivered`, and what goes out whole is remembered. The files'
+/// memories are dealt in turns, every file's first before any file's
+/// second, whole within `max_bytes` characters or as pointers. Each file's
+/// entry has the shape of a `neurostrata_memories_for_file` reply.
+async fn file_touch_plan(
+    arguments: &Value,
+    store: &Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+) -> String {
+    use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+    use crate::graph_read::memories_for_file::{
+        not_shown_entry, split_whole_within, DEFAULT_LIMIT, DEFAULT_MEMORY_TYPES,
+    };
+    let refuse = |error: String| serde_json::json!({"ok": false, "error": error}).to_string();
+    let namespace = arguments
+        .get("namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("global");
+    if let Err(e) = check_namespace_arg(namespace) {
+        return refuse(e);
+    }
+    let text_arg = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    let scope = text_arg("session_id").map(|session_id| SessionScope {
+        namespace: namespace.to_string(),
+        session_id: session_id.to_string(),
+        agent_id: text_arg("agent_id").map(String::from),
+    });
+    // Checked before anything changes, so a refused call has no effect.
+    let start = match text_arg("epoch_start") {
+        Some(start) => match EpochStart::parse(start) {
+            Some(start) => Some(start),
+            None => {
+                return refuse(format!(
+                    "epoch_start '{start}' is not one of startup, clear, compact, resume"
+                ));
+            }
+        },
+        None => None,
+    };
+    let mut epoch = None;
+    if let Some(scope) = &scope {
+        if let Some(Value::Array(keys)) = arguments.get("forget_delivered") {
+            let keys: Vec<String> = keys
+                .iter()
+                .filter_map(|k| k.as_str().map(String::from))
+                .collect();
+            delivered.forget(scope, &keys);
+        }
+        if let Some(request) = text_arg("forget_request") {
+            delivered.forget_request(scope, request);
+        }
+        // Resume keeps the epoch, or opens a session's first one.
+        epoch = Some(delivered.begin_epoch(scope, start.unwrap_or(EpochStart::Resume)));
+    }
+    let mut paths: Vec<&str> = Vec::new();
+    for path in arguments
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+    {
+        if !path.is_empty() && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    // Files past the cap are named in the overflow line, not looked up, so
+    // a large patch stays within the plugin's timeout.
+    let not_looked_up = paths.split_off(paths.len().min(FILE_TOUCH_MAX_FILES));
+    let Some(ls) = crate::traits::VectorStore::as_any(store.as_ref())
+        .downcast_ref::<crate::store::LadybugStore>()
+    else {
+        return serde_json::json!({"files": [], "unsupported": true}).to_string();
+    };
+    let memory_types: Vec<String> = DEFAULT_MEMORY_TYPES.iter().map(|s| s.to_string()).collect();
+    // As in `neurostrata_memories_for_file`: the caller's worktree pins the
+    // generation read and the task credited.
+    let project_root = text_arg("project_root");
+    let source =
+        project_root.map(|root| crate::parser::ingest::source_key_for(std::path::Path::new(root)));
+    let mut files: Vec<Value> = Vec::with_capacity(paths.len());
+    // Per file, its memories the session does not hold yet, in rank order.
+    let mut per_file: Vec<Vec<Value>> = Vec::with_capacity(paths.len());
+    let mut already_delivered: Vec<String> = Vec::new();
+    for path in paths {
+        let mut entry = serde_json::json!({"path": path, "memories": [], "not_shown": []});
+        let mut rows = Vec::new();
+        if crate::secrets::scan_entry_point(path, &Value::Null, "memories_for_file").is_some() {
+            entry["error"] = serde_json::json!("refused: the path looks like a secret");
+            files.push(entry);
+            per_file.push(rows);
+            continue;
+        }
+        let marker = lookup_marker(store, namespace, path).await;
+        let found = match lookup_path_for(store, namespace, path, project_root, &marker)
+            .await
+            .0
+        {
+            Ok((lookup, forms)) => {
+                if lookup.source != crate::paths::RootSource::Relative {
+                    entry["resolved_path"] = serde_json::json!(lookup.path);
+                }
+                memories_for_forms(
+                    ls,
+                    namespace,
+                    source.as_deref(),
+                    &forms,
+                    None,
+                    true,
+                    &memory_types,
+                    &[],
+                    DEFAULT_LIMIT,
+                    true,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match found {
+            Ok(retrieval) => {
+                record_graph_query_for_caller_root(
+                    store,
+                    namespace,
+                    "neurostrata_memories_for_file",
+                    path,
+                    project_root,
+                )
+                .await;
+                for hit in &retrieval.hits {
+                    // Keyed on the text the agent reads, so a banner added
+                    // later (deprecated) sends the memory again.
+                    let mut row = presented_memory_value(hit);
+                    let key =
+                        delivery_key(&hit.id, row["content"].as_str().unwrap_or(&hit.content));
+                    if scope
+                        .as_ref()
+                        .is_some_and(|scope| delivered.is_delivered(scope, &key))
+                    {
+                        if !already_delivered.contains(&hit.id) {
+                            already_delivered.push(hit.id.clone());
+                        }
+                        continue;
+                    }
+                    row["delivery_key"] = serde_json::json!(key);
+                    rows.push(row);
+                }
+            }
+            // Named in the reply, never dropped without a word.
+            Err(e) => entry["error"] = serde_json::json!(format!("{e:#}")),
+        }
+        files.push(entry);
+        per_file.push(rows);
+    }
+    // Every file's first memory, then every file's second; a memory that
+    // governs two touched files is dealt once, for the first.
+    let mut owner: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut dealt: Vec<Value> = Vec::new();
+    let depth = per_file.iter().map(Vec::len).max().unwrap_or(0);
+    for turn in 0..depth {
+        for (n, rows) in per_file.iter().enumerate() {
+            if let Some(row) = rows.get(turn) {
+                let id = row["id"].as_str().unwrap_or_default().to_string();
+                if !owner.contains_key(&id) {
+                    owner.insert(id, n);
+                    dealt.push(row.clone());
+                }
+            }
+        }
+    }
+    let max_chars = arguments
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .map_or(FILE_TOUCH_MAX_CHARS, |n| n as usize);
+    // The budget covers what the plugin shows: a heading per file, the
+    // whole lines, the pointer lines and, when something is left out, one
+    // bounded overflow line.
+    let units = |s: &str| s.encode_utf16().count();
+    let headings: usize = files
+        .iter()
+        .zip(&per_file)
+        .filter(|(_, rows)| !rows.is_empty())
+        .map(|(entry, _)| {
+            let label = entry
+                .get("resolved_path")
+                .or_else(|| entry.get("path"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            "[NeuroStrata Governing Memories for ]
+"
+            .len()
+                + units(label)
+        })
+        .sum();
+    // The overflow line gets what is left of the budget, up to its cap.
+    let overflow_chars = if !not_looked_up.is_empty() {
+        FILE_TOUCH_OVERFLOW_CHARS.min(max_chars.saturating_sub(headings))
+    } else {
+        0
+    };
+    let budget = max_chars
+        .saturating_sub(headings)
+        .saturating_sub(overflow_chars);
+    // A memory goes whole only with room left for the pointer of every
+    // memory after it, so the lines stay within the budget; every memory
+    // left out keeps its pointer, past the budget only when the pointers
+    // alone exceed it: a rule the agent cannot see must still be named.
+    let (whole, pointers) = split_whole_within(dealt, budget);
+    let file_of = |row: &Value| owner[row["id"].as_str().unwrap_or_default()];
+    let mut sent: Vec<String> = Vec::new();
+    for row in whole {
+        sent.extend(row["delivery_key"].as_str().map(String::from));
+        let entry = &mut files[file_of(&row)];
+        if let Some(memories) = entry["memories"].as_array_mut() {
+            memories.push(row);
+        }
+    }
+    for row in pointers {
+        let entry = &mut files[file_of(&row)];
+        let pointer = not_shown_entry(&row, entry["path"].as_str().unwrap_or_default());
+        if let Some(not_shown) = entry["not_shown"].as_array_mut() {
+            not_shown.push(pointer);
+        }
+    }
+    let mut reply = serde_json::json!({"files": files});
+    if !not_looked_up.is_empty() {
+        let note = format!(
+            "[NeuroStrata] {} more files not looked up (at most {FILE_TOUCH_MAX_FILES} per call): {}. Call neurostrata_memories_for_file for each file.",
+            not_looked_up.len(),
+            not_looked_up.join(", ")
+        );
+        let mut cut = String::new();
+        for c in note.chars() {
+            if units(&cut) + c.len_utf16() + 1 > overflow_chars {
+                break;
+            }
+            cut.push(c);
+        }
+        if !cut.is_empty() {
+            reply["overflow"] = serde_json::json!(cut);
+        }
+    }
+    if let (Some(scope), Some(epoch)) = (&scope, epoch) {
+        // A caller that gives up waiting names this request in
+        // forget_request, so a reply that never arrived is not recorded.
+        delivered.mark_delivered_for(scope, Some(epoch), text_arg("request_id"), &sent);
+        reply["already_delivered"] = serde_json::json!(already_delivered);
+        reply["epoch"] = serde_json::json!(epoch);
+    }
+    reply.to_string()
+}
+
+/// A memory row as recall tools send it: the hit with the deprecation and
+/// boundary presentation attached and any banner added to its content.
+fn presented_memory_value(hit: &crate::graph_read::memories_for_file::MemoryHit) -> Value {
+    let mut value = serde_json::to_value(hit).unwrap_or(Value::Null);
+    crate::rdf::provenance::attach_presentation(&mut value, &hit.metadata, "content");
+    value
 }
 
 // Optional proxy helper to keep backwards compat with the stdio loop
@@ -4451,12 +4765,8 @@ async fn handle_memories_for_file(arguments: Value, store: Arc<dyn VectorStore>)
             // MemoryHit is a typed struct; decorate its serialized form so the
             // structured fields appear in the JSON answer without changing the
             // ranking struct.
-            let mut memory_values: Vec<serde_json::Value> = Vec::with_capacity(hits.len());
-            for hit in &hits {
-                let mut value = serde_json::to_value(hit).unwrap_or(serde_json::Value::Null);
-                crate::rdf::provenance::attach_presentation(&mut value, &hit.metadata, "content");
-                memory_values.push(value);
-            }
+            let memory_values: Vec<serde_json::Value> =
+                hits.iter().map(presented_memory_value).collect();
             // `max_chars` bounds the text of the reply without cutting a
             // memory: the ones that do not fit, counted as sent (banner
             // included), come back as pointers in `not_shown`. Without it
@@ -15226,6 +15536,7 @@ mod tests {
                 None,
                 bus,
                 watch,
+                crate::context::delivered::DeliveredLedger::default(),
             )
             .await
         }
@@ -15255,6 +15566,7 @@ mod tests {
                 None,
                 bus,
                 None,
+                crate::context::delivered::DeliveredLedger::default(),
             )
             .await;
             let tools = response["result"]["tools"]
@@ -20022,6 +20334,55 @@ mod tests {
         );
     }
 
+    /// A file touch counts once per looked-up file, as memories_for_file
+    /// did; a control call with no files counts nothing.
+    #[tokio::test]
+    async fn file_touch_counts_each_looked_up_file_and_control_calls_nothing() {
+        let (store, _rule_id) = store_with_one_rule("probe").await;
+        let vector = StubEmbedder.embed("task").await.unwrap();
+        let mut task_payload = payload("task");
+        task_payload.memory_type = "task".to_string();
+        task_payload.metadata = serde_json::json!({
+            "task": { "status": "in_progress", "title": "active" }
+        });
+        store
+            .upsert("probe", "task-active", vector, task_payload)
+            .await
+            .expect("seed active task");
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        let count = || async {
+            let (_, task) = store.get("probe", "task-active").await.unwrap().unwrap();
+            task.metadata["task"]["graph_queries_count"].clone()
+        };
+        for (files, expected) in [(vec!["src/lib.rs"], 1), (vec![], 1)] {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({
+                    "name": "neurostrata_context_plan",
+                    "arguments": {
+                        "namespace": "probe", "trigger": "file_touch", "files": files,
+                        "project_root": tmp.path().to_string_lossy(),
+                    }
+                })),
+            };
+            let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+            let (bus, _seen) = recording_bus();
+            let reply = process_mcp_request(
+                request,
+                Arc::new(StubEmbedder),
+                store.clone(),
+                ingests,
+                None,
+                bus,
+            )
+            .await;
+            assert_eq!(count().await, serde_json::json!(expected), "{reply}");
+        }
+    }
+
     /// Two in-progress tasks in one namespace must not cross-attribute a
     /// graph-first lookup: the caller root selects the task, even when the
     /// other row has a lower id.
@@ -20093,6 +20454,26 @@ mod tests {
             serde_json::json!(1)
         );
         assert_eq!(b.metadata["task"]["graph_queried"], serde_json::json!(true));
+
+        // A file touch with the same root credits the same task.
+        let touch = serde_json::json!({
+            "namespace": "probe", "trigger": "file_touch", "files": ["src/lib.rs"],
+            "project_root": root_b.to_string_lossy(),
+        });
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        file_touch_plan(&touch, &store, &ledger).await;
+        let (_, a) = store.get("probe", "task-A").await.unwrap().unwrap();
+        let (_, b) = store.get("probe", "task-B").await.unwrap().unwrap();
+        assert_eq!(
+            a.metadata["task"]["graph_queries_count"]
+                .as_i64()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            b.metadata["task"]["graph_queries_count"],
+            serde_json::json!(2)
+        );
     }
 
     /// `include_ast_edges: true` bundles `related_memories` and `ast_summary`
@@ -32598,6 +32979,532 @@ mod context_plan_tests {
         assert!(plan["removed_entailments"].as_array().unwrap().is_empty());
         assert!(plan["schema_ddl_diff"].as_array().unwrap().is_empty());
         assert_eq!(plan["validation_conforms"], true);
+    }
+
+    async fn touch(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        files: &[&str],
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut args =
+            serde_json::json!({"namespace": "ns", "trigger": "file_touch", "files": files});
+        if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+            args.extend(extra.clone());
+        }
+        let reply = file_touch_plan(&args, store, ledger).await;
+        serde_json::from_str(&reply).expect("file touch json")
+    }
+
+    /// The ids of what `reply` holds for its file `n`, under `key`
+    /// (`memories` or `not_shown`).
+    fn touched_ids(reply: &serde_json::Value, n: usize, key: &str) -> Vec<String> {
+        reply["files"][n][key]
+            .as_array()
+            .unwrap_or_else(|| panic!("files[{n}].{key}: {reply}"))
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(String::from))
+            .collect()
+    }
+
+    /// For one file a file touch serves what the file-touch lookup on main
+    /// served: memories_for_file with limit 5 and max_chars 6,500, whole or
+    /// as pointers, with no AST neighborhood.
+    #[tokio::test]
+    async fn file_touch_serves_one_file_as_memories_for_file_does() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        for tag in ["b", "c", "d"] {
+            let long = format!("rule {tag} {}", "x".repeat(3000));
+            seed_rule(
+                &store,
+                &format!("rule:{tag}"),
+                vec![0.1f32; 4],
+                "src/one.rs",
+                &long,
+            )
+            .await;
+        }
+        let governs = serde_json::json!({"governs": ["src/one.rs"]});
+        seed_typed(&store, "fact:e", vec![0.1f32; 4], "fact", governs, "fact e").await;
+        let direct: serde_json::Value = serde_json::from_str(
+            &handle_memories_for_file(
+                serde_json::json!({"namespace": "ns", "path": "src/one.rs", "limit": 5, "max_chars": 6500}),
+                store.clone(),
+            )
+            .await,
+        )
+        .expect("memories_for_file json");
+        let ids = |rows: &serde_json::Value| -> Vec<String> {
+            rows.as_array()
+                .expect("array")
+                .iter()
+                .filter_map(|r| r["id"].as_str().map(String::from))
+                .collect()
+        };
+        assert!(
+            !ids(&direct["not_shown"]).is_empty(),
+            "needs a pointer: {direct}"
+        );
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let reply = touch(&store, &ledger, &["src/one.rs"], serde_json::json!({})).await;
+        assert_eq!(
+            touched_ids(&reply, 0, "memories"),
+            ids(&direct["memories"]),
+            "{reply}"
+        );
+        assert_eq!(
+            reply["files"][0]["not_shown"], direct["not_shown"],
+            "{reply}"
+        );
+        let file = reply["files"][0].as_object().expect("file entry");
+        for absent in ["ast_summary", "related_memories", "error"] {
+            assert!(!file.contains_key(absent), "{absent}: {reply}");
+        }
+        assert!(
+            reply.get("already_delivered").is_none(),
+            "stateless: {reply}"
+        );
+    }
+
+    /// A banner added after delivery (the memory was deprecated) changes the
+    /// text the agent reads, so the next touch in the epoch sends it again.
+    #[tokio::test]
+    async fn file_touch_resends_a_memory_whose_banner_changed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let s1 = serde_json::json!({"session_id": "s1"});
+        let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_eq!(
+            touched_ids(&first, 0, "memories"),
+            vec!["rule:a"],
+            "{first}"
+        );
+        let again = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert!(touched_ids(&again, 0, "memories").is_empty(), "{again}");
+        let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+        row.metadata["deprecation"] = serde_json::json!({
+            "status": "deprecated", "superseded_by": "rule:b", "reason": "retired"
+        });
+        store
+            .upsert("ns", "rule:a", vector, row)
+            .await
+            .expect("mark deprecated");
+        let banner = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert_eq!(
+            touched_ids(&banner, 0, "memories"),
+            vec!["rule:a"],
+            "{banner}"
+        );
+        let content = banner["files"][0]["memories"][0]["content"]
+            .as_str()
+            .expect("content");
+        assert!(content.starts_with("[DEPRECATED"), "{banner}");
+    }
+
+    /// With a session each memory goes out once per epoch: a second touch
+    /// names it in already_delivered; clear, compact and startup send it
+    /// again, resume does not; another session and a subagent have their
+    /// own sets; a pointer is never recorded.
+    #[tokio::test]
+    async fn file_touch_sends_each_memory_once_per_session_epoch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let long = format!("rule big {}", "x".repeat(7000));
+        seed_rule(&store, "rule:big", vec![0.1f32; 4], "src/one.rs", &long).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let s1 = serde_json::json!({"session_id": "s1"});
+        let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_eq!(
+            touched_ids(&first, 0, "memories"),
+            vec!["rule:a"],
+            "{first}"
+        );
+        assert_eq!(
+            touched_ids(&first, 0, "not_shown"),
+            vec!["rule:big"],
+            "{first}"
+        );
+        let key = first["files"][0]["memories"][0]["delivery_key"]
+            .as_str()
+            .expect("key");
+        assert!(key.starts_with("rule:a#"), "{first}");
+        let second = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert!(touched_ids(&second, 0, "memories").is_empty(), "{second}");
+        assert_eq!(
+            touched_ids(&second, 0, "not_shown"),
+            vec!["rule:big"],
+            "{second}"
+        );
+        assert_eq!(
+            second["already_delivered"],
+            serde_json::json!(["rule:a"]),
+            "{second}"
+        );
+        let resumed = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s1", "epoch_start": "resume"}),
+        )
+        .await;
+        assert!(touched_ids(&resumed, 0, "memories").is_empty(), "{resumed}");
+        for start in ["clear", "compact", "startup"] {
+            let args = serde_json::json!({"session_id": "s1", "epoch_start": start});
+            let again = touch(&store, &ledger, &["src/one.rs"], args).await;
+            assert_eq!(
+                touched_ids(&again, 0, "memories"),
+                vec!["rule:a"],
+                "{start}: {again}"
+            );
+        }
+        for other in [
+            serde_json::json!({"session_id": "s2"}),
+            serde_json::json!({"session_id": "s1", "agent_id": "a1"}),
+        ] {
+            let fresh = touch(&store, &ledger, &["src/one.rs"], other).await;
+            assert_eq!(
+                touched_ids(&fresh, 0, "memories"),
+                vec!["rule:a"],
+                "{fresh}"
+            );
+        }
+        // A refused epoch start changes nothing, even with a key to forget.
+        let bad = serde_json::json!({"session_id": "s1", "epoch_start": "sideways", "forget_delivered": [key]});
+        assert_eq!(
+            touch(&store, &ledger, &["src/one.rs"], bad).await["ok"],
+            false
+        );
+        let held = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert_eq!(
+            held["already_delivered"],
+            serde_json::json!(["rule:a"]),
+            "{held}"
+        );
+    }
+
+    /// What the agent never got is sent again: the keys of a call the guard
+    /// denied (forget_delivered, a call with no files), and a request the
+    /// caller gave up on, before or after the daemon finished it.
+    #[tokio::test]
+    async fn file_touch_gives_back_what_the_agent_never_got() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let s1 = serde_json::json!({"session_id": "s1"});
+        let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        let key = first["files"][0]["memories"][0]["delivery_key"].clone();
+        let release = serde_json::json!({"session_id": "s1", "forget_delivered": [key]});
+        let released = touch(&store, &ledger, &[], release).await;
+        assert_eq!(released["files"], serde_json::json!([]), "{released}");
+        let again = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_eq!(
+            touched_ids(&again, 0, "memories"),
+            vec!["rule:a"],
+            "{again}"
+        );
+        // Given up after it finished: what it recorded is forgotten.
+        let give_up = serde_json::json!({"session_id": "s1", "forget_request": "r1"});
+        touch(
+            &store,
+            &ledger,
+            &[],
+            serde_json::json!({"session_id": "s1", "epoch_start": "clear"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s1", "request_id": "r1"}),
+        )
+        .await;
+        touch(&store, &ledger, &[], give_up).await;
+        let after = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
+        assert_eq!(
+            touched_ids(&after, 0, "memories"),
+            vec!["rule:a"],
+            "{after}"
+        );
+        // Given up before it finished: it records nothing.
+        touch(
+            &store,
+            &ledger,
+            &[],
+            serde_json::json!({"session_id": "s1", "epoch_start": "clear"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &[],
+            serde_json::json!({"session_id": "s1", "forget_request": "r2"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s1", "request_id": "r2"}),
+        )
+        .await;
+        let last = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert_eq!(touched_ids(&last, 0, "memories"), vec!["rule:a"], "{last}");
+        // A give-up that is a fresh session's first call outlives the epoch
+        // its own request opens.
+        touch(
+            &store,
+            &ledger,
+            &[],
+            serde_json::json!({"session_id": "s3", "forget_request": "r3"}),
+        )
+        .await;
+        touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s3", "request_id": "r3", "epoch_start": "clear"}),
+        )
+        .await;
+        let fresh = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            serde_json::json!({"session_id": "s3"}),
+        )
+        .await;
+        assert_eq!(
+            touched_ids(&fresh, 0, "memories"),
+            vec!["rule:a"],
+            "{fresh}"
+        );
+    }
+
+    /// A patch that touches several files gets every file's memories, dealt
+    /// in turns within one budget: each file's first memory comes whole
+    /// before any file's second; a memory that governs two of the files is
+    /// served once, for the first.
+    #[tokio::test]
+    async fn file_touch_deals_every_files_first_memory_first() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let files = ["src/f0.rs", "src/f1.rs", "src/f2.rs"];
+        for (i, file) in files.iter().enumerate() {
+            for j in 0..2 {
+                let body = format!("rule {i}.{j} {}", "x".repeat(1500));
+                seed_rule(
+                    &store,
+                    &format!("rule:{i}:{j}"),
+                    vec![0.1f32; 4],
+                    file,
+                    &body,
+                )
+                .await;
+            }
+        }
+        let both = serde_json::json!({"governs": ["src/f0.rs", "src/f1.rs"]});
+        seed_typed(
+            &store,
+            "fact:both",
+            vec![0.1f32; 4],
+            "fact",
+            both,
+            "fact both",
+        )
+        .await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let reply = touch(&store, &ledger, &files, serde_json::json!({})).await;
+        let all: Vec<String> = (0..3)
+            .flat_map(|n| {
+                touched_ids(&reply, n, "memories")
+                    .into_iter()
+                    .chain(touched_ids(&reply, n, "not_shown"))
+            })
+            .collect();
+        assert_eq!(
+            all.iter().filter(|id| *id == "fact:both").count(),
+            1,
+            "{reply}"
+        );
+        for (n, _) in files.iter().enumerate() {
+            let whole = touched_ids(&reply, n, "memories");
+            assert!(whole.contains(&format!("rule:{n}:0")), "file {n}: {reply}");
+            assert!(!whole.contains(&format!("rule:{n}:1")), "file {n}: {reply}");
+            assert!(
+                touched_ids(&reply, n, "not_shown").contains(&format!("rule:{n}:1")),
+                "{reply}"
+            );
+        }
+    }
+
+    /// A patch stays within the budget, with a pointer for every memory
+    /// left out and the files past the cap in one overflow line; when the
+    /// pointers alone exceed a small budget, every one is still sent.
+    #[tokio::test]
+    async fn file_touch_names_every_memory_it_leaves_out() {
+        use crate::graph_read::memories_for_file::{recall_line_chars, NOT_SHOWN_NOTE};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        let files: Vec<String> = (0..FILE_TOUCH_MAX_FILES + 2)
+            .map(|i| format!("src/g{i}.rs"))
+            .collect();
+        for (i, file) in files.iter().enumerate() {
+            for j in 0..5 {
+                let id = format!("rule:{i}:{j}");
+                seed_rule(&store, &id, vec![0.1f32; 4], file, &"y".repeat(400)).await;
+            }
+        }
+        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+        for max in [FILE_TOUCH_MAX_CHARS, 300] {
+            let ledger = crate::context::delivered::DeliveredLedger::default();
+            let reply = touch(
+                &store,
+                &ledger,
+                &refs,
+                serde_json::json!({"max_bytes": max}),
+            )
+            .await;
+            let units = |s: &str| s.encode_utf16().count();
+            let mut shown = 0;
+            for entry in reply["files"].as_array().unwrap() {
+                let rows = |k: &str| entry[k].as_array().cloned().unwrap_or_default();
+                let (whole, pointers) = (rows("memories"), rows("not_shown"));
+                assert_eq!(whole.len() + pointers.len(), 5, "{max}: {reply}");
+                if !whole.is_empty() || !pointers.is_empty() {
+                    let label = entry["resolved_path"].as_str().or(entry["path"].as_str());
+                    shown +=
+                        "[NeuroStrata Governing Memories for ]\n".len() + units(label.unwrap());
+                }
+                let line = |r: &Value, text: &str| {
+                    recall_line_chars(
+                        r["memory_type"].as_str().unwrap(),
+                        r["id"].as_str().unwrap(),
+                        text,
+                    )
+                };
+                shown += whole
+                    .iter()
+                    .map(|r| line(r, r["content"].as_str().unwrap()))
+                    .sum::<usize>();
+                shown += pointers
+                    .iter()
+                    .map(|r| line(r, NOT_SHOWN_NOTE))
+                    .sum::<usize>();
+            }
+            let overflow = reply["overflow"].as_str().unwrap_or_default();
+            shown += units(overflow) + 1;
+            if max < FILE_TOUCH_MAX_CHARS {
+                continue;
+            }
+            assert!(shown <= max, "{shown} > {max}: {reply}");
+            assert!(
+                !touched_ids(&reply, 0, "not_shown").is_empty(),
+                "needs pointers: {reply}"
+            );
+            assert_eq!(
+                reply["files"].as_array().unwrap().len(),
+                FILE_TOUCH_MAX_FILES
+            );
+            assert!(
+                overflow.contains("2 more files not looked up"),
+                "{overflow}"
+            );
+        }
+    }
+
+    /// A file whose lookup fails is named with its error, not left out.
+    #[tokio::test]
+    async fn file_touch_names_a_file_whose_lookup_failed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let outside = tmp.path().join("nowhere").join("a.rs");
+        let outside = outside.to_string_lossy();
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let reply = touch(
+            &store,
+            &ledger,
+            &["src/one.rs", &outside],
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(
+            touched_ids(&reply, 0, "memories"),
+            vec!["rule:a"],
+            "{reply}"
+        );
+        assert_eq!(reply["files"][1]["path"], outside.as_ref(), "{reply}");
+        assert!(reply["files"][1]["error"].is_string(), "{reply}");
+    }
+
+    /// A file touch writes the memories_for_file receipt it replaces, so
+    /// the rule it sent earns the task's reflection credit; a control call
+    /// with no files writes none.
+    #[tokio::test]
+    async fn file_touch_writes_the_memories_for_file_receipt() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let task = crate::traits::MemoryPayload {
+            content: "task".to_string(),
+            user_id: "test".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"task": {"status": "in_progress", "title": "t"}}),
+        };
+        store
+            .upsert("ns", "task-1", vec![0.1f32; 4], task)
+            .await
+            .expect("seed task");
+        std::fs::create_dir_all(tmp.path().join(".NeuroStrata")).unwrap();
+        for files in [vec!["src/one.rs"], vec![]] {
+            let request = JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(serde_json::json!(1)),
+                method: "tools/call".to_string(),
+                params: Some(serde_json::json!({
+                    "name": "neurostrata_context_plan",
+                    "arguments": {
+                        "namespace": "ns", "trigger": "file_touch", "files": files,
+                        "project_root": tmp.path().to_string_lossy(),
+                    }
+                })),
+            };
+            process_mcp_request(
+                request,
+                Arc::new(LocalStubEmbedder),
+                store.clone(),
+                Arc::new(crate::ingest_jobs::IngestJobs::new()),
+                None,
+                Arc::new(crate::events::ThalamicBus::new(16)),
+            )
+            .await;
+        }
+        let text =
+            std::fs::read_to_string(tmp.path().join(".NeuroStrata/session_queries.json")).unwrap();
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let events = doc["events"].as_array().expect("events[]");
+        assert_eq!(events.len(), 1, "{doc}");
+        assert_eq!(events[0]["tool"], "neurostrata_memories_for_file", "{doc}");
+        assert_eq!(events[0]["status"], "success", "{doc}");
+        assert_eq!(events[0]["task_id"], "task-1", "{doc}");
+        assert_eq!(events[0]["returned_ids"], serde_json::json!(["rule:a"]));
+        let rows = store.list("ns", None, None).await.unwrap();
+        let targets = crate::learning::hooks::collect_reflection_targets(
+            &rows,
+            None,
+            &[],
+            &text,
+            Some("task-1"),
+        );
+        assert!(targets.contains("rule:a"), "{targets:?}");
     }
 }
 

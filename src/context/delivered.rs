@@ -1,0 +1,389 @@
+//! What the daemon has already delivered to each session, per context epoch.
+//!
+//! In memory only: losing it on restart only means sending again.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+/// How a session (re)started. `Resume` keeps the agent's context, so it keeps
+/// the epoch and the delivered set; the others empty the context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochStart {
+    Startup,
+    Clear,
+    Compact,
+    Resume,
+}
+
+impl EpochStart {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "startup" => Some(Self::Startup),
+            "clear" => Some(Self::Clear),
+            "compact" => Some(Self::Compact),
+            "resume" => Some(Self::Resume),
+            _ => None,
+        }
+    }
+}
+
+/// One delivery scope. A subagent (`agent_id` set) has its own context, so it
+/// is its own scope.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SessionScope {
+    pub namespace: String,
+    pub session_id: String,
+    pub agent_id: Option<String>,
+}
+
+/// `"{id}#{first 12 hex chars of sha256(content)}"`: the content revision.
+pub fn delivery_key(id: &str, content: &str) -> String {
+    let digest = hex::encode(Sha256::digest(content.as_bytes()));
+    format!("{id}#{}", &digest[..12])
+}
+
+/// How many of a scope's latest requests a caller can still give back.
+const RECENT_REQUESTS: usize = 32;
+
+/// A request a caller named: what it recorded, or that the caller gave up
+/// on it before it finished.
+enum Request {
+    Recorded(Vec<String>),
+    GivenUp,
+}
+
+#[derive(Default)]
+struct ScopeState {
+    epoch: u64,
+    delivered: HashSet<String>,
+    /// Oldest first, at most `RECENT_REQUESTS`.
+    requests: VecDeque<(String, Request)>,
+    last_used: Option<Instant>,
+}
+
+impl ScopeState {
+    fn remember(&mut self, request: &str, what: Request) {
+        self.requests.push_back((request.to_string(), what));
+        while self.requests.len() > RECENT_REQUESTS {
+            self.requests.pop_front();
+        }
+    }
+}
+
+struct Inner {
+    max_sessions: usize,
+    idle: Duration,
+    scopes: HashMap<SessionScope, ScopeState>,
+    /// Least recently used first.
+    order: VecDeque<SessionScope>,
+}
+
+impl Inner {
+    /// Marks `scope` most recently used, evicting the oldest scopes past the
+    /// cap when it is new, and returns its state.
+    fn touch(&mut self, scope: &SessionScope) -> &mut ScopeState {
+        if self.scopes.contains_key(scope) {
+            if let Some(pos) = self.order.iter().position(|s| s == scope) {
+                self.order.remove(pos);
+            }
+        } else {
+            while self.scopes.len() >= self.max_sessions.max(1) {
+                match self.order.pop_front() {
+                    Some(old) => {
+                        self.scopes.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+        }
+        self.order.push_back(scope.clone());
+        let state = self.scopes.entry(scope.clone()).or_default();
+        state.last_used = Some(Instant::now());
+        state
+    }
+
+    /// Drops the scopes not used for `idle`.
+    fn prune(&mut self) {
+        let idle = self.idle;
+        let expired = |s: &ScopeState| s.last_used.is_some_and(|t| t.elapsed() > idle);
+        self.scopes.retain(|_, s| !expired(s));
+        let scopes = &self.scopes;
+        self.order.retain(|s| scopes.contains_key(s));
+    }
+}
+
+/// How many session scopes the daemon's ledger keeps; the least recently
+/// used is evicted past it.
+pub const MAX_SESSIONS: usize = 512;
+
+/// A session scope not used for this long is dropped when the ledger is
+/// next used, so its memories are sent again.
+pub const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Clone)]
+pub struct DeliveredLedger {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl Default for DeliveredLedger {
+    /// The daemon's ledger: at most [`MAX_SESSIONS`] scopes.
+    fn default() -> Self {
+        Self::new(MAX_SESSIONS)
+    }
+}
+
+impl DeliveredLedger {
+    pub fn new(max_sessions: usize) -> Self {
+        Self::with_idle(max_sessions, SESSION_IDLE_EXPIRY)
+    }
+
+    fn with_idle(max_sessions: usize, idle: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                max_sessions,
+                idle,
+                scopes: HashMap::new(),
+                order: VecDeque::new(),
+            })),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune();
+        inner
+    }
+
+    /// Startup, Clear and Compact add 1 to the epoch and empty the set;
+    /// Resume keeps both, except that a scope's first call opens epoch 1.
+    /// Returns the epoch.
+    pub fn begin_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
+        let mut inner = self.lock();
+        let state = inner.touch(scope);
+        if start != EpochStart::Resume || state.epoch == 0 {
+            state.epoch += 1;
+            state.delivered.clear();
+            // A late forget_request from the old epoch must not take back
+            // what a new-epoch request delivered; a give-up stays, since
+            // it can arrive before its own request opens the epoch.
+            state
+                .requests
+                .retain(|(_, r)| matches!(r, Request::GivenUp));
+        }
+        state.epoch
+    }
+
+    pub fn epoch(&self, scope: &SessionScope) -> u64 {
+        self.lock().scopes.get(scope).map_or(0, |s| s.epoch)
+    }
+
+    pub fn is_delivered(&self, scope: &SessionScope, key: &str) -> bool {
+        self.lock()
+            .scopes
+            .get(scope)
+            .is_some_and(|s| s.delivered.contains(key))
+    }
+
+    pub fn mark_delivered(&self, scope: &SessionScope, keys: &[String]) {
+        self.mark_delivered_for(scope, None, None, keys);
+    }
+
+    /// `mark_delivered` for a named request: a request its caller already
+    /// gave up on records nothing, and one given up later is forgotten. A
+    /// reply planned in `epoch` records nothing once a clear or compact has
+    /// ended that epoch: the new context never got it.
+    pub fn mark_delivered_for(
+        &self,
+        scope: &SessionScope,
+        epoch: Option<u64>,
+        request: Option<&str>,
+        keys: &[String],
+    ) {
+        let mut inner = self.lock();
+        let state = inner.touch(scope);
+        if epoch.is_some_and(|e| e != state.epoch) {
+            return;
+        }
+        if let Some(request) = request {
+            if let Some(pos) = state.requests.iter().position(|(r, _)| r == request) {
+                if matches!(state.requests[pos].1, Request::GivenUp) {
+                    state.requests.remove(pos);
+                    return;
+                }
+            }
+            state.remember(request, Request::Recorded(keys.to_vec()));
+        }
+        state.delivered.extend(keys.iter().cloned());
+    }
+
+    /// The caller gave up waiting for `request`, so its reply never reached
+    /// the agent: forget what it recorded, or, when it has not finished yet,
+    /// make it record nothing.
+    pub fn forget_request(&self, scope: &SessionScope, request: &str) {
+        let mut inner = self.lock();
+        let state = inner.touch(scope);
+        match state.requests.iter().position(|(r, _)| r == request) {
+            Some(pos) if matches!(state.requests[pos].1, Request::Recorded(_)) => {
+                if let Some((_, Request::Recorded(keys))) = state.requests.remove(pos) {
+                    for k in keys {
+                        state.delivered.remove(&k);
+                    }
+                }
+            }
+            Some(_) => {}
+            None => state.remember(request, Request::GivenUp),
+        }
+    }
+
+    pub fn forget(&self, scope: &SessionScope, keys: &[String]) {
+        if let Some(state) = self.lock().scopes.get_mut(scope) {
+            for k in keys {
+                state.delivered.remove(k);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(session: &str, agent: Option<&str>) -> SessionScope {
+        SessionScope {
+            namespace: "ns".into(),
+            session_id: session.into(),
+            agent_id: agent.map(String::from),
+        }
+    }
+
+    fn keys(k: &str) -> Vec<String> {
+        vec![k.to_string()]
+    }
+
+    #[test]
+    fn startup_clear_compact_start_a_new_epoch_and_resume_keeps_it() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        assert_eq!(l.begin_epoch(&s, EpochStart::Startup), 1);
+        l.mark_delivered(&s, &keys("m1#a"));
+        assert_eq!(l.begin_epoch(&s, EpochStart::Resume), 1);
+        assert!(l.is_delivered(&s, "m1#a"));
+        assert_eq!(l.begin_epoch(&s, EpochStart::Clear), 2);
+        assert!(!l.is_delivered(&s, "m1#a"));
+        assert_eq!(l.begin_epoch(&s, EpochStart::Compact), 3);
+        assert_eq!(l.epoch(&s), 3);
+        assert_eq!(EpochStart::parse("compact"), Some(EpochStart::Compact));
+        assert_eq!(EpochStart::parse("resume"), Some(EpochStart::Resume));
+        assert_eq!(EpochStart::parse("nope"), None);
+    }
+
+    #[test]
+    fn a_reply_planned_before_a_clear_records_nothing_in_the_new_epoch() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        // A scope's first call opens epoch 1 even as a resume.
+        let planned = l.begin_epoch(&s, EpochStart::Resume);
+        assert_eq!(planned, 1);
+        l.mark_delivered_for(&s, Some(1), Some("r1"), &keys("m1#a"));
+        assert_eq!(l.begin_epoch(&s, EpochStart::Clear), 2);
+        l.mark_delivered_for(&s, Some(planned), None, &keys("m1#a"));
+        assert!(!l.is_delivered(&s, "m1#a"));
+        l.mark_delivered_for(&s, Some(2), None, &keys("m1#a"));
+        assert!(l.is_delivered(&s, "m1#a"));
+        l.forget_request(&s, "r1");
+        assert!(l.is_delivered(&s, "m1#a"), "an old-epoch give-back");
+    }
+
+    #[test]
+    fn marked_key_is_delivered_until_the_next_epoch() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        l.begin_epoch(&s, EpochStart::Startup);
+        assert!(!l.is_delivered(&s, "m1#a"));
+        l.mark_delivered(&s, &keys("m1#a"));
+        assert!(l.is_delivered(&s, "m1#a"));
+        l.forget(&s, &keys("m1#a"));
+        assert!(!l.is_delivered(&s, "m1#a"));
+        l.mark_delivered(&s, &keys("m1#a"));
+        l.begin_epoch(&s, EpochStart::Clear);
+        assert!(!l.is_delivered(&s, "m1#a"));
+    }
+
+    #[test]
+    fn changed_content_is_a_new_revision() {
+        assert_ne!(delivery_key("m1", "a"), delivery_key("m1", "b"));
+        assert_eq!(delivery_key("m1", "a"), delivery_key("m1", "a"));
+        let k = delivery_key("m1", "a");
+        assert!(k.starts_with("m1#"));
+        assert_eq!(k.len(), "m1#".len() + 12);
+    }
+
+    #[test]
+    fn subagent_scope_is_separate() {
+        let l = DeliveredLedger::new(8);
+        l.mark_delivered(&scope("s1", None), &keys("m1#a"));
+        assert!(!l.is_delivered(&scope("s1", Some("a1")), "m1#a"));
+    }
+
+    #[test]
+    fn two_sessions_do_not_share_a_set() {
+        let l = DeliveredLedger::new(8);
+        l.mark_delivered(&scope("s1", None), &keys("m1#a"));
+        assert!(!l.is_delivered(&scope("s2", None), "m1#a"));
+    }
+
+    #[test]
+    fn ledger_is_empty_after_restart_and_sends_again() {
+        let s = scope("s1", None);
+        DeliveredLedger::new(8).mark_delivered(&s, &keys("m1#a"));
+        assert!(!DeliveredLedger::new(8).is_delivered(&s, "m1#a"));
+    }
+
+    #[test]
+    fn a_request_given_up_before_it_finished_records_nothing() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        l.forget_request(&s, "req-1");
+        l.mark_delivered_for(&s, None, Some("req-1"), &keys("m1#a"));
+        assert!(!l.is_delivered(&s, "m1#a"));
+        // Another request still records.
+        l.mark_delivered_for(&s, None, Some("req-2"), &keys("m1#a"));
+        assert!(l.is_delivered(&s, "m1#a"));
+    }
+
+    #[test]
+    fn a_request_given_up_after_it_finished_sends_its_keys_again() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        l.mark_delivered_for(&s, None, Some("req-1"), &keys("m1#a"));
+        l.mark_delivered_for(&s, None, Some("req-2"), &keys("m2#b"));
+        l.forget_request(&s, "req-1");
+        assert!(!l.is_delivered(&s, "m1#a"));
+        assert!(l.is_delivered(&s, "m2#b"));
+    }
+
+    #[test]
+    fn oldest_session_is_evicted_past_the_cap() {
+        let l = DeliveredLedger::new(2);
+        let (a, b, c) = (scope("a", None), scope("b", None), scope("c", None));
+        l.mark_delivered(&a, &keys("k"));
+        l.mark_delivered(&b, &keys("k"));
+        l.mark_delivered(&c, &keys("k"));
+        assert!(!l.is_delivered(&a, "k"));
+        assert!(l.is_delivered(&b, "k"));
+        assert!(l.is_delivered(&c, "k"));
+    }
+
+    #[test]
+    fn a_scope_idle_past_the_expiry_reads_as_nothing_delivered() {
+        let ledger = DeliveredLedger::with_idle(8, Duration::from_millis(1));
+        let s = scope("s1", None);
+        ledger.mark_delivered(&s, &keys("k1"));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!ledger.is_delivered(&s, "k1"));
+        assert_eq!(ledger.epoch(&s), 0);
+    }
+}

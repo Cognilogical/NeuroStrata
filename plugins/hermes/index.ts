@@ -14,7 +14,8 @@ import {
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
-  prefetchMemoriesForFile,
+  prefetchMemoriesForFiles,
+  type FileRecall,
   confirmPrefetchDelivery,
   restorePrefetchDelivery,
   resetState,
@@ -474,25 +475,28 @@ function createHermesShim() {
         asString(input?.filePath) ??
         asString(input?.path)
       if (filePath) {
-        const delivery: {
-          handle?: import('@neurostrata/plugin-core').PrefetchDeliveryHandle
-        } = {}
+        let recalls: FileRecall[] = []
         try {
-          const snippets = await prefetchMemoriesForFile(
+          recalls = await prefetchMemoriesForFiles(
             config.namespace,
-            filePath,
-            { projectRoot: sessionProjectDir, delivery }
+            [filePath],
+            { projectRoot: sessionProjectDir }
           )
+          const snippets = recalls.flatMap((r) => r.snippets)
           if (snippets.length > 0) {
             console.info(
               `[NeuroStrata] File-touch recall for ${filePath}\n${snippets.join('\n')}`
             )
-            confirmPrefetchDelivery(config.namespace, filePath, delivery.handle)
-          } else {
-            restorePrefetchDelivery(config.namespace, filePath, delivery.handle)
           }
+          for (const r of recalls)
+            confirmPrefetchDelivery(config.namespace, r.path, r.request)
         } catch (error) {
-          restorePrefetchDelivery(config.namespace, filePath, delivery.handle)
+          // The recall never reached the agent: the daemon forgets it.
+          await Promise.all(
+            recalls.map((r) =>
+              restorePrefetchDelivery(config.namespace, r.path, r.request)
+            )
+          )
           console.warn('[NeuroStrata] File-touch prefetch failed', {
             file: filePath,
             error: String(error)

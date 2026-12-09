@@ -12,7 +12,8 @@ import {
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
-  prefetchMemoriesForFile,
+  prefetchMemoriesForFiles,
+  type FileRecall,
   resetState,
   resolveConfig,
   resolveHookProjectDir,
@@ -514,25 +515,28 @@ function createOpenClawShim() {
   async function wrapFileOp(op: FileOperation): Promise<FileOpResult> {
     await markFile(op.path, asRecord(op).id)
     if (op.path && op.path.trim() !== '') {
-      const delivery: {
-        handle?: import('@neurostrata/plugin-core').PrefetchDeliveryHandle
-      } = {}
+      let recalls: FileRecall[] = []
       try {
-        const snippets = await prefetchMemoriesForFile(
+        recalls = await prefetchMemoriesForFiles(
           config.namespace,
-          op.path,
-          { projectRoot: sessionProjectDir, delivery }
+          [op.path],
+          { projectRoot: sessionProjectDir }
         )
+        const snippets = recalls.flatMap((r) => r.snippets)
         if (snippets.length > 0) {
           await requireCtx().conversation?.injectSystemMessage?.(
             `[NeuroStrata] Governing memories for ${op.path}:\n${snippets.join('\n')}`
           )
-          confirmPrefetchDelivery(config.namespace, op.path, delivery.handle)
-        } else {
-          restorePrefetchDelivery(config.namespace, op.path, delivery.handle)
         }
+        for (const r of recalls)
+          confirmPrefetchDelivery(config.namespace, r.path, r.request)
       } catch (error) {
-        restorePrefetchDelivery(config.namespace, op.path, delivery.handle)
+        // The recall never reached the agent: the daemon forgets it.
+        await Promise.all(
+          recalls.map((r) =>
+            restorePrefetchDelivery(config.namespace, r.path, r.request)
+          )
+        )
         requireCtx().logger?.warn?.('File-touch prefetch failed', {
           path: op.path,
           error: String(error)

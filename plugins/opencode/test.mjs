@@ -26,9 +26,6 @@ import plugin, {
   fetchContextPlan,
   resetClientForTesting,
   prefetchMemoriesForFile,
-  prefetchedPaths,
-  injectedMemoryIds,
-  PREFETCH_LRU_CAP,
   SUBAGENT_CONTEXT_MARKER,
   buildSubagentContextHeader,
   injectSubagentPrompt,
@@ -152,8 +149,12 @@ function createMockDaemonServer(port = 0) {
           if (method === 'tools/call') {
             const params = payload.params ?? {}
             const name = params.name ?? params.arguments?.name
-            if (name === 'neurostrata_memories_for_file') {
+            if (
+              name === 'neurostrata_context_plan' &&
+              params.arguments?.trigger === 'file_touch'
+            ) {
               counters.memoriesForFile++
+              counters.fileTouchArgs = params.arguments
               res.writeHead(200, { 'Content-Type': 'application/json' })
               res.end(
                 makeMockRpcResponse(id, {
@@ -161,7 +162,9 @@ function createMockDaemonServer(port = 0) {
                     {
                       type: 'text',
                       text: JSON.stringify({
-                        hits: [
+                        files: (params.arguments?.files ?? []).map((path) => ({
+                        path,
+                        memories: [
                           {
                             id: 'mem-rule-1',
                             valid_from: '2026-01-01T00:00:00Z',
@@ -175,6 +178,7 @@ function createMockDaemonServer(port = 0) {
                             content: 'The daemon serves MCP on 127.0.0.1:34343.'
                           }
                         ]
+                        }))
                       })
                     }
                   ]
@@ -458,10 +462,10 @@ test('parseFileMemoryHits reads hits and memories arrays', () => {
   assert.equal(noId[0].id, 'm3')
 })
 
-test('prefetchMemoriesForFile: LRU path dedup and injectedMemoryIds dedup', async () => {
+test('prefetchMemoriesForFile: one file_touch call; the daemon dedups per session', async () => {
   const { server, url, counters } = await createMockDaemonServer()
   try {
-    const ctx = {
+    await plugin.setup({
       config: {
         namespace: 'prefetch-ns',
         endpoint: url,
@@ -470,45 +474,18 @@ test('prefetchMemoriesForFile: LRU path dedup and injectedMemoryIds dedup', asyn
         requestTimeoutMs: 500
       },
       tool: { hook: async () => {} }
-    }
-    await plugin.setup(ctx)
-
-    // Isolate from any earlier test's module-level state.
-    prefetchedPaths.clear()
-    injectedMemoryIds.clear()
+    })
     counters.memoriesForFile = 0
-
-    // First touch of a path: one daemon query, both governing memories returned.
     const first = await prefetchMemoriesForFile('prefetch-ns', 'src/foo.rs')
     assert.equal(first.length, 2)
     assert.ok(first[0].startsWith('[NeuroStrata rule mem-rule-1'))
     assert.ok(first[1].startsWith('[NeuroStrata fact mem-fact-2'))
     assert.equal(counters.memoriesForFile, 1)
-
-    // Second touch of the same path: LRU dedup — no re-query, empty answer.
-    const second = await prefetchMemoriesForFile('prefetch-ns', 'src/foo.rs')
-    assert.deepEqual(second, [])
-    assert.equal(counters.memoriesForFile, 1, 'LRU dedup must not re-query')
-
-    // A different file returning the same memories: injectedMemoryIds dedup
-    // — the query happens but yields no new snippets.
-    const third = await prefetchMemoriesForFile('prefetch-ns', 'src/bar.rs')
-    assert.deepEqual(third, [])
-    assert.equal(counters.memoriesForFile, 2, 'new path was queried once')
-    assert.equal(injectedMemoryIds.size, 2, 'no duplicate memory keys injected')
-
-    // LRU cap: the prefetched-path map never grows past 128 entries.
-    for (let i = 0; i < PREFETCH_LRU_CAP * 2; i++) {
-      await prefetchMemoriesForFile('prefetch-ns', `file-${i}.rs`)
-    }
-    assert.equal(prefetchedPaths.size, PREFETCH_LRU_CAP)
-
-    // Empty path is a no-op that touches nothing.
-    const empty = await prefetchMemoriesForFile('prefetch-ns', '   ')
-    assert.deepEqual(empty, [])
-
-    prefetchedPaths.clear()
-    injectedMemoryIds.clear()
+    assert.equal(counters.fileTouchArgs.trigger, 'file_touch')
+    assert.deepEqual(counters.fileTouchArgs.files, ['src/foo.rs'])
+    assert.ok(counters.fileTouchArgs.session_id)
+    assert.deepEqual(await prefetchMemoriesForFile('prefetch-ns', '   '), [])
+    assert.equal(counters.memoriesForFile, 1, 'a blank path sends nothing')
   } finally {
     server.close()
   }
