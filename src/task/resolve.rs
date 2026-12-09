@@ -73,7 +73,8 @@ fn latest<'a>(rows: impl Iterator<Item = &'a SearchResult>) -> Option<&'a Search
 /// 2. the caller's own claim anywhere;
 ///
 /// within each, a claim held by the caller's own agent (the subagent, or the
-/// session itself) comes first, then the latest claim. A caller that holds
+/// session itself) comes first, then the session's own claim (for a subagent
+/// that holds none), then the latest claim. A caller that holds
 /// none gets none: after `/clear` the session handover gives the new session
 /// its predecessor's claims, so the folder's latest task, likely another
 /// window's, is never offered as a guess.
@@ -92,8 +93,12 @@ pub fn active_task_for<'a>(
                     .is_some_and(|w| crate::paths::same_location(&w, folder))
         })
     };
+    // A subagent without a claim of its own works for its session: the
+    // session's own claim comes before a sibling subagent's.
+    let sessions_own = |r: &SearchResult| claim_of(r).is_some_and(|c| c.holder.agent_id.is_none());
     let prefer_agent = |tier: &dyn Fn(&SearchResult) -> bool| {
         latest(active().filter(|r| tier(r) && same_agent(r, caller)))
+            .or_else(|| latest(active().filter(|r| tier(r) && sessions_own(r))))
             .or_else(|| latest(active().filter(|r| tier(r))))
     };
     prefer_agent(&|r| own(r, caller) && in_folder(r)).or_else(|| prefer_agent(&|r| own(r, caller)))
@@ -404,9 +409,17 @@ mod tests {
         );
         // The session's own calls prefer the claim no subagent holds.
         assert_eq!(resolve_as(&rows, "ses-a", None), Some("task-main"));
-        // A subagent without a claim of its own gets the session's latest.
+        // A subagent without a claim of its own gets the session's own
+        // claim, not a sibling subagent's newer one.
         assert_eq!(
             resolve_as(&rows, "ses-a", Some("agent-3")),
+            Some("task-main")
+        );
+        // Only when the session holds nothing itself does it get the
+        // latest of its subagents' claims.
+        let subagents_only = vec![rows[0].clone(), rows[2].clone()];
+        assert_eq!(
+            resolve_as(&subagents_only, "ses-a", Some("agent-3")),
             Some("task-sub-new")
         );
     }
