@@ -10,9 +10,10 @@
 //! `ontobug::validate::shex`.
 //!
 //! The expectations below were captured by executing this test against
-//! the from-pin versions (shex 0.3.39, rudof_iri 0.3.43); the executed
-//! CI run of the commit that introduced the test is the capture of
-//! record. Fixture inputs are the Stage 0 fixture set of the programme
+//! the from-pin versions (shex 0.3.39, rudof_iri 0.3.43); the first executed
+//! CI run of this test is the capture of record; the expectations below
+//! are that capture, corrected into the test by a follow-up commit whose
+//! own CI run discharges them green at the same from-pin versions. Fixture inputs are the Stage 0 fixture set of the programme
 //! (15 cases: the `NoMatchReason` failure classes of shex_validation, a
 //! conformant case, adjacent validator-error paths, and the non-ASCII
 //! length-facet pair).
@@ -42,7 +43,7 @@ ex:S { ex:name xsd:string }
         data: r#"<http://example.org/a> <http://example.org/name> "Alice" .
 "#,
         conformant: true,
-        reason: "Shape passed <a>@ex:S",
+        reason: "Shape passed <http://example.org/a>@ex:S",
     },
     Fixture {
         id: "F02",
@@ -97,7 +98,7 @@ ex:S { ex:score xsd:integer MinInclusive 10 }
         data: r#"<http://example.org/a> <http://example.org/score> "5"^^<http://www.w3.org/2001/XMLSchema#integer> .
 "#,
         conformant: false,
-        reason: "Condition failed on node ex:a for property ex:score: MinInclusive error: NumericValue of 5 = 5 doesn't match minInclusive of 10",
+        reason: "Condition failed on node ex:a for property ex:score: MinInclusive error: NumericValue of \"5\"^^xsd:integer = 5 doesn't match minInclusive of 10",
     },
     Fixture {
         id: "F07",
@@ -108,7 +109,7 @@ ex:S { ex:name xsd:string ; ex:email xsd:string }
         data: r#"<http://example.org/a> <http://example.org/name> "Alice" .
 "#,
         conformant: false,
-        reason: "Shape ex:S failed for node <a>: no candidates matched the expression\n└── Candidate [<name> \"Alice\"] rejected: predicate <email> required cardinality {1, 1} but got 0",
+        reason: "Shape ex:S failed for node <http://example.org/a>: no candidates matched the expression\n└── Candidate [<http://example.org/name> \"Alice\"] rejected: predicate <http://example.org/email> required cardinality {1, 1} but got 0",
     },
     Fixture {
         id: "F08",
@@ -120,7 +121,7 @@ ex:S { ex:tag xsd:string ? }
 <http://example.org/a> <http://example.org/tag> "y" .
 "#,
         conformant: false,
-        reason: "Shape ex:S failed for node <a>: no candidates matched the expression\n└── Candidate [<tag> \"x\", <tag> \"y\"] rejected: predicate <tag> required cardinality ? but got 2",
+        reason: "Shape ex:S failed for node <http://example.org/a>: no candidates matched the expression\n└── Candidate [<http://example.org/tag> \"x\", <http://example.org/tag> \"y\"] rejected: predicate <http://example.org/tag> required cardinality ? but got 2",
     },
     Fixture {
         id: "F09",
@@ -131,7 +132,7 @@ ex:S { ( ex:a xsd:string | ex:b xsd:string ) + }
         data: r#"<http://example.org/a> <http://example.org/c> "z" .
 "#,
         conformant: false,
-        reason: "Shape ex:S failed for node <a>: no candidates matched the expression\n└── Candidate [] rejected: Cardinality failed for expr. Current number: 0, expected cardinality: +",
+        reason: "No candidates to match. Missing: [<http://example.org/a>, <http://example.org/b>]",
     },
     Fixture {
         id: "F10",
@@ -143,7 +144,7 @@ ex:S CLOSED { ex:name xsd:string }
 <http://example.org/a> <http://example.org/extra> "e" .
 "#,
         conformant: false,
-        reason: "Closed shape but found extra properties\n├── Allowed properties: <name>\n└── Extra properties found: <extra>",
+        reason: "Closed shape but found extra properties\n├── Allowed properties: <http://example.org/name>\n└── Extra properties found: <http://example.org/extra>",
     },
     Fixture {
         id: "F11",
@@ -154,7 +155,7 @@ ex:S NOT { ex:banned . }
         data: r#"<http://example.org/a> <http://example.org/banned> "x" .
 "#,
         conformant: false,
-        reason: "Not NOT ( {ex:banned .}): failed for node <a>\n└── Reference to  {ex:banned .} passes node <a>",
+        reason: "Not NOT ( {ex:banned .}): failed for node <http://example.org/a>\n└── Reference to  {ex:banned .} passes node <http://example.org/a>",
     },
     Fixture {
         id: "F12",
@@ -165,7 +166,7 @@ ex:S ( { ex:a xsd:string } OR { ex:b xsd:string } )
         data: r#"<http://example.org/a> <http://example.org/c> "z" .
 "#,
         conformant: false,
-        reason: "OR error: all branches failed for node <a>\n├── Branch 1:\n│   └── Reference to  {ex:a xsd:string} fails for node <a>\n│       └── Shape  {ex:a xsd:string} failed for node <a>: no candidates matched the expression\n│           └── Candidate [] rejected: predicate <a> required cardinality {1, 1} but got 0\n└── Branch 2:\n    └── Reference to  {ex:b xsd:string} fails for node <a>\n        └── Shape  {ex:b xsd:string} failed for node <a>: no candidates matched the expression\n            └── Candidate [] rejected: predicate <b> required cardinality {1, 1} but got 0",
+        reason: "OR error: all branches failed for node <http://example.org/a>\n├── Branch 1:\n│   └── Reference to  {ex:a xsd:string} fails for node <http://example.org/a>\n│       └── No candidates to match. Missing: [<http://example.org/a>]\n└── Branch 2:\n    └── Reference to  {ex:b xsd:string} fails for node <http://example.org/a>\n        └── No candidates to match. Missing: [<http://example.org/b>]",
     },
     Fixture {
         id: "F13",
@@ -178,7 +179,7 @@ ex:T { ex:name xsd:string }
 <http://example.org/b> <http://example.org/name> "42"^^<http://www.w3.org/2001/XMLSchema#integer> .
 "#,
         conformant: false,
-        reason: "Shape ex:S failed for node <a>\n└── References failed:\n    └── Predicate <friend> -> <b> as ex:T\n        └── Shape ex:T failed for node <b>: no candidates matched the expression\n            └── Condition failed for predicate <name> on node 42: Datatype error: found <http://www.w3.org/2001/XMLSchema#integer>, expected <http://www.w3.org/2001/XMLSchema#string>, lexical form 42",
+        reason: "Shape ex:S failed for node <http://example.org/a>\n└── References failed:\n    └── Predicate <http://example.org/friend> -> <http://example.org/b> as ex:T\n        └── Shape ex:T failed for node <http://example.org/b>: no candidates matched the expression\n            └── Condition failed for predicate <http://example.org/name> on node \"42\"^^<http://www.w3.org/2001/XMLSchema#integer>: Datatype error: found <http://www.w3.org/2001/XMLSchema#integer>, expected <http://www.w3.org/2001/XMLSchema#string>, lexical form \"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
     },
     Fixture {
         id: "F14",
@@ -188,8 +189,8 @@ ex:S { ex:label xsd:string MinLength 3 }
 "#,
         data: r#"<http://example.org/a> <http://example.org/label> "éé" .
 "#,
-        conformant: true,
-        reason: "Shape passed <a>@ex:S",
+        conformant: false,
+        reason: "Condition failed on node ex:a for property ex:label: MinLength error: MinLength of \"éé\" = 2 doesn't match 3",
     },
     Fixture {
         id: "F15",
@@ -199,8 +200,8 @@ ex:S { ex:label xsd:string MaxLength 3 }
 "#,
         data: r#"<http://example.org/a> <http://example.org/label> "éé" .
 "#,
-        conformant: false,
-        reason: "Condition failed on node ex:a for property ex:label: MaxLength error: MaxLength of \"éé\" = 4 doesn't match 3",
+        conformant: true,
+        reason: "Shape passed <http://example.org/a>@ex:S",
     }
 ];
 
