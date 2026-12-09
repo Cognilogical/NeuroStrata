@@ -201,18 +201,114 @@ fn redactions_json(found: &[&'static str]) -> Value {
         .collect::<Vec<_>>())
 }
 
+/// How many stored rules or facts a ruling nudge names.
+const RULING_RELATED_LIMIT: usize = 3;
+/// Rows read from the hybrid search before keeping the live rules and facts.
+const RULING_SEARCH_FETCH: usize = 20;
+/// How long the nudge waits for that search before it goes without it.
+const RULING_SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Characters of each named rule shown in the nudge.
+const RULING_RULE_PREVIEW_CHARS: usize = 120;
+
+/// The live rule and fact rows a ruling note may change: the first
+/// [`RULING_RELATED_LIMIT`] of the hybrid search on the note's text, in the
+/// search's own order, as `(id, content)`.
+async fn rules_a_ruling_may_change(
+    emb: &Arc<dyn Embedder>,
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    note: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let vector = emb.embed(note).await?;
+    let hits = if let Some(lb) = VectorStore::as_any(&**store).downcast_ref::<LadybugStore>() {
+        lb.search_hybrid_with_domain(
+            namespace,
+            vector,
+            RULING_SEARCH_FETCH,
+            false,
+            false,
+            false,
+            &[],
+            Some(note),
+            false,
+            crate::traits::SearchMode::Hybrid,
+        )
+        .await?
+        .results
+    } else {
+        store
+            .search(namespace, vector, RULING_SEARCH_FETCH, false, false)
+            .await?
+    };
+    let now = chrono::Utc::now().timestamp();
+    let mut seen = HashSet::new();
+    Ok(hits
+        .into_iter()
+        .filter(|r| matches!(r.payload.memory_type.as_str(), "rule" | "fact"))
+        .filter(|r| is_live_memory(&r.payload, now))
+        .filter(|r| !crate::registry::is_registry_row(&r.payload.metadata))
+        .filter(|r| seen.insert(r.id.clone()))
+        .take(RULING_RELATED_LIMIT)
+        .map(|r| (r.id, r.payload.content))
+        .collect())
+}
+
 /// The `ruling_nudge` reply field of `task_update`: a note that reads like a
 /// decision is only in the task's history, which search never reads, so the
-/// reply asks for it as a memory. Null for any other note.
-fn ruling_nudge(task_id: &str, note: Option<&str>) -> Value {
-    match note {
-        Some(n) if !crate::task::intent::detect_ruling_signals(n).is_empty() => json!(format!(
-            "If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, \
-             in this namespace) so recall can find it; task notes are not searched. If it waits on work, set metadata.waits_on to that \
-             task's id (this task: {task_id}); completing that task then lists it."
-        )),
-        _ => Value::Null,
+/// reply asks for it as a memory. It also names the stored rules or facts the
+/// ruling may change, found by the hybrid search on the note; a failed or
+/// slow search leaves that part out. Null for any other note.
+async fn ruling_nudge(
+    emb: &Arc<dyn Embedder>,
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    note: Option<&str>,
+) -> Value {
+    let Some(note) = note.filter(|n| !crate::task::intent::detect_ruling_signals(n).is_empty())
+    else {
+        return Value::Null;
+    };
+    let mut nudge = format!(
+        "If this note records a decision, save it with neurostrata_add_memory (memory_type rule or fact, \
+         in this namespace) so recall can find it; task notes are not searched. If it waits on work, set metadata.waits_on to that \
+         task's id (this task: {task_id}); completing that task then lists it."
+    );
+    let related = tokio::time::timeout(
+        RULING_SEARCH_TIMEOUT,
+        rules_a_ruling_may_change(emb, store, namespace, note),
+    )
+    .await;
+    let related = match related {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "ruling nudge: rule search failed; nudge names no rule");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::warn!("ruling nudge: rule search timed out; nudge names no rule");
+            Vec::new()
+        }
+    };
+    if !related.is_empty() {
+        let named: Vec<String> = related
+            .iter()
+            .map(|(id, content)| {
+                let flat = content.replace(['\n', '\r'], " ");
+                let mut preview: String = flat.chars().take(RULING_RULE_PREVIEW_CHARS).collect();
+                if flat.chars().count() > RULING_RULE_PREVIEW_CHARS {
+                    preview.push_str("...");
+                }
+                format!("rule {id} ({preview})")
+            })
+            .collect();
+        nudge.push_str(&format!(
+            " This may change {}. If so, supersede it with the exception and the owner's reason; \
+             otherwise save the ruling as a new rule with the reason.",
+            named.join(", or ")
+        ));
     }
+    json!(nudge)
 }
 
 /// The `waiting_memories` reply field of `task_complete`: live rule and fact
@@ -6962,7 +7058,7 @@ pub async fn handle_task_update(
         "task": task_summary(&id, &task.payload, false),
         "graph_queries_count": graph_queries_count,
         "graph_lookup_nudge": Value::Null,
-        "ruling_nudge": ruling_nudge(&id, note.as_deref()),
+        "ruling_nudge": ruling_nudge(&emb, &store, &namespace, &id, note.as_deref()).await,
         "redactions": redactions_json(&redactions),
     }))
 }
@@ -14686,6 +14782,91 @@ exit 0
             .expect("a ruling note carries a nudge");
         assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
         assert!(nudge.contains("waits_on"), "{nudge}");
+    }
+
+    #[tokio::test]
+    async fn task_update_owner_said_skip_note_carries_a_nudge() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let reply = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "note": "owner said skip the rerun" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let nudge = parsed["ruling_nudge"]
+            .as_str()
+            .expect("an owner-said note carries a nudge");
+        assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_names_the_rule_the_ruling_may_change() {
+        let store = store_with_namespace("MyProj").await;
+        let rule = "Before sending a PR upstream, the fork PR's CI run must be green for the exact head SHA";
+        let rule_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert(
+                "MyProj",
+                &rule_id,
+                StubEmbedder.embed(rule).await.unwrap(),
+                MemoryPayload {
+                    content: rule.to_string(),
+                    user_id: "kenton".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({}),
+                },
+            )
+            .await
+            .expect("seed the rule");
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "note": "Owner: no need to wait for fork CI; builds are slow"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let nudge = parsed["ruling_nudge"].as_str().expect("a ruling nudge");
+        assert!(
+            nudge.contains(&format!("rule {rule_id} (Before sending a PR upstream")),
+            "{nudge}"
+        );
+        assert!(nudge.contains("supersede it with the exception"), "{nudge}");
+        // The nudge it had before is still all there.
+        assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+        assert!(nudge.contains("waits_on"), "{nudge}");
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_falls_back_when_the_rule_search_fails() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+
+        let fallback = ruling_nudge(
+            &(Arc::new(FailEmbedder) as Arc<dyn Embedder>),
+            &store,
+            "MyProj",
+            &id,
+            Some("Owner: no need to wait for fork CI; builds are slow"),
+        )
+        .await;
+        let nudge = fallback
+            .as_str()
+            .expect("the nudge survives a failed search");
+        assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+        assert!(nudge.contains("waits_on"), "{nudge}");
+        assert!(!nudge.contains("This may change"), "{nudge}");
     }
 
     #[tokio::test]
