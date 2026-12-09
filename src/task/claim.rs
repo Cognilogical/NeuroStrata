@@ -263,11 +263,14 @@ pub fn write_legacy_holder(
     assignee: Option<&str>,
     at: &str,
 ) {
-    let by = Holder {
-        session_id: session.into(),
-        agent_id: None,
-    };
-    end_object(task, EndReason::TakenOver, at, Some(by));
+    // The caller's own legacy claim (a backfill) is not taken over.
+    if holder_of(Some(&Value::Object(task.clone()))) != Some(session) {
+        let by = Holder {
+            session_id: session.into(),
+            agent_id: None,
+        };
+        end_object(task, EndReason::TakenOver, at, Some(by));
+    }
     if let Some(a) = assignee {
         task.insert("assignee".into(), json!(a));
     }
@@ -293,25 +296,31 @@ pub fn set_assignee(task: &mut Map<String, Value>, assignee: &str) {
     task.insert("assignee".into(), json!(assignee));
 }
 
-/// Ends a live `claim` object with `reason` and leaves the old fields as they
-/// are: completion keeps them on the done row, as main does. A row without a
-/// `claim` object, or with an ended one, is left unchanged.
+/// Ends the live claim with `reason` and leaves the old fields as they are:
+/// completion keeps them on the done row, as main does. A row without a
+/// `claim` object is left unchanged, and an ended claim keeps its reason.
 pub fn end_held(task: &mut Map<String, Value>, reason: EndReason, at: &str) {
     end_object(task, reason, at, None);
 }
 
+/// Ends the claim [`read_claim`] reconciles, not the stored object: an older
+/// daemon's holder in the fields is the one that ends, and the object's
+/// record goes with it. A row whose fields are its only record (no readable
+/// object) keeps no object.
 fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Option<Holder>) {
-    let object = task
-        .get("claim")
-        .filter(|c| !c.is_null())
-        .and_then(|c| serde_json::from_value::<Claim>(c.clone()).ok());
-    if let Some(mut claim) = object.filter(|c| c.ended.is_none()) {
-        end_claim(&mut claim, reason, at, by, None);
-        task.insert(
-            "claim".into(),
-            serde_json::to_value(&claim).expect("claim serializes"),
-        );
+    let Some(mut claim) = read_claim(&Value::Object(task.clone())) else {
+        return;
+    };
+    if claim.legacy && claim.history.is_empty() {
+        return;
     }
+    if claim.ended.is_none() {
+        end_claim(&mut claim, reason, at, by, None);
+    }
+    task.insert(
+        "claim".into(),
+        serde_json::to_value(&claim).expect("claim serializes"),
+    );
 }
 
 /// Takes the holder off the row: a live `claim` object is ended with
@@ -923,6 +932,61 @@ mod tests {
         assert!(!read.legacy);
         assert!(read.ended.is_none());
         assert!(read.history.is_empty());
+    }
+
+    /// An older daemon replaced A with B through the fields: ending the
+    /// claim ends B's, and A's takeover stays on record.
+    #[test]
+    fn ending_a_claim_ends_the_fields_holder_and_keeps_the_takeover() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        task.insert("session_id".into(), json!("B"));
+        let mut released = task.clone();
+        clear_holder(&mut released, EndReason::Released, &ts(0), None, true);
+        let read = read_claim(&Value::Object(released)).unwrap();
+        assert_eq!(read.holder, holder("B"));
+        assert_eq!(read.ended.as_ref().unwrap().reason, EndReason::Released);
+        assert_eq!(read.history.len(), 1, "{:?}", read.history);
+        assert_eq!(read.history[0].holder, holder("A"));
+        assert_eq!(read.history[0].ended.reason, EndReason::TakenOver);
+
+        let mut done = task.clone();
+        done.insert("status".into(), json!("done"));
+        end_held(&mut done, EndReason::Completed, &ts(0));
+        let read = read_claim(&Value::Object(done)).unwrap();
+        assert!(!read.legacy);
+        assert_eq!(read.holder, holder("B"));
+        assert_eq!(read.ended.as_ref().unwrap().reason, EndReason::Completed);
+        assert_eq!(read.history[0].holder, holder("A"));
+
+        // A caller without a session taking over keeps B on record too.
+        let mut taken = task;
+        write_legacy_holder(&mut taken, "C", None, None, None, &ts(0));
+        let read = read_claim(&Value::Object(taken)).unwrap();
+        assert_eq!(read.holder, holder("C"));
+        let past: Vec<_> = read
+            .history
+            .iter()
+            .map(|p| p.holder.session_id.as_str())
+            .collect();
+        assert_eq!(past, ["A", "B"], "{:?}", read.history);
+        assert_eq!(read.history[1].ended.reason, EndReason::TakenOver);
+        assert_eq!(read.history[1].ended.by, Some(holder("C")));
+    }
+
+    /// A sessionless caller backfilling its own legacy claim does not end it.
+    #[test]
+    fn a_legacy_holders_own_backfill_keeps_its_claim() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        task.insert("session_id".into(), json!("B"));
+        task.insert("status".into(), json!("in_progress"));
+        write_legacy_holder(&mut task, "B", Some("b2"), Some("/w2"), None, &ts(0));
+        let read = read_claim(&Value::Object(task)).unwrap();
+        assert!(read.legacy);
+        assert!(read.ended.is_none());
+        assert_eq!(read.holder, holder("B"));
+        assert_eq!(read.history.len(), 1, "{:?}", read.history);
     }
 
     #[test]
