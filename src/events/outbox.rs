@@ -1325,13 +1325,19 @@ fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxEr
     // symlink anywhere on the way to the outbox before creation, chmod, or
     // an append can touch the redirected path.
     for ancestor in path.ancestors() {
-        if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
-            if meta.file_type().is_symlink() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(EventOutboxError::Io(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                )));
+                )))
             }
+            Ok(_) => {}
+            // A missing ancestor is created below. Any other error means this
+            // check cannot vouch for the path, and silently skipping it would
+            // let the following create/open follow an unverified redirect.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     let meta = match std::fs::symlink_metadata(path) {
@@ -1359,13 +1365,19 @@ fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxEr
 fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxError> {
     // Best-effort on non-Unix: refuse symlinks/junction-like reparse points.
     for ancestor in path.ancestors() {
-        if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
-            if meta.file_type().is_symlink() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(EventOutboxError::Io(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                )));
+                )))
             }
+            Ok(_) => {}
+            // A missing ancestor is created below. Any other error means this
+            // check cannot vouch for the path, and silently skipping it would
+            // let the following create/open follow an unverified redirect.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     let meta = match std::fs::symlink_metadata(path) {
@@ -1389,6 +1401,46 @@ fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxEr
     Ok(())
 }
 
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: open the final component itself, never the
+/// target a symlink or junction points at.
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// `FILE_FLAG_BACKUP_SEMANTICS`: required to obtain a handle to a directory.
+#[cfg(windows)]
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+/// `FILE_ATTRIBUTE_REPARSE_POINT`: the opened object is a link/junction.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// Revalidate an already-open handle on Windows. The path check ran before
+/// the open, so only the handle can prove what was actually opened: a
+/// reparse point (symlink/junction) or a wrong file type is refused. This
+/// narrows the check-then-use window to the final component; std has no
+/// handle-relative open for ancestors, so a concurrent swap of an ANCESTOR
+/// remains a documented residual rather than a closed hole.
+#[cfg(windows)]
+fn reject_unsafe_handle(
+    handle: &File,
+    path: &Path,
+    expect_dir: bool,
+) -> Result<(), EventOutboxError> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = handle.metadata()?;
+    let reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let wrong_kind = if expect_dir {
+        !meta.is_dir()
+    } else {
+        !meta.is_file()
+    };
+    if reparse || wrong_kind {
+        return Err(EventOutboxError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("refusing unsafe outbox path {}", path.display()),
+        )));
+    }
+    Ok(())
+}
+
 fn create_private_dir(dir: &Path) -> Result<(), EventOutboxError> {
     // Validate BEFORE creating: create_dir_all follows a symlinked ancestor
     // while building the missing tail, so a post-create check would already
@@ -1396,6 +1448,17 @@ fn create_private_dir(dir: &Path) -> Result<(), EventOutboxError> {
     reject_unsafe_path(dir, true)?;
     std::fs::create_dir_all(dir)?;
     reject_unsafe_path(dir, true)?;
+    // The checks above are path-based; revalidate the object actually
+    // created through a handle so a swap between check and create is refused.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let handle = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)?;
+        reject_unsafe_handle(&handle, dir, true)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1415,7 +1478,16 @@ fn open_private_append(path: &Path) -> Result<File, EventOutboxError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Never follow the final component: the handle is then exactly the
+        // path that was checked, or a link the revalidation refuses.
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
+    #[cfg(windows)]
+    reject_unsafe_handle(&file, path, false)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1434,7 +1506,14 @@ fn create_private_file(path: &Path) -> Result<File, EventOutboxError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
+    #[cfg(windows)]
+    reject_unsafe_handle(&file, path, false)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
