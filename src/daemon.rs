@@ -508,8 +508,14 @@ pub async fn start_daemon(
     // project.
     // Each harness config keeps its own namespace; a config naming none is
     // not written (an empty or made-up namespace is never written).
-    let startup_root = resolve_project_root();
-    let _ = crate::task::harness_plugins::boot_install_plugins(&startup_root);
+    match served_project_root() {
+        Some(root) => {
+            let _ = crate::task::harness_plugins::boot_install_plugins(&root);
+        }
+        None => tracing::info!(
+            "the daemon's working folder is not a project; no plugins installed there"
+        ),
+    }
     if let Ok(cfg) = crate::config::Config::load() {
         for dir in cfg.project_contexts.values() {
             let _ = crate::task::harness_plugins::boot_install_project_context(dir);
@@ -546,8 +552,9 @@ pub(crate) const BUS_CAPACITY: usize = 10_000;
 /// is a fixed-size `FLOAT[N]`, and the wrong width is a rejected write.
 ///
 /// `project_root` anchors `EpisodicPointerEcho`'s buffer. The production
-/// caller is [`daemon_bus`], which resolves it from the environment rather
-/// than guessing from the process's directory; tests pass a scratch root.
+/// caller is [`daemon_bus`], which passes [`served_project_root`]: `None`
+/// when the daemon serves no project, and the echo then writes nothing.
+/// Tests pass a scratch root.
 ///
 /// The durable event outbox is opened from [`event_outbox_dir`] and attached
 /// here, before any subscriber registers, so startup replay is queued ahead of
@@ -557,7 +564,7 @@ pub(crate) const BUS_CAPACITY: usize = 10_000;
 pub(crate) fn build_thalamic_bus(
     vector_store: Arc<dyn VectorStore>,
     dimensions: usize,
-    project_root: impl Into<PathBuf>,
+    project_root: impl Into<Option<PathBuf>>,
 ) -> Arc<ThalamicBus> {
     match event_outbox_dir() {
         Ok(dir) => build_thalamic_bus_at(vector_store, dimensions, project_root, dir),
@@ -578,7 +585,7 @@ fn register_default_subscribers(
     bus: &Arc<ThalamicBus>,
     vector_store: Arc<dyn VectorStore>,
     dimensions: usize,
-    project_root: impl Into<PathBuf>,
+    project_root: impl Into<Option<PathBuf>>,
 ) {
     bus.attach_store(vector_store.clone());
     bus.register(Box::new(EpisodicPointerEcho::new(project_root)));
@@ -642,7 +649,7 @@ fn register_default_subscribers(
 fn build_thalamic_bus_at(
     vector_store: Arc<dyn VectorStore>,
     dimensions: usize,
-    project_root: impl Into<PathBuf>,
+    project_root: impl Into<Option<PathBuf>>,
     outbox_dir: PathBuf,
 ) -> Arc<ThalamicBus> {
     let bus = match EventOutbox::open(&outbox_dir) {
@@ -773,6 +780,9 @@ const PROJECT_ROOT_ENV: &str = "NEUROSTRATA_PROJECT_ROOT";
 /// a unit file or wrapper shell sets; the cwd stays as the fallback so a
 /// plain `neurostrata-mcp daemon` on a developer's machine still serves the
 /// tree it was started from.
+///
+/// This root also bounds caller-path checks, so it always answers; where the
+/// daemon writes files is [`served_project_root`]'s answer.
 pub(crate) fn resolve_project_root() -> PathBuf {
     match std::env::var_os(PROJECT_ROOT_ENV) {
         Some(root) if !root.is_empty() => PathBuf::from(root),
@@ -791,6 +801,42 @@ pub(crate) fn resolve_project_root() -> PathBuf {
             }
         },
     }
+}
+
+/// The project the daemon writes plugin and session files into: the env var
+/// as given, else the process directory only when it is a project (a git
+/// checkout or a folder holding `.NeuroStrata/config.json`). An autostarted
+/// daemon starts in the home folder or the binary's folder, and files written
+/// there belong to no project, so then there is no served root.
+pub(crate) fn served_project_root() -> Option<PathBuf> {
+    let env = std::env::var_os(PROJECT_ROOT_ENV)
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from);
+    // An unreadable cwd becomes the empty path, which is refused like a
+    // filesystem root.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    served_root_for(env, &cwd, dirs::home_dir().as_deref())
+}
+
+fn served_root_for(env: Option<PathBuf>, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    if env.is_some() {
+        return env;
+    }
+    // A workspace folder above checkouts still counts when it holds a
+    // project config, so only these two refusals apply here.
+    if matches!(
+        crate::root_marker::refuse_root_target_with(cwd, home),
+        Some("home folder" | "filesystem root")
+    ) {
+        return None;
+    }
+    // A bare `.NeuroStrata` folder is no proof: earlier daemons left
+    // `plugins/` and `sessions/` in folders that are not projects. A git
+    // checkout counts only when its top is no home folder (a dotfiles repo).
+    let is_project = crate::paths::git_root_of_dir(&cwd.to_string_lossy()).is_some_and(|root| {
+        crate::root_marker::refuse_root_target_with(Path::new(&root), home).is_none()
+    }) || cwd.join(".NeuroStrata").join("config.json").is_file();
+    is_project.then(|| cwd.to_path_buf())
 }
 
 /// The caller-path policy (Task 2 re-file / J6 / `neurostrata-p1ex`): may the daemon act on
@@ -938,7 +984,7 @@ pub(crate) fn daemon_bus(
     vector_store: Arc<dyn VectorStore>,
     dimensions: usize,
 ) -> Arc<ThalamicBus> {
-    build_thalamic_bus(vector_store, dimensions, resolve_project_root())
+    build_thalamic_bus(vector_store, dimensions, served_project_root())
 }
 
 /// How often the mesh-worker drains the outbox when no mutation wakes it first.
@@ -2384,9 +2430,24 @@ fn validated_mcp_request(value: &serde_json::Value) -> Option<crate::server::Jso
     serde_json::from_value::<crate::server::JsonRpcRequest>(parsed).ok()
 }
 
+pub(crate) fn request_authenticated_principal(headers: &axum::http::HeaderMap) -> String {
+    let base = crate::rebac::current_authenticated_principal();
+    let requested = headers
+        .get("x-neurostrata-principal")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match requested {
+        Some(v) if base == "admin" => v.to_string(),
+        Some(v) if v == base => base,
+        _ => base,
+    }
+}
+
 // Handle a single MCP JSON-RPC line
 async fn handle_mcp(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<serde_json::Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -2397,7 +2458,8 @@ async fn handle_mcp(
         // empty body, as MCP's HTTP transport answers one; the stdio proxy
         // writes nothing for an empty body.
         let is_notification = rpc_req.id.is_none();
-        let response = crate::server::process_mcp_request_with_watch(
+        let principal = request_authenticated_principal(&headers);
+        let response = crate::server::process_mcp_request_with_watch_and_principal(
             rpc_req,
             state.embedder.clone(),
             state.vector_store.clone(),
@@ -2405,6 +2467,7 @@ async fn handle_mcp(
             state.deduplication_checker.clone(),
             state.bus.clone(),
             Some(state.watch.clone()),
+            principal,
         )
         .await;
         if is_notification {
@@ -2758,9 +2821,13 @@ fn env_peers(name: &str) -> Vec<crate::rdf::federation::SparqlServicePeer> {
 
 async fn handle_http_graphql(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::server::handle_graphql_query(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body =
+        crate::server::handle_graphql_query_with_auth(&req, &principal, state.vector_store.clone())
+            .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2792,11 +2859,17 @@ async fn handle_http_storage_status(
 
 async fn handle_http_action(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_action(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_action_with_auth(
+        &req,
+        &principal,
+        state.embedder.clone(),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2883,11 +2956,17 @@ async fn handle_http_vault_sync(
 
 async fn handle_http_scenario(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_scenario(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_scenario_with_auth(
+        &req,
+        &principal,
+        state.embedder.clone(),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2896,9 +2975,13 @@ async fn handle_http_scenario(
 
 async fn handle_http_object_view(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::server::handle_object_view(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body =
+        crate::server::handle_object_view_with_auth(&req, &principal, state.vector_store.clone())
+            .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2907,11 +2990,17 @@ async fn handle_http_object_view(
 
 async fn handle_http_locate(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body =
-        crate::server::handle_locate(&req, state.embedder.clone(), state.vector_store.clone())
-            .await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_locate_with_auth(
+        &req,
+        Some(&principal),
+        Some(&state.embedder),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2920,6 +3009,7 @@ async fn handle_http_locate(
 
 async fn handle_http_diff_tour(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(mut req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
     if let Some(raw_root) = req
@@ -2940,7 +3030,13 @@ async fn handle_http_diff_tour(
             }
         }
     }
-    let body = crate::server::handle_diff_tour(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_diff_tour_with_auth(
+        &req,
+        Some(&principal),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         axum::http::StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -2950,9 +3046,16 @@ async fn handle_http_diff_tour(
 
 async fn handle_http_insights(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::server::handle_insights(&req, state.vector_store.clone()).await;
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::server::handle_insights_with_auth(
+        &req,
+        Some(&principal),
+        state.vector_store.clone(),
+    )
+    .await;
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -2977,10 +3080,13 @@ async fn handle_http_session_event(
 
 async fn handle_http_taxonomy(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
-    let body = crate::handlers::taxonomy::handle_taxonomy_with_bus(
+    let principal = request_authenticated_principal(&headers);
+    let body = crate::handlers::taxonomy::handle_taxonomy_with_auth_and_bus(
         &req,
+        &principal,
         state.embedder.clone(),
         state.vector_store.clone(),
         Some(state.bus.clone()),
@@ -3117,6 +3223,65 @@ mod tests {
             "params": { "limit": 10 }
         });
         assert!(super::validated_mcp_request(&good).is_some());
+    }
+
+    /// §2.5: the transport header may delegate only for an admin-authenticated
+    /// caller. A non-admin base can never escalate to admin or move laterally.
+    #[test]
+    fn request_authenticated_principal_header_rules() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_principal = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        let prev_strict = std::env::var("NEUROSTRATA_STRICT_REBAC").ok();
+        std::env::remove_var("NEUROSTRATA_STRICT_REBAC");
+
+        fn headers(value: Option<&'static str>) -> HeaderMap {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert("x-neurostrata-principal", HeaderValue::from_static(value));
+            }
+            headers
+        }
+
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("eve"))),
+            "eve",
+            "admin may delegate at the transport boundary"
+        );
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some(""))),
+            "admin",
+            "an empty header changes nothing"
+        );
+        assert_eq!(
+            super::request_authenticated_principal(&headers(None)),
+            "admin"
+        );
+
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "alice");
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("admin"))),
+            "alice",
+            "a non-admin base can never become admin via the header"
+        );
+        assert_eq!(
+            super::request_authenticated_principal(&headers(Some("alice"))),
+            "alice"
+        );
+        assert_eq!(
+            super::request_authenticated_principal(&headers(None)),
+            "alice"
+        );
+
+        match prev_principal {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        match prev_strict {
+            Some(v) => std::env::set_var("NEUROSTRATA_STRICT_REBAC", v),
+            None => std::env::remove_var("NEUROSTRATA_STRICT_REBAC"),
+        }
     }
 
     /// `/cli/root` takes a caller path, so it is held to the same policy as
@@ -3716,6 +3881,82 @@ mod tests {
         assert!(
             std::env::var_os(PROJECT_ROOT_ENV).is_none(),
             "the var is restored to unset so no later test observes this root"
+        );
+    }
+
+    /// The served root decides where the daemon writes files, so the cwd
+    /// counts only when it is a project; the env var always wins.
+    #[test]
+    fn the_cwd_is_served_only_when_it_is_a_project() {
+        let home = scratch_root("served-home");
+        std::fs::create_dir_all(home.join(".NeuroStrata")).unwrap();
+        std::fs::write(home.join(".NeuroStrata").join("config.json"), "{}").unwrap();
+        assert_eq!(
+            served_root_for(None, &home, Some(&home)),
+            None,
+            "the home folder is never served, even with a project config"
+        );
+
+        let plain = scratch_root("served-plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(
+            served_root_for(None, &plain, None),
+            None,
+            "no .git, no config"
+        );
+
+        let leftovers = scratch_root("served-leftovers");
+        std::fs::create_dir_all(leftovers.join(".NeuroStrata").join("plugins")).unwrap();
+        assert_eq!(
+            served_root_for(None, &leftovers, None),
+            None,
+            "a bare .NeuroStrata folder left by an earlier daemon is no project"
+        );
+
+        let checkout = scratch_root("served-git");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        assert_eq!(
+            served_root_for(None, &checkout, None),
+            Some(checkout.clone())
+        );
+
+        let configured = scratch_root("served-config");
+        std::fs::create_dir_all(configured.join(".NeuroStrata")).unwrap();
+        std::fs::write(configured.join(".NeuroStrata").join("config.json"), "{}").unwrap();
+        assert_eq!(
+            served_root_for(None, &configured, None),
+            Some(configured.clone())
+        );
+
+        let workspace = scratch_root("served-workspace");
+        std::fs::create_dir_all(workspace.join("app").join(".git")).unwrap();
+        assert_eq!(
+            served_root_for(None, &workspace, None),
+            None,
+            "a workspace folder above checkouts is no project by itself"
+        );
+        std::fs::create_dir_all(workspace.join(".NeuroStrata")).unwrap();
+        std::fs::write(workspace.join(".NeuroStrata").join("config.json"), "{}").unwrap();
+        assert_eq!(
+            served_root_for(None, &workspace, None),
+            Some(workspace.clone()),
+            "a project config counts even above a nested checkout"
+        );
+
+        let dotfiles_home = scratch_root("served-dotfiles-home");
+        let bin = dotfiles_home.join(".cargo").join("bin");
+        std::fs::create_dir_all(dotfiles_home.join(".git")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(
+            served_root_for(None, &bin, Some(&dotfiles_home)),
+            None,
+            "a folder inside a home that is a dotfiles checkout is no project"
+        );
+
+        assert_eq!(
+            served_root_for(Some(checkout.clone()), &plain, None),
+            Some(checkout),
+            "the env var names the served project wherever the daemon sits"
         );
     }
 

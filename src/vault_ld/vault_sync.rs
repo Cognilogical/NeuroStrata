@@ -924,11 +924,12 @@ async fn exact_keep_targets(
 /// a vault declaration.
 fn vault_declared_targets(prior: &crate::traits::MemoryPayload) -> Option<Vec<String>> {
     let metadata = &prior.metadata;
+    // `has_exact_edge_targets` implies `vault_source`, so the provenance check
+    // alone decides whether this head is vault-owned.
     let vault_owned = metadata
         .get("vault_source")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || crate::store::ladybug::has_exact_edge_targets(metadata);
+        .unwrap_or(false);
     if !vault_owned {
         return None;
     }
@@ -5488,6 +5489,7 @@ mod tests {
                         "canonical_sha256": alias.canonical_sha256,
                         "fingerprint_version": FINGERPRINT_VERSION,
                         "exact_edge_targets": true,
+                        "vault_source": true,
                     }),
                 },
             )
@@ -5499,6 +5501,7 @@ mod tests {
             "fingerprint_version": FINGERPRINT_VERSION,
             "related_to": ["z"],
             "exact_edge_targets": true,
+            "vault_source": true,
         });
         if let Some(mesh) = mesh {
             metadata["mesh"] = mesh;

@@ -384,6 +384,11 @@ fn write_manifest(root: &Path, manifest: &MeshManifest) -> Result<()> {
 /// Default bound, in seconds, for one mesh git subprocess.
 pub(crate) const GIT_COMMAND_TIMEOUT_SECS: u64 = 30;
 
+/// Hard ceiling for `NEUROSTRATA_GIT_TIMEOUT_SECS`. The bound exists to keep a
+/// wedged git from holding the daemon forever; an unbounded override would
+/// silently defeat it, so a larger configured value is clamped here.
+pub(crate) const GIT_COMMAND_TIMEOUT_MAX_SECS: u64 = 3_600;
+
 /// How often the bounded wait polls the child for exit.
 const GIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -391,12 +396,26 @@ const GIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// drained stream is given to reach EOF. A grandchild that inherited the pipes
 /// (a remote helper, an ssh transport) can outlive the direct child; the bound
 /// must not depend on it.
-const GIT_DRAIN_GRACE: Duration = Duration::from_secs(1);
+const GIT_DRAIN_GRACE_MS: u64 = 1_000;
+const GIT_DRAIN_GRACE: Duration = Duration::from_millis(GIT_DRAIN_GRACE_MS);
+
+/// After cancellation, how long **each** reader is given to report its stream
+/// end before the buffers are snapshotted (#481). This is a rendezvous with a
+/// scheduling delay, not a data wait: a reader cancelled on an idle pipe only
+/// needs to be scheduled once, so the bound is generous enough to survive a
+/// loaded runner instead of failing a complete capture spuriously.
+const GIT_RENDEZVOUS_GRACE_MS: u64 = 250;
+const GIT_RENDEZVOUS_GRACE: Duration = Duration::from_millis(GIT_RENDEZVOUS_GRACE_MS);
+
+/// How long a cancelled reader re-probes an empty pipe before certifying the
+/// capture idle: one empty read is not proof the writer is done, it may be
+/// between writes.
+const GIT_PROBE_QUIET_MS: u64 = 20;
 
 /// Short grace after a polite termination signal before a forced kill, so git
-/// can clean up its own lock files on timeout (#489). Kept inside the 4s
-/// worst-path budget (1s bound + 0.1s term grace + 0.9s reap grace + 2x1s drain).
-const GIT_TERM_GRACE: Duration = Duration::from_millis(100);
+/// can clean up its own lock files on timeout (#489).
+const GIT_TERM_GRACE_MS: u64 = 100;
+const GIT_TERM_GRACE: Duration = Duration::from_millis(GIT_TERM_GRACE_MS);
 
 /// How long a forced `taskkill /T` tree walk is given to finish before the
 /// direct-child kill lands on Windows. Bounded so a stalled taskkill can
@@ -404,19 +423,28 @@ const GIT_TERM_GRACE: Duration = Duration::from_millis(100);
 #[cfg(windows)]
 const TASKKILL_GRACE: Duration = Duration::from_millis(100);
 
+/// Worst case one git call can spend BEYOND its configured timeout: term
+/// grace, one reap bound, then both streams' EOF wait and post-cancel
+/// rendezvous. This is the single owned derivation every budget comment and
+/// test ceiling cites; adding a wait without adding it here is a bug.
+pub(crate) const GIT_WORST_CASE_OVERHEAD_MS: u64 =
+    GIT_TERM_GRACE_MS + GIT_DRAIN_GRACE_MS + 2 * GIT_DRAIN_GRACE_MS + 2 * GIT_RENDEZVOUS_GRACE_MS;
+
 /// The per-call bound for mesh git subprocesses. `NEUROSTRATA_GIT_TIMEOUT_SECS`
 /// is read per call (never cached), so a value set in the process's
 /// environment takes effect on the next git call; like every environment
 /// variable it must be set before the daemon launches — changing it in
 /// another shell does not reach a running daemon, so adjusting it means a
 /// restart. Unset, zero, or unparsable values fall back to
-/// [`GIT_COMMAND_TIMEOUT_SECS`] rather than disabling the bound.
+/// [`GIT_COMMAND_TIMEOUT_SECS`] rather than disabling the bound, and values
+/// above [`GIT_COMMAND_TIMEOUT_MAX_SECS`] are clamped to the ceiling.
 pub(crate) fn git_timeout() -> Duration {
     let secs = std::env::var("NEUROSTRATA_GIT_TIMEOUT_SECS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|secs| *secs >= 1)
-        .unwrap_or(GIT_COMMAND_TIMEOUT_SECS);
+        .unwrap_or(GIT_COMMAND_TIMEOUT_SECS)
+        .min(GIT_COMMAND_TIMEOUT_MAX_SECS);
     Duration::from_secs(secs)
 }
 
@@ -439,11 +467,28 @@ mod append_seam {
     static RELEASE_TX: Mutex<Option<Sender<()>>> = Mutex::new(None);
     static RELEASE_RX: Mutex<Option<Receiver<()>>> = Mutex::new(None);
 
+    /// Disarms the seam on drop: a test that arms it and then fails before the
+    /// reader reaches it must not leave the statics armed for the next test.
+    pub(crate) struct ArmedSeam(());
+
+    impl Drop for ArmedSeam {
+        fn drop(&mut self) {
+            *REACHED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *RELEASE_TX.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            *RELEASE_RX.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        }
+    }
+
     /// Arm a one-shot pause for the next read that carries [`TOKEN`].
-    pub(crate) fn arm(reached: Sender<()>, release_tx: Sender<()>, release_rx: Receiver<()>) {
+    pub(crate) fn arm(
+        reached: Sender<()>,
+        release_tx: Sender<()>,
+        release_rx: Receiver<()>,
+    ) -> ArmedSeam {
         *REACHED.lock().unwrap_or_else(|p| p.into_inner()) = Some(reached);
         *RELEASE_TX.lock().unwrap_or_else(|p| p.into_inner()) = Some(release_tx);
         *RELEASE_RX.lock().unwrap_or_else(|p| p.into_inner()) = Some(release_rx);
+        ArmedSeam(())
     }
 
     /// Reader side: pause once, between the pipe read and the buffer append.
@@ -527,7 +572,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
     // (bounded) before the error returns, never left running unowned.
     let stdout_sink = std::sync::Arc::clone(&stdout_buf);
     let stdout_cancel = std::sync::Arc::clone(&reader_cancel);
-    if let Err(error) = std::thread::Builder::new().spawn(move || {
+    let stdout_reader = match std::thread::Builder::new().spawn(move || {
         let mut chunk = [0u8; 16 * 1024];
         let end = loop {
             if stdout_cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -564,14 +609,20 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
         };
         let _ = stdout_tx.send(end);
     }) {
-        kill_child(&mut child);
-        reap_within(child, GIT_DRAIN_GRACE);
-        return Err(error)
-            .with_context(|| format!("git {display} could not start its stdout reader"));
-    }
+        Ok(handle) => handle,
+        Err(error) => {
+            // Same termination path as a timeout: the spawned git must not
+            // outlive the failed spawn, and the grace/kill sequence is the one
+            // owned place that guarantees it.
+            terminate_then_kill_child(&mut child);
+            reap_within(child, GIT_DRAIN_GRACE);
+            return Err(error)
+                .with_context(|| format!("git {display} could not start its stdout reader"));
+        }
+    };
     let stderr_sink = std::sync::Arc::clone(&stderr_buf);
     let stderr_cancel = std::sync::Arc::clone(&reader_cancel);
-    if let Err(error) = std::thread::Builder::new().spawn(move || {
+    let stderr_reader = match std::thread::Builder::new().spawn(move || {
         let mut chunk = [0u8; 16 * 1024];
         let end = loop {
             if stderr_cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -608,12 +659,28 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
         };
         let _ = stderr_tx.send(end);
     }) {
-        reader_cancel.store(true, std::sync::atomic::Ordering::Release);
-        kill_child(&mut child);
-        reap_within(child, GIT_DRAIN_GRACE);
-        return Err(error)
-            .with_context(|| format!("git {display} could not start its stderr reader"));
-    }
+        Ok(handle) => handle,
+        Err(error) => {
+            reader_cancel.store(true, std::sync::atomic::Ordering::Release);
+            // Same grace/kill sequence as a timeout, and the stdout reader's
+            // captured bytes are accounted for instead of silently dropped.
+            terminate_then_kill_child(&mut child);
+            reap_within(child, GIT_DRAIN_GRACE);
+            let (stdout, _stderr, _stdout_complete, _stderr_complete) = drain_within(
+                &stdout_rx,
+                &stderr_rx,
+                &stdout_buf,
+                &stderr_buf,
+                &reader_cancel,
+            );
+            return Err(error).with_context(|| {
+                format!(
+                    "git {display} could not start its stderr reader; stdout captured: {}",
+                    captured_snippet(&stdout)
+                )
+            });
+        }
+    };
 
     // Elapsed-based deadline, never `Instant::now() + timeout`: a huge
     // configured bound (e.g. NEUROSTRATA_GIT_TIMEOUT_SECS=u64::MAX) overflows
@@ -632,7 +699,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
                 // Detach rather than block forever on a pipe a grandchild may
                 // still hold: the drain threads exit on their own once the
                 // last writer closes.
-                let (_stdout, _stderr, _stdout_complete, _stderr_complete) = drain_within(
+                let (stdout, stderr, _stdout_complete, _stderr_complete) = drain_within(
                     &stdout_rx,
                     &stderr_rx,
                     &stdout_buf,
@@ -640,21 +707,29 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
                     &reader_cancel,
                 );
                 bail!(
-                    "git {display} timed out after {}s: process killed (mesh git timeout; override with NEUROSTRATA_GIT_TIMEOUT_SECS before launching the daemon/process)",
-                    timeout.as_secs()
+                    "git {display} timed out after {}s: process killed (mesh git timeout; override with NEUROSTRATA_GIT_TIMEOUT_SECS before launching the daemon/process); stdout: {}; stderr: {}",
+                    timeout.as_secs(),
+                    captured_snippet(&stdout),
+                    captured_snippet(&stderr)
                 );
             }
             Err(error) => {
                 terminate_then_kill_child(&mut child);
                 reap_within(child, GIT_DRAIN_GRACE);
-                let (_stdout, _stderr, _stdout_complete, _stderr_complete) = drain_within(
+                let (stdout, stderr, _stdout_complete, _stderr_complete) = drain_within(
                     &stdout_rx,
                     &stderr_rx,
                     &stdout_buf,
                     &stderr_buf,
                     &reader_cancel,
                 );
-                return Err(error).with_context(|| format!("git {display} could not be waited on"));
+                return Err(error).with_context(|| {
+                    format!(
+                        "git {display} could not be waited on; stdout: {}; stderr: {}",
+                        captured_snippet(&stdout),
+                        captured_snippet(&stderr)
+                    )
+                });
             }
         }
     };
@@ -671,10 +746,21 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<Output> {
         &reader_cancel,
     );
     // #481: a successful exit must not return silently-truncated output. The
-    // completeness signal proves the reader threads finished appending.
+    // completeness signal proves the reader threads finished appending. A
+    // complete reader has already sent its end, so joining it is bounded;
+    // an incomplete one is detached (join could block on the pipe a
+    // descendant still holds).
+    if stdout_complete {
+        let _ = stdout_reader.join();
+    }
+    if stderr_complete {
+        let _ = stderr_reader.join();
+    }
     if !stdout_complete || !stderr_complete {
         bail!(
-            "git {display} output drain incomplete (stdout_complete={stdout_complete}, stderr_complete={stderr_complete}); refusing truncated capture"
+            "git {display} output drain incomplete (stdout_complete={stdout_complete}, stderr_complete={stderr_complete}); refusing truncated capture; stdout: {}; stderr: {}",
+            captured_snippet(&stdout),
+            captured_snippet(&stderr)
         );
     }
     Ok(Output {
@@ -723,8 +809,39 @@ enum PeekAction {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn peek_action(peeked: bool, available: u32) -> PeekAction {
-    if peeked && available == 0 {
+const WIN_ERROR_BROKEN_PIPE: i32 = 109;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_ERROR_NO_DATA: i32 = 232;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+#[cfg_attr(not(windows), allow(dead_code))]
+const WIN_ERROR_INVALID_HANDLE: i32 = 6;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_closed_pipe_os_error(raw_os_error: Option<i32>) -> bool {
+    matches!(
+        raw_os_error,
+        Some(
+            WIN_ERROR_BROKEN_PIPE
+                | WIN_ERROR_NO_DATA
+                | WIN_ERROR_PIPE_NOT_CONNECTED
+                | WIN_ERROR_INVALID_HANDLE
+        )
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn peek_action(peeked: bool, available: u32, raw_os_error: Option<i32>) -> PeekAction {
+    if !peeked {
+        if is_closed_pipe_os_error(raw_os_error) {
+            return PeekAction::Read;
+        }
+        // A transient failed peek is NOT proof the following read cannot block
+        // while the writer is still alive. Stay cancellable and let the cancel
+        // probe surface the pending EOF or error instead.
+        return PeekAction::WouldBlock;
+    }
+    if available == 0 {
         PeekAction::WouldBlock
     } else {
         PeekAction::Read
@@ -757,7 +874,12 @@ fn read_pipe_chunk<R: Read + std::os::windows::io::AsRawHandle>(
             std::ptr::null_mut(),
         )
     };
-    match peek_action(peeked != 0, available) {
+    let raw_os_error = if peeked == 0 {
+        std::io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
+    match peek_action(peeked != 0, available, raw_os_error) {
         PeekAction::WouldBlock => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
         PeekAction::Read => pipe.read(chunk),
     }
@@ -780,17 +902,25 @@ extern "system" {
 }
 
 /// One final nonblocking probe when a reader observes cancellation, so the
-/// stream end says whether anything was still unread: an empty pipe reports
-/// `WouldBlock` and loses nothing ([`StreamEnd::CancelledIdle`]), buffered
-/// bytes are appended to `sink` and reported as [`StreamEnd::CancelledLagging`]
-/// (the caller fails closed rather than return a possibly truncated capture),
-/// and a closed pipe is simply [`StreamEnd::Eof`]. A real read error stays
-/// [`StreamEnd::Error`]; an interrupted probe is retried.
+/// stream end says whether anything was still unread: an empty pipe that stays
+/// empty across a short quiet window loses nothing ([`StreamEnd::CancelledIdle`]),
+/// buffered bytes are appended to `sink` and reported as
+/// [`StreamEnd::CancelledLagging`] (the caller fails closed rather than return a
+/// possibly truncated capture), and a closed pipe is simply [`StreamEnd::Eof`].
+/// A real read error stays [`StreamEnd::Error`]; an interrupted probe is
+/// retried.
+///
+/// A single empty probe would NOT be proof of idleness: the writer may be
+/// between two writes, and certifying the capture complete would drop the
+/// next chunk. The pipe must therefore stay empty for [`GIT_PROBE_QUIET_MS`]
+/// before the reader reports idle.
 fn probe_on_cancel(
     mut read: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
     chunk: &mut [u8],
     sink: &std::sync::Mutex<Vec<u8>>,
 ) -> StreamEnd {
+    let quiet = Duration::from_millis(GIT_PROBE_QUIET_MS);
+    let mut empty_since: Option<Instant> = None;
     loop {
         match read(chunk) {
             Ok(0) => return StreamEnd::Eof,
@@ -801,7 +931,11 @@ fn probe_on_cancel(
                 return StreamEnd::CancelledLagging;
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return StreamEnd::CancelledIdle
+                let since = *empty_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= quiet {
+                    return StreamEnd::CancelledIdle;
+                }
+                std::thread::sleep(GIT_POLL_INTERVAL);
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return StreamEnd::Error,
@@ -826,17 +960,24 @@ fn terminate_child(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         // Best-effort graceful tree termination (no /F): gives console git a
-        // chance to release lock files before the forced kill below. Fire and
-        // forget: waiting on `taskkill`'s status can itself block past the
-        // Git timeout when the helper stalls (#4823145868).
+        // chance to release lock files before the forced kill below. The
+        // helper is polled only within GIT_TERM_GRACE: waiting unboundedly on
+        // taskkill can itself block past the Git timeout when the helper
+        // stalls (#4823145868), while fire-and-forget would let the forced
+        // tree walk race a polite one still running (#4823145893).
         let pid = child.id().to_string();
-        let _ = std::process::Command::new("taskkill")
+        if let Ok(mut killer) = std::process::Command::new("taskkill")
             .args(["/T", "/PID", &pid])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .ok();
+        {
+            let started = Instant::now();
+            while helper_wait_should_poll(started.elapsed(), GIT_TERM_GRACE, killer.try_wait()) {
+                std::thread::sleep(GIT_POLL_INTERVAL);
+            }
+        }
     }
 }
 
@@ -866,6 +1007,13 @@ fn helper_wait_should_poll(
 /// forced tree walk is bounded by [`TASKKILL_GRACE`] so a stalled helper can
 /// never hold the caller past the Git timeout that triggered the kill. The
 /// direct `child.kill()` remains the fallback after the tree walk.
+///
+/// Residual (documented, not silently ignored): a descendant that leaves the
+/// child's process group (`setsid`, a double-fork into a new session) is not
+/// reachable by a group signal, and the Windows walk is only as good as
+/// `taskkill /T` at the moment it runs. Neither can hold the caller past its
+/// budget: the readers are cancelled and the drain is bounded, so an escapee
+/// loses its pipes from this call's point of view even if it keeps running.
 fn kill_child(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -1015,7 +1163,7 @@ fn drain_within(
         #[cfg(test)]
         append_seam::release_paused_reader();
         stdout_complete = matches!(
-            stdout_rx.recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4)),
+            stdout_rx.recv_timeout(GIT_RENDEZVOUS_GRACE),
             Ok(StreamEnd::Eof) | Ok(StreamEnd::CancelledIdle)
         );
     }
@@ -1023,7 +1171,7 @@ fn drain_within(
         #[cfg(test)]
         append_seam::release_paused_reader();
         stderr_complete = matches!(
-            stderr_rx.recv_timeout(GIT_POLL_INTERVAL.saturating_mul(4)),
+            stderr_rx.recv_timeout(GIT_RENDEZVOUS_GRACE),
             Ok(StreamEnd::Eof) | Ok(StreamEnd::CancelledIdle)
         );
     }
@@ -1045,6 +1193,30 @@ fn drain_within(
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     );
     (stdout, stderr, stdout_complete, stderr_complete)
+}
+
+/// How much of a captured stream an error message carries. Captured output is
+/// unbounded (mesh output scales with the checkout) and an error is a
+/// diagnostic, not a data channel.
+const CAPTURED_SNIPPET_LIMIT: usize = 2_000;
+
+/// Render captured bytes for an error message: bounded, lossy-safe, and
+/// explicit about emptiness so a diagnostic never silently reads as "nothing
+/// was captured" when the stream was simply empty.
+fn captured_snippet(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "<empty>".to_string();
+    }
+    if trimmed.len() <= CAPTURED_SNIPPET_LIMIT {
+        return trimmed.to_string();
+    }
+    let mut end = CAPTURED_SNIPPET_LIMIT;
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes total)", &trimmed[..end], trimmed.len())
 }
 
 pub(crate) fn run_ok(root: &Path, args: &[&str]) -> Result<Output> {
@@ -1120,9 +1292,11 @@ pub(crate) mod git_test_support {
     ///   `git-grandchild.pid` next to the pid file), which is how the
     ///   timeout test proves the kill reaches the whole tree.
     /// - `.termtrap-git` simulates a git process holding a lock file: it
-    ///   creates `$target/.git/index.lock`, traps SIGTERM to remove it and
-    ///   exit, and sleeps. Proves timeout sends SIGTERM before forced kill
-    ///   (#489).
+    ///   creates `$target/.git/index.lock`, traps SIGTERM to remove it (after
+    ///   a short delay, like a real git finishing its current syscall) and
+    ///   exit, and sleeps. Proves timeout sends SIGTERM and that
+    ///   `GIT_TERM_GRACE` outlasts a realistic cleanup, not just an instant
+    ///   trap (#489).
     pub(crate) struct GitShim {
         dir: PathBuf,
     }
@@ -1179,7 +1353,7 @@ pub(crate) mod git_test_support {
                  if [ -f \"$target/.termtrap-git\" ]; then\n\
                  \tmkdir -p \"$target/.git\"\n\
                  \tprintf 'locked\\n' > \"$target/.git/index.lock\"\n\
-                 \ttrap 'rm -f \"$target/.git/index.lock\"; exit 0' TERM\n\
+                 \ttrap 'sleep 0.05; rm -f \"$target/.git/index.lock\"; exit 0' TERM\n\
                  \tprintf '%s\\n' \"$$\" > '{pid}'\n\
                  \tsleep 60 &\n\
                  \twait\n\
@@ -1717,15 +1891,16 @@ mod tests {
         let elapsed = started.elapsed();
         let msg = format!("{err:#}");
 
-        // Worst legitimate path: 1s configured bound + 0.1s term grace +
-        // 0.9s reap grace + 2 x 1s per-stream drain grace ≈ 4.1s. The 7s
-        // ceiling catches ≥3s regressions beyond that budget (a 30s default
-        // timeout slipping in, an unkilled grandchild holding a reader, a
-        // dropped post-cancel wait) while leaving scheduling margin under
-        // load; it cannot catch sub-3s regressions without risking CI flake
-        // on a loaded runner (#4823145909).
+        // Worst legitimate path: the configured 1s bound plus the funnel's
+        // owned overhead derivation (`GIT_WORST_CASE_OVERHEAD_MS`: term grace,
+        // one reap bound, and both streams' EOF wait + post-cancel rendezvous)
+        // = 4.6s. The 7s ceiling catches ≥2s regressions beyond that budget
+        // (a 30s default timeout slipping in, an unkilled grandchild holding a
+        // reader, a dropped post-cancel wait) while leaving scheduling margin
+        // under load; a tighter ceiling would flake on a loaded runner
+        // (#4823145909).
         assert!(
-            elapsed < Duration::from_millis(7000),
+            elapsed < Duration::from_millis(1_000 + GIT_WORST_CASE_OVERHEAD_MS + 2_000),
             "NEUROSTRATA_GIT_TIMEOUT_SECS=1 must bound the call, took {elapsed:?}"
         );
         assert!(
@@ -1959,7 +2134,7 @@ mod tests {
 
         let (reached_tx, reached_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        append_seam::arm(reached_tx, release_tx, release_rx);
+        let _seam = append_seam::arm(reached_tx, release_tx, release_rx);
 
         let out = run(&root, &["log", "--oneline"]).expect("bounded run must succeed");
 
@@ -2048,16 +2223,47 @@ mod tests {
         let sink = Mutex::new(Vec::new());
         let mut chunk = [0u8; 8];
 
+        // The idle certificate requires the pipe to stay empty across the
+        // quiet window, so the probe legitimately re-reads several times: a
+        // single WouldBlock is not proof the writer is done.
+        let started = Instant::now();
         assert_eq!(
             probe_on_cancel(
-                scripted(vec![Err(io::Error::from(io::ErrorKind::WouldBlock))]),
+                |_buf: &mut [u8]| Err(io::Error::from(io::ErrorKind::WouldBlock)),
                 &mut chunk,
                 &sink,
             ),
             StreamEnd::CancelledIdle,
             "an empty pipe at cancellation loses nothing"
         );
+        assert!(
+            started.elapsed() >= Duration::from_millis(GIT_PROBE_QUIET_MS),
+            "idle is only certified after the quiet window"
+        );
         assert!(sink.lock().unwrap().is_empty());
+
+        // A writer between two writes: empty now, bytes during the window.
+        // The probe must not certify idle on the first empty read.
+        let mut calls = 0;
+        assert_eq!(
+            probe_on_cancel(
+                |buf: &mut [u8]| {
+                    calls += 1;
+                    if calls < 3 {
+                        Err(io::Error::from(io::ErrorKind::WouldBlock))
+                    } else {
+                        buf[0] = b'y';
+                        Ok(1)
+                    }
+                },
+                &mut chunk,
+                &sink,
+            ),
+            StreamEnd::CancelledLagging,
+            "bytes arriving inside the quiet window are not lost"
+        );
+        assert_eq!(sink.lock().unwrap().as_slice(), b"y");
+        sink.lock().unwrap().clear();
 
         assert_eq!(
             probe_on_cancel(scripted(vec![Ok(5)]), &mut chunk, &sink),
@@ -2075,12 +2281,17 @@ mod tests {
             StreamEnd::Eof,
             "a closed pipe at cancellation is a clean EOF"
         );
+        let mut interrupted_once = true;
         assert_eq!(
             probe_on_cancel(
-                scripted(vec![
-                    Err(io::Error::from(io::ErrorKind::Interrupted)),
-                    Err(io::Error::from(io::ErrorKind::WouldBlock)),
-                ]),
+                |_buf: &mut [u8]| {
+                    if interrupted_once {
+                        interrupted_once = false;
+                        Err(io::Error::from(io::ErrorKind::Interrupted))
+                    } else {
+                        Err(io::Error::from(io::ErrorKind::WouldBlock))
+                    }
+                },
                 &mut chunk,
                 &sink,
             ),
@@ -2125,10 +2336,27 @@ mod tests {
     fn windows_pipe_and_tree_kill_policies_stay_bounded() {
         use std::time::Duration;
 
-        assert_eq!(peek_action(true, 0), PeekAction::WouldBlock);
-        assert_eq!(peek_action(true, 4096), PeekAction::Read);
-        assert_eq!(peek_action(false, 0), PeekAction::Read);
-        assert_eq!(peek_action(false, 4096), PeekAction::Read);
+        assert_eq!(peek_action(true, 0, None), PeekAction::WouldBlock);
+        assert_eq!(peek_action(true, 4096, None), PeekAction::Read);
+        assert_eq!(
+            peek_action(false, 0, None),
+            PeekAction::WouldBlock,
+            "a transient failed peek must not authorize a possibly blocking read"
+        );
+        assert_eq!(peek_action(false, 4096, Some(997)), PeekAction::WouldBlock);
+        assert_eq!(
+            peek_action(false, 0, Some(WIN_ERROR_BROKEN_PIPE)),
+            PeekAction::Read,
+            "a broken/closed pipe must proceed to read so EOF is observed immediately"
+        );
+        assert_eq!(
+            peek_action(false, 0, Some(WIN_ERROR_NO_DATA)),
+            PeekAction::Read
+        );
+        assert_eq!(
+            peek_action(false, 0, Some(WIN_ERROR_PIPE_NOT_CONNECTED)),
+            PeekAction::Read
+        );
 
         let grace = Duration::from_millis(100);
         assert!(helper_wait_should_poll(Duration::ZERO, grace, Ok(None)));
@@ -2297,6 +2525,14 @@ mod tests {
                 git_timeout(),
                 Duration::from_secs(30),
                 "NEUROSTRATA_GIT_TIMEOUT_SECS={raw:?} must fall back to the default"
+            );
+        }
+        {
+            let _set = EnvRestore::set("NEUROSTRATA_GIT_TIMEOUT_SECS", "999999");
+            assert_eq!(
+                git_timeout(),
+                Duration::from_secs(GIT_COMMAND_TIMEOUT_MAX_SECS),
+                "an absurd override is clamped to the ceiling, never unbounded"
             );
         }
     }

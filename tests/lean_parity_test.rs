@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 3,993-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,003-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -155,7 +155,7 @@ fn repo_root() -> PathBuf {
 
 /// Generates the canonical truth table in `proofs/Main.lean` order:
 /// 1,297 existing rows followed by 2,560 working-set GC rows, 8 cache-tier
-/// rows, and 128 quantized stride-fold rows.
+/// rows, 128 quantized stride-fold rows, and 10 OWL-RL DERIVATION_STEP rows.
 fn generate_rust_truth_table() -> Vec<String> {
     let mut lines: Vec<String> = Vec::with_capacity(3993);
 
@@ -1159,7 +1159,7 @@ fn generate_rust_truth_table() -> Vec<String> {
         }
     }
 
-    // DERIVATION_STEP: 60 rows (30 rules x 2: min, min-1). >= min is valid.
+    // DERIVATION_STEP: 72 rows (36 rules x 2: min, min-1). >= min is valid.
     for &rule in formal_kernel::KernelOwl2RlRuleId::ALL.iter() {
         let pc_ok = rule.min_premise_count();
         let pc_bad = pc_ok.saturating_sub(1);
@@ -1262,8 +1262,20 @@ fn generate_rust_truth_table() -> Vec<String> {
         premise_count: 2,
         premises_available: false,
     };
+    let tag_cls_int1 = kernel_rule_tag(formal_kernel::KernelOwl2RlRuleId::ClsInt1);
+    let tag_cls_oo = kernel_rule_tag(formal_kernel::KernelOwl2RlRuleId::ClsOo);
+    let step_cls_int1 = KernelCertificateStep {
+        rule_tag: tag_cls_int1,
+        premise_count: 4,
+        premises_available: true,
+    };
+    let step_cls_oo = KernelCertificateStep {
+        rule_tag: tag_cls_oo,
+        premise_count: 3,
+        premises_available: true,
+    };
     let big_steps: Vec<KernelCertificateStep> = (0..70).map(|_| step_sco).collect();
-    let full_cases: [(u8, bool, &[KernelCertificateStep], bool, &str); 8] = [
+    let full_cases: [(u8, bool, &[KernelCertificateStep], bool, &str); 10] = [
         (1, true, &[step_sco, step_trp], true, "[8:2:true,2:3:true]"),
         (1, true, &[step_bad_rule], true, "[255:2:true]"),
         (1, true, &[step_bad_pc], true, "[8:1:true]"),
@@ -1272,6 +1284,8 @@ fn generate_rust_truth_table() -> Vec<String> {
         (2, true, &[step_sco], true, "[8:2:true]"),
         (1, true, &[step_sco], false, "[8:2:true]"),
         (1, true, &big_steps, true, "70x[8:2:true]"),
+        (1, true, &[step_cls_int1], true, "[22:4:true]"),
+        (1, true, &[step_cls_oo], true, "[29:3:true]"),
     ];
     for (profile, digest, steps, proof, label) in full_cases.iter() {
         let verdict = verify_derivation_certificate(*profile, *digest, steps, *proof);
@@ -1553,8 +1567,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     let rust_lines = generate_rust_truth_table();
     assert_eq!(
         rust_lines.len(),
-        4017,
-        "expected 4017 canonical lines (1297 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 8 new OWL-RL rules + 16 HANDOVER)"
+        4031,
+        "expected 4031 canonical lines (1297 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 16 HANDOVER)"
     );
 
     // Section-count verification: 64 TASK_FSM + 16 LIFECYCLE + 128 MESH_MERGE
@@ -1709,8 +1723,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("DERIVATION_STEP").unwrap_or(&0),
-        60,
-        "expected 60 DERIVATION_STEP rows"
+        72,
+        "expected 72 DERIVATION_STEP rows"
     );
     assert_eq!(
         *section_counts.get("CERT_CHAIN").unwrap_or(&0),
@@ -1724,8 +1738,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("CERT_FULL").unwrap_or(&0),
-        8,
-        "expected 8 CERT_FULL rows"
+        10,
+        "expected 10 CERT_FULL rows (includes cls-int1/cls-oo tag fixtures)"
     );
     assert_eq!(
         *section_counts.get("WORKING_SET_GC").unwrap_or(&0),
@@ -1866,6 +1880,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "DERIVATION_STEP|cax-dw|2|premise_count_mismatch",
         "DERIVATION_STEP|owl-universe|0|valid",
         "CERT_FULL|1|true|70x[8:2:true]|true|valid",
+        "CERT_FULL|1|true|[22:4:true]|true|valid",
+        "CERT_FULL|1|true|[29:3:true]|true|valid",
         "CERT_FULL|1|true|[255:2:true]|true|unknown_rule",
         "CERT_HASH|42|42|valid",
         "CERT_HASH|42|99|mismatch",

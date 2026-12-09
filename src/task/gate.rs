@@ -197,23 +197,71 @@ pub fn stale_memory_violations(memories: &[SearchResult], now: i64) -> Vec<Viola
     out
 }
 
-/// Whether a row is retired history: its `metadata.valid_to` has passed.
+/// Whether a row is retired history: its `metadata.valid_to` has passed, it
+/// names a replacement in `superseded_by`, or it carries an explicit
+/// retirement marker (`retired`, or a superseded/tombstoned
+/// `lifecycle_state`).
 ///
 /// A retired row records something that used to be true -- a superseded
 /// memory, an expired rule -- and is not a live claim, so the gate does
-/// not judge it. Malformed expiry metadata is not proof of retirement, so
-/// such a row stays live and keeps failing closed.
+/// not judge it. `valid_to` is accepted in every shape a writer produces:
+/// an integer epoch, a floating-point epoch, or an RFC 3339 timestamp
+/// string. A value that is present but unreadable is not proof of
+/// retirement, so such a row stays live and keeps failing closed (the
+/// store hides it instead; the gate refuses to forgive).
 ///
-/// This deliberately disagrees with the store's own retirement filter
-/// (`store::ladybug::is_retired_at`), which treats an unparseable expiry as
-/// expired and hides the row from search. The store hides; the gate
-/// refuses to forgive. A row the gate still judges is at least still
-/// visible in `task_list`. For the same reason a `superseded_by` without a
-/// `valid_to` does not retire a row here, though the store hides it: every
-/// supersede writes both, and `proofs/NeuroStrata/TaskGate.lean` models
-/// `isRetired` on `valid_to` alone.
+/// The pure time decision stays `formal_kernel::is_retired_at`, which is
+/// what `proofs/NeuroStrata/TaskGate.lean` models on `validTo`.
 pub(crate) fn is_retired(metadata: &Value, now: i64) -> bool {
-    crate::formal_kernel::is_retired_at(metadata.get("valid_to").and_then(Value::as_i64), now)
+    explicit_retirement_marker(metadata)
+        || is_superseded(metadata)
+        || crate::formal_kernel::is_retired_at(parse_valid_to(metadata), now)
+}
+
+/// `valid_to` as an epoch second, in whichever shape the writer chose:
+/// integer, float, or RFC 3339 string. `None` when absent or unreadable.
+fn parse_valid_to(metadata: &Value) -> Option<i64> {
+    let value = metadata.get("valid_to")?;
+    if value.is_null() {
+        return None;
+    }
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.timestamp())
+        })
+}
+
+/// Whether `superseded_by` names a replacement: any value but null or a
+/// blank string (same reading as the store).
+fn is_superseded(metadata: &Value) -> bool {
+    match metadata.get("superseded_by") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Retirement markers outside the `valid_to`/`superseded_by` pair: the
+/// kernel's `retired` tombstone (bool, or a stringified bool from an import)
+/// and a mesh lifecycle state that says the row is no longer active.
+fn explicit_retirement_marker(metadata: &Value) -> bool {
+    let retired = match metadata.get("retired") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    let lifecycle = metadata
+        .get("lifecycle_state")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            s.eq_ignore_ascii_case("superseded") || s.eq_ignore_ascii_case("tombstoned")
+        });
+    retired || lifecycle
 }
 
 /// The chain bound: a namespace is written by many hands, so a loop in the
@@ -1013,6 +1061,21 @@ mod tests {
         assert_eq!(advisory.as_object().unwrap().len(), 9);
         assert!(advisory["recommendations"].as_array().unwrap().is_empty());
         assert!(report.ok());
+    }
+
+    /// J-5: retirement predicate accepts the same shapes as store/ladybug.
+    #[test]
+    fn retired_accepts_shape_variants_like_store() {
+        let now = 1_700_000_000i64;
+        assert!(is_retired(
+            &json!({"valid_to": "2020-01-01T00:00:00Z"}),
+            now
+        ));
+        assert!(is_retired(&json!({"valid_to": 1_600_000_000.0}), now));
+        assert!(is_retired(&json!({"retired": "true"}), now));
+        assert!(is_retired(&json!({"lifecycle_state": "Superseded"}), now));
+        assert!(is_retired(&json!({"superseded_by": "new-id"}), now));
+        assert!(!is_retired(&json!({"valid_to": 1_800_000_000i64}), now));
     }
 
     /// FEATURE-4: a rule is an assertion until it says where it came from.

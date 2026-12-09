@@ -1199,6 +1199,9 @@ mod tests {
 
     #[test]
     fn tool_call_push_pull_answer_the_fresh_mesh_honestly() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // init + remote configured, but no record committed yet (the
         // mesh-worker lands records in slice 3). git dies with refspec
         // stack traces on this state; the adapter must answer with the
@@ -1278,6 +1281,9 @@ mod tests {
 
     #[test]
     fn status_on_a_fresh_mesh_reports_the_full_surface() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("st-fresh");
         let project = scratch("st-fresh-proj");
         let (svc, dir) = init_joined(&base, &project, &["alpha"]);
@@ -1322,6 +1328,9 @@ mod tests {
     /// test pins the explicit zero, this test pins the non-zero.
     #[test]
     fn status_surfaces_registered_conflicts_through_the_seam() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("st-conf");
         let project = scratch("st-conf-proj");
         let (svc, dir) = init_joined(&base, &project, &["alpha"]);
@@ -1380,6 +1389,9 @@ mod tests {
     /// nothing panics on the way.
     #[test]
     fn pull_trigger_with_a_live_conflict_keeps_cursor_and_conflict_report() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let remote_dir = scratch("pt-remote");
         let bare = remote_dir.join("trigger-mesh.git");
         let out = std::process::Command::new("git")
@@ -1491,6 +1503,9 @@ mod tests {
 
     #[test]
     fn status_counts_wal_pending_and_their_oldest_age_per_namespace() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("st-wal");
         let project = scratch("st-wal-proj");
         let (svc, dir) = init_joined(&base, &project, &["alpha", "beta"]);
@@ -1522,6 +1537,9 @@ mod tests {
 
     #[test]
     fn a_wal_fragment_without_newline_is_not_pending() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("st-frag");
         let project = scratch("st-frag-proj");
         let (svc, dir) = init_joined(&base, &project, &["alpha"]);
@@ -1557,6 +1575,9 @@ mod tests {
 
     #[test]
     fn status_pauses_on_a_dirty_checkout_and_names_the_paths() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("st-dirty");
         let project = scratch("st-dirty-proj");
         let (svc, dir) = init_joined(&base, &project, &["alpha"]);
@@ -1579,6 +1600,9 @@ mod tests {
 
     #[test]
     fn the_fresh_init_manifest_alone_does_not_read_as_dirty() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // The init-time untracked manifest.json is init's own artifact;
         // pausing every brand-new mesh on it would be a false alarm. An
         // EDITED manifest (`M`) still counts — covered by dirty_pages above
@@ -1592,6 +1616,9 @@ mod tests {
 
     #[test]
     fn status_pauses_on_a_detached_head() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("st-det");
         let project = scratch("st-det-proj");
         let (mut svc, dir) = init_joined(&base, &project, &["alpha"]);
@@ -1613,6 +1640,11 @@ mod tests {
 
     #[test]
     fn sync_enqueue_pulls_then_pushes_and_reports_one_line() {
+        // Git-spawning tests share the crate-wide env lock: another test's 1s
+        // git timeout or PATH shim must not leak into this one.
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("sync-ok-base");
         let project = scratch("sync-ok-proj");
         let bare = base.join("team.git");
@@ -1637,6 +1669,9 @@ mod tests {
 
     #[test]
     fn sync_enqueue_on_an_unreachable_remote_reports_soft_and_singly() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         // The spec §Hooks invariant under a genuinely failing transport:
         // one line names "non-blocking", the work stays queued locally, and
         // the caller (cli.rs test side) exits 0.
@@ -1686,6 +1721,9 @@ mod tests {
 
     #[test]
     fn recover_on_a_detached_checkout_names_the_manual_reattach() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("rec-det-base");
         let project = scratch("rec-det-proj");
         let (mut svc, dir) = init_joined(&base, &project, &["alpha"]);
@@ -1717,6 +1755,9 @@ mod tests {
 
     #[test]
     fn recover_on_a_dirty_checkout_names_the_paths_and_the_manual_fix() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("rec-dirty-base");
         let project = scratch("rec-dirty-proj");
         let (_svc, dir) = init_joined(&base, &project, &["alpha"]);
@@ -1749,6 +1790,9 @@ mod tests {
 
     #[test]
     fn recover_on_a_healthy_mesh_says_so_and_fixes_nothing() {
+        let _env = crate::daemon::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let base = scratch("rec-ok-base");
         let project = scratch("rec-ok-proj");
         let (_svc, _dir) = init_joined(&base, &project, &["alpha"]);
@@ -1797,9 +1841,10 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(!exists, "a timed-out probe must answer false");
-        // Worst legitimate path through the shared funnel: 1s configured
-        // bound + 0.1s term grace + 1s reap grace + 2 x 1s per-stream drain
-        // grace = 4.1s; 7s leaves scheduling margin under load (#4823145909).
+        // Worst legitimate path through the shared funnel: the configured 1s
+        // bound plus `GIT_WORST_CASE_OVERHEAD_MS` (term grace, reap bound,
+        // both streams' EOF wait + rendezvous) = 4.6s; 7s leaves scheduling
+        // margin under load (#4823145909).
         assert!(
             elapsed < Duration::from_millis(7000),
             "the shared bound must fire fast, took {elapsed:?}"
