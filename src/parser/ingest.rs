@@ -8226,9 +8226,21 @@ use super::x;"#;
     fn eligibility_ignores_skipped_names_above_the_root() {
         for root in ["/home/u/build/proj", "/work/target/app", "/srv/vendor/x"] {
             let root = std::path::Path::new(root);
-            assert!(is_ingest_eligible_path(&root.join("src").join("lib.rs"), root), "{}", root.display());
-            assert!(!is_ingest_eligible_path(&root.join("target").join("x.rs"), root), "{}", root.display());
-            assert!(!is_ingest_eligible_path(&root.join("node_modules").join("a.js"), root), "{}", root.display());
+            assert!(
+                is_ingest_eligible_path(&root.join("src").join("lib.rs"), root),
+                "{}",
+                root.display()
+            );
+            assert!(
+                !is_ingest_eligible_path(&root.join("target").join("x.rs"), root),
+                "{}",
+                root.display()
+            );
+            assert!(
+                !is_ingest_eligible_path(&root.join("node_modules").join("a.js"), root),
+                "{}",
+                root.display()
+            );
         }
         // A trailing slash on the root and a `.` in the path: Path components
         // drop both.
@@ -8239,7 +8251,10 @@ use super::x;"#;
         ));
         // A root itself named like a skipped folder: main rejected this.
         let root = std::path::Path::new("/x/target");
-        assert!(is_ingest_eligible_path(&root.join("src").join("lib.rs"), root));
+        assert!(is_ingest_eligible_path(
+            &root.join("src").join("lib.rs"),
+            root
+        ));
     }
 
     #[test]

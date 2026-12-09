@@ -1516,7 +1516,11 @@ mod tests {
                 on_action_reverted(&store, "ns-e", &outcome).await
             });
 
-        assert!(rep.errors.is_empty(), "revert hook errors: {:?}", rep.errors);
+        assert!(
+            rep.errors.is_empty(),
+            "revert hook errors: {:?}",
+            rep.errors
+        );
         assert_eq!(rep.contradictions_queued, 1);
         let queued = crate::judgment::laya_onnx::ContradictionQueue::new(&learning_dir)
             .pending()
