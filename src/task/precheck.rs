@@ -15,17 +15,28 @@ pub async fn normalize_and_precheck_namespace(
     .inspect_err(|e| {
         tracing::warn!("precheck normalize_namespace_targets failed for '{namespace}': {e}");
     })?;
-    let memories = store
-        .list(namespace, None, None)
-        .await
-        .map_err(|e| e.to_string())?;
     // The AC4 gate must not guess: classifying without the live generation set
     // would let a superseded declaration rebind onto another source's row, so a
-    // failed read blocks instead of falling back (#632).
-    let active_generations = store
-        .active_generations(namespace)
-        .await
-        .map_err(|e| e.to_string())?;
+    // failed read blocks instead of falling back (#632). Read active_generations
+    // before and after list() and retry if a concurrent ingest publication
+    // flipped a pointer between the two reads.
+    let (memories, active_generations) = loop {
+        let gen_before = store
+            .active_generations(namespace)
+            .await
+            .map_err(|e| e.to_string())?;
+        let rows = store
+            .list(namespace, None, None)
+            .await
+            .map_err(|e| e.to_string())?;
+        let gen_after = store
+            .active_generations(namespace)
+            .await
+            .map_err(|e| e.to_string())?;
+        if gen_before == gen_after {
+            break (rows, gen_after);
+        }
+    };
     let summary = crate::diagnostic::classify::classify_namespace_targets(
         namespace,
         &memories,

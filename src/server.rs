@@ -7325,12 +7325,13 @@ async fn get_snapshot_reading(
             }
         }
     };
-    let doctor_ran = doctor_rows.is_some();
-    let doctor_read_failed = trigger && !doctor_ran;
+    let mut doctor_ran = doctor_rows.is_some();
+    let mut doctor_read_failed = trigger && !doctor_ran;
     if let Some(all_memories) = doctor_rows {
         // Pinning needs the live generation set; without it a superseded
         // declaration could rebind onto another source's row. A failed read
-        // skips the target section rather than classifying unpinned (#632).
+        // skips the target section rather than classifying unpinned (#632),
+        // and marks the doctor pass incomplete so doctor_state is not advanced.
         let targets = match store.active_generations(namespace).await {
             Ok(active_generations) => crate::diagnostic::classify::classify_namespace_targets(
                 namespace,
@@ -7339,6 +7340,8 @@ async fn get_snapshot_reading(
             ),
             Err(e) => {
                 tracing::warn!("doctor target classification skipped for '{namespace}': {e}");
+                doctor_ran = false;
+                doctor_read_failed = true;
                 crate::diagnostic::classify::TargetClassificationSummary::default()
             }
         };
