@@ -602,18 +602,30 @@ fn register_default_subscribers(
                 interval.tick().await;
                 let pulses =
                     crate::task::replay_pending_completion_events(&replay_store, &replay_bus).await;
+                // Legacy staged follow-ups whose parent already finished are
+                // opened in the same recovery loop: the commit list did not
+                // exist when they were parked, so nothing else would ever
+                // activate them.
+                let activation =
+                    crate::task::activate_legacy_staged_follow_ups(&replay_store).await;
                 // Exit only when the pass is genuinely finished: no work done
                 // this pass AND nothing left pending. A pass whose scan failed
                 // reports pending with empty lists -- reading that as "done"
                 // would strand the retained work until the next restart,
                 // which is what this loop exists to prevent.
-                if pulses.emitted.is_empty() && !pulses.pending {
+                if pulses.emitted.is_empty()
+                    && !pulses.pending
+                    && activation.activated.is_empty()
+                    && !activation.pending
+                {
                     break;
                 }
                 tracing::warn!(
-                    "startup recovery pending: {} completion pulse(s), replay pending: {}; retrying",
+                    "startup recovery pending: {} completion pulse(s), {} follow-up(s) activated, replay pending: {}, activation pending: {}; retrying",
                     pulses.emitted.len(),
-                    pulses.pending
+                    activation.activated.len(),
+                    pulses.pending,
+                    activation.pending
                 );
             }
         });

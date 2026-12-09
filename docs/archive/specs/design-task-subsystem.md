@@ -488,8 +488,9 @@ holder archives that holder in `history` as `stale`.
 
 **Compatibility copy.** `assignee`, `session_id`, `branch` and `worktree` on
 `metadata.task` remain only for the push gate and older readers. They are a
-copy of the claim, read and written only in `src/task/claim.rs`; the test
-`the_compatibility_fields_are_touched_only_in_claim_rs` enforces it.
+copy of the claim, read and written only in `src/task/claim.rs`; the
+AST/source tripwire test `the_compatibility_fields_are_touched_only_in_claim_rs`
+guards it (a heuristic scan over `src/` with an allow-list, not a proof).
 
 The counts describe the namespace's task rows, retired ones included and
 counted apart in `counts.retired`; the violations describe the live ones.

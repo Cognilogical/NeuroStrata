@@ -46,23 +46,20 @@ fn latest<'a>(rows: impl Iterator<Item = &'a SearchResult>) -> Option<&'a Search
 /// Whether a caller that holds no task of its own may be shown `row`, the
 /// folder's latest in-progress task (design note 1).
 ///
-/// This is the maintainer's #511 rule as #598 ships it: any in-progress task
-/// in the folder, whoever holds it, so a session after `/clear` or a restart
-/// still finds the work in progress. The stricter alternative, one change
-/// away, shows the row only when no other live session holds it:
-///
-/// ```ignore
-/// match claim::holder_session(row) {
-///     None => true,
-///     Some(s) if s == caller.session_id => true,
-///     Some(_) => gate::age_secs(row.payload.metadata.get("task"), &["updated_at"], now)
-///         .is_none_or(|age| age >= gate::STALE_AFTER_SECS),
-/// }
-/// ```
+/// The rule: a row nobody holds, or the caller's own, is always visible; a
+/// row another session holds is shown only once its claim has gone stale
+/// (the caller may then take it over). A live claim by another session is
+/// never substituted for the caller's own work.
 ///
 /// The session handover replaces this fallback, and removes this function.
-pub(crate) fn fallback_allowed(_row: &SearchResult, _caller: &Caller<'_>, _now: i64) -> bool {
-    true
+pub(crate) fn fallback_allowed(row: &SearchResult, caller: &Caller<'_>, now: i64) -> bool {
+    match claim::holder_session(row) {
+        None => true,
+        Some(s) if s == caller.session_id => true,
+        Some(_) => gate::age_secs(row.payload.metadata.get("task"), &["updated_at"], now)
+            // A future stamp reads as fresh, never as stale.
+            .is_none_or(|age| age.max(0) >= gate::STALE_AFTER_SECS),
+    }
 }
 
 /// The in-progress task the caller is working on, among the rows
@@ -96,12 +93,15 @@ pub fn active_task_for<'a>(
             held_by_another: false,
         });
     }
-    latest(active().filter(|r| in_folder(r) && fallback_allowed(r, caller, now))).map(|row| {
-        Resolved {
+    // The fallback pick is the folder's latest claim; it is hidden while its
+    // holder is live rather than replaced by an older stale task, which would
+    // point the caller at work nobody is doing.
+    latest(active().filter(|r| in_folder(r)))
+        .filter(|r| fallback_allowed(r, caller, now))
+        .map(|row| Resolved {
             row,
             held_by_another: claim::holder_session(row).is_some_and(|h| h != caller.session_id),
-        }
-    })
+        })
 }
 
 /// Whether a call that names `named_id` as its task may work on it: only
@@ -192,17 +192,29 @@ mod tests {
         assert_eq!((a.row.id.as_str(), a.held_by_another), ("task-a", false));
     }
 
-    /// #511's contract, as #598 ships it: a session that holds nothing is
-    /// shown the folder's latest claim, labelled as a fallback.
+    /// #511's contract, narrowed by design note 1: a session that holds
+    /// nothing is shown the folder's latest claim once that claim has gone
+    /// stale (it may take it over), labelled as a fallback -- never while
+    /// another session's claim is live.
     #[test]
-    fn a_session_holding_nothing_gets_the_folders_latest_claim() {
+    fn a_session_holding_nothing_gets_the_folders_latest_stale_claim() {
         let rows = vec![
             task("task-a", Some("ses-a"), FOLDER, "2026-01-01T00:00:00Z"),
             task("task-b", Some("ses-b"), FOLDER, "2026-01-02T00:00:00Z"),
             task("task-c", Some("ses-c"), "/repo/two", "2026-01-03T00:00:00Z"),
         ];
-        let c = resolve(&rows, "ses-new").unwrap();
+        let caller = Caller {
+            session_id: "ses-new",
+            folder: Some(FOLDER),
+        };
+        let secs = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap().timestamp();
+        // Two hours after task-b's stamp: its claim went stale.
+        let later = secs("2026-01-02T02:00:00Z");
+        let c = active_task_for(&rows, &caller, later, in_progress).unwrap();
         assert_eq!((c.row.id.as_str(), c.held_by_another), ("task-b", true));
+        // Half an hour after it: the holder is live and is not substituted.
+        let live = secs("2026-01-02T00:30:00Z");
+        assert!(active_task_for(&rows, &caller, live, in_progress).is_none());
     }
 
     /// A task nobody holds (a legacy row, or one moved to in_progress without
@@ -214,10 +226,9 @@ mod tests {
         assert_eq!((a.row.id.as_str(), a.held_by_another), ("task-a", false));
     }
 
-    /// Our assurance (design note 1): restored by changing
-    /// [`fallback_allowed`] and removing the ignore.
+    /// Our assurance (design note 1): the fallback never substitutes a task
+    /// another live session holds.
     #[test]
-    #[ignore = "design note 1: maintainer's #511 fallback kept until the session handover"]
     fn the_fallback_never_returns_another_live_sessions_task() {
         let now = chrono::Utc::now();
         let fresh = now.format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -252,9 +263,20 @@ mod tests {
             task("task-a", Some("ses-a"), FOLDER, "2026-01-01T00:00:00Z"),
             task("task-b", Some("ses-b"), FOLDER, "2026-01-02T00:00:00Z"),
         ];
-        assert!(accepts(&rows, "ses-new", "task-b"));
+        let caller = Caller {
+            session_id: "ses-new",
+            folder: Some(FOLDER),
+        };
+        let secs = |t: &str| chrono::DateTime::parse_from_rfc3339(t).unwrap().timestamp();
+        // task-b's claim is stale: it is the fallback pick, so naming it is
+        // accepted.
+        let later = secs("2026-01-02T02:00:00Z");
+        assert!(accepts_named(&rows, &caller, later, in_progress, "task-b"));
         // Not the latest in the folder, so not the fallback pick.
-        assert!(!accepts(&rows, "ses-new", "task-a"));
+        assert!(!accepts_named(&rows, &caller, later, in_progress, "task-a"));
+        // While task-b's holder is live it is not substituted either.
+        let live = secs("2026-01-02T00:30:00Z");
+        assert!(!accepts_named(&rows, &caller, live, in_progress, "task-b"));
     }
 
     #[test]
