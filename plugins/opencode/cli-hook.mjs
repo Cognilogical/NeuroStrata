@@ -145,7 +145,9 @@ async function contextReply(scope, name, nativeId) {
     scope,
     canonicalEventId(name, nativeId)
   )
-  const text = await mod.workingSetInjection(scope, cycle, { sessionStart: name === 'SessionStart' })
+  const text = await mod.workingSetInjection(scope, cycle, {
+    sessionStart: name === 'SessionStart'
+  })
   if (text) {
     output.hookSpecificOutput.additionalContext = text
   }

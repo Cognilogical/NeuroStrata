@@ -666,7 +666,11 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
     writeCodexWorkingSetParent(root, 'claim before editing')
     const session = () =>
       runCodexReply(
-        { hook_event_name: 'SessionStart', session_id: 'ses-codex-gc', cwd: root },
+        {
+          hook_event_name: 'SessionStart',
+          session_id: 'ses-codex-gc',
+          cwd: root
+        },
         root
       ).reply
     const touch = (id, file) =>
@@ -693,6 +697,11 @@ test('Golden Rules go out once per session start, not on every tool call', () =>
     assert.match(
       session().hookSpecificOutput.additionalContext,
       /claim before editing/
+    )
+    writeCodexWorkingSetParent(root, 'changed codex rule')
+    assert.match(
+      touch('t3', 'src/c.ts').hookSpecificOutput.additionalContext,
+      /changed codex rule/
     )
   } finally {
     resetModuleState()
