@@ -1451,25 +1451,52 @@ fn task_parents(payload: &MemoryPayload) -> Vec<&str> {
         Some(Value::Array(ids)) => ids.iter().filter_map(Value::as_str).collect(),
         _ => Vec::new(),
     }
+    .into_iter()
+    .map(str::trim)
+    .filter(|id| !id.is_empty())
+    .collect()
 }
 
+/// The task's labels, trimmed; a blank label names no group, so it never
+/// relates two tasks.
 fn task_labels(payload: &MemoryPayload) -> Vec<&str> {
     payload
         .metadata
         .get("task")
         .and_then(|t| t.get("labels"))
         .and_then(Value::as_array)
-        .map(|l| l.iter().filter_map(Value::as_str).collect())
+        .map(|l| {
+            l.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
         .unwrap_or_default()
+}
+
+/// When a history entry was written: task tools stamp an RFC 3339 string,
+/// the action and scenario task transitions an integer of Unix seconds.
+fn history_entry_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    match entry.get("at")? {
+        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc)),
+        Value::Number(n) => chrono::DateTime::from_timestamp(n.as_i64()?, 0),
+        _ => None,
+    }
 }
 
 /// `related_rulings` for `task_claim` and `task_get`: notes that
 /// [`crate::task::intent::detect_ruling_signals`] flags, written in the last
-/// [`RELATED_RULINGS_DAYS`] days on other live tasks that share a label or a
-/// parent with `task_id`, or are its parent or child. Newest first, at most
-/// [`RELATED_RULINGS_MAX`], each note whole. Notes are not searched, so a
-/// ruling made under a sibling task would otherwise not reach the session
-/// that picks this one up.
+/// [`RELATED_RULINGS_DAYS`] days on other tasks that share a label or a
+/// parent with `task_id`, or are its parent or child. Retired and archived
+/// task rows are skipped: archiving withdraws the row. A done task's notes
+/// stay: finishing the work does not withdraw a ruling made during it, and
+/// each entry carries `task_status` so the reader can weigh it. Newest
+/// first, at most [`RELATED_RULINGS_MAX`], each note whole. Notes are not
+/// searched, so a ruling made under a sibling task would otherwise not reach
+/// the session that picks this one up.
 async fn related_rulings(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
@@ -1491,6 +1518,7 @@ async fn related_rulings(
         if row.id == task_id
             || !gate::is_task(row)
             || gate::is_retired(&row.payload.metadata, now.timestamp())
+            || crate::lexical::archived_flag(&row.payload.metadata)
         {
             continue;
         }
@@ -1512,12 +1540,7 @@ async fn related_rulings(
             let Some(note) = entry.get("note").and_then(Value::as_str) else {
                 continue;
             };
-            let Some(at) = entry
-                .get("at")
-                .and_then(Value::as_str)
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.with_timezone(&chrono::Utc))
-            else {
+            let Some(at) = history_entry_time(entry) else {
                 continue;
             };
             if at < since || crate::task::intent::detect_ruling_signals(note).is_empty() {
@@ -1528,7 +1551,12 @@ async fn related_rulings(
                 json!({
                     "task_id": row.id,
                     "title": row.payload.content,
-                    "at": entry.get("at"),
+                    "task_status": gate::task_status(row).as_str(),
+                    // As stored when a string; an integer stamp as RFC 3339.
+                    "at": match entry.get("at") {
+                        Some(Value::String(s)) => json!(s),
+                        _ => json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                    },
                     "note": note,
                 }),
             ));
@@ -17023,6 +17051,61 @@ exit 0
             .map(|day| format!("Owner: decided rule {day}; {SLOW_CI_RULING}"))
             .collect();
         assert_eq!(ruling_notes(&read), expected, "{read}");
+    }
+
+    /// Archived task rows are skipped and a blank label relates nothing; a
+    /// done task's ruling still comes back, marked with its status, and a
+    /// note stamped with integer seconds (the action path) is read too.
+    #[tokio::test]
+    async fn related_rulings_skip_archived_and_blank_labels_and_read_integer_stamps() {
+        let store = store_with_namespace("MyProj").await;
+        let reader =
+            create_related_task(&store, "reader", json!({ "labels": ["y", "  ", ""] })).await;
+        let archived = create_related_task(&store, "archived", json!({ "labels": ["y"] })).await;
+        let blank = create_related_task(&store, "blank", json!({ "labels": ["  ", ""] })).await;
+        let done = create_related_task(&store, "finished", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &archived, "Owner: decided A", 1).await;
+        add_dated_note(&store, &blank, "Owner: decided B", 1).await;
+        add_dated_note(&store, &done, SLOW_CI_RULING, 1).await;
+        let (_, stored) = store.get("MyProj", &blank).await.unwrap().unwrap();
+        assert_eq!(stored.metadata["task"]["labels"], json!(["  ", ""]));
+
+        let (vector, mut payload) = store.get("MyProj", &archived).await.unwrap().unwrap();
+        payload.metadata["archived"] = json!(true);
+        store
+            .upsert("MyProj", &archived, vector, payload)
+            .await
+            .unwrap();
+        let stamp = (chrono::Utc::now() - chrono::Duration::days(2)).timestamp();
+        let (vector, mut payload) = store.get("MyProj", &done).await.unwrap().unwrap();
+        payload.metadata["task"]["status"] = json!("done");
+        let history = payload.metadata["task"]["history"].as_array_mut().unwrap();
+        history.last_mut().unwrap()["at"] = json!(stamp);
+        store
+            .upsert("MyProj", &done, vector, payload)
+            .await
+            .unwrap();
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(ruling_notes(&read), [SLOW_CI_RULING], "{read}");
+        let entry = &read["related_rulings"][0];
+        assert_eq!(entry["task_id"], json!(done));
+        assert_eq!(entry["task_status"], json!("done"), "{read}");
+        let at = entry["at"].as_str().expect("at is a string");
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(at)
+                .unwrap()
+                .timestamp(),
+            stamp,
+            "{read}"
+        );
     }
 
     fn decision_ids(reply: &Value) -> Vec<String> {
