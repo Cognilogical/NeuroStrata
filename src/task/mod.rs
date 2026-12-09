@@ -17261,7 +17261,7 @@ exit 0
             json!({ "session_id": "ses_a", "agent_id": "agent_x", "status": "in_progress" }),
         )
         .await;
-        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert!(!reply.starts_with("ERROR"), "expected non-ERROR reply");
         let task = stored_task(&store, &id).await;
         assert_eq!(
             task["claim"]["holder"],
@@ -17426,12 +17426,12 @@ exit 0
                 json!({ "session_id": "ses_b", "status": status, "note": "mine now" }),
             )
             .await;
-            assert!(refused.starts_with("ERROR"), "{status}: {refused}");
-            assert!(refused.contains("ses_a"), "names the holder: {refused}");
-            assert!(refused.contains("last seen"), "{refused}");
+            assert!(refused.starts_with("ERROR"), "expected ERROR refusal");
+            assert!(refused.contains("ses_a"), "names the holder");
+            assert!(refused.contains("last seen"), "names last seen age");
             assert!(
                 refused.contains("stale") && refused.contains("takeover"),
-                "{refused}"
+                "names stale and takeover paths"
             );
             let task = stored_task(&store, &id).await;
             assert_eq!(task["status"], "in_progress", "{task}");
@@ -17443,7 +17443,7 @@ exit 0
             json!({ "session_id": "ses_a", "status": "blocked", "note": "waits" }),
         )
         .await;
-        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
         assert_eq!(stored_task(&store, &id).await["status"], "blocked");
     }
 
@@ -17459,7 +17459,7 @@ exit 0
             json!({ "session_id": "ses_b", "note": "seen it" }),
         )
         .await;
-        assert!(!note.starts_with("ERROR"), "{note}");
+        assert!(!note.starts_with("ERROR"), "expected non-ERROR reply");
         // A same-status update is a note, not a change of status.
         let same = update_with(
             &store,
@@ -17467,7 +17467,7 @@ exit 0
             json!({ "session_id": "ses_b", "status": "in_progress", "note": "still going" }),
         )
         .await;
-        assert!(!same.starts_with("ERROR"), "{same}");
+        assert!(!same.starts_with("ERROR"), "expected non-ERROR reply");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["claim"]["holder"], before["claim"]["holder"], "{task}");
         assert_eq!(
@@ -17490,7 +17490,7 @@ exit 0
         let refused = complete_with(&store, &id, json!({ "session_id": "ses_b" }))
             .await
             .expect_err("another session may not complete");
-        assert!(refused.contains("ses_a"), "{refused}");
+        assert!(refused.contains("ses_a"), "names the holder");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "in_progress", "{task}");
         assert!(task["claim"]["ended"].is_null(), "{task}");
@@ -17518,7 +17518,7 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
         let note = update_with(&store, &id, sub(json!({ "note": "step 3 of 5" }))).await;
-        assert!(!note.starts_with("ERROR"), "{note}");
+        assert!(!note.starts_with("ERROR"), "expected non-ERROR reply");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["claim"]["holder"], json!({ "session_id": "ses_a" }));
         assert_eq!(
@@ -17539,7 +17539,7 @@ exit 0
             sub(json!({ "status": "blocked", "note": "waits on CI" })),
         )
         .await;
-        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
         assert_eq!(stored_task(&store, &other).await["status"], "blocked");
     }
 
@@ -17557,11 +17557,11 @@ exit 0
         let refused = complete_with(&store, &id, own_id.clone())
             .await
             .expect_err("under its own id the child is another session");
-        assert!(refused.contains("is held by"), "{refused}");
+        assert!(refused.contains("is held by"), "names holder refusal");
         // The refusal names the holder's session: a takeover needs it.
         assert!(
             refused.contains("holder_session_id 'ses_oc_top'"),
-            "{refused}"
+            "names holder_session_id"
         );
         let stamped = json!({ "session_id": "ses_oc_top", "agent_id": "ses_oc_child" });
         complete_with(&store, &id, stamped.clone())
@@ -17577,9 +17577,9 @@ exit 0
             args
         };
         let refused = update_with(&store, &other, with_status(own_id)).await;
-        assert!(refused.contains("is held by"), "{refused}");
+        assert!(refused.contains("is held by"), "names holder refusal");
         let blocked = update_with(&store, &other, with_status(stamped)).await;
-        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
         assert_eq!(stored_task(&store, &other).await["status"], "blocked");
     }
 
@@ -17601,14 +17601,14 @@ exit 0
                 with_session(json!({ "status": "blocked", "note": "waits" })),
             )
             .await;
-            assert!(!blocked.starts_with("ERROR"), "{session:?}: {blocked}");
+            assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
             assert_eq!(stored_task(&store, &id).await["status"], "blocked");
 
             let id = create_task(&store, "MyProj", "other work", 2).await;
             claim_as(&store, &id, "ses_a").await;
             complete_with(&store, &id, with_session(json!({})))
                 .await
-                .unwrap_or_else(|e| panic!("{session:?}: {e}"));
+                .expect("a call without a session completes");
             assert_eq!(stored_task(&store, &id).await["status"], "done");
         }
     }
@@ -17630,7 +17630,7 @@ exit 0
             json!({ "session_id": "ses_b", "status": "blocked", "note": "x" }),
         )
         .await;
-        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
 
         let id = create_task(&store, "MyProj", "other work", 2).await;
         edit_task(&store, &id, legacy).await;
