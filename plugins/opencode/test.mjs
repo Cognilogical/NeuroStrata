@@ -998,6 +998,47 @@ test('hook runner injects the working-set context at SessionStart', async () => 
   }
 })
 
+test('hook runner sends Golden Rules once per session start, not on every tool call', async () => {
+  const { spawnSync } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const runner = fileURLToPath(new URL('./cli-hook.mjs', import.meta.url))
+  const root = canonicalTempDir('ns-oc-gr-once-')
+  try {
+    writeOpenCodeWorkingSetParent(root, 'claim before editing')
+    const env = { ...process.env }
+    delete env.NEUROSTRATA_NAMESPACE
+    delete env.NEUROSTRATA_HOOK_EVENT
+    const run = (event) => {
+      const r = spawnSync(process.execPath, [runner], {
+        input: JSON.stringify({ session_id: 'ses-gc', cwd: root, ...event }),
+        cwd: root,
+        env,
+        encoding: 'utf8',
+        timeout: 30000
+      })
+      assert.equal(r.status, 0, r.stderr)
+      return JSON.parse(r.stdout).hookSpecificOutput?.additionalContext ?? ''
+    }
+    const start = () => run({ hook_event_name: 'SessionStart' })
+    const touch = (id, file) =>
+      run({
+        hook_event_name: 'PostToolUse',
+        tool_name: 'Read',
+        tool_use_id: id,
+        tool_input: { file_path: file },
+        tool_response: 'ok'
+      })
+    assert.match(start(), /claim before editing/)
+    assert.ok(!touch('t1', 'src/a.ts').includes('claim before editing'))
+    assert.ok(!touch('t2', 'src/b.ts').includes('claim before editing'))
+    assert.match(start(), /claim before editing/)
+    writeOpenCodeWorkingSetParent(root, 'changed opencode rule')
+    assert.match(touch('t3', 'src/c.ts'), /changed opencode rule/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('hook runner rotates the deferred Golden Rules window on PostToolUse', async () => {
   const { spawnSync } = await import('node:child_process')
   const { fileURLToPath } = await import('node:url')
