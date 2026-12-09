@@ -29,6 +29,8 @@ The memory model is organized into three strata that mirror the cognitive scienc
 
 A task claim is a lease held by one session, live only while that session keeps calling; its claim decisions are proven in the formal kernel.
 
+Only the session holding a task's claim, or its subagents, may change the task's status or complete it; another session takes a live claim only by an explicit takeover with a reason, which the claim's history records. These decisions are proven in the formal kernel.
+
 On top of these strata sits **SynapticGraph**, the retrieval substrate: a usage-and-provenance gain subtracted from vector distance, then a bounded directed graph expansion over `RELATES_TO`/`CONTAINS`/`GOVERNS` edges. Retrieval is deterministic and never depends on lexical search.
 
 ## Evaluation Axes & Non-Goals
