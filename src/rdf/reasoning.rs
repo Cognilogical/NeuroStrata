@@ -3311,9 +3311,12 @@ mod tests {
         let summary = out.materialization_summary();
         assert!(
             summary.contains("profile_restricts_closure=true"),
-            "{summary}"
+            "materialization summary missing profile restriction marker"
         );
-        assert!(summary.contains("materialization=rdfs"), "{summary}");
+        assert!(
+            summary.contains("materialization=rdfs"),
+            "materialization summary missing rdfs marker"
+        );
     }
 
     #[test]
