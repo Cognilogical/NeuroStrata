@@ -13,7 +13,15 @@
 //! the from-pin versions (shex 0.3.39, rudof_iri 0.3.43); the first executed
 //! CI run of this test is the capture of record; the expectations below
 //! are that capture, corrected into the test by a follow-up commit whose
-//! own CI run discharges them green at the same from-pin versions. Fixture inputs are the Stage 0 fixture set of the programme
+//! own CI run discharges them green at the same from-pin versions.
+//!
+//! A third commit updates thirteen expectations to the strings executed
+//! at the to-pin versions (shex 0.3.42, rudof_iri 0.3.44): rudof PR #968
+//! reworded the failure reasons (the new strings carry ShExPath naming,
+//! e.g. `(at @ex:S~ex:age)`). No verdict and no failure classification
+//! changed; each updated string is dispositioned against the programme's
+//! pre-registered acceptance boundary in the Stage 1 record of the #616
+//! upgrade programme. Fixture inputs are the Stage 0 fixture set of the programme
 //! (15 cases: the `NoMatchReason` failure classes of shex_validation, a
 //! conformant case, adjacent validator-error paths, and the non-ASCII
 //! length-facet pair).
@@ -54,7 +62,7 @@ ex:S { ex:age xsd:integer }
         data: r#"<http://example.org/a> <http://example.org/age> "30"^^<http://www.w3.org/2001/XMLSchema#string> .
 "#,
         conformant: false,
-        reason: "Datatype error on node ex:a for property ex:age: found xsd:string, expected xsd:integer, lexical form \"30\"",
+        reason: "ex:a does not conform to ex:S: property ex:age: Datatype error: found xsd:string, expected xsd:integer, lexical form \"30\" (at @ex:S~ex:age)",
     },
     Fixture {
         id: "F03",
@@ -65,7 +73,7 @@ ex:S { ex:knows IRI }
         data: r#"<http://example.org/a> <http://example.org/knows> "Bob" .
 "#,
         conformant: false,
-        reason: "Condition failed on node ex:a for property ex:knows: NodeKind error: NodeKind IRI but found \"Bob\"",
+        reason: "ex:a does not conform to ex:S: property ex:knows value \"Bob\": NodeKind error: NodeKind IRI but found \"Bob\" (at @ex:S~ex:knows)",
     },
     Fixture {
         id: "F04",
@@ -76,7 +84,7 @@ ex:S { ex:status [ ex:Active ex:Retired ] }
         data: r#"<http://example.org/a> <http://example.org/status> <http://example.org/Pending> .
 "#,
         conformant: false,
-        reason: "Condition failed on node ex:a for property ex:status: Value http://example.org/Pending not in [ex:Active ex:Retired ]",
+        reason: "ex:a does not conform to ex:S: property ex:status value ex:Pending: Value http://example.org/Pending not in [ex:Active ex:Retired ] (at @ex:S~ex:status)",
     },
     Fixture {
         id: "F05",
@@ -87,7 +95,7 @@ ex:S { ex:code xsd:string /^[A-Z]+$/ }
         data: r#"<http://example.org/a> <http://example.org/code> "abc123" .
 "#,
         conformant: false,
-        reason: "Condition failed on node ex:a for property ex:code: Pattern error: Error matching /^[A-Z]+$/ with abc123",
+        reason: "ex:a does not conform to ex:S: property ex:code value \"abc123\": Pattern error: Error matching /^[A-Z]+$/ with abc123 (at @ex:S~ex:code)",
     },
     Fixture {
         id: "F06",
@@ -98,7 +106,7 @@ ex:S { ex:score xsd:integer MinInclusive 10 }
         data: r#"<http://example.org/a> <http://example.org/score> "5"^^<http://www.w3.org/2001/XMLSchema#integer> .
 "#,
         conformant: false,
-        reason: "Condition failed on node ex:a for property ex:score: MinInclusive error: NumericValue of \"5\"^^xsd:integer = 5 doesn't match minInclusive of 10",
+        reason: "ex:a does not conform to ex:S: property ex:score value \"5\"^^xsd:integer: MinInclusive error: NumericValue of \"5\"^^xsd:integer = 5 doesn't match minInclusive of 10 (at @ex:S~ex:score)",
     },
     Fixture {
         id: "F07",
@@ -109,7 +117,7 @@ ex:S { ex:name xsd:string ; ex:email xsd:string }
         data: r#"<http://example.org/a> <http://example.org/name> "Alice" .
 "#,
         conformant: false,
-        reason: "Shape ex:S failed for node <http://example.org/a>: no candidates matched the expression\n└── Candidate [<http://example.org/name> \"Alice\"] rejected: predicate <http://example.org/email> required cardinality {1, 1} but got 0",
+        reason: "ex:a does not conform to ex:S: property ex:email: expected exactly 1 value, found 0 (at @ex:S~ex:email)",
     },
     Fixture {
         id: "F08",
@@ -121,7 +129,7 @@ ex:S { ex:tag xsd:string ? }
 <http://example.org/a> <http://example.org/tag> "y" .
 "#,
         conformant: false,
-        reason: "Shape ex:S failed for node <http://example.org/a>: no candidates matched the expression\n└── Candidate [<http://example.org/tag> \"x\", <http://example.org/tag> \"y\"] rejected: predicate <http://example.org/tag> required cardinality ? but got 2",
+        reason: "ex:a does not conform to ex:S: property ex:tag: expected at most 1 value, found 2 (at @ex:S~ex:tag)",
     },
     Fixture {
         id: "F09",
@@ -132,7 +140,7 @@ ex:S { ( ex:a xsd:string | ex:b xsd:string ) + }
         data: r#"<http://example.org/a> <http://example.org/c> "z" .
 "#,
         conformant: false,
-        reason: "No candidates to match. Missing: [<http://example.org/a>, <http://example.org/b>]",
+        reason: "ex:a does not conform to ex:S\n├── property ex:a: expected exactly 1 value, found 0 (at @ex:S~ex:a)\n└── property ex:b: expected exactly 1 value, found 0 (at @ex:S~ex:b)",
     },
     Fixture {
         id: "F10",
@@ -144,7 +152,7 @@ ex:S CLOSED { ex:name xsd:string }
 <http://example.org/a> <http://example.org/extra> "e" .
 "#,
         conformant: false,
-        reason: "Closed shape but found extra properties\n├── Allowed properties: <http://example.org/name>\n└── Extra properties found: <http://example.org/extra>",
+        reason: "Closed shape ex:S does not allow ex:extra (allowed: ex:name)",
     },
     Fixture {
         id: "F11",
@@ -155,7 +163,7 @@ ex:S NOT { ex:banned . }
         data: r#"<http://example.org/a> <http://example.org/banned> "x" .
 "#,
         conformant: false,
-        reason: "Not NOT ( {ex:banned .}): failed for node <http://example.org/a>\n└── Reference to  {ex:banned .} passes node <http://example.org/a>",
+        reason: "ex:a conforms to NOT ( {ex:banned .}), which a NOT forbids: Reference to  {ex:banned .} passes node ex:a",
     },
     Fixture {
         id: "F12",
@@ -166,7 +174,7 @@ ex:S ( { ex:a xsd:string } OR { ex:b xsd:string } )
         data: r#"<http://example.org/a> <http://example.org/c> "z" .
 "#,
         conformant: false,
-        reason: "OR error: all branches failed for node <http://example.org/a>\n├── Branch 1:\n│   └── Reference to  {ex:a xsd:string} fails for node <http://example.org/a>\n│       └── No candidates to match. Missing: [<http://example.org/a>]\n└── Branch 2:\n    └── Reference to  {ex:b xsd:string} fails for node <http://example.org/a>\n        └── No candidates to match. Missing: [<http://example.org/b>]",
+        reason: "ex:a does not conform to any branch of the OR\n├── branch 0 (@ex:S/shapeExprs/*[0])\n│   └── property ex:a: expected exactly 1 value, found 0 (at @ex:S/shapeExprs/*[0]~ex:a)\n└── branch 1 (@ex:S/shapeExprs/*[1])\n    └── property ex:b: expected exactly 1 value, found 0 (at @ex:S/shapeExprs/*[1]~ex:b)",
     },
     Fixture {
         id: "F13",
@@ -179,7 +187,7 @@ ex:T { ex:name xsd:string }
 <http://example.org/b> <http://example.org/name> "42"^^<http://www.w3.org/2001/XMLSchema#integer> .
 "#,
         conformant: false,
-        reason: "Shape ex:S failed for node <http://example.org/a>\n└── References failed:\n    └── Predicate <http://example.org/friend> -> <http://example.org/b> as ex:T\n        └── Shape ex:T failed for node <http://example.org/b>: no candidates matched the expression\n            └── Condition failed for predicate <http://example.org/name> on node \"42\"^^<http://www.w3.org/2001/XMLSchema#integer>: Datatype error: found <http://www.w3.org/2001/XMLSchema#integer>, expected <http://www.w3.org/2001/XMLSchema#string>, lexical form \"42\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+        reason: "ex:a does not conform to ex:S\n└── property ex:friend value ex:b does not conform to ex:T\n    └── property ex:name: Datatype error: found xsd:integer, expected xsd:string, lexical form \"42\"^^xsd:integer (at @ex:T~ex:name)",
     },
     Fixture {
         id: "F14",
@@ -190,7 +198,7 @@ ex:S { ex:label xsd:string MinLength 3 }
         data: r#"<http://example.org/a> <http://example.org/label> "éé" .
 "#,
         conformant: false,
-        reason: "Condition failed on node ex:a for property ex:label: MinLength error: MinLength of \"éé\" = 2 doesn't match 3",
+        reason: "ex:a does not conform to ex:S: property ex:label value \"éé\": MinLength error: MinLength of \"éé\" = 2 doesn't match 3 (at @ex:S~ex:label)",
     },
     Fixture {
         id: "F15",
