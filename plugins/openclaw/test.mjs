@@ -143,6 +143,102 @@ describe('audit W1 follow-ups on openclaw (#326)', () => {
     }
   })
 
+  it('sends file touches stateless and never confirms a recall it could not inject', async () => {
+    const mod = await import('./dist/index.js')
+    mod.resetState()
+    const plans = []
+    const warned = []
+    const server = http.createServer(async (req, res) => {
+      let body = ''
+      for await (const chunk of req) body += chunk
+      const call = JSON.parse(body)
+      const name = call?.params?.name ?? ''
+      if (name === 'neurostrata_context_plan') plans.push(call.params.arguments)
+      const files = (call?.params?.arguments?.files ?? []).map((path) => ({
+        path,
+        memories: [
+          {
+            id: 'rule-1',
+            valid_from: '2026-01-01T00:00:00Z',
+            memory_type: 'rule',
+            content: 'Claim before editing.',
+            delivery_key: 'rule-1#abc'
+          }
+        ]
+      }))
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: call.id,
+          result: {
+            tools: [{ name: 'neurostrata_context_plan' }],
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify(
+                  name === 'neurostrata_context_plan'
+                    ? { files }
+                    : {
+                        verdict: {
+                          bucket: 'DeterministicAccept',
+                          reasons: [],
+                          constraints: []
+                        }
+                      }
+                )
+              }
+            ]
+          }
+        })
+      )
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    let wrap = null
+    try {
+      await mod.default.setup({
+        config: {
+          namespace: 'oc-touch',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        hooks: {
+          beforeFileOp: (fn) => {
+            wrap = fn
+          },
+          onTurnEnd: () => {}
+        },
+        // No injectSystemMessage: nothing can reach the agent.
+        conversation: {},
+        logger: {
+          info() {},
+          warn: (m) => warned.push(String(m)),
+          error() {}
+        }
+      })
+      // The host names its session on a task tool event.
+      await mod.default.handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        session_id: 'host-1',
+        tool_name: 'neurostrata_task_update',
+        tool_input: { id: 't1', status: 'in_progress' }
+      })
+      await wrap({ type: 'write', path: '/tmp/oc-b.rs', content: 'x' })
+      const touch = plans.find((a) => (a.files ?? []).length > 0)
+      assert.ok(touch, 'a file touch was sent')
+      assert.equal(touch.stateless, true, JSON.stringify(touch))
+      assert.equal(touch.session_id, 'host-1', JSON.stringify(touch))
+      assert.ok(
+        warned.some((m) => m.includes('File-touch prefetch failed')),
+        JSON.stringify(warned)
+      )
+    } finally {
+      server.close()
+      mod.resetState()
+    }
+  })
+
   it('a Stop runner event with a transcript reaches the turn-end handler', async () => {
     const mod = await import('./dist/index.js')
     mod.resetState()

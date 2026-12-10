@@ -86,6 +86,12 @@ pub struct Claim {
     /// Read from the old fields; never serialized.
     #[serde(skip)]
     pub legacy: bool,
+    /// A stored `claim` object that could not be read and was downgraded to
+    /// the old fields: its history is lost and liveness falls back to main's
+    /// rule. Read-only and never serialized; the reply surfaces it so the
+    /// downgrade is visible instead of silent.
+    #[serde(skip)]
+    pub corrupt_downgraded: bool,
 }
 
 /// Reads the claim object, else a legacy row with a non-empty `session_id`.
@@ -95,6 +101,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
     let view = legacy_view(task);
     let field = view.session_id.filter(|s| !s.is_empty());
     let mut history = Vec::new();
+    let mut corrupt_downgraded = false;
     if let Some(c) = task.get("claim").filter(|c| !c.is_null()) {
         let object = serde_json::from_value::<Claim>(c.clone());
         match object.map(|claim| ended_since(task, claim)) {
@@ -142,7 +149,10 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                     history = claim.history;
                 }
             },
-            Err(e) => tracing::warn!("task claim object is unreadable, using legacy fields: {e}"),
+            Err(e) => {
+                tracing::warn!("task claim object is unreadable, using legacy fields: {e}");
+                corrupt_downgraded = true;
+            }
         }
     }
     let sid = view.session_id.filter(|s| !s.is_empty())?;
@@ -158,6 +168,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         ended: None,
         history,
         legacy: true,
+        corrupt_downgraded,
     })
 }
 
@@ -174,11 +185,13 @@ fn ended_since(task: &Value, mut claim: Claim) -> Claim {
             .ok()
             .map(|d| d.timestamp())
     };
+    // Parse each clock before falling back: an unparseable `claimed_at`
+    // must not shadow a readable `seen_at` (Option::or would).
     let since = claim
         .claimed_at
         .as_deref()
-        .or(claim.seen_at.as_deref())
-        .and_then(secs);
+        .and_then(secs)
+        .or_else(|| claim.seen_at.as_deref().and_then(secs));
     let moves = task.get("history").and_then(Value::as_array);
     claim.ended = moves.into_iter().flatten().find_map(|m| {
         let s = |k: &str| m.get(k).and_then(Value::as_str);
@@ -188,14 +201,15 @@ fn ended_since(task: &Value, mut claim: Claim) -> Claim {
             _ => return None,
         };
         let at = s("at")?;
-        since
-            .is_none_or(|since| secs(at).is_some_and(|t| t > since))
-            .then(|| Ended {
-                reason,
-                at: at.into(),
-                by: None,
-                note: None,
-            })
+        // A move whose stamp does not parse cannot be ordered against the
+        // claim, so it is skipped rather than persisted as the end time.
+        let at_secs = secs(at)?;
+        since.is_none_or(|since| at_secs > since).then(|| Ended {
+            reason,
+            at: at.into(),
+            by: None,
+            note: None,
+        })
     });
     claim
 }
@@ -344,12 +358,20 @@ fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Op
     let Some(mut claim) = read_claim(&Value::Object(task.clone())) else {
         return;
     };
-    if claim.legacy && claim.history.is_empty() {
+    // An end already stored on the object is the record of what happened and
+    // is never rewritten: a repeat end keeps its reason.
+    let stored_end = task
+        .get("claim")
+        .and_then(|c| c.get("ended"))
+        .is_some_and(|e| !e.is_null());
+    if stored_end {
         return;
     }
-    if claim.ended.is_none() {
-        end_claim(&mut claim, reason, at, by, None);
-    }
+    // A row whose fields are its only record still gets the end recorded:
+    // the reconciled claim is written as an object, not silently dropped.
+    // An end `read_claim` merely synthesised from the moves is provisional:
+    // the caller's explicit reason supersedes it.
+    end_claim(&mut claim, reason, at, by, None);
     task.insert(
         "claim".into(),
         serde_json::to_value(&claim).expect("claim serializes"),
@@ -433,7 +455,9 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
         .as_deref()
         .and_then(|t| age_of_timestamp(t, now))
     {
-        Some(a) if a <= STALE_AFTER_SECS => KernelClaimState::Live,
+        // A future stamp reads as age zero, not as a negative age that
+        // stays under the stale bound forever; the next call renews it.
+        Some(a) if a.max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
 }
@@ -459,7 +483,7 @@ pub fn clock_name(claim: Option<&Claim>) -> &'static str {
 
 fn by_task_update(task_updated_at: Option<i64>, now: i64) -> KernelClaimState {
     match task_updated_at {
-        Some(u) if now.saturating_sub(u) <= STALE_AFTER_SECS => KernelClaimState::Live,
+        Some(u) if now.saturating_sub(u).max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
 }
@@ -477,7 +501,9 @@ pub fn seen_at_due(claim: &Claim, now: i64) -> bool {
         .seen_at
         .as_deref()
         .and_then(|t| age_of_timestamp(t, now))
-        .is_none_or(|age| age >= SEEN_AT_REFRESH_SECS)
+        // A future stamp is due at once: otherwise it would read live while
+        // never being renewed, until the wall clock caught up with it.
+        .is_none_or(|age| age < 0 || age >= SEEN_AT_REFRESH_SECS)
 }
 
 /// Relation of the caller's session to the holder; the agent id is ignored so
@@ -616,11 +642,23 @@ pub fn revive(claim: &mut Claim, at: &str) {
     claim.seen_at = Some(at.into());
 }
 
-/// The `claim` field of the `task_claim` and `task_get` replies: the claim
-/// as [`claim_view`] shows it, or `null` when the row has none.
+/// The `claim` field of the `task_claim` and `task_get` replies: always an
+/// object, so a caller never has to distinguish "no claim" from a missing
+/// field. A sessionless claim (an assignee only) shows `holder: null` beside
+/// its `assignee`; a held one adds the holder's lease.
 pub fn view_of(task: Option<&Value>, now: i64) -> Value {
+    let assignee = legacy_view_of(task).assignee.map(str::to_string);
     let Some(c) = task.and_then(read_claim) else {
-        return Value::Null;
+        return json!({
+            "holder": null,
+            "assignee": assignee,
+            "live": false,
+            "claimed_at": null,
+            "seen_at": null,
+            "ended": null,
+            "history": [],
+            "corrupt_downgraded": false,
+        });
     };
     // Only an in-progress task is held; a blocked or done row's claim is not live.
     let in_progress =
@@ -630,7 +668,11 @@ pub fn view_of(task: Option<&Value>, now: i64) -> Value {
     } else {
         KernelClaimState::Stale
     };
-    claim_view(&c, st)
+    let mut view = claim_view(&c, st);
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("assignee".to_string(), json!(assignee));
+    }
+    view
 }
 
 /// The holder's own call keeps its lease: renews `seen_at` when `session`
@@ -651,7 +693,8 @@ pub fn touch(task: &mut Map<String, Value>, session: &str, now: i64, at: &str) -
     true
 }
 
-/// `{holder, live, claimed_at, seen_at, ended, history}` for `task_get`.
+/// `{holder, live, claimed_at, seen_at, ended, history, corrupt_downgraded}`
+/// for `task_get`.
 pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
     json!({
         "holder": c.holder,
@@ -660,6 +703,9 @@ pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
         "seen_at": c.seen_at,
         "ended": c.ended,
         "history": c.history,
+        // True when the stored object was unreadable and this view is the
+        // old fields' downgrade: the caller can tell it lost the history.
+        "corrupt_downgraded": c.corrupt_downgraded,
     })
 }
 
@@ -692,6 +738,7 @@ mod tests {
             ended: None,
             history: vec![],
             legacy: false,
+            corrupt_downgraded: false,
         }
     }
 
@@ -1554,7 +1601,13 @@ mod tests {
             .unwrap()
             .clone();
         clear_holder(&mut legacy, EndReason::Released, &ts(0), None, false);
-        assert_eq!(Value::Object(legacy), json!({"branch": "b"}));
+        assert!(legacy.get("assignee").is_none());
+        assert!(legacy.get("session_id").is_none());
+        assert_eq!(legacy["branch"], "b");
+        // A row whose fields were its only record gets the end recorded as a
+        // claim object: the holder and its end stay readable, not dropped.
+        assert_eq!(legacy["claim"]["holder"]["session_id"], "S");
+        assert_eq!(legacy["claim"]["ended"]["reason"], "released");
     }
 
     #[test]

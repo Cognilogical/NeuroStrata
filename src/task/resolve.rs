@@ -372,6 +372,7 @@ mod tests {
             ended: None,
             history: vec![],
             legacy: false,
+            corrupt_downgraded: false,
         };
         let obj = row.payload.metadata["task"].as_object_mut().unwrap();
         claim::write_claim(obj, &c, None);

@@ -52,6 +52,30 @@ fn parse_metadata_or_warn(raw: &str, context: &str) -> Value {
     }
 }
 
+/// The epoch-seconds `updated_at` a row carries, under the one extraction
+/// rule every CAS site shares: the task clock first (`metadata.task.updated_at`,
+/// integer or RFC3339 string), then the root stamp (`metadata.updated_at`,
+/// integer or RFC3339 string). A malformed stamp yields `None` -- callers fall
+/// back to a row fingerprint rather than forging a check on garbage. Keeping
+/// this in one place is what stops the comparator and the completion call
+/// sites from drifting apart: a parsed expectation must always be one the
+/// comparator can reproduce.
+pub(crate) fn extract_row_updated_at_epoch(meta: &Value) -> Option<i64> {
+    fn epoch(value: &Value) -> Option<i64> {
+        match value {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|dt| dt.timestamp()),
+            _ => None,
+        }
+    }
+    meta.get("task")
+        .and_then(|t| t.get("updated_at"))
+        .and_then(epoch)
+        .or_else(|| meta.get("updated_at").and_then(epoch))
+}
+
 /// Read a boolean column out of a query row.
 ///
 /// The value has to be read as a typed boolean, never as its rendered form:
@@ -2041,16 +2065,20 @@ fn read_store_state_for_path(path: &std::path::Path) -> crate::model_choice::Sto
     crate::model_choice::read_store_state(&supplied)
 }
 
-/// State shared by every handle to one database file. LadybugDB permits one
-/// write transaction at a time, so handles opened through different aliases
-/// must not own separate writer locks. The sidecar classification is read
-/// from disk per handle: sharing it across independent opens would let a
-/// stale classification survive a changed embedder configuration.
+/// State shared by every handle to one database file opened in this process.
+/// LadybugDB permits one write transaction at a time, so handles opened
+/// through different aliases must not own separate writer locks. The sidecar
+/// classification is read from disk per handle: sharing it across independent
+/// opens would let a stale classification survive a changed embedder
+/// configuration.
 struct DbAliasState {
     write_lock: Arc<tokio::sync::Mutex<()>>,
     /// Bumped by every write turn on this database, so an observer (the
     /// row-identity audit) can witness writes that leave row counts
-    /// unchanged. Shared across handles exactly like `write_lock` (#579).
+    /// unchanged. Shared across this process's handles exactly like
+    /// `write_lock` (#579). It is an in-process witness, not a cross-process
+    /// one: a writer in another process is serialized by the engine's own
+    /// file lock, which this counter cannot observe.
     write_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -2467,36 +2495,72 @@ fn cap_lock_path_for(local_path: &std::path::Path) -> std::path::PathBuf {
     canonical_store_path(local_path).with_extension("store-cap.lock")
 }
 
-/// Acquire the cross-process cap lock with a deadline. Uses a try-lock loop so
-/// a bounded caller cannot leak a stuck blocking thread when the lock is held
-/// by another process/handle (#515).
+/// The cap-lock deadline. `Instant` arithmetic panics on overflow for extreme
+/// budgets (e.g. a huge `NEUROSTRATA_WRITE_TIMEOUT_SECS`), so an unrepresentable
+/// deadline is treated as effectively unbounded (one day) rather than as
+/// already expired.
+fn compute_cap_lock_deadline(timeout: std::time::Duration) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    now.checked_add(timeout)
+        .unwrap_or_else(|| now + std::time::Duration::from_secs(86_400))
+}
+
+/// Whether a lock error is contention (someone else holds the lock) rather
+/// than a real I/O failure. A permission error, a vanished directory or a full
+/// disk must surface as itself: reporting it as "busy" sends the caller to
+/// retry a condition retrying cannot fix.
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(code) if code == libc::EAGAIN || code == libc::EWOULDBLOCK
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Acquire the cross-process cap lock before `deadline`. Uses a try-lock loop
+/// so a bounded caller cannot leak a stuck blocking thread when the lock is
+/// held by another process/handle (#515). The deadline is anchored by the
+/// caller, before any blocking task is spawned, so the wait cannot outlive the
+/// outer write budget.
 fn acquire_cap_lock_exclusive(
     lock_path: &std::path::Path,
-    budget: std::time::Duration,
+    deadline: std::time::Instant,
 ) -> std::io::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)?;
-    // MEDIUM 4822961571: extreme budget values (e.g. huge
-    // NEUROSTRATA_WRITE_TIMEOUT_SECS) make `Instant::now() + budget` overflow
-    // and panic. Use checked_add; on overflow treat the deadline as effectively
-    // unbounded (1 year) rather than already-expired.
-    let deadline = std::time::Instant::now()
-        .checked_add(budget)
-        .unwrap_or_else(|| {
-            std::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)
-        });
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The sidecar sits beside the database in a directory an attacker may
+        // share; following a planted symlink would take the lock on an
+        // arbitrary file instead.
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(lock_path)?;
+    // `O_NOFOLLOW` refuses a symlink, but a planted FIFO or device would still
+    // open; only a regular file can carry a lock.
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("cap lock path {:?} is not a regular file", lock_path),
+        ));
+    }
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) => return Ok(file),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.raw_os_error() == Some(11)
-                    || e.raw_os_error() == Some(35) =>
-            {
+            Err(e) if is_lock_contention(&e) => {
+                // Retrying after the deadline would turn a bounded wait into
+                // an unbounded one; a zero budget therefore fails on the
+                // first contended try.
                 if std::time::Instant::now() >= deadline {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -3759,7 +3823,7 @@ pub(crate) fn copy_regular_file_create_new_0600(
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "refusing to copy non-regular or symlink WAL source {:?}",
+                "refusing to copy non-regular or symlink snapshot/WAL source {:?}",
                 src
             ),
         ));
@@ -3800,7 +3864,12 @@ pub(crate) fn copy_regular_file_create_new_0600(
         .create_new(true)
         .open(dst)?;
 
-    std::io::copy(&mut reader, &mut writer)
+    let copied = std::io::copy(&mut reader, &mut writer)?;
+    // The staged copy is installed by a later rename, so its bytes must reach
+    // the filesystem before this handle closes (J-12): a crash after the
+    // rename must not leave a member whose tail never landed.
+    writer.sync_all()?;
+    Ok(copied)
 }
 
 /// Restores one preserved WAL side over `<db>.wal` / `<db>.wal.checkpoint`
@@ -6030,10 +6099,20 @@ impl FirstWriteMarker {
     /// Ensure the store's marker exists and agrees *before* the first vector
     /// is written. A marker write failure propagates, so the upsert refuses
     /// with zero vectors landed.
-    fn ensure_written_before_first_vector(&self, conn: &Connection) -> Result<()> {
-        // Metadata-only zero vectors embed nothing: bypass every identity
-        // check and write no marker at all (#457 re-review).
-        if self.skip_identity {
+    ///
+    /// `preserves_real_vector` means this write carries a metadata-only vector
+    /// but leaves a real embedding on the target row: it still touches a
+    /// data-bearing store, so the identity checks apply even though the
+    /// incoming vector is not embedder output (#632).
+    fn ensure_written_before_first_vector(
+        &self,
+        conn: &Connection,
+        preserves_real_vector: bool,
+    ) -> Result<()> {
+        // Metadata-only zero vectors embed nothing, and a row with no real
+        // vector to preserve bypasses every identity check and writes no
+        // marker at all (#457 re-review).
+        if self.skip_identity && !preserves_real_vector {
             return Ok(());
         }
         // A direct upsert can target a store that predates this build and
@@ -6351,8 +6430,12 @@ impl FirstWriteFlip {
     /// descriptor is kept, and nothing ever flips back. A failed sidecar
     /// write is logged loudly and the in-memory state still flips, so
     /// this process keeps treating the store as data-bearing.
-    fn flip_store_state_to_data(&self) {
-        if self.skip_identity {
+    ///
+    /// `preserves_real_vector` overrides `skip_identity`: a metadata-only
+    /// write that leaves a real embedding in place is a data-bearing write for
+    /// the sidecar's purposes (#632).
+    fn flip_store_state_to_data(&self, preserves_real_vector: bool) {
+        if self.skip_identity && !preserves_real_vector {
             return;
         }
         match self.cached_store_state() {
@@ -8023,7 +8106,7 @@ impl LadybugStore {
     /// committing write task performs it (see `upsert`); this entry
     /// point delegates to a handle built from `&self`.
     fn flip_store_state_to_data(&self) {
-        self.first_write_flip(false).flip_store_state_to_data();
+        self.first_write_flip(false).flip_store_state_to_data(false);
     }
 
     /// The legacy placeholder identity: the last
@@ -8234,11 +8317,7 @@ impl LadybugStore {
         // MEDIUM 4822961524: pass the *remaining* time from the outer deadline
         // into the spawn_blocking cap-lock acquisition instead of starting a fresh
         // budget, so the worker can't outlive the outer deadline.
-        let outer_deadline = std::time::Instant::now()
-            .checked_add(budget)
-            .unwrap_or_else(|| {
-                std::time::Instant::now() + std::time::Duration::from_secs(86_400 * 365)
-            });
+        let outer_deadline = compute_cap_lock_deadline(budget);
 
         // One deadline covers both the wait for the writer's turn and the
         // statement itself. A caller that cannot get the turn hears that the
@@ -8280,22 +8359,33 @@ impl LadybugStore {
             // MEDIUM 4822961524: use remaining time from outer deadline for cap-lock
             // acquisition so the blocking task cannot outlive the write turn budget.
             let cap_guard = if let Some(lock_path) = cap_lock_path {
-                let cap_budget = outer_deadline.saturating_duration_since(std::time::Instant::now());
+                // The deadline is the outer one, anchored before this blocking
+                // task existed: the lock wait and the statement share one budget.
+                let cap_deadline = outer_deadline;
                 // Capture the display path before the closure moves lock_path.
                 let lock_path_display = lock_path.display().to_string();
                 match tokio::task::spawn_blocking(move || {
-                    acquire_cap_lock_exclusive(&lock_path, cap_budget)
+                    acquire_cap_lock_exclusive(&lock_path, cap_deadline)
                 })
                 .await
                 {
                     Ok(Ok(file)) => Some(std::sync::Arc::new(file)),
-                    Ok(Err(e)) => {
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
                         // MEDIUM 4822961546: lock timeout is a busy/timeout condition,
                         // not store full. Use a distinct error so callers can distinguish.
                         return Err(anyhow::anyhow!(
                             "ERROR [CAP_LOCK_BUSY]: cannot hold cross-process cap lock for {} ({e})",
                             lock_path_display
-                        ))
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        // A permission error, a vanished directory or a full
+                        // disk is not contention: mislabelling it busy would
+                        // make the caller retry what can never succeed.
+                        return Err(anyhow::anyhow!(
+                            "ERROR [CAP_LOCK_IO]: cannot open cross-process cap lock for {} ({e})",
+                            lock_path_display
+                        ));
                     }
                     Err(e) => {
                         return Err(anyhow::anyhow!(
@@ -10194,6 +10284,11 @@ pub struct KnownIds<'a> {
     /// that namespace. A path held by two nodes of one namespace (two
     /// generations) is ambiguous and resolves to neither.
     by_ns_path: std::collections::HashMap<(&'a str, &'a str), Option<&'a str>>,
+    /// Generations known to be active, when the caller pinned them. A
+    /// generation-scoped id of any other generation is treated as history:
+    /// not indexed, and never a remap destination for a still-active
+    /// declaration (#632).
+    pinned_generations: Option<&'a std::collections::HashSet<u64>>,
     /// The mention candidate map, derived once on first use. Rebuilding it
     /// per memory was O(memories x ids) on the edge-replay pass.
     candidates_cache: std::sync::OnceLock<std::collections::HashMap<String, String>>,
@@ -10212,7 +10307,7 @@ impl<'a> KnownIds<'a> {
     /// generation-scoped id is reachable by its logical path. No generation
     /// filter: used by tests and by callers that have already narrowed the set.
     pub fn new(ids: impl IntoIterator<Item = &'a str>) -> Self {
-        Self::build(ids, None)
+        Self::build(ids, None, None)
     }
 
     /// Index only the active generation's nodes. A generation-scoped id whose
@@ -10220,10 +10315,33 @@ impl<'a> KnownIds<'a> {
     /// generation-scoped at all (a rule/task UUID, or a pre-generation
     /// qualified id) -- only the published generation is reachable.
     pub fn active(ids: impl IntoIterator<Item = &'a str>, active_gen: u64) -> Self {
-        Self::build(ids, Some(active_gen))
+        Self::build(ids, Some(active_gen), None)
     }
 
-    fn build(ids: impl IntoIterator<Item = &'a str>, active_gen: Option<u64>) -> Self {
+    /// Index every id except a generation-scoped id whose generation is not in
+    /// `active_generations`, and never treat a declaration whose generation is
+    /// still active as superseded.
+    ///
+    /// A superseded generation's rows remain in the store as history and are
+    /// unreachable through edge resolution, so they must not count as live
+    /// targets. Pinning also keeps `resolve` from rebinding a declaration that
+    /// is *not* superseded onto another source's newer row: generation numbers
+    /// are per source, so a higher number alone proves nothing (#632).
+    ///
+    /// Non-scoped ids (rules, tasks, UUIDs, legacy qualified ids) are indexed
+    /// exactly as [`KnownIds::new`] indexes them.
+    pub fn pinned(
+        ids: impl IntoIterator<Item = &'a str>,
+        active_generations: &'a std::collections::HashSet<u64>,
+    ) -> Self {
+        Self::build(ids, None, Some(active_generations))
+    }
+
+    fn build(
+        ids: impl IntoIterator<Item = &'a str>,
+        active_gen: Option<u64>,
+        pinned_generations: Option<&'a std::collections::HashSet<u64>>,
+    ) -> Self {
         let mut id_set: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         let mut by_path: std::collections::HashMap<&'a str, Option<&'a str>> =
             std::collections::HashMap::new();
@@ -10240,6 +10358,14 @@ impl<'a> KnownIds<'a> {
                     }
                     // Not generation-scoped: not part of any active generation.
                     None => continue,
+                }
+            } else if let Some(pinned) = pinned_generations {
+                if !pinned.is_empty() {
+                    if let Some((_, gen, _)) = crate::parser::ingest::split_scoped_id(id) {
+                        if !pinned.contains(&gen) {
+                            continue; // history, not a live target
+                        }
+                    }
                 }
             }
 
@@ -10271,6 +10397,7 @@ impl<'a> KnownIds<'a> {
             ids: id_set,
             by_path,
             by_ns_path,
+            pinned_generations,
             candidates_cache: std::sync::OnceLock::new(),
         }
     }
@@ -10315,18 +10442,44 @@ impl<'a> KnownIds<'a> {
 
         // A rule target stored without a generation (`ns::path`) names the
         // same logical path in whichever generation is indexed. A generation-
-        // scoped declaration (`ns::G::path`) is pinned when it resolves exactly;
-        // if that exact row is no longer active (superseded generation), remap it
-        // onto the active generation's row for the same logical path (#556).
+        // scoped declaration (`ns::G::path`) keeps its generation: it is pinned
+        // when it resolves exactly, and only a *superseded* one (the row it
+        // names was pruned) is remapped onto the newer row for the same logical
+        // path (#556). A declaration naming a newer or unknown generation is
+        // not superseded and must not silently rebind onto an older row.
         if let Some((namespace, rest)) =
             declared.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
         {
             if !namespace.contains('/') && !declared.starts_with('/') {
-                if let Some((scoped_ns, _, bare)) =
+                if let Some((scoped_ns, declared_gen, bare)) =
                     crate::parser::ingest::split_scoped_id(&declared)
                 {
-                    if let Some(found) = self.by_ns_path.get(&(scoped_ns.as_str(), bare.as_str())) {
-                        return found.map(str::to_string);
+                    match self.by_ns_path.get(&(scoped_ns.as_str(), bare.as_str())) {
+                        Some(Some(found)) => {
+                            let found_gen = crate::parser::ingest::split_scoped_id(found)
+                                .map(|(_, generation, _)| generation);
+                            // A declaration whose own generation is still
+                            // active is not superseded, whatever number the
+                            // found row carries: generation numbers are per
+                            // source, so a higher one may belong to another
+                            // source entirely. Rebinding would point this
+                            // source's edge at that source's row (#632).
+                            if self
+                                .pinned_generations
+                                .is_some_and(|pinned| pinned.contains(&declared_gen))
+                            {
+                                return None;
+                            }
+                            // `None` means the indexed row predates generation
+                            // scoping: there is no generation to compare, so the
+                            // historical remap stands.
+                            if found_gen.map_or(true, |found_gen| declared_gen < found_gen) {
+                                return Some((*found).to_string());
+                            }
+                            return None;
+                        }
+                        Some(None) => return None,
+                        None => {}
                     }
                 } else if let Some(found) = self.by_ns_path.get(&(namespace, rest)) {
                     return found.map(str::to_string);
@@ -18503,19 +18656,14 @@ impl LadybugStore {
             return Ok(None);
         }
         let aliased = if include_quarantine {
-            None
+            Ok(None)
         } else {
             // A qualified read must find the row an older binary wrote bare,
-            // through the same alias the write path uses. A failed alias load
-            // is a read-side miss, not a reason to hide a direct row.
-            match self.resolve_legacy_alias(namespace, id).await {
-                Ok(aliased) => aliased,
-                Err(error) => {
-                    tracing::warn!("legacy alias lookup failed during read: {error}");
-                    None
-                }
-            }
+            // through the same alias the write path uses.
+            self.resolve_legacy_alias(namespace, id).await
         };
+        let alias_error = aliased.as_ref().err().map(|error| format!("{error:#}"));
+        let aliased = aliased.ok().flatten();
         let namespace = namespace.to_string();
         let id = id.to_string();
         let mut candidates = vec![id.clone()];
@@ -18531,16 +18679,7 @@ impl LadybugStore {
                 let query = format!("MATCH (m:Memory) WHERE m.namespace = '{}' AND m.id = '{}' RETURN m.embedding, m.content, m.user_id, m.memory_type, m.agent_name, m.location, m.location_lines, m.metadata", safe_ns, safe_id);
                 let mut result = conn.query(&query)?;
                 let Some(row) = result.next().map(|r| r.row_result()).transpose()? else { continue };
-                let mut vec: Vec<f32> = Vec::new();
-                if let lbug::Value::Array(_, vals) | lbug::Value::List(_, vals) = &row[0] {
-                    for v in vals {
-                        if let lbug::Value::Float(f) = v {
-                            vec.push(*f);
-                        } else if let lbug::Value::Double(d) = v {
-                            vec.push(*d as f32);
-                        }
-                    }
-                }
+                let vec = vector_from_value(&row[0]);
                 let content: String = format!("{}", row[1]);
                 let uid: String = format!("{}", row[2]);
                 let memory_type: String = format!("{}", row[3]);
@@ -18570,10 +18709,33 @@ impl LadybugStore {
                     },
                 )));
             }
-            Ok(None)
+            // A failed alias lookup is only forgiven when the direct row was
+            // found above: turning it into a read miss would be silent.
+            match alias_error {
+                Some(error) => Err(anyhow::anyhow!(
+                    "legacy alias lookup failed during read: {error}"
+                )),
+                None => Ok(None),
+            }
         })
         .await
     }
+}
+
+/// Read a stored embedding cell into a plain vector. The column is `FLOAT[N]`
+/// -- an ARRAY -- but older readers saw a LIST, so both shapes are accepted.
+fn vector_from_value(value: &lbug::Value) -> Vec<f32> {
+    let mut vector: Vec<f32> = Vec::new();
+    if let lbug::Value::Array(_, values) | lbug::Value::List(_, values) = value {
+        for value in values {
+            match value {
+                lbug::Value::Float(f) => vector.push(*f),
+                lbug::Value::Double(d) => vector.push(*d as f32),
+                _ => {}
+            }
+        }
+    }
+    vector
 }
 
 /// Recheck a legacy-shaped address inside the write turn. The owner check can
@@ -18644,15 +18806,19 @@ impl LadybugStore {
         self.guard_first_write()?;
         self.check_data_bearing_identity()?;
 
-        // Reject empty embedding vectors; a real vector is required for
-        // machine‑made records. An all‑zero vector of the correct length is
-        // handled separately (skip the side‑car flip) so the store does not
-        // prematurely mark itself data‑bearing.
-        if vector.is_empty() {
-            anyhow::bail!("empty embedding vector supplied to machine-made record; a non-empty vector is required");
-        }
-
-        let first_write_flip = self.first_write_flip(false);
+        // An empty vector means what an all-zero one means: no embedder
+        // produced it, so the record carries metadata only. Normalizing it to
+        // the store's zero vector keeps this write path in agreement with
+        // `upsert`, which treats `vec![]` the same way (#632).
+        let vector = if vector.is_empty() {
+            vec![0.0; self.dimensions]
+        } else {
+            vector
+        };
+        // A metadata-only record is not embedder output: it must not flip the
+        // sidecar to data-bearing before a real vector lands (#587).
+        let incoming_real = vector.iter().any(|component| *component != 0.0);
+        let first_write_flip = self.first_write_flip(!incoming_real);
 
         let mut payload = payload;
         if payload.metadata.is_object() {
@@ -18691,8 +18857,16 @@ impl LadybugStore {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        // An all-zero vector is metadata only: on an update in place it
+        // preserves whatever embedding the row already holds instead of
+        // erasing a stored real one, the same contract `upsert` keeps (#632).
+        let embedding_assignment = if incoming_real {
+            format!(", m.embedding = {vec_str}")
+        } else {
+            String::new()
+        };
         let update = format!(
-            "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) SET {}, m.embedding = {vec_str}",
+            "MATCH (m:Memory {{id: '{safe_id}', namespace: '{safe_ns}'}}) SET {}{embedding_assignment}",
             fields
                 .iter()
                 .map(|(k, v)| format!("m.{k} = '{v}'"))
@@ -18734,13 +18908,12 @@ impl LadybugStore {
             } else {
                 conn.query(&create)?;
             }
-            // Only flip the sidecar to data‑bearing if the vector is non‑zero.
-            // An all‑zero vector of the correct length is treated as metadata‑only
-            // so the store does not prematurely mark itself data‑bearing before a
-            // real vector lands (#587).
-            let should_flip = !vector.iter().all(|&f| f == 0.0);
-            if should_flip {
-                first_write_flip.flip_store_state_to_data();
+            // Only flip the sidecar to data‑bearing for a real vector. An
+            // all‑zero vector is metadata‑only, so the store does not
+            // prematurely mark itself data‑bearing before a real vector lands
+            // (#587).
+            if incoming_real {
+                first_write_flip.flip_store_state_to_data(false);
             }
             Ok(())
         })
@@ -19362,7 +19535,17 @@ impl VectorStore for LadybugStore {
         payload: MemoryPayload,
     ) -> Result<crate::traits::UpsertReport> {
         // A zero vector carries metadata only: it is not embedder output and
-        // must not record a producer identity (#409 re-review).
+        // must not record a producer identity (#409 re-review). An empty vector
+        // means the same thing as an all-zero one -- no embedder produced it --
+        // so it is normalized to the store's zero vector here rather than
+        // reaching the engine as a width-mismatched embedding. `append_record`
+        // normalizes it identically, so both write paths agree on the input
+        // (#632).
+        let vector = if vector.is_empty() {
+            vec![0.0; self.dimensions]
+        } else {
+            vector
+        };
         let skip_identity = vector.iter().all(|component| *component == 0.0);
         // AC3: canonicalize resolvable targets at write time via KnownIds::resolve.
         // Fetch known symbol ids for this namespace and rewrite unqualified edge
@@ -19441,35 +19624,18 @@ impl VectorStore for LadybugStore {
         };
         // A metadata-only upsert preserves whatever embedding the target row
         // already holds, so when that row is vector-bearing this write still
-        // touches an embedding space: the identity gates must run for it. A
-        // pointer onto a row with no real vector keeps bypassing them, and
-        // must not fail for an unresolvable model (#457 re-review, #523).
-        let preserves_real_vector = if skip_identity {
-            match self.get(&namespace, &id).await? {
-                Some((existing, _)) => existing.iter().any(|component| *component != 0.0),
-                None => false,
-            }
-        } else {
-            false
-        };
-        if !skip_identity || preserves_real_vector {
-            // The same entry point refuses a
-            // write under a serving descriptor different from a
-            // data-bearing store's recorded one — the vector paths that
-            // never init (the fallback CLI's direct upserts) are covered
-            // here rather than at init.
-            self.check_data_bearing_identity()?;
-            // #409: the store's own persisted marker refuses vector work under a
-            // different embedding space even when the sidecar is gone, and
-            // refuses when the marker and sidecar disagree.
-            self.check_embedding_marker_identity().await?;
-        }
-
-        // The first-data flip handle, snapshotted at entry: one clone
-        // moves into the write closure below, so the task that commits
-        // the first real vector write records the transition itself.
-        // Metadata-only zero vectors are not embedder output: they must not
-        // flip the sidecar to data-bearing before real vectors land (#523).
+        // touches an embedding space: the identity gates must run for it. The
+        // decision is re-made inside the write turn below (the row can change
+        // between this preflight and the write); this handle is what the turn
+        // consults.
+        let identity_gate = self.identity_gate();
+        // The first-data flip handle: built here, after the alias probe, so the
+        // store-state snapshot it carries is the one those reads established
+        // (not an entry-time snapshot taken before them). One clone moves into
+        // the write closure below, so the task that commits the first real
+        // vector write records the transition itself. Metadata-only zero
+        // vectors are not embedder output: they must not flip the sidecar to
+        // data-bearing before real vectors land (#523).
         let first_write_flip = self.first_write_flip(skip_identity);
         // #409: the marker write shares that writer turn: it lands before
         // the first vector MERGE, and a failure refuses the upsert with zero
@@ -20043,12 +20209,39 @@ impl VectorStore for LadybugStore {
 
             let vec_str = cypher_float_array(&vector);
 
+            // Re-decide the metadata-only case inside the turn: the row may
+            // have become vector-bearing after the preflight probe, and this
+            // write would then preserve a real embedding without running the
+            // identity gates (#632).
+            let preserves_real_vector = if skip_identity && row_exists {
+                let probe = format!(
+                    "MATCH (m:Memory {{id: '{}', namespace: '{}'}}) RETURN m.embedding LIMIT 1",
+                    safe_id, safe_ns
+                );
+                match conn.query(&probe)?.next().map(|row| row.row_result()).transpose()? {
+                    Some(row) => row
+                        .first()
+                        .map(vector_from_value)
+                        .map_or(false, |vector| vector.iter().any(|value| *value != 0.0)),
+                    None => false,
+                }
+            } else {
+                false
+            };
             // #409: the marker and the row/vector write are one unit. Wrapping
             // them in a transaction means a write failure cannot leave a marker
             // behind in a store that holds no vector from this write.
             conn.query("BEGIN TRANSACTION")?;
             let write = (|| -> Result<()> {
-                first_write_marker.ensure_written_before_first_vector(conn)?;
+                if !skip_identity || preserves_real_vector {
+                    // The same entry point refuses a write under a serving
+                    // descriptor different from a data-bearing store's
+                    // recorded one, and refuses a persisted marker that
+                    // disagrees with it or with the sidecar.
+                    identity_gate.check(conn, false)?;
+                }
+                first_write_marker
+                    .ensure_written_before_first_vector(conn, preserves_real_vector)?;
                 if row_exists {
                     // Update only the row this namespace owns. A foreign row with
                     // the same id was refused above and is never touched.
@@ -20097,7 +20290,7 @@ impl VectorStore for LadybugStore {
             // deadline; the transition must not depend on what the
             // caller observed. Monotonic and idempotent, so a
             // collision-retry re-run of this closure is safe.
-            first_write_flip.flip_store_state_to_data();
+            first_write_flip.flip_store_state_to_data(preserves_real_vector);
 
             // Emit shape warnings after successful row write.
             for w in &shape_warnings {
@@ -21578,11 +21771,19 @@ impl VectorStore for LadybugStore {
             })
             .collect();
         // #487 + #587: mention relinking is gated on the *requested source*
-        // having an active symbol index. A legacy store has no source-scoped
-        // rows, so this is empty and mention rediscovery/cleanup is skipped;
-        // another source's rows must never enable it for this source.
+        // having an active symbol index. Only ingested symbol rows form that
+        // index: a source-scoped rule, task, file or doc section at the active
+        // generation is not a symbol, so it must not arm mention rediscovery or
+        // cleanup (#632). `symbol` is canonical; `code_ast` is its stored alias.
+        // A legacy store has no source-scoped rows, so this is empty and
+        // mention rediscovery/cleanup is skipped; another source's rows must
+        // never enable it for this source.
         let mention_active_paths: std::collections::HashSet<String> = source_memories
             .iter()
+            .filter(|m| {
+                m.payload.user_id == "auto-ingestor"
+                    && matches!(m.payload.memory_type.as_str(), "symbol" | "code_ast")
+            })
             .filter_map(|m| match crate::parser::ingest::split_scoped_id(&m.id) {
                 Some((_, gen, _)) if gen == active_gen => {
                     Some(crate::parser::ingest::logical_path_of(&m.id).to_string())
@@ -21597,8 +21798,19 @@ impl VectorStore for LadybugStore {
         // nothing now. Resolve those by path suffix against the ids that do
         // exist, and leave an ambiguous suffix alone rather than guess. Only the
         // active generation's nodes are reachable: a rule always re-attaches to
-        // this source's published tree, never to a superseded one.
-        let known = KnownIds::active(memories.iter().map(|m| m.id.as_str()), active_gen);
+        // this source's published tree, never to a superseded one. Rows stamped
+        // with another source's key are excluded (#632): generation numbers are
+        // per source, so a namespace-wide index would let another source's rows
+        // at the same generation number satisfy this source's declarations.
+        // Legacy unscoped rows stay in scope, as they always were -- a store
+        // written before rows carried a source key still relinks.
+        let known = KnownIds::active(
+            memories
+                .iter()
+                .filter(|m| row_source_key(&m.payload.metadata).map_or(true, |sk| sk == source_key))
+                .map(|m| m.id.as_str()),
+            active_gen,
+        );
         // The mention candidate index is scoped to the requested source (#587):
         // a rule relinked under one source resolves mentions only against that
         // source's published symbols.
@@ -21611,8 +21823,12 @@ impl VectorStore for LadybugStore {
         // Mention ownership (#587): rows explicitly stamped with another
         // source's key are never rewritten or cleaned by this source's mention
         // pass. Unscoped normative rows stay in scope, as they always were.
+        // Ingested symbol rows are not owners either: they never carry mention
+        // edges and are excluded from rediscovery above, so treating them as
+        // cleanup owners would delete legacy edges nothing regenerates (#632).
         let mention_scope_ids: std::collections::HashSet<String> = memories
             .iter()
+            .filter(|m| m.payload.user_id != "auto-ingestor")
             .filter(|m| row_source_key(&m.payload.metadata).map_or(true, |sk| sk == source_key))
             .map(|m| m.id.clone())
             .collect();
@@ -22750,6 +22966,10 @@ impl VectorStore for LadybugStore {
         let source_key = source_key.to_string();
         self.with_conn(move |conn| Ok(active_generation_of_source(conn, &namespace, &source_key)))
             .await
+    }
+
+    async fn active_generations(&self, namespace: &str) -> Result<std::collections::HashSet<u64>> {
+        self.active_generations_public(namespace).await
     }
 
     async fn generation_nodes(&self, namespace: &str, generation: u64) -> Result<Vec<String>> {
@@ -27009,8 +27229,9 @@ fn write_timeout() -> std::time::Duration {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|s| *s > 0)
         .unwrap_or(30);
-    // MEDIUM 4822961571: cap at 1 year so `Instant::checked_add` in
-    // acquire_cap_lock_exclusive can never overflow when adding this budget.
+    // MEDIUM 4822961571: cap at 1 year so downstream `Instant` arithmetic
+    // (compute_cap_lock_deadline) never sees an absurd budget; the helper still
+    // guards overflow for any other caller.
     std::time::Duration::from_secs(secs.min(86_400 * 365))
 }
 
@@ -29661,7 +29882,7 @@ eurostrata\src\daemon.rs",
 
         let budget = std::time::Duration::from_millis(100);
         let start = std::time::Instant::now();
-        let err = acquire_cap_lock_exclusive(&lock_path, budget)
+        let err = acquire_cap_lock_exclusive(&lock_path, compute_cap_lock_deadline(budget))
             .expect_err("contended cap lock must time out");
         let elapsed = start.elapsed();
 
@@ -29673,6 +29894,79 @@ eurostrata\src\daemon.rs",
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "must not block far past the bound (old bug: indefinite): {elapsed:?}"
+        );
+    }
+
+    /// A zero budget must fail on the first contended try, not spin for one
+    /// sleep interval or wait indefinitely.
+    #[test]
+    fn a_zero_budget_fails_immediately_on_contention() {
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("cap.store-cap.lock");
+        let holder = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&holder).unwrap();
+
+        let start = std::time::Instant::now();
+        let err = acquire_cap_lock_exclusive(
+            &lock_path,
+            compute_cap_lock_deadline(std::time::Duration::ZERO),
+        )
+        .expect_err("a contended zero-budget lock must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "a zero budget must not wait: {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// P3-7: the sidecar is opened with `O_NOFOLLOW`. A symlink planted at the
+    /// predictable lock path must be refused, not followed onto its target.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_cap_lock_is_refused() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("cap.store-cap.lock");
+        let victim = root.path().join("victim");
+        std::fs::write(&victim, b"not a lock").unwrap();
+        symlink(&victim, &lock_path).unwrap();
+
+        let err = acquire_cap_lock_exclusive(
+            &lock_path,
+            compute_cap_lock_deadline(std::time::Duration::from_millis(50)),
+        )
+        .expect_err("a symlinked sidecar must be refused");
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut,
+            "a symlink is an I/O refusal, not contention: {err}"
+        );
+    }
+
+    /// P2-3: only lock contention is reported as a timeout. A path that cannot
+    /// be a lock (a directory) must surface as itself so the caller does not
+    /// retry a condition that can never succeed.
+    #[test]
+    fn a_non_lock_io_error_is_not_reported_as_contention() {
+        let root = tempfile::tempdir().unwrap();
+        let dir_path = root.path().join("cap.store-cap.lock");
+        std::fs::create_dir(&dir_path).unwrap();
+
+        let err = acquire_cap_lock_exclusive(
+            &dir_path,
+            compute_cap_lock_deadline(std::time::Duration::from_millis(50)),
+        )
+        .expect_err("a directory cannot be a lock file");
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut,
+            "a non-lock I/O error must not be labelled busy: {err}"
         );
     }
 
@@ -32166,6 +32460,59 @@ eurostrata\src\daemon.rs",
             .filter(|r| r.id == "ns-a::flag")
             .count();
         assert_eq!(rows, 1, "two puts leave one row");
+    }
+
+    /// #632 J-P3-4/J-P3-15: the machine-record paths agree with `upsert` on
+    /// the empty vector -- `vec![]` means metadata-only (not a zero-length
+    /// embedding), and a metadata-only replace of a vector-bearing row
+    /// preserves the stored embedding instead of erasing it.
+    #[tokio::test]
+    async fn machine_record_writes_preserve_a_stored_embedding_on_metadata_only_updates() {
+        let store = retired_test_store().await;
+        let real = vec![0.25, 0.5, 0.75, 1.0];
+        store
+            .upsert(
+                "ns-a",
+                "ns-a::flag",
+                real.clone(),
+                audit_test_payload("t-real"),
+            )
+            .await
+            .expect("seed a real vector");
+
+        let mut update = audit_test_payload("t-real");
+        update.content = "metadata only".to_string();
+        store
+            .put_record("ns-a", "ns-a::flag", vec![], update)
+            .await
+            .expect("an empty vector is metadata-only, not a width error");
+        let (vector, row) = store
+            .get("ns-a", "ns-a::flag")
+            .await
+            .unwrap()
+            .expect("the row exists");
+        assert_eq!(vector, real, "the stored embedding survives the replace");
+        assert_eq!(row.content, "metadata only", "the metadata did update");
+
+        store
+            .append_record(
+                "ns-a",
+                "ns-a::guard_event::empty",
+                vec![],
+                audit_test_payload("t-empty"),
+            )
+            .await
+            .expect("a new metadata-only row is accepted");
+        let (vector, _) = store
+            .get("ns-a", "ns-a::guard_event::empty")
+            .await
+            .unwrap()
+            .expect("the appended row exists");
+        assert_eq!(
+            vector,
+            vec![0.0; 4],
+            "an empty vector is normalised to the store's width"
+        );
     }
 
     /// An update in place removes the row's mention-detector links (it gets
@@ -35756,20 +36103,30 @@ eurostrata\src\daemon.rs",
         );
     }
 
-    /// #587: write_machine_record (and thus append_record/put_record) rejects
-    /// an empty embedding vector at the entry point.
+    /// #632 J-P3-15: `write_machine_record` treats `vec![]` exactly as
+    /// `upsert` does -- metadata-only, normalised to the store's zero vector --
+    /// rather than rejecting an input the other write path accepts.
     #[tokio::test]
-    async fn write_machine_record_rejects_empty_vector() {
+    async fn write_machine_record_treats_empty_vector_as_metadata_only() {
         let store = retired_test_store().await;
         let payload = retired_test_payload("fact", "agent", json!({}));
-        let err = store
+        store
             .write_machine_record("probe", "mem-1", vec![], payload, false)
             .await
-            .expect_err("empty vector must be rejected");
-        assert!(
-            err.to_string().contains("empty embedding vector"),
-            "unexpected error: {err}"
-        );
+            .expect("an empty vector is metadata-only, not an error");
+        let (vector, fetched) = store.get("probe", "mem-1").await.unwrap().unwrap();
+        assert_eq!(fetched.content, "a fact row");
+        assert_eq!(vector, vec![0.0; 4], "normalised to the store's width");
+        // An empty vector must not flip the sidecar to data-bearing.
+        match store.cached_store_state() {
+            CachedStoreState::Recorded(recorded) => assert!(
+                !recorded.has_data,
+                "an empty vector must leave the sidecar metadata-only"
+            ),
+            // A fresh test store has no sidecar yet: nothing has recorded data.
+            CachedStoreState::FreshUnrecorded => {}
+            _ => panic!("unexpected store state after a metadata-only write"),
+        }
     }
 
     /// #587: an all-zero vector of the correct length is treated as
@@ -35994,6 +36351,152 @@ eurostrata\src\daemon.rs",
             doc.metadata.get("mentions").cloned(),
             mentions_before,
             "another source's mentions metadata must survive src-a's relink"
+        );
+    }
+
+    /// #632 J-P2-1: the mention-relink gate needs an ingested *symbol* row.
+    /// A source-scoped ingested row at the active generation that is not a
+    /// symbol (a doc section, say) must not arm mention rediscovery or cleanup:
+    /// the gate is an index predicate, not merely "some ingestor row from this
+    /// source".
+    #[tokio::test]
+    async fn relink_edges_does_not_arm_mention_relinking_on_a_non_symbol_row() {
+        let store = retired_test_store().await;
+
+        // A src-a ingested row at the active generation that is not a symbol.
+        let scoped = crate::parser::ingest::generation_scoped_id(
+            "probe",
+            1,
+            "src/a.rs#doc_section:not_a_symbol",
+        );
+        store
+            .upsert(
+                "probe",
+                &scoped,
+                vec![0.0; 4],
+                retired_test_payload(
+                    "doc_section",
+                    "auto-ingestor",
+                    json!({ "source_key": "src-a" }),
+                ),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-a", 1).await.unwrap();
+
+        // A normative row, plus a stale mention-detector edge from it to a row
+        // nothing rediscovers. No declaration recreates that pair, so the edge
+        // surviving proves cleanup never ran rather than a replay re-creating it.
+        store
+            .upsert(
+                "probe",
+                "ghost",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                "probe",
+                "doc-a",
+                vec![0.0; 4],
+                retired_test_payload("doc_section", "agent", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store
+            .with_conn(|conn| {
+                conn.query(
+                    "MATCH (a:Memory {id: 'doc-a'}), (b:Memory {id: 'ghost'}) \
+                     CREATE (a)-[:RELATES_TO {extractor: 'mention-detector'}]->(b)",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("plant a stale mention-detector edge");
+
+        store
+            .relink_edges("probe", "src-a")
+            .await
+            .expect("relink on src-a");
+
+        assert!(
+            store
+                .has_edge("probe", "doc-a", "RELATES_TO", "ghost")
+                .await
+                .unwrap(),
+            "a non-symbol source row must not arm mention cleanup"
+        );
+    }
+
+    /// #632 J-P3-7: ingested symbol rows are not mention-cleanup owners.
+    /// They are excluded from mention rediscovery (they never carry mention
+    /// edges), so treating them as owners would delete legacy edges nothing
+    /// regenerates on the first gated relink.
+    #[tokio::test]
+    async fn relink_edges_does_not_clean_mention_edges_owned_by_ingested_symbol_rows() {
+        let store = retired_test_store().await;
+        let sym = crate::parser::ingest::generation_scoped_id(
+            "probe",
+            1,
+            "src/a.rs#functions:helper_symbol",
+        );
+        store
+            .upsert(
+                "probe",
+                &sym,
+                vec![0.0; 4],
+                retired_test_payload("symbol", "auto-ingestor", json!({ "source_key": "src-a" })),
+            )
+            .await
+            .unwrap();
+        store.publish_generation("probe", "src-a", 1).await.unwrap();
+        store
+            .upsert(
+                "probe",
+                "ghost",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({})),
+            )
+            .await
+            .unwrap();
+        // A declaration keeps relink doing real work, so it never takes the
+        // no-work early return before the mention cleanup would run.
+        store
+            .upsert(
+                "probe",
+                "declarer",
+                vec![0.0; 4],
+                retired_test_payload("fact", "agent", json!({ "related_to": ["ghost"] })),
+            )
+            .await
+            .unwrap();
+        store
+            .with_conn({
+                let sym = sym.clone();
+                move |conn| {
+                    conn.query(&format!(
+                        "MATCH (a:Memory {{id: '{sym}'}}), (b:Memory {{id: 'ghost'}}) \
+                         CREATE (a)-[:RELATES_TO {{extractor: 'mention-detector'}}]->(b)"
+                    ))?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("plant a legacy mention edge from the symbol row");
+
+        store
+            .relink_edges("probe", "src-a")
+            .await
+            .expect("relink on src-a");
+
+        assert!(
+            store
+                .has_edge("probe", &sym, "RELATES_TO", "ghost")
+                .await
+                .unwrap(),
+            "an ingested symbol row's mention edges are not this pass's to delete"
         );
     }
 
@@ -54332,7 +54835,13 @@ impl LadybugStore {
         let known = crate::store::ladybug::KnownIds::new(ids.iter().map(|s| s.as_str()));
         let mut mentions =
             crate::mention::detect_mentions(&payload.content, &payload.location, &known);
-        mentions.retain(|m| m != id);
+        // Exclude every spelling the row may be known by: the caller's raw
+        // address, the namespace-canonical address, and the id itself. A
+        // self-mention under any of them must not create an edge to itself.
+        let raw_id = id.to_string();
+        let canonical_id = crate::domain::canonicalize_id_for_namespace(id, namespace)
+            .unwrap_or_else(|_| raw_id.clone());
+        mentions.retain(|m| m != &raw_id && m != &canonical_id && m.as_str() != id);
         if let Some(arr) = payload
             .metadata
             .get("related_to")
@@ -55025,10 +55534,7 @@ impl LadybugStore {
                                     }
                                 }
                                 if let Some(exp_upd) = expected_updated_at {
-                                    let actual_upd = meta
-                                        .get("task")
-                                        .and_then(|t| t.get("updated_at"))
-                                        .and_then(|v| v.as_i64());
+                                    let actual_upd = extract_row_updated_at_epoch(&meta);
                                     if actual_upd != Some(*exp_upd) {
                                         return Err(ActionError::ConflictWithNewerVersion {
                                             receipt_id: row_id.clone(),
@@ -55207,7 +55713,7 @@ impl LadybugStore {
                     // pin the store to this process's embedder.
                     if has_vector {
                         first_write_marker
-                            .ensure_written_before_first_vector(conn)
+                            .ensure_written_before_first_vector(conn, false)
                             .map_err(|e| ActionError::Storage(e.to_string()))?;
                     }
                     for w in &writes {
@@ -55373,7 +55879,7 @@ impl LadybugStore {
                                 "transaction commit failed: {e}"
                             ))));
                         }
-                        first_write_flip.flip_store_state_to_data();
+                        first_write_flip.flip_store_state_to_data(false);
                         Ok(Ok(effective_write_ids))
                     }
                     Err(action_err) => {
@@ -64457,6 +64963,64 @@ mod store_identity {
             .await
             .expect("a zero-vector batch embeds nothing and is not gated by a conflicting marker");
         assert_eq!(row_count(&store).await, 2, "the metadata row landed");
+    }
+
+    /// The resolve-before-probe ordering in `upsert` (#632 D-P2-1): a
+    /// metadata-only write addressed by a canonical id that aliases a legacy
+    /// row holding a real vector must still run the identity gates. A probe
+    /// that ran before the alias resolution would read the canonical id, find
+    /// nothing, decide there is no vector to preserve, and skip the marker
+    /// check -- and the in-turn alias resolution would then update the legacy
+    /// row under a marker that belongs to another embedding space.
+    #[tokio::test]
+    async fn a_metadata_only_upsert_through_an_alias_is_gated_by_a_conflicting_marker() {
+        let fx = fixture("alias-probe-order");
+        seeded_store(&fx, "legacy-row", "owner").await;
+        std::fs::remove_file(crate::model_choice::store_state_path(&fx.db))
+            .expect("lose the sidecar so only the marker carries identity");
+
+        let store = open(&fx, "NomicEmbedTextV15");
+        store.init("probe").await.expect("open under another model");
+        store
+            .with_conn(|conn| {
+                conn.query(
+                    "MERGE (a:LegacyIdAlias {canonical_id: 'probe::canonical'}) \
+                     ON CREATE SET a.id = 'legacy-row', a.namespace = 'probe'",
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("record the alias");
+        // The alias map is cached per process and loaded at init, before the
+        // row above existed; bump the epoch as another handle's publication
+        // would, so the next lookup revalidates instead of trusting the cache.
+        LEGACY_ALIAS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+
+        let (before_vector, before_payload) = store
+            .get("probe", "legacy-row")
+            .await
+            .expect("read the legacy row")
+            .expect("it exists");
+        let error = store
+            .upsert("probe", "probe::canonical", vec![], payload("owner"))
+            .await
+            .expect_err("a preserved real vector is still gated by the marker");
+        assert!(
+            format!("{error:#}").contains("marker"),
+            "the refusal names the marker: {error:#}"
+        );
+
+        let (after_vector, after_payload) = store
+            .get("probe", "legacy-row")
+            .await
+            .expect("read the legacy row again")
+            .expect("it still exists");
+        assert_eq!(before_vector, after_vector, "the embedding is preserved");
+        assert_eq!(
+            before_payload.content, after_payload.content,
+            "and the refused write touched no field"
+        );
+        assert_eq!(row_count(&store).await, 1, "no second row is created");
     }
 
     #[tokio::test]
