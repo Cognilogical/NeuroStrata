@@ -19147,17 +19147,18 @@ exit 0
         // Dedupe removes the duplicate a-task/old-wire entry.
         assert_eq!(rulings.len(), 3, "{read}");
         // Tie-break at same timestamp: task_id asc, then note asc.
-        assert_eq!(rulings[0]["task_id"], json!(a));
-        assert_eq!(
-            rulings[0]["note"],
-            json!("Owner: decided to allow canary rollout")
-        );
-        assert_eq!(rulings[1]["task_id"], json!(a));
-        assert_eq!(
-            rulings[1]["note"],
-            json!("Owner: decided to keep the old wire format")
-        );
-        assert_eq!(rulings[2]["task_id"], json!(b));
+        // Generated IDs are random, so derive the expected order from the
+        // actual IDs using the same (task_id, note) ordering.
+        let mut expected = vec![
+            (a.clone(), "Owner: decided to allow canary rollout"),
+            (a.clone(), "Owner: decided to keep the old wire format"),
+            (b.clone(), "Owner: decided to keep the old wire format"),
+        ];
+        expected.sort();
+        for (i, (task_id, note)) in expected.iter().enumerate() {
+            assert_eq!(rulings[i]["task_id"], json!(task_id), "{read}");
+            assert_eq!(rulings[i]["note"], json!(note), "{read}");
+        }
         // P3-2: string stamp normalized to RFC3339 seconds form.
         for r in rulings {
             let at = r["at"].as_str().expect("at string");
