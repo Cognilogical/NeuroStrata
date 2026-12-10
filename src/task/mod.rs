@@ -6631,39 +6631,48 @@ pub(crate) async fn claim_into(
             };
             let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by {} (session '{}') and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason and holder_session_id '{}'.",
+                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).",
                 task.id,
-                holder_assignee,
-                row_holder,
                 clock,
                 age.unwrap_or(0),
                 clock,
-                gate::STALE_AFTER_SECS / 60,
-                current_holder
+                gate::STALE_AFTER_SECS / 60
             )));
         }
         KernelClaimDecision::RefuseTakeoverWithoutReason => {
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by {} (session '{}') and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and holder_session_id '{}'.",
-                task.id, holder_assignee, current_holder, current_holder
+                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and the holder_session_id supplied by the owner (not disclosed here).",
+                task.id
             )));
         }
         KernelClaimDecision::RefuseTakeoverHolderChanged => {
             let named = takeover.and_then(|t| t.holder).unwrap_or("");
             return Ok(ClaimOutcome::Refused(if named.trim().is_empty() {
                 format!(
-                    "ERROR: task {} is claimed by {} (session '{}') and that claim is live. A takeover names the session it replaces: pass holder_session_id '{}' if that is the session the owner says is gone.",
-                    task.id, holder_assignee, current_holder, current_holder
+                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces: pass holder_session_id as supplied by the owner (not disclosed here) if that is the session the owner says is gone.",
+                    task.id
                 )
             } else {
                 format!(
-                    "ERROR: task {} is now held by {} (session '{}'), not by session '{}' that this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.",
-                    task.id, holder_assignee, current_holder, named
+                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.",
+                    task.id
                 )
             }));
         }
         KernelClaimDecision::TakeoverStaleHolder | KernelClaimDecision::ExplicitTakeover => {
             let explicit = decision == KernelClaimDecision::ExplicitTakeover;
+            // #672 P1-B: a live-claim takeover requires authenticated
+            // admin/owner authority; caller-supplied args alone are not enough.
+            if explicit {
+                let p = crate::server::current_authenticated_principal();
+                let p = p.trim();
+                if p != "admin" && p != "owner" {
+                    return Ok(ClaimOutcome::Refused(format!(
+                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).",
+                        task.id
+                    )));
+                }
+            }
             let why = takeover.map_or("", |t| t.reason);
             let stale = match (&read, row_holder.is_empty()) {
                 (_, false) => row_holder.clone(),
@@ -14494,7 +14503,8 @@ exit 0
             let id = id.clone();
             async move {
                 handle_task_update(
-                    json!({ "namespace": "MyProj", "id": id, "status": "open" }),
+                    json!({ "namespace": "MyProj", "id": id,
+                "session_id": "s-compact", "status": "open" }),
                     emb(),
                     store,
                 )
@@ -15986,7 +15996,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "status": "done" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "status": "done" }),
             emb(),
             store.clone(),
         )
@@ -16005,7 +16016,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "3 of 5: parser done" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "3 of 5: parser done" }),
             emb(),
             store.clone(),
         )
@@ -16028,7 +16040,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "Owner: reply only, filed #465" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "Owner: reply only, filed #465" }),
             emb(),
             store.clone(),
         )
@@ -16047,7 +16060,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "owner said skip the rerun" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "owner said skip the rerun" }),
             emb(),
             store.clone(),
         )
@@ -16087,6 +16101,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "note": "Owner: no need to wait for fork CI; builds are slow"
             }),
             emb(),
@@ -16500,7 +16515,8 @@ exit 0
         let note = "Owner said skip the rerun; fork CI is enough";
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": note }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": note }),
             emb(),
             store,
         )
@@ -16540,7 +16556,8 @@ exit 0
         let reply = tokio::time::timeout(
             RULING_SEARCH_TIMEOUT + std::time::Duration::from_secs(5),
             handle_task_update(
-                json!({ "namespace": "MyProj", "id": id, "note": note }),
+                json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": note }),
                 emb(),
                 store,
             ),
@@ -16612,7 +16629,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "3 of 5: parser done" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "3 of 5: parser done" }),
             emb(),
             store.clone(),
         )
@@ -16630,7 +16648,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "still here" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "still here" }),
             emb(),
             store.clone(),
         )
@@ -16680,7 +16699,8 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "status": "canceled" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "status": "canceled" }),
             emb(),
             store.clone(),
         )
@@ -16702,6 +16722,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "title": "Fix LadybugDB parallel-test mmap flake (smaller test buffer pool)",
             }),
             emb(),
@@ -16758,7 +16779,8 @@ exit 0
         // A rename that skipped the re-embed would leave search matching the
         // old title, so the embedder is on the critical path.
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": "the new words" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": "the new words" }),
             Arc::new(FailEmbedder),
             store.clone(),
         )
@@ -16776,7 +16798,8 @@ exit 0
 
         // The same call with a working embedder moves the vector too.
         handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": "the new words" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": "the new words" }),
             emb(),
             store.clone(),
         )
@@ -16794,7 +16817,8 @@ exit 0
 
         for blank in ["", "   ", "\n\t "] {
             let reply = handle_task_update(
-                json!({ "namespace": "MyProj", "id": id, "title": blank }),
+                json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": blank }),
                 emb(),
                 store.clone(),
             )
@@ -16883,7 +16907,8 @@ exit 0
         let too_long = "x".repeat(MAX_TITLE + 1);
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": too_long.clone() }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": too_long.clone() }),
             emb(),
             store.clone(),
         )
@@ -16905,7 +16930,8 @@ exit 0
         // Exactly at the limit is legal on both paths.
         let at_limit = "y".repeat(MAX_TITLE);
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": at_limit.clone() }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": at_limit.clone() }),
             emb(),
             store.clone(),
         )
@@ -16920,7 +16946,8 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": "the work" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": "the work" }),
             emb(),
             store.clone(),
         )
@@ -17747,7 +17774,8 @@ exit 0
         };
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": format!("Handoff: push with {key}") }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": format!("Handoff: push with {key}") }),
             emb(),
             store.clone(),
         )
@@ -17761,7 +17789,8 @@ exit 0
         assert!(!history().await.contains(key), "no raw secret in history");
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": "Handoff: run the suite" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": "Handoff: run the suite" }),
             emb(),
             store.clone(),
         )
@@ -17857,7 +17886,8 @@ exit 0
 
         // A secret in a rename is redacted; the stored title replaces it.
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "title": format!("rotate {key} now") }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "title": format!("rotate {key} now") }),
             emb(),
             store.clone(),
         )
@@ -17875,6 +17905,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": "rotated",
                 "memory": { "content": "rotate credentials on a schedule" },
                 "follow_up_tasks": [{ "title": "audit", "description": format!("check {key}") }],
@@ -18146,8 +18177,8 @@ exit 0
             "refusal must name the holder"
         );
         assert!(
-            stolen.contains("ses_old"),
-            "refusal must name the holding session id"
+            !stolen.contains("ses_old"),
+            "refusal must not leak the raw holder session id: {stolen}"
         );
 
         // Without the resolution note the unblock is refused: it is the
@@ -18252,7 +18283,16 @@ exit 0
         )
         .await;
         assert!(second.starts_with("ERROR: task"), "{}", second);
-        assert!(second.contains("claimed by agent-a"), "{}", second);
+        assert!(
+            second.contains("claimed by the current holder"),
+            "{}",
+            second
+        );
+        assert!(
+            !second.contains("ses_a"),
+            "must not leak holder session id: {}",
+            second
+        );
         assert!(second.contains("duplicate work"), "{}", second);
 
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
@@ -18293,8 +18333,13 @@ exit 0
             .expect("the loser replied");
         assert!(loser.starts_with("ERROR: task"), "{}", loser);
         assert!(
-            loser.contains("claimed by agent-"),
-            "the loser is told who holds the task: {}",
+            loser.contains("claimed by the current holder"),
+            "the loser is told the task is held: {}",
+            loser
+        );
+        assert!(
+            !loser.contains("ses_a") && !loser.contains("ses_b"),
+            "loser must not leak holder session id: {}",
             loser
         );
 
@@ -18780,7 +18825,8 @@ exit 0
     /// Adds `note` to task `id`, dated `days_ago` days back.
     async fn add_dated_note(store: &Arc<dyn VectorStore>, id: &str, note: &str, days_ago: i64) {
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": note }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": note }),
             emb(),
             store.clone(),
         )
@@ -19331,6 +19377,26 @@ exit 0
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
         }
+        // F2: sessionless callers cannot bypass a live other-held claim. Default
+        // to the holder session when the test did not specify one. An explicit
+        // null means "no session" (used by sessionless-bypass tests).
+        if args.get("session_id").is_some_and(Value::is_null) {
+            args.as_object_mut().unwrap().remove("session_id");
+        } else if args.get("session_id").is_none() {
+            if let Ok((task, _)) = load_task(store, "MyProj", id).await {
+                if let Some(sid) = task
+                    .payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("claim"))
+                    .and_then(|c| c.get("holder"))
+                    .and_then(|h| h.get("session_id"))
+                    .and_then(Value::as_str)
+                {
+                    args["session_id"] = json!(sid);
+                }
+            }
+        }
         handle_task_update(args, emb(), store.clone()).await
     }
 
@@ -19343,6 +19409,26 @@ exit 0
                                "memory": { "content": "the lesson of this work" } });
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
+        }
+        // F2: sessionless callers cannot bypass a live other-held claim. Default
+        // to the holder session when the test did not specify one. An explicit
+        // null means "no session" (used by sessionless-bypass tests).
+        if args.get("session_id").is_some_and(Value::is_null) {
+            args.as_object_mut().unwrap().remove("session_id");
+        } else if args.get("session_id").is_none() {
+            if let Ok((task, _)) = load_task(store, "MyProj", id).await {
+                if let Some(sid) = task
+                    .payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("claim"))
+                    .and_then(|c| c.get("holder"))
+                    .and_then(|h| h.get("session_id"))
+                    .and_then(Value::as_str)
+                {
+                    args["session_id"] = json!(sid);
+                }
+            }
         }
         handle_task_complete(args, emb(), store.clone(), None, quiet_bus()).await
     }
@@ -19439,6 +19525,13 @@ exit 0
         }
 
         let reason = "owner: session A's process was killed";
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _g = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let took = claim_with(
             &store,
             &id,
@@ -19446,6 +19539,11 @@ exit 0
             json!({ "takeover": true, "reason": reason, "holder_session_id": "ses_a" }),
         )
         .await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        drop(_g);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "in_progress", "{task}");
@@ -19472,6 +19570,98 @@ exit 0
         );
     }
 
+    /// #672 P1-B: caller-supplied takeover args alone do not authorize a
+    /// live-claim takeover; an authenticated admin/owner principal is required.
+    #[tokio::test]
+    async fn live_takeover_requires_authenticated_admin_owner() {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _g = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+
+        // (a) unprivileged caller guessing the holder id is refused.
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        let refused = claim_with(
+            &store,
+            &id,
+            "ses_b",
+            json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+        )
+        .await;
+        assert!(refused.starts_with("ERROR"), "{refused}");
+        assert!(refused.contains("admin/owner authority"), "{refused}");
+        assert!(
+            !refused.contains("ses_a"),
+            "refusal must not leak holder id: {refused}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+
+        // (b) authorized principal with the same args succeeds.
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let took = claim_with(
+            &store,
+            &id,
+            "ses_b",
+            json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+        )
+        .await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        drop(_g);
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+    }
+
+    /// #672 P1-B / #723: a request delegated as `alice` must not inherit the
+    /// daemon's `admin` base principal for the takeover gate. The MCP entrypoint
+    /// scopes the delegated identity, and `claim_into` must read that scoped
+    /// principal rather than the process/config one.
+    #[tokio::test]
+    async fn delegated_principal_cannot_take_over_a_live_claim() {
+        let _env = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+
+        let refused = crate::server::with_authenticated_principal_for_test(
+            "alice",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+            ),
+        )
+        .await;
+
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        drop(_env);
+        assert!(refused.starts_with("ERROR"), "{refused}");
+        assert!(refused.contains("admin/owner authority"), "{refused}");
+        assert!(
+            !refused.contains("ses_a"),
+            "refusal must not leak holder id: {refused}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+    }
+
     /// The owner says session A is gone; two takeovers act on that word. The
     /// first replaces A; the second, late or retried, still names A and must
     /// not evict the session that took the claim since.
@@ -19482,7 +19672,13 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
         let replace_a = json!({ "takeover": true, "reason": "owner: A was killed",
                                 "holder_session_id": "ses_a" });
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let first = claim_with(&store, &id, "ses_b", replace_a.clone()).await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
         assert!(!first.starts_with("ERROR"), "{first}");
         let before = stored_task(&store, &id).await;
         assert_eq!(before["claim"]["holder"]["session_id"], "ses_b", "{before}");
@@ -19490,8 +19686,12 @@ exit 0
         let late = claim_with(&store, &id, "ses_c", replace_a).await;
         assert!(late.starts_with("ERROR"), "{late}");
         assert!(
-            late.contains("ses_b") && late.contains("ses_a"),
-            "names who holds it now and whom the takeover named: {late}"
+            late.contains("claim changed hands"),
+            "refusal explains the takeover names a stale holder: {late}"
+        );
+        assert!(
+            !late.contains("ses_a") && !late.contains("ses_b"),
+            "refusal must not leak holder session ids: {late}"
         );
         let after = stored_task(&store, &id).await;
         assert_eq!(after["claim"], before["claim"], "{after}");
@@ -19505,7 +19705,10 @@ exit 0
         )
         .await;
         assert!(unnamed.starts_with("ERROR"), "{unnamed}");
-        assert!(unnamed.contains("holder_session_id 'ses_b'"), "{unnamed}");
+        assert!(
+            unnamed.contains("holder_session_id") && !unnamed.contains("ses_b"),
+            "refusal asks for holder_session_id but must not leak it: {unnamed}"
+        );
         assert_eq!(stored_task(&store, &id).await["claim"], before["claim"]);
     }
 
@@ -19515,6 +19718,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let took = claim_with(
             &store,
             &id,
@@ -19523,6 +19728,10 @@ exit 0
                     "holder_session_id": "ses_a" }),
         )
         .await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert!(!task.to_string().contains(secret), "{task}");
@@ -19555,7 +19764,11 @@ exit 0
             )
             .await;
             assert!(refused.starts_with("ERROR"), "expected ERROR refusal");
-            assert!(refused.contains("ses_a"), "names the holder");
+            assert!(refused.contains("is held by"), "names the holder");
+            assert!(
+                !refused.contains("ses_a"),
+                "must not leak holder session id"
+            );
             assert!(refused.contains("last seen"), "names last seen age");
             assert!(
                 refused.contains("stale") && refused.contains("takeover"),
@@ -19618,7 +19831,11 @@ exit 0
         let refused = complete_with(&store, &id, json!({ "session_id": "ses_b" }))
             .await
             .expect_err("another session may not complete");
-        assert!(refused.contains("ses_a"), "names the holder");
+        assert!(refused.contains("is held by"), "names the holder");
+        assert!(
+            !refused.contains("ses_a"),
+            "must not leak holder session id"
+        );
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "in_progress", "{task}");
         assert!(task["claim"]["ended"].is_null(), "{task}");
@@ -19685,11 +19902,18 @@ exit 0
         let refused = complete_with(&store, &id, own_id.clone())
             .await
             .expect_err("under its own id the child is another session");
-        assert!(refused.contains("is held by"), "names holder refusal");
-        // The refusal names the holder's session: a takeover needs it.
         assert!(
-            refused.contains("holder_session_id 'ses_oc_top'"),
-            "names holder_session_id"
+            refused.contains("current holder"),
+            "names holder refusal: {refused}"
+        );
+        // F1: the refusal must not leak the holder session id.
+        assert!(
+            !refused.contains("ses_oc_top"),
+            "refusal must not leak holder session id: {refused}"
+        );
+        assert!(
+            refused.contains("holder_session_id"),
+            "refusal still tells the caller what to supply: {refused}"
         );
         let stamped = json!({ "session_id": "ses_oc_top", "agent_id": "ses_oc_child" });
         complete_with(&store, &id, stamped.clone())
@@ -19705,19 +19929,28 @@ exit 0
             args
         };
         let refused = update_with(&store, &other, with_status(own_id)).await;
-        assert!(refused.contains("is held by"), "names holder refusal");
+        assert!(
+            refused.contains("current holder"),
+            "names holder refusal: {refused}"
+        );
+        assert!(
+            !refused.contains("ses_oc_top"),
+            "refusal must not leak holder session id: {refused}"
+        );
         let blocked = update_with(&store, &other, with_status(stamped)).await;
         assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
         assert_eq!(stored_task(&store, &other).await["status"], "blocked");
     }
 
     #[tokio::test]
-    async fn a_call_without_a_session_is_unchanged() {
+    async fn a_call_without_a_session_cannot_bypass_a_live_holder() {
         let store = store_with_namespace("MyProj").await;
         for session in [None, Some(""), Some("unknown")] {
             let with_session = |mut args: Value| {
-                if let Some(s) = session {
-                    args["session_id"] = json!(s);
+                match session {
+                    Some(s) => args["session_id"] = json!(s),
+                    // explicit null => "no session" (update_with/complete_with strip it)
+                    None => args["session_id"] = Value::Null,
                 }
                 args
             };
@@ -19729,15 +19962,30 @@ exit 0
                 with_session(json!({ "status": "blocked", "note": "waits" })),
             )
             .await;
-            assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
-            assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+            assert!(
+                blocked.contains("current holder") || blocked.contains("is held by"),
+                "sessionless caller must not bypass holder: {blocked}"
+            );
+            assert!(
+                !blocked.contains("ses_a"),
+                "refusal must not leak holder session id: {blocked}"
+            );
+            assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
 
             let id = create_task(&store, "MyProj", "other work", 2).await;
             claim_as(&store, &id, "ses_a").await;
-            complete_with(&store, &id, with_session(json!({})))
+            let err = complete_with(&store, &id, with_session(json!({})))
                 .await
-                .expect("a call without a session completes");
-            assert_eq!(stored_task(&store, &id).await["status"], "done");
+                .expect_err("sessionless caller must not complete another holder's task");
+            assert!(
+                err.contains("current holder") || err.contains("is held by"),
+                "{err}"
+            );
+            assert!(
+                !err.contains("ses_a"),
+                "refusal must not leak holder session id: {err}"
+            );
+            assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
         }
     }
 
@@ -20168,7 +20416,14 @@ exit 0
 
         let refused = claim_as(&store, &id, "ses_b").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(refused.contains("claimed by agent-a"), "{refused}");
+        assert!(
+            refused.contains("claimed by the current holder"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("ses_a"),
+            "must not leak holder session id: {refused}"
+        );
         assert_eq!(stored_task(&store, &id).await, before);
 
         edit_task(&store, &id, |t| t["updated_at"] = stamp_secs_ago(2 * 3600)).await;
@@ -20204,7 +20459,14 @@ exit 0
         .await;
         let refused = claim_as(&store, &id, "ses_b").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(refused.contains("claimed by agent-c"), "{refused}");
+        assert!(
+            refused.contains("claimed by the current holder"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("ses_c"),
+            "must not leak holder session id: {refused}"
+        );
         let repeat: Value = serde_json::from_str(&claim_as(&store, &id, "ses_c").await).unwrap();
         assert_eq!(
             repeat["note"], "already claimed by this session",
@@ -20292,7 +20554,14 @@ exit 0
         let before = stored_task(&store, &id).await;
         let refused = claim_as(&store, &id, "unknown").await;
         assert!(refused.starts_with("ERROR:"), "{refused}");
-        assert!(refused.contains("claimed by agent-ses_a"), "{refused}");
+        assert!(
+            refused.contains("claimed by the current holder"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("ses_a"),
+            "must not leak holder session id: {refused}"
+        );
         assert_eq!(stored_task(&store, &id).await, before);
 
         // Another session's note keeps the row fresh, but the lease expired.
@@ -20374,7 +20643,8 @@ exit 0
         let note = "Checked the parser against the fixture; the writer is next. ".repeat(17);
         for step in 0..44 {
             handle_task_update(
-                json!({ "namespace": "MyProj", "id": id, "note": format!("{step}: {note}") }),
+                json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": format!("{step}: {note}") }),
                 emb(),
                 store.clone(),
             )
@@ -20387,7 +20657,8 @@ exit 0
 
         // task_update: the entry it wrote, and the count.
         let text = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "note": format!("44: {note}") }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "note": format!("44: {note}") }),
             emb(),
             store.clone(),
         )
@@ -20457,7 +20728,7 @@ exit 0
             .await
             .unwrap();
         let text = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "reason": "lesson extracted" }),
+            json!({ "namespace": "MyProj", "id": id, "reason": "lesson extracted", "session_id": "ses_b" }),
             emb(),
             store.clone(),
             None,
@@ -20506,7 +20777,7 @@ exit 0
         };
 
         let noted =
-            update(json!({ "namespace": "MyProj", "id": id, "note": "3 of 5: parser done" })).await;
+            update(json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "note": "3 of 5: parser done" })).await;
         let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
         let history = payload.metadata["task"]["history"].as_array().unwrap();
         assert_eq!(noted["appended"], history[1], "the stored entry: {noted}");
@@ -20515,7 +20786,7 @@ exit 0
 
         // A transition writes one entry too.
         let blocked = update(json!({
-            "namespace": "MyProj", "id": id, "status": "blocked", "note": "waiting on review"
+            "namespace": "MyProj", "id": id, "session_id": "ses_a", "status": "blocked", "note": "waiting on review"
         }))
         .await;
         assert_eq!(blocked["appended"]["from"], json!("in_progress"));
@@ -20524,7 +20795,10 @@ exit 0
         assert_eq!(blocked["task"]["history_count"], json!(3));
 
         // A change that writes no history entry says so.
-        let reprioritized = update(json!({ "namespace": "MyProj", "id": id, "priority": 0 })).await;
+        let reprioritized = update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a", "priority": 0 }),
+        )
+        .await;
         assert!(
             reprioritized.get("appended") == Some(&Value::Null),
             "{reprioritized}"
@@ -23441,7 +23715,7 @@ exit 0
         claim(&store, &id).await;
 
         let err = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id }),
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a" }),
             emb(),
             store.clone(),
             None,
@@ -23500,7 +23774,7 @@ exit 0
             .expect("create obligation receipt");
 
         let err = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id }),
+            json!({ "namespace": "MyProj", "id": id, "session_id": "ses_a" }),
             emb(),
             store.clone(),
             None,
@@ -23620,7 +23894,8 @@ exit 0
             .unwrap();
 
         let reply = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "reason": "lesson extracted" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "lesson extracted" }),
             emb(),
             store.clone(),
             None,
@@ -23653,6 +23928,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id_retired,
+                "session_id": "ses_a",
                 "reason": "done",
                 "link_memory_id": retired_mem
             }),
@@ -23686,6 +23962,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id_superseded,
+                "session_id": "ses_a",
                 "reason": "done",
                 "link_memory_id": superseded_mem
             }),
@@ -23712,6 +23989,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id_inline,
+                "session_id": "ses_a",
                 "reason": "done",
                 "memory": {
                     "content": "inline superseded lesson",
@@ -23820,11 +24098,25 @@ exit 0
     }
 
     async fn complete_with_lesson(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        // Complete as the claim holder when present (F2: sessionless callers
+        // cannot bypass a live holder).
+        let (task, _) = load_task(store, "MyProj", id).await.unwrap();
+        let session_id = task
+            .payload
+            .metadata
+            .get("task")
+            .and_then(|t| t.get("claim"))
+            .and_then(|c| c.get("holder"))
+            .and_then(|h| h.get("session_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("ses_test")
+            .to_string();
         let reply = handle_task_complete(
             json!({
                 "namespace": "MyProj",
                 "id": id,
                 "reason": "shipped",
+                "session_id": session_id,
                 "memory": { "content": "the lesson of this work" }
             }),
             emb(),
@@ -23981,6 +24273,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "link_memory_id": "myproj::lesson-1",
             }),
             emb(),
@@ -24040,7 +24333,8 @@ exit 0
         // FailEmbedder would fail the test if anything re-embedded the task
         // title or the linked memory on this path.
         let reply = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "link_memory_id": mem_id }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "link_memory_id": mem_id }),
             Arc::new(FailEmbedder),
             store.clone(),
             None,
@@ -24112,7 +24406,7 @@ exit 0
         claim(&store, &link_task).await;
         let link_id = put_decision(&store, "fact", "link target", stamp.clone()).await;
         let reply = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": link_task, "link_memory_id": link_id }),
+            json!({ "namespace": "MyProj", "id": link_task, "session_id": "ses_a", "link_memory_id": link_id }),
             emb(),
             store.clone(),
             None,
@@ -24140,6 +24434,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": exact_task,
+                "session_id": "ses_a",
                 "memory": { "content": exact_content }
             }),
             emb(),
@@ -24172,6 +24467,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": semantic_task,
+                "session_id": "ses_a",
                 "memory": { "content": "a paraphrased lesson" }
             }),
             emb(),
@@ -24204,6 +24500,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": "shipped",
                 "memory": { "content": "tasks are memories; done needs an extraction" }
             }),
@@ -24265,6 +24562,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": {
                     "content": "the lesson the task taught",
                     "memory_type": "rule",
@@ -24319,6 +24617,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": "shipped",
                 "memory": {
                     "content": "a lesson whose edge is malformed",
@@ -24394,6 +24693,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": {
                     "content": "the lesson the task taught",
                     "metadata": { "domain": "storage" }
@@ -24436,6 +24736,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "register_domain": true,
                 "memory": {
                     "content": "the lesson the task taught",
@@ -24471,6 +24772,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "metadata-less lesson" }
             }),
             emb(),
@@ -24516,6 +24818,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": "shipped",
                 "memory": { "content": "tasks are memories; done needs an extraction" }
             }),
@@ -24907,7 +25210,8 @@ exit 0
         let (bus, seen) = recording_bus();
 
         let err = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "reason": "shipped" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "reason": "shipped" }),
             emb(),
             store.clone(),
             None,
@@ -24973,7 +25277,8 @@ exit 0
         let (bus, seen) = recording_bus();
 
         handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "link_memory_id": mem_id }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "link_memory_id": mem_id }),
             emb(),
             store.clone(),
             None,
@@ -25002,6 +25307,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "use ghp_aaaabbbbccccdddd to push" }
             }),
             emb(),
@@ -25078,6 +25384,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "note": format!("deployed with {token}"),
             }),
             emb(),
@@ -25107,6 +25414,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "a clean lesson worth keeping" },
                 "follow_up_tasks": [
                     { "title": "clean child" },
@@ -25213,6 +25521,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "blocked_by": [format!("myproj-{token}")],
             }),
             emb(),
@@ -25242,6 +25551,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": format!("shipped with {token}"),
                 "memory": { "content": "a clean lesson worth keeping" },
             }),
@@ -25318,6 +25628,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "a clean lesson worth keeping", "memory_type": token },
             }),
             emb(),
@@ -25346,6 +25657,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": format!("TODO: follow up with {token}") },
             }),
             emb(),
@@ -25425,6 +25737,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "note": "deployed through the release pipeline",
                 "add_labels": ["release"],
             }),
@@ -25475,6 +25788,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "reason": "shipped through the release pipeline",
                 "memory": { "content": "clean content passes every task surface" },
                 "follow_up_tasks": [{ "title": "clean follow-up" }],
@@ -25879,6 +26193,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "a clean lesson worth keeping" },
                 "follow_up_tasks": [
                     { "title": "clean child" },
@@ -26122,6 +26437,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": parent,
+                "session_id": "ses_a",
                 "memory": { "content": "lesson from the parent" },
                 "follow_up_tasks": [{ "title": "child work" }],
             }),
@@ -26141,6 +26457,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": parent,
+                "session_id": "ses_a",
                 "status": "open",
                 "note": "regression: reopened parent",
             }),
@@ -26181,7 +26498,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim(&store, &id).await;
         handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "memory": { "content": "lesson" } }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "memory": { "content": "lesson" } }),
             emb(),
             store.clone(),
             None,
@@ -26191,7 +26509,8 @@ exit 0
         .unwrap();
 
         let err = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "memory": { "content": "again" } }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "memory": { "content": "again" } }),
             emb(),
             store.clone(),
             None,
@@ -26636,7 +26955,8 @@ exit 0
         claim(&store, &id).await;
 
         let reply = handle_task_update(
-            json!({ "namespace": "MyProj", "id": id, "status": "open" }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "status": "open" }),
             emb(),
             store.clone(),
         )
@@ -27215,7 +27535,8 @@ exit 0
         let mock = Arc::new(crate::guard::testkit::MockStore::new());
         let store: Arc<dyn VectorStore> = mock.clone();
         let reply = handle_task_update(
-            json!({ "namespace": "probe", "id": id, "note": "touch" }),
+            json!({ "namespace": "probe", "id": id,
+                "session_id": "ses_a", "note": "touch" }),
             emb(),
             store,
         )
@@ -28609,6 +28930,7 @@ exit 0
             json!({
                 "namespace": token,
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "a clean lesson worth keeping" },
             }),
             emb(),
@@ -28633,6 +28955,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": {
                     "content": "a clean lesson worth keeping",
                     "metadata": { token: "clean value" },
@@ -28745,6 +29068,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": parent,
+                "session_id": "ses_a",
                 "memory": { "content": "a lesson worth keeping" },
             }),
             emb(),
@@ -29020,7 +29344,8 @@ exit 0
         let store: Arc<dyn VectorStore> = Arc::new(fault);
 
         let completion = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "link_memory_id": mem_id }),
+            json!({ "namespace": "MyProj", "id": id,
+                "session_id": "ses_a", "link_memory_id": mem_id }),
             emb(),
             store,
             None,
@@ -29071,6 +29396,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": id,
+                "session_id": "ses_a",
                 "memory": { "content": "a lesson worth keeping" },
             }),
             emb(),
@@ -29142,7 +29468,7 @@ exit 0
         let canonical_lock = claim_lock(&id);
         let held = canonical_lock.lock().await;
         let mut completion = Box::pin(handle_task_complete(
-            json!({ "namespace": "MyProj", "id": variant, "link_memory_id": mem_id }),
+            json!({ "namespace": "MyProj", "id": variant, "session_id": "ses_a", "link_memory_id": mem_id }),
             emb(),
             store.clone(),
             None,
@@ -29176,6 +29502,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": parent,
+                "session_id": "ses_a",
                 "memory": { "content": "a lesson worth keeping" },
             }),
             emb(),
@@ -29741,6 +30068,7 @@ exit 0
             json!({
                 "namespace": "MyProj",
                 "id": parent,
+                "session_id": "ses_a",
                 "memory": { "content": "lesson whose pulse was evicted" },
             }),
             emb(),

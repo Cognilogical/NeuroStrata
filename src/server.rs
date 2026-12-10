@@ -143,6 +143,22 @@ pub(crate) fn current_authenticated_principal() -> String {
 /// request context is installed, e.g. CLI/tests): server request auth is the
 /// source of truth for request handling; rebac config fallback is only for
 /// non-request contexts.
+/// Test-only seam for the delegated request principal. Production code enters
+/// this same scope inside `process_mcp_request_with_watch_and_principal`, so a
+/// test that needs a delegated identity uses the same path the daemon uses.
+#[cfg(test)]
+pub(crate) async fn with_authenticated_principal_for_test<F>(
+    principal: &str,
+    future: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    REQUEST_AUTHENTICATED_PRINCIPAL
+        .scope(principal.to_string(), future)
+        .await
+}
+
 pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>) -> String {
     let auth = current_authenticated_principal();
     crate::rebac::resolve_principal(
@@ -28682,7 +28698,7 @@ mod tests {
                     .expect("seed the lesson");
                 let (bus, _seen) = recording_bus();
                 crate::task::handle_task_complete(
-                    serde_json::json!({ "namespace": "probe", "id": id, "link_memory_id": lesson }),
+                    serde_json::json!({ "namespace": "probe", "id": id, "session_id": "ses_a", "link_memory_id": lesson }),
                     Arc::new(StubEmbedder),
                     store.clone(),
                     None,
@@ -28885,7 +28901,7 @@ mod tests {
                     .expect("seed the lesson");
                 let (bus, _seen) = recording_bus();
                 crate::task::handle_task_complete(
-                    serde_json::json!({ "namespace": "probe", "id": id, "link_memory_id": lesson }),
+                    serde_json::json!({ "namespace": "probe", "id": id, "session_id": "ses_a", "link_memory_id": lesson }),
                     Arc::new(StubEmbedder),
                     store.clone(),
                     None,

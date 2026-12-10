@@ -439,17 +439,10 @@ pub const fn handover_allowed(
 }
 
 /// Whether a caller may change the task's status or complete it. Only the
-/// holder's session may while its claim object is live; a caller without a
-/// session, a legacy claim (no claim object), an unheld row and a claim that
-/// is not live keep main's behavior.
-///
-/// The session-less allowance is a trust assumption, not a proof: the only
-/// callers are `task::claim::refuse_non_holder` from `handle_task_update` and
-/// `handle_task_complete`, and the harness plugins stamp a session onto every
-/// call they make (SESSION_STAMPED_TOOLS). A session-less call is therefore
-/// in-process or one that deliberately bypassed the plugin; it is trusted with
-/// the status change, and a new untrusted entry point must pass a session
-/// instead of relying on this clause.
+/// holder's session may while its claim object is live; a legacy claim (no
+/// claim object), an unheld row and a claim that is not live keep main's
+/// behavior. A sessionless caller is NOT allowed to bypass a live claim held by
+/// another session (#672 P1/F2): the holder gate requires a session match.
 ///
 /// The status→state forcing (`in_progress` uses the claim's liveness; every
 /// other status forces `Stale`) lives in `task::claim::refuse_non_holder`,
@@ -457,13 +450,12 @@ pub const fn handover_allowed(
 /// surface verifies the holder rule but not that mapping. The split is
 /// deliberate; the mapping has its own review in the separate P2 issue.
 pub const fn may_change_status(
-    caller_has_session: bool,
+    _caller_has_session: bool,
     has_claim_object: bool,
     relation: KernelHolderRelation,
     state: KernelClaimState,
 ) -> bool {
-    !caller_has_session
-        || !has_claim_object
+    !has_claim_object
         || !matches!(relation, KernelHolderRelation::Other)
         || !matches!(state, KernelClaimState::Live)
 }
@@ -4448,7 +4440,15 @@ mod tests {
     }
 
     #[test]
-    fn no_session_may_change_status() {
+    fn sessionless_cannot_bypass_live_holder() {
+        // #672 F2: a sessionless caller must not bypass a live claim held by
+        // another session.
+        assert!(!may_change_status(
+            false,
+            true,
+            KernelHolderRelation::Other,
+            KernelClaimState::Live
+        ));
         for has_claim_object in [false, true] {
             for relation in [
                 KernelHolderRelation::Unheld,
@@ -4461,7 +4461,13 @@ mod tests {
                     KernelClaimState::EndedOther,
                     KernelClaimState::Stale,
                 ] {
-                    assert!(may_change_status(false, has_claim_object, relation, state));
+                    let expected = !has_claim_object
+                        || !matches!(relation, KernelHolderRelation::Other)
+                        || !matches!(state, KernelClaimState::Live);
+                    assert_eq!(
+                        may_change_status(false, has_claim_object, relation, state),
+                        expected
+                    );
                     // A legacy claim (no claim object) keeps main's behavior.
                     assert!(may_change_status(true, false, relation, state));
                 }

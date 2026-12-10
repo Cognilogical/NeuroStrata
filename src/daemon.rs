@@ -3092,8 +3092,10 @@ async fn handle_http_insights(
 /// reason instead of failing the hook that sent it.
 async fn handle_http_session_event(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
+    let principal = request_authenticated_principal(&headers);
     let event = crate::task::session_events::SessionEvent::from_json(&req);
     // The ledger folds the namespace's case, so the raw name reaches the
     // scope a file touch wrote under its resolved name.
@@ -3112,8 +3114,12 @@ async fn handle_http_session_event(
             axum::Json(serde_json::json!({"ok": true, "recall_only": true})),
         );
     }
-    let reply =
-        crate::task::session_events::handle_session_event(event, state.vector_store.clone()).await;
+    let reply = crate::task::session_events::handle_session_event(
+        event,
+        state.vector_store.clone(),
+        &principal,
+    )
+    .await;
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
         .unwrap_or(axum::http::StatusCode::OK);
     (status, axum::Json(reply))
@@ -5489,9 +5495,13 @@ mod tests {
             "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
             "kind": "compact", "reason": "auto"
         });
-        let _ = handle_http_session_event(State(state.clone()), Json(body))
-            .await
-            .into_response();
+        let _ = handle_http_session_event(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(body),
+        )
+        .await
+        .into_response();
         assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
         assert!(!state
             .delivered
@@ -5503,9 +5513,13 @@ mod tests {
             "namespace": "ns", "session_id": "s2", "folder": "/elsewhere",
             "kind": "compact", "recall_only": true
         });
-        let reply = handle_http_session_event(State(state.clone()), Json(only))
-            .await
-            .into_response();
+        let reply = handle_http_session_event(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(only),
+        )
+        .await
+        .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }

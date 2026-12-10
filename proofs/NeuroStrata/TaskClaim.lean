@@ -79,12 +79,13 @@ def evaluateClaim (status : Status) (relation : HolderRelation) (state : ClaimSt
   | .done => .delegateToFsm
 
 /-- Whether a caller may change the task's status or complete it: only the
-holder's session while its claim object is live. A caller without a session,
-a legacy claim, an unheld row and a claim that is not live keep main's rule. -/
+holder's session while its claim object is live. A sessionless caller may not
+bypass a live claim held by another session; a legacy claim (no claim object),
+an unheld row and a claim that is not live keep main's rule. -/
 @[simp]
-def mayChangeStatus (callerHasSession : Bool) (hasClaimObject : Bool)
+def mayChangeStatus (_callerHasSession : Bool) (hasClaimObject : Bool)
     (relation : HolderRelation) (state : ClaimState) : Bool :=
-  !callerHasSession || !hasClaimObject || relation != .other || state != .live
+  !hasClaimObject || relation != .other || state != .live
 
 /-- A same-session reclaim of a live or stale claim is idempotent. -/
 theorem same_session_in_progress_idempotent :
@@ -197,20 +198,18 @@ theorem revive_only_for_holder_session :
   cases status <;> cases relation <;> cases state <;> cases takeover <;> cases hasReason <;>
     cases namesHolder <;> simp_all
 
-/-- A caller without a session keeps main's behavior: never refused. -/
-theorem no_session_may_change_status :
-    ∀ (hasClaimObject : Bool) (relation : HolderRelation) (state : ClaimState),
-      mayChangeStatus false hasClaimObject relation state = true := by
-  intro hasClaimObject relation state
-  cases hasClaimObject <;> cases relation <;> cases state <;> rfl
+/-- A sessionless caller may not bypass a live claim held by another session
+(#672 F2). -/
+theorem no_session_cannot_bypass_live_holder :
+    mayChangeStatus false true .other .live = false := by
+  rfl
 
-/-- For a live claim held by another session, the only ways a caller still
-passes are having no session or no claim object: the session-less clause is a
-recorded trust assumption, not a holder check. -/
-theorem live_holder_other_session_needs_no_session_or_object :
+/-- For a live claim held by another session, a caller passes only when there
+is no claim object (legacy row). Session is no longer a bypass. -/
+theorem live_holder_other_session_needs_no_claim_object :
     ∀ (callerHasSession hasClaimObject : Bool),
       mayChangeStatus callerHasSession hasClaimObject .other .live = true ↔
-        (!callerHasSession || !hasClaimObject) := by
+        !hasClaimObject := by
   intro callerHasSession hasClaimObject
   cases callerHasSession <;> cases hasClaimObject <;> simp
 
