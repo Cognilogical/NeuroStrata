@@ -4895,27 +4895,50 @@ pub async fn migrate_legacy_taxonomy_row_ids(
     if !plan.canonical_by_legacy.is_empty() {
         let mut effective_map: BTreeMap<String, String> = BTreeMap::new();
         for (legacy, canonical) in &plan.canonical_by_legacy {
-            let canonical_exists = store
-                .get(namespace, canonical)
-                .await
-                .map(|r| r.is_some())
-                .unwrap_or(false);
-            let legacy_gone_or_migrated = migrated_legacy_ids.contains(legacy)
-                || store
-                    .get(namespace, legacy)
-                    .await
-                    .map(|r| {
-                        r.map(|(_, p)| !is_active_payload(&p, now_ts))
-                            .unwrap_or(true)
-                    })
-                    .unwrap_or(false);
+            // A read failure is reported and treated as "not eligible" (fail
+            // closed), never silently as "row absent".
+            let canonical_exists = match store.get(namespace, canonical).await {
+                Ok(r) => r.is_some(),
+                Err(e) => {
+                    report.conflicts += 1;
+                    report.details.push(format!(
+                        "conflict: get canonical {canonical} for metadata ref rewrite failed: {e}"
+                    ));
+                    false
+                }
+            };
+            let legacy_gone_or_migrated = if migrated_legacy_ids.contains(legacy) {
+                true
+            } else {
+                match store.get(namespace, legacy).await {
+                    Ok(r) => r
+                        .map(|(_, p)| !is_active_payload(&p, now_ts))
+                        .unwrap_or(true),
+                    Err(e) => {
+                        report.conflicts += 1;
+                        report.details.push(format!(
+                            "conflict: get legacy {legacy} for metadata ref rewrite failed: {e}"
+                        ));
+                        false
+                    }
+                }
+            };
             if canonical_exists && legacy_gone_or_migrated {
                 effective_map.insert(legacy.clone(), canonical.clone());
             }
         }
 
         if !effective_map.is_empty() {
-            let rows_after = store.list(namespace, None, None).await.unwrap_or_default();
+            let rows_after = match store.list(namespace, None, None).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    report.conflicts += 1;
+                    report.details.push(format!(
+                        "conflict: list rows for metadata ref rewrite failed: {e}"
+                    ));
+                    Vec::new()
+                }
+            };
             let mut seen_ref: BTreeSet<String> = BTreeSet::new();
             let mut ref_writes: Vec<StagedMemoryWrite> = Vec::new();
             let mut ref_heads: Vec<ExpectedHead> = Vec::new();
@@ -5000,18 +5023,27 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         }
     }
 
-    // #624: remaining legacy IDs after run (best effort).
-    if let Ok(rows_after) = store.list(namespace, None, None).await {
-        report.legacy_ids_remaining = rows_after
-            .iter()
-            .filter(|r| {
-                (r.payload.memory_type == "thesis" || r.payload.memory_type == "concept")
-                    && (is_legacy_taxonomy_row_id(&r.id)
-                        || (r.payload.memory_type == "thesis"
-                            && is_pre_namespace_thesis_row_id(&r.id)))
-                    && is_active_payload(&r.payload, now_ts)
-            })
-            .count();
+    // #624: remaining legacy IDs after run (best effort). A list failure is
+    // reported and leaves the field at 0, never silently read as "none remain".
+    match store.list(namespace, None, None).await {
+        Ok(rows_after) => {
+            report.legacy_ids_remaining = rows_after
+                .iter()
+                .filter(|r| {
+                    (r.payload.memory_type == "thesis" || r.payload.memory_type == "concept")
+                        && (is_legacy_taxonomy_row_id(&r.id)
+                            || (r.payload.memory_type == "thesis"
+                                && is_pre_namespace_thesis_row_id(&r.id)))
+                        && is_active_payload(&r.payload, now_ts)
+                })
+                .count();
+        }
+        Err(e) => {
+            report.conflicts += 1;
+            report.details.push(format!(
+                "conflict: list rows for legacy-id census failed: {e}"
+            ));
+        }
     }
 
     Ok(report)
