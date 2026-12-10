@@ -2168,7 +2168,7 @@ fn dispatch_project_context(
         }
         ProjectContextCommands::List => {
             let mut entries: Vec<_> = config.project_contexts.iter().collect();
-            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            entries.sort_by_key(|(left, _)| *left);
             let output = if entries.is_empty() {
                 "No project contexts configured.".to_string()
             } else {
@@ -3449,7 +3449,7 @@ where
         Ok(s) => s,
         Err(e) => {
             eprintln!("Failed to load schema: {}", e);
-            return Err(e.into());
+            return Err(e);
         }
     };
     let report = walk(dir_path_owned, schema, dry_run_mode.to_string()).await?;
@@ -3798,12 +3798,12 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     )?;
 
     // Mirror promoted bundle to serving location so `learn train` (and serving) loads the correct bundle.
-    let root_model = paths
+    let _root_model = paths
         .root_dir()
         .join("artifacts")
         .join("laya-bundle")
         .join("model.onnx");
-    let root_manifest = paths
+    let _root_manifest = paths
         .root_dir()
         .join("artifacts")
         .join("laya-bundle")
@@ -3968,10 +3968,9 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
 
     for ns in &namespaces {
         let memories = read.list(ns).await?;
-        let known = crate::store::ladybug::KnownIds::new(memories.iter().map(|m| m.id.as_str()));
-
-        let mut resolvable = Vec::new();
-        let mut missing = Vec::new();
+        let targets = crate::diagnostic::classify::classify_namespace_targets(ns, &memories);
+        let resolvable = targets.raw_declared_targets;
+        let missing = targets.orphaned_targets;
         let mut never_read = 0;
         let mut ingested = 0;
         let mut unqualified = Vec::new();
@@ -3998,36 +3997,6 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
                 == 0
             {
                 never_read += 1;
-            }
-            let exact_row = crate::store::ladybug::has_exact_edge_targets(&memory.payload.metadata);
-            for edge in crate::store::ladybug::edge_specs(&memory.payload.metadata) {
-                if exact_row {
-                    if crate::parser::ingest::exact_target_match(ns, &edge.target_id, |candidate| {
-                        known.contains(candidate)
-                    })
-                    .is_none()
-                    {
-                        missing.push(edge.target_id.clone());
-                    }
-                    continue;
-                }
-                if known.contains(&edge.target_id) {
-                    continue;
-                }
-                match known.resolve(&edge.target_id) {
-                    // A plain `ns::path` target that resolves to that same
-                    // path is the stored form, not a declaration that still
-                    // needs resolving.
-                    Some(ref resolved)
-                        if crate::parser::ingest::is_stored_plain_target(
-                            ns,
-                            false,
-                            &edge.target_id,
-                            resolved,
-                        ) => {}
-                    Some(_) => resolvable.push(edge.target_id.clone()),
-                    None => missing.push(edge.target_id.clone()),
-                }
             }
         }
 
@@ -11732,7 +11701,7 @@ async fn run() -> anyhow::Result<()> {
                             Ok(s) => s,
                             Err(e) => {
                                 eprintln!("Failed to load schema: {}", e);
-                                return Err(e.into());
+                                return Err(e);
                             }
                         };
                         // Opt-in pre-ingest hygiene: drop the ingester-owned
