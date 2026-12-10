@@ -297,9 +297,16 @@ pub(crate) async fn handle_session_event_at(
     }
     // #672 P1-2: a folder-authorized caller may only end its own session's
     // claims; ending another session namespace-wide requires admin/owner.
+    // The plugin presents an opaque harness session id with the daemon
+    // bearer (anonymous), so an end the reporting folder evidences is bound
+    // to that session's identity, not to the caller's principal (#723 P1).
     if matches!(kind, SessionEventKind::End) {
         let p = principal.trim();
-        if p != "admin" && p != "owner" && p != session {
+        if p != "admin"
+            && p != "owner"
+            && p != session
+            && !session_evidenced_in_root(&root, session)
+        {
             return reply(vec![], Some("caller is not authorized to end this session"));
         }
     }
@@ -2076,5 +2083,60 @@ mod tests {
         .await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
+    }
+
+    /// #723 P1: a plugin presents its opaque harness session id with the
+    /// daemon bearer (anonymous), so an end the reporting folder evidences
+    /// is bound to that session's identity, not the caller's principal.
+    #[tokio::test]
+    async fn end_session_authorized_by_folder_evidence_with_anonymous_principal() {
+        let f = fixture().await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-anon" }).to_string(),
+        )
+        .unwrap();
+        let body = event("end", "ses-anon", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_ne!(
+            reply["skipped"],
+            json!("caller is not authorized to end this session"),
+            "an evidenced session end must not be refused: {reply}"
+        );
+    }
+
+    /// #723 P1: an unrelated session id is still refused for a
+    /// non-admin/non-owner principal.
+    #[tokio::test]
+    async fn end_session_refuses_unrelated_session_for_anonymous_principal() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("caller is not authorized to end this session"),
+            "{reply}"
+        );
+        assert!(
+            claim_of(&f.store, "t-victim").await.ended.is_none(),
+            "the victim claim must remain live"
+        );
     }
 }
