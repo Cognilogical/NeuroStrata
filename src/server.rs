@@ -7708,60 +7708,107 @@ async fn get_snapshot_reading(
         // pointer flip, same as AC4 precheck, so classification never pairs a
         // row snapshot with a mismatched generation set.
         const MAX_DOCTOR_GEN_ATTEMPTS: usize = 8;
-        let mut bracketed: Option<(Vec<SearchResult>, std::collections::HashSet<u64>)> = None;
         let mut last_err: Option<String> = None;
-        for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
-            let gen_before = match store.active_generations(namespace).await {
-                Ok(g) => g,
-                Err(e) => {
-                    last_err = Some(e.to_string());
+        if full_read {
+            // The snapshot already loaded the whole namespace; bracket the
+            // active_generations around those rows without an extra full list.
+            let mut stable_gens: Option<std::collections::HashSet<u64>> = None;
+            for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
+                let gen_before = match store.active_generations(namespace).await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                let gen_after = match store.active_generations(namespace).await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                if gen_before == gen_after {
+                    stable_gens = Some(gen_after);
                     break;
                 }
-            };
-            // Always read a full row set inside the generation bracket so the
-            // rows and active_generations are consistent (same as precheck).
-            let rows_res = snapshot_full_rows(&store, namespace, include_archived)
-                .await
-                .map(|(mut rows, _)| {
-                    rows.retain(|r| snapshot_row_live(r, now));
-                    rows
-                });
-            let mut rows = match rows_res {
-                Ok(r) => r,
-                Err(e) => {
-                    last_err = Some(e.to_string());
-                    break;
-                }
-            };
-            let gen_after = match store.active_generations(namespace).await {
-                Ok(g) => g,
-                Err(e) => {
-                    last_err = Some(e.to_string());
-                    break;
-                }
-            };
-            if gen_before == gen_after {
-                rows.sort_by(|a, b| a.id.cmp(&b.id));
-                bracketed = Some((rows, gen_after));
-                break;
             }
-        }
-        match bracketed {
-            Some((rows, gens)) => {
-                doctor_rows_vec = Some(rows);
-                doctor_active_generations = Some(gens);
-                doctor_ran = true;
-                doctor_read_failed = false;
+            match stable_gens {
+                Some(gens) => {
+                    doctor_active_generations = Some(gens);
+                    doctor_ran = true;
+                    doctor_read_failed = false;
+                }
+                None => {
+                    tracing::warn!(
+                        "doctor pass skipped for '{namespace}': {}",
+                        last_err.unwrap_or_else(|| {
+                            format!(
+                                "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
+                            )
+                        })
+                    );
+                    doctor_ran = false;
+                    doctor_read_failed = true;
+                }
             }
-            None => {
-                tracing::warn!(
-                    "doctor pass skipped for '{namespace}': {}",
-                    last_err.unwrap_or_else(|| {
-                        format!("generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts")
-                    })
-                );
-                doctor_ran = false;
-                doctor_read_failed = true;
+        } else {
+            let mut bracketed: Option<(Vec<SearchResult>, std::collections::HashSet<u64>)> = None;
+            for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
+                let gen_before = match store.active_generations(namespace).await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                // Always read a full row set inside the generation bracket so the
+                // rows and active_generations are consistent (same as precheck).
+                let rows_res = snapshot_full_rows(&store, namespace, include_archived)
+                    .await
+                    .map(|(mut rows, _)| {
+                        rows.retain(|r| snapshot_row_live(r, now));
+                        rows
+                    });
+                let mut rows = match rows_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                let gen_after = match store.active_generations(namespace).await {
+                    Ok(g) => g,
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                if gen_before == gen_after {
+                    rows.sort_by(|a, b| a.id.cmp(&b.id));
+                    bracketed = Some((rows, gen_after));
+                    break;
+                }
+            }
+            match bracketed {
+                Some((rows, gens)) => {
+                    doctor_rows_vec = Some(rows);
+                    doctor_active_generations = Some(gens);
+                    doctor_ran = true;
+                    doctor_read_failed = false;
+                }
+                None => {
+                    tracing::warn!(
+                        "doctor pass skipped for '{namespace}': {}",
+                        last_err.unwrap_or_else(|| {
+                            format!(
+                                "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
+                            )
+                        })
+                    );
+                    doctor_ran = false;
+                    doctor_read_failed = true;
+                }
             }
         }
     }
@@ -7770,8 +7817,12 @@ async fn get_snapshot_reading(
     // delta) does not depend on generation classification, so an unstable
     // bracket must skip its own section rather than the whole report (#714).
     if trigger {
-        let all_memories = doctor_rows_vec.as_deref();
-        let targets = match (all_memories, doctor_active_generations.as_ref()) {
+        let rows: Option<&[SearchResult]> = if full_read {
+            Some(all_memories.as_slice())
+        } else {
+            doctor_rows_vec.as_deref()
+        };
+        let targets = match (rows, doctor_active_generations.as_ref()) {
             (Some(rows), Some(active_generations)) => {
                 crate::diagnostic::classify::classify_namespace_targets(
                     namespace,
@@ -7784,7 +7835,7 @@ async fn get_snapshot_reading(
             _ => Default::default(),
         };
         let mut unqualified_ingested = 0usize;
-        if let Some(all_memories) = all_memories {
+        if let Some(all_memories) = rows {
             for m in all_memories.iter() {
                 if m.payload.user_id == "auto-ingestor"
                     && !crate::parser::ingest::is_qualified(namespace, &m.id)
@@ -7904,7 +7955,7 @@ async fn get_snapshot_reading(
             }
         }
         // Check if ingested symbol nodes predate the AST call-graph schema.
-        if let Some(all_memories) = all_memories {
+        if let Some(all_memories) = rows {
             let symbol_count = all_memories
                 .iter()
                 .filter(|m| {
