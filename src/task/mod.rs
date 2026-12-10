@@ -7481,6 +7481,12 @@ pub async fn handle_task_update(
             .get("task")
             .cloned()
             .unwrap_or_default();
+        // `session_id` is caller-supplied, but every harness plugin stamps its
+        // own session id over it before the call leaves the host (the tools in
+        // SESSION_STAMPED_TOOLS, plugins/core/index.ts, kept equal to
+        // SESSION_SCOPE_MATCHER in harness_plugins.rs). The gate trusts that
+        // stamp and binds nothing itself; a caller that bypasses the plugin is
+        // responsible for the id it sends.
         if let Some(why) = claim::refuse_non_holder(&row, arg_str(&args, "session_id"), now) {
             return format!("ERROR: task {} {}", id, why);
         }
@@ -8260,7 +8266,13 @@ pub async fn handle_task_complete(
     let memory = args.get("memory").cloned();
 
     let mut complete_scan = Map::new();
-    for key in ["event_id", "user_id", "agent_name", "session_id"] {
+    for key in [
+        "event_id",
+        "user_id",
+        "agent_name",
+        "agent_id",
+        "session_id",
+    ] {
         if let Some(value) = arg_str(&args, key) {
             complete_scan.insert(key.to_string(), json!(value));
         }
@@ -8309,6 +8321,11 @@ pub async fn handle_task_complete(
             id
         ));
     }
+    // `session_id` is caller-supplied, but every harness plugin stamps its own
+    // session id over it before the call leaves the host (the tools in
+    // SESSION_STAMPED_TOOLS, plugins/core/index.ts, kept equal to
+    // SESSION_SCOPE_MATCHER in harness_plugins.rs). The gate trusts that stamp
+    // and binds nothing itself, exactly as on task_update.
     if let Some(why) = claim::refuse_non_holder(
         task.payload.metadata.get("task").unwrap_or(&Value::Null),
         arg_str(&args, "session_id"),
@@ -19225,12 +19242,7 @@ exit 0
         assert_eq!(past["ended"]["by"]["session_id"], "ses_b", "{task}");
         assert_eq!(past["ended"]["note"], reason, "{task}");
         // The task's own history says who took it and why.
-        let notes: Vec<String> = task["history"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|h| h["note"].as_str().map(String::from))
-            .collect();
+        let notes = history_notes(&task);
         assert!(
             notes
                 .iter()

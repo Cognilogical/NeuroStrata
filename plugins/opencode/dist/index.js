@@ -5008,7 +5008,7 @@ function wsFinalize(state, scope, parent) {
     return { state: swept, frame: rendered.text, ...rendered };
 }
 /** Observe or advance one native turn, deduplicating native event/turn identity. */
-export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId) {
+export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId, preserveFingerprints = false) {
     const scope = wsScope(scopeInput);
     if (!scope)
         return { frame: '', fingerprint: wsEmptyFingerprint(), changed: false };
@@ -5044,11 +5044,18 @@ export async function runWorkingSetTurnBoundary(scopeInput, eventId, turnId) {
     const final = wsFinalize(advanced, scope, parent);
     const changed = final.fingerprint !== before.frame_fingerprint ||
         final.state.turn_seq !== before.turn_seq;
-    if (before.last_injected_fingerprint !== wsEmptyFingerprint() &&
-        renderWorkingSetFrame({ ...final.state, turn_seq: before.turn_seq }, parent)
-            .fingerprint === before.last_injected_fingerprint) {
-        final.state.last_injected_fingerprint = final.fingerprint;
-        rememberWorkingSetInjection(scope, final.fingerprint);
+    if (!preserveFingerprints) {
+        if (before.last_injected_fingerprint !== wsEmptyFingerprint() &&
+            renderWorkingSetFrame({ ...final.state, turn_seq: before.turn_seq }, parent).fingerprint === before.last_injected_fingerprint) {
+            final.state.last_injected_fingerprint = final.fingerprint;
+            rememberWorkingSetInjection(scope, final.fingerprint);
+        }
+    }
+    else {
+        // #668: a native Stop must leave both fingerprints unchanged so the next
+        // tool reply still detects the frame as uninjected.
+        final.state.frame_fingerprint = before.frame_fingerprint;
+        final.state.last_injected_fingerprint = before.last_injected_fingerprint;
     }
     await persistWorkingSet(scope, final.state);
     return {
@@ -5329,8 +5336,11 @@ export async function runWorkingSetToolCycle(input) {
         state.rule_window_seq =
             state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1;
     const final = wsFinalize(state, scope, parent);
-    const changed = final.fingerprint !== beforeFingerprint &&
-        final.fingerprint !== beforeInjected;
+    const changed = input.advanceTurn
+        ? final.fingerprint !== beforeFingerprint &&
+            final.fingerprint !== beforeInjected
+        : final.fingerprint !== beforeInjected ||
+            final.fingerprint !== beforeFingerprint;
     if (changed && !input.advanceTurn) {
         final.state.last_injected_fingerprint = final.fingerprint;
         rememberWorkingSetInjection(scope, final.fingerprint);

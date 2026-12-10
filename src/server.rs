@@ -708,6 +708,7 @@ async fn _with_watch(
                                 "follow_up_tasks": { "type": "array", "items": { "type": "object", "properties": { "title": { "type": "string" }, "description": { "type": "string" }, "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"] }, "priority": { "type": "integer", "enum": [0,1,2,3,4] }, "labels": { "type": "array", "items": { "type": "string" } } }, "required": ["title"] }, "description": "Optional list of follow-up tasks to create after this task is done. Each becomes an open task with spawned_from=parent and a related_to edge." },
                                 "link_memory_id": { "type": "string", "description": "Bind an already-written memory to this task via EXTRACTED_FROM. Its vector is reused as-is; linking never re-embeds." },
                                 "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Accepted for symmetry with claim and update and secret-scanned like them, but it does not change completion's holder check: that check is by session alone, so any subagent of the holder session counts as the holder." },
                                 "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
                                 "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the completion receipt." },
@@ -1352,10 +1353,10 @@ async fn _with_watch(
                                 "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only namespace, files, max_bytes and the session fields below are read." },
                                 "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
-                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds." },
+                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id." },
                                 "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
-                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it." },
+                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
                             },
                             "required": ["namespace"]
@@ -3212,6 +3213,17 @@ async fn file_touch_plan(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
+    let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
+    let request = text_arg("request_id");
+    // A pending touch holds its memories back from other touches; without a
+    // request id nothing could ever settle or give it back, so it would
+    // silently become a settled record (#702). Refuse instead.
+    if pending && request.is_none() {
+        return refuse(
+            "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
+                .to_string(),
+        );
+    }
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
@@ -3434,16 +3446,9 @@ async fn file_touch_plan(
         // A caller that gives up waiting names this request in
         // forget_request, so a reply that never arrived is not recorded.
         // A call the guard may still deny (pending) holds its keys back
-        // from suppressing other calls until it is settled.
-        let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
-        let request = text_arg("request_id");
-        delivered.record(
-            scope,
-            Some(epoch),
-            request,
-            pending && request.is_some(),
-            &sent,
-        );
+        // from suppressing other calls until it is settled; it always has
+        // a request id (checked above).
+        delivered.record(scope, Some(epoch), request, pending, &sent);
         reply["already_delivered"] = serde_json::json!(already_delivered);
     }
     reply.to_string()
@@ -5828,9 +5833,15 @@ pub(crate) async fn embed_dedup_and_upsert(
                             .iter()
                             .find(|c| c.id == dup.existing_memory_id)
                         {
+                            // Record features with the same tokenizer scoring
+                            // used, so the trainer never learns from a
+                            // different tokenization than the scorer produces.
+                            let pair_tokenizer = checker.pair_feature_tokenizer();
                             top_pair_features =
                                 Some(crate::judgment::laya_onnx::compute_pair_features(
-                                    payload, candidate, None,
+                                    payload,
+                                    candidate,
+                                    pair_tokenizer.as_deref(),
                                 ));
                         }
                         let raw_dist = filtered
@@ -25797,6 +25808,43 @@ mod tests {
         );
     }
 
+    /// A subagent identifies itself with `agent_id` beside its session on
+    /// every task mutation. Completion's holder check is session-only, so the
+    /// field is accepted and secret-scanned there for symmetry, not for
+    /// attribution.
+    #[tokio::test]
+    async fn task_mutation_schemas_declare_agent_id() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        for name in [
+            "neurostrata_task_claim",
+            "neurostrata_task_update",
+            "neurostrata_task_complete",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            assert!(
+                tool["inputSchema"]["properties"].get("agent_id").is_some(),
+                "{name} must declare agent_id beside session_id: {}",
+                tool["inputSchema"]["properties"]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn search_memory_schema_does_not_claim_hnsw() {
         let (store, _) = store_with_one_rule("probe").await;
@@ -33466,6 +33514,77 @@ mod context_plan_tests {
         )
         .await;
         assert_ids(&fresh, "memories", &["rule:a"]);
+    }
+
+    /// A pending touch without a request id could never be settled or given
+    /// back, so it is refused rather than silently recorded as settled
+    /// (#702 F1).
+    #[tokio::test]
+    async fn file_touch_refuses_pending_without_a_request_id() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "pending": true}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("request_id"),
+            "{refused}"
+        );
+        // Nothing was recorded: the next touch still sends the rule.
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// The array form of forget_request, the form the plugin sends, gives
+    /// back every request it names (#705 C-N1).
+    #[tokio::test]
+    async fn file_touch_gives_back_every_request_named_in_an_array() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        for request in ["r1", "r2"] {
+            touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s1", "request_id": request}),
+            )
+            .await;
+        }
+        let held = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert!(touched_ids(&held, 0, "memories").is_empty(), "{held}");
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "forget_request": ["r1", "r2"]}),
+        )
+        .await;
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
     }
 
     /// A patch that touches several files gets every file's memories, dealt

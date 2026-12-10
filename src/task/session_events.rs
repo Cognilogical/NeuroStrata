@@ -1313,11 +1313,29 @@ mod tests {
         assert_eq!(task_of(&f.store, "t-1").await, before);
     }
 
-    fn session_file_ids(repo: &Path, session: &str) -> Vec<String> {
+    /// `repo`'s session file, parsed. Panics when it is missing or corrupt: an
+    /// unreadable file must not read as "the session lists no claims", or a
+    /// test cannot tell a dropped entry from a deleted file.
+    fn session_file(repo: &Path) -> Value {
         let path = repo.join(".NeuroStrata").join("active_session.json");
-        let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_default())
-            .unwrap_or(Value::Null);
-        let entry = &file["sessions"][session];
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("session file {} unreadable: {e}", path.display()));
+        serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("session file {} corrupt: {e}", path.display()))
+    }
+
+    /// The session's entry in `repo`'s session file, or `None` when the file
+    /// does not name it.
+    fn session_entry(repo: &Path, session: &str) -> Option<Value> {
+        session_file(repo)["sessions"]
+            .get(session)
+            .filter(|v| !v.is_null())
+            .cloned()
+    }
+
+    /// The task ids the session's entry in `repo`'s session file names.
+    fn session_file_ids(repo: &Path, session: &str) -> Vec<String> {
+        let entry = session_entry(repo, session).unwrap_or(Value::Null);
         let mut ids: Vec<String> = entry["task_ids"]
             .as_array()
             .into_iter()
@@ -1375,6 +1393,98 @@ mod tests {
         let ids = session_file_ids(f.repo.path(), "ses-c");
         assert!(ids.contains(&"t-here".to_string()), "{ids:?}");
         assert!(!ids.contains(&"t-sub".to_string()), "{ids:?}");
+    }
+
+    /// A claim read from the old fields and one from a claim object, both
+    /// recorded in the same other folder, are classified alike: `read_claim`
+    /// folds the legacy row's worktree into the claim, so neither moves into
+    /// the starting folder's session file.
+    #[tokio::test]
+    async fn a_legacy_claim_is_classified_by_its_recorded_folder_like_a_native_one() {
+        let f = fixture().await;
+        let other = git_repo();
+        crate::root_marker::write_new_marker(
+            other.path(),
+            &crate::root_marker::RootConfig::new(NS),
+        )
+        .expect("write the root marker");
+        let elsewhere = other.path().to_string_lossy().into_owned();
+        let ns_dir = other.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": NS,
+                "sessions": { "ses-a": { "task_id": "t-native", "task_ids": ["t-native"], "updated_at": 1 } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        seed(&f.store, "t-here", ("ses-a", None), &f.root(), NOW).await;
+        seed(&f.store, "t-native", ("ses-a", None), &elsewhere, NOW).await;
+        seed_legacy(&f.store, "t-legacy", "ses-a", &elsewhere, NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        let mut ev = event("start", "ses-c", &f.root());
+        ev["replaces"] = json!("ses-a");
+        ev["reason"] = json!("clear");
+        let reply = send(&f, ev, NOW + 5).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        for id in ["t-native", "t-legacy"] {
+            assert_eq!(
+                claim_of(&f.store, id).await.holder.session_id,
+                "ses-c",
+                "{id}: {reply}"
+            );
+        }
+        // Both landed in the other folder: its file drops ses-a's entry for
+        // them, and the root file names neither.
+        assert!(
+            session_entry(other.path(), "ses-a").is_none(),
+            "both claims are classified into the other folder"
+        );
+        let root_ids = session_file_ids(f.repo.path(), "ses-c");
+        for id in ["t-native", "t-legacy"] {
+            assert!(!root_ids.contains(&id.to_string()), "{root_ids:?}");
+        }
+    }
+
+    /// The handover sweep is claim-wide: a claim recorded in a folder outside
+    /// the configured set still moves, and that folder's session file is
+    /// refreshed. Pins today's unbounded behavior; validating the folder
+    /// before writing is the separate P2 issue on this sweep.
+    #[tokio::test]
+    async fn the_handover_sweep_is_unbounded_across_recorded_folders() {
+        let f = fixture().await;
+        let unconfigured = tempfile::tempdir().unwrap();
+        let folder = unconfigured.path().to_string_lossy().into_owned();
+        // No root marker and no git checkout: nothing configures this folder.
+        let ns_dir = unconfigured.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": NS,
+                "sessions": { "ses-a": { "task_id": "t-out", "task_ids": ["t-out"], "updated_at": 1 } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        seed(&f.store, "t-out", ("ses-a", None), &folder, NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        let mut ev = event("start", "ses-c", &f.root());
+        ev["replaces"] = json!("ses-a");
+        ev["reason"] = json!("clear");
+        let reply = send(&f, ev, NOW + 5).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            claim_of(&f.store, "t-out").await.holder.session_id,
+            "ses-c",
+            "the claim moves whatever folder it recorded"
+        );
+        assert!(
+            session_entry(unconfigured.path(), "ses-a").is_none(),
+            "the recorded folder's session file is refreshed, unbounded"
+        );
     }
 
     #[tokio::test]

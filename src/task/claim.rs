@@ -538,6 +538,12 @@ pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a st
 /// else `None`. The message names the holder, when it was last seen, and both
 /// ways forward. A live claim protects its holder on every status (#678); an
 /// unclaimed non-in-progress row keeps main's behavior.
+///
+/// The status→state forcing below (`in_progress` uses the claim's liveness;
+/// every other status forces `Stale`) is deliberately outside the kernel
+/// `may_change_status`, which takes the state as an input: the Lean parity
+/// surface covers the holder rule, not this mapping. The same note sits at the
+/// kernel function.
 pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -> Option<String> {
     let read = read_claim(task);
     let in_progress = task.get("status").and_then(Value::as_str) == Some("in_progress");

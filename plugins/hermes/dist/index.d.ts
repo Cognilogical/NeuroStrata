@@ -727,7 +727,7 @@ export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boo
 export declare function sessionOwnParent(parent: Record<string, unknown>, sessionId: string | undefined): Record<string, unknown>;
 export declare function wsSyncBridges(state: WorkingSetState, parent: Record<string, unknown>): void;
 /** Observe or advance one native turn, deduplicating native event/turn identity. */
-export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string): Promise<{
+export declare function runWorkingSetTurnBoundary(scopeInput: WorkingSetScope, eventId?: string, turnId?: string, preserveFingerprints?: boolean): Promise<{
     frame: string;
     fingerprint: string;
     goldenFingerprint?: string;
