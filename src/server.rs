@@ -32394,6 +32394,7 @@ mod context_plan_tests {
                 ended: None,
                 history: vec![],
                 legacy: false,
+                corrupt_downgraded: false,
             };
             if *ended {
                 crate::task::claim::end_claim(

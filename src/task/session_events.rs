@@ -857,6 +857,7 @@ mod tests {
             ended: None,
             history: vec![],
             legacy: false,
+            corrupt_downgraded: false,
         };
         claim::write_claim(&mut task, &c, Some("agent"));
         let vector = StubEmbedder.embed(id).await.unwrap();
@@ -1267,7 +1268,7 @@ mod tests {
             ns_dir.join("active_session.json"),
             json!({
                 "namespace": NS,
-                "sessions": { "ses-a": { "task_id": "t-sub", "task_ids": ["t-sub"] } }
+                "sessions": { "ses-a": { "task_id": "t-sub", "task_ids": ["t-sub"], "updated_at": 1 } }
             })
             .to_string(),
         )

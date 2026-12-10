@@ -1073,6 +1073,115 @@ async fn follow_up_may_proceed(
     follow_up_committed(store, namespace, id, &parent).await
 }
 
+/// Outcome of one [`activate_legacy_staged_follow_ups`] pass. `activated`
+/// names the rows opened; `pending` says a scan failed, so "nothing
+/// activated" is not "nothing remains".
+pub struct ActivationPass {
+    pub activated: Vec<String>,
+    pub pending: bool,
+}
+
+/// Opens parked staged follow-ups whose parent has finished.
+///
+/// Before the parent's commit list existed, a completion staged its
+/// follow-ups as `done` + `follow_up_staged` and left no durable record of
+/// having created them. The parent's done status is the only evidence left,
+/// so a staged child of a done parent is activated: no live completion can
+/// own it (the current protocol creates follow-ups open, in the parent's own
+/// atomic batch), and hiding it forever would silently strand real work.
+/// A staged child whose parent is not done is left parked -- a live
+/// completion still owns it and opens it when it commits.
+pub async fn activate_legacy_staged_follow_ups(store: &Arc<dyn VectorStore>) -> ActivationPass {
+    let mut activated = Vec::new();
+    let mut pending = false;
+    let namespaces = match store.list_namespaces().await {
+        Ok(namespaces) => namespaces,
+        Err(e) => {
+            tracing::warn!("follow-up activation could not list namespaces: {}", e);
+            return ActivationPass {
+                activated,
+                pending: true,
+            };
+        }
+    };
+    for namespace in namespaces {
+        let rows = match store.list(&namespace, None, Some("task")).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("follow-up activation could not list '{}': {}", namespace, e);
+                pending = true;
+                continue;
+            }
+        };
+        let statuses = task_statuses(&rows);
+        let committed = committed_follow_ups(&rows);
+        for row in rows {
+            if !follow_up_is_staged(&row.payload) || row.payload.metadata.get("task").is_none() {
+                continue;
+            }
+            let ready = committed.contains(&row.id)
+                || spawned_from_of(&row.payload)
+                    .is_some_and(|parent| statuses.get(&parent) == Some(&Status::Done));
+            if !ready {
+                continue;
+            }
+            match activate_staged_follow_up(store, &namespace, &row.id).await {
+                Ok(()) => activated.push(row.id),
+                Err(e) => {
+                    tracing::warn!("follow-up activation failed for {}: {}", row.id, e);
+                    pending = true;
+                }
+            }
+        }
+    }
+    ActivationPass { activated, pending }
+}
+
+/// Clears the staged flag and returns a parked child to open work. The vector
+/// is reused -- activation changes metadata, not the title -- and the lock
+/// serialises with a completion still rolling the child back.
+async fn activate_staged_follow_up(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    id: &str,
+) -> Result<(), String> {
+    let lock = claim_lock(id);
+    let _guard = lock.lock().await;
+    let (vector, mut payload) = store
+        .get(namespace, id)
+        .await
+        .map_err(|e| format!("could not read follow-up {}: {}", id, e))?
+        .ok_or_else(|| format!("follow-up {} no longer exists", id))?;
+    if !follow_up_is_staged(&payload) {
+        return Ok(());
+    }
+    if let Some(obj) = payload.metadata.as_object_mut() {
+        if let Some(t) = obj.get_mut("task").and_then(Value::as_object_mut) {
+            t.remove("follow_up_staged");
+        }
+    }
+    let task = Task {
+        id: id.to_string(),
+        payload: payload.clone(),
+    };
+    if task.status() != Status::Open {
+        let ctx = Ctx {
+            reason: "follow-up activated: its parent completion is done".to_string(),
+            extraction_edge_exists: false,
+            actor: "system".to_string(),
+            session: String::new(),
+        };
+        payload = apply(&task, Status::Open, &ctx)
+            .map_err(|e| format!("could not open follow-up {}: {}", id, e))?
+            .payload;
+    }
+    store
+        .upsert(namespace, id, vector, payload)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("could not write follow-up {}: {}", id, e))
+}
+
 /// `ready` (section 3.2): open AND every blocker done. A blocker that is
 /// missing cannot be done, so the task stays unready -- conservative by
 /// default rather than optimistically actionable. A retired blocker counts
@@ -1658,7 +1767,14 @@ pub fn active_task_for_root<'a>(
 ) -> Option<&'a SearchResult> {
     rows.iter()
         .filter(|r| is_active(r) && gate::task_in_worktree(r, root))
-        .max_by_key(|r| task_meta_str(r, "updated_at").unwrap_or(""))
+        // Same tie-break as the session resolver's `latest`: equal stamps go
+        // to the higher id, so the pick never depends on listing order.
+        .max_by(|a, b| {
+            task_meta_str(a, "updated_at")
+                .unwrap_or("")
+                .cmp(task_meta_str(b, "updated_at").unwrap_or(""))
+                .then_with(|| a.id.cmp(&b.id))
+        })
 }
 
 fn task_meta_str<'a>(r: &'a SearchResult, key: &str) -> Option<&'a str> {
@@ -2261,11 +2377,13 @@ fn persist_session_file_dropping_stale(
         // observation landed between the read and this write: keep it
         // without a second store read (#517). Only a claim of this very
         // task re-stamps an entry that still names it, so the guard never
-        // shelters a genuinely stale one.
+        // shelters a genuinely stale one. An entry without a readable stamp
+        // cannot be proven older than the scan, so it is sheltered too:
+        // dropping it could erase a claim that just landed.
         if let Some(observed) = stale_observed_at {
-            let entry_updated = session_updated_at(entry.get("updated_at"));
-            if entry_updated.is_some_and(|ts| ts >= observed) {
-                continue;
+            match session_updated_at(entry.get("updated_at")) {
+                Some(ts) if ts < observed => {}
+                _ => continue,
             }
         }
         // Only the stale task goes: a sibling claim of the same session stays.
@@ -2384,6 +2502,9 @@ fn persist_session_file_dropping_stale(
                 .and_then(|v| v.as_i64());
             let promote = match (task_updated_at, existing_ts) {
                 (Some(incoming), Some(existing)) => incoming >= existing,
+                // A legacy entry carries no stamp: it must not outrank a
+                // newer stamped claim as the session's primary.
+                (None, Some(_)) => false,
                 // No comparable stamps (legacy entries): today's behavior
                 // stands and the claim takes the primary slot.
                 _ => true,
@@ -2409,8 +2530,16 @@ fn persist_session_file_dropping_stale(
                 next.insert("task_id".to_string(), json!(primary));
             }
             // Keep the session's other in-progress claims (preserve/merge) but
-            // cap growth; the primary task_id is the latest claim.
-            task_ids.truncate(16);
+            // cap growth; the primary task_id is the latest claim. A drop is
+            // logged, never silent: the session file is the only copy.
+            if task_ids.len() > 16 {
+                tracing::warn!(
+                    "session {} names {} in-progress tasks; keeping the newest 16 and dropping the rest from the session file",
+                    holder,
+                    task_ids.len()
+                );
+                task_ids.truncate(16);
+            }
             next.insert("status".to_string(), json!(status));
             next.insert("updated_at".to_string(), json!(updated_at));
             next.insert("task_ids".to_string(), json!(task_ids));
@@ -6037,6 +6166,10 @@ async fn stage_completion_event(
                 "task_id": task_id,
                 "lesson_id": lesson_id,
                 "namespace": namespace,
+                // The outbox row's own clock: replay judges freshness from
+                // this, because the parent can be old while the row was
+                // staged a moment ago by an in-flight completion.
+                "staged_at": chrono::Utc::now().timestamp(),
             },
             "eligibility": "private",
         }),
@@ -6125,19 +6258,8 @@ pub async fn replay_pending_completion_events(
             let lock = claim_lock(task_id);
             let _guard = lock.lock().await;
             // Re-read after lock: completion may have committed while we waited.
-            let committed = match store.get(&namespace, task_id).await {
-                Ok(Some((_, parent))) => {
-                    let status = parent
-                        .metadata
-                        .get("task")
-                        .and_then(|t| t.get("status"))
-                        .and_then(Value::as_str);
-                    match status {
-                        Some(s) => s == "done",
-                        None => false, // parent row without task status → not committed
-                    }
-                }
-                Ok(None) => false, // parent row absent → uncommitted
+            let parent = match store.get(&namespace, task_id).await {
+                Ok(pair) => pair.map(|(_, parent)| parent),
                 Err(e) => {
                     tracing::warn!(
                         "completion outbox replay: parent read failed for task {} in {}, retaining outbox row: {}",
@@ -6149,9 +6271,93 @@ pub async fn replay_pending_completion_events(
                     continue;
                 }
             };
-            if !committed {
+            let committed = parent
+                .as_ref()
+                .map(|parent| {
+                    parent
+                        .metadata
+                        .get("task")
+                        .and_then(|t| t.get("status"))
+                        .and_then(Value::as_str)
+                        == Some("done")
+                })
+                .unwrap_or(false);
+            // A fresh row may belong to an in-flight completion in another
+            // process. The outbox row's own staging stamp is the right clock
+            // (the parent can be old while the outbox row was staged a moment
+            // ago); a legacy row without one falls back to the parent stamp.
+            // A future stamp reads as fresh rather than negative age.
+            let now = chrono::Utc::now().timestamp();
+            let fresh = outbox
+                .get("staged_at")
+                .and_then(Value::as_i64)
+                .or_else(|| {
+                    parent.as_ref().and_then(|parent| {
+                        crate::store::ladybug::extract_row_updated_at_epoch(&parent.metadata)
+                    })
+                })
+                .map(|ts| now.saturating_sub(ts) < 60)
+                .unwrap_or(false);
+            // Anchor 4: the lesson row exists and names this task as its
+            // source. This is the evidence that survives a reopened parent --
+            // the extraction committed even when the task is no longer done.
+            let lesson_committed = match store.get(&namespace, lesson_id).await {
+                Ok(Some((_, lesson))) => lesson
+                    .metadata
+                    .get("extracted_from")
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().any(|v| v.as_str() == Some(task_id)))
+                    .unwrap_or(false),
+                Ok(None) => false,
+                Err(e) => {
+                    tracing::warn!(
+                        "completion outbox replay: lesson read failed for {} in {}, retaining outbox row: {}",
+                        lesson_id,
+                        namespace,
+                        e
+                    );
+                    pending = true;
+                    continue;
+                }
+            };
+            // Anchors 1-3: the row must be the deterministic outbox record a
+            // completion writes -- right id, system author, lesson content.
+            // An untrusted row is never emitted from.
+            let anchored_row = row.id == completion_event_outbox_id(task_id)
+                && row.payload.user_id == "system"
+                && row.payload.content == lesson_id;
+            if !anchored_row {
+                tracing::warn!(
+                    "completion outbox replay: untrusted outbox row {} for task {} (expected id {}, user 'system', content {}); not emitting",
+                    row.id,
+                    task_id,
+                    completion_event_outbox_id(task_id),
+                    lesson_id
+                );
+                if lesson_committed {
+                    // A real extraction stands behind it: keep the row for
+                    // inspection rather than destroying the only breadcrumb.
+                    pending = true;
+                } else {
+                    let _ = store.delete(&namespace, &row.id).await;
+                }
+                continue;
+            }
+            if !committed && !lesson_committed {
                 // The completion rolled back or crashed before commit: the
                 // pulse must never be published for work that did not finish.
+                // A fresh row may belong to an in-flight completion in another
+                // process, so only an old one is discarded.
+                if fresh {
+                    pending = true;
+                } else {
+                    let _ = store.delete(&namespace, &row.id).await;
+                }
+                continue;
+            }
+            if !lesson_committed {
+                // The parent is done but the pulse target is gone: emitting
+                // would point at a row that does not exist. Drop the row.
                 let _ = store.delete(&namespace, &row.id).await;
                 continue;
             }
@@ -6518,10 +6724,12 @@ pub(crate) async fn claim_into(
     *task = apply(task, Status::InProgress, &ctx).map_err(|e| format!("ERROR: {}", e))?;
     // The claim is stamped with its own move, which a takeover's release
     // precedes: read_claim takes a release after the claim for an older
-    // daemon's.
+    // daemon's. An absent or empty task stamp keeps the move time, never
+    // becoming the claim's `claimed_at`/`seen_at` as an empty string.
     let at = task
         .task_field("updated_at")
         .and_then(Value::as_str)
+        .filter(|stamp| !stamp.trim().is_empty())
         .map_or(at, String::from);
     let (scope_root, scope) = scope.await?;
     let obj = task_obj_mut(&mut task.payload);
@@ -6586,6 +6794,7 @@ pub(crate) async fn claim_into(
             ended: None,
             history: prior_history,
             legacy: false,
+            corrupt_downgraded: false,
         },
     };
     held.branch = scope.branch.clone();
@@ -7310,7 +7519,11 @@ pub async fn handle_task_update(
     match target {
         Some(to) if to != from => {
             let caller_session = caller_session_id(arg_str(&args, "session_id"));
-            let claiming = from == Status::Open && to == Status::InProgress;
+            let claiming = to == Status::InProgress;
+            // A blocked row is unblocked and then claimed: the machine has no
+            // Blocked -> InProgress edge, and the row must not come back to
+            // in_progress under the claim of whoever blocked it.
+            let from_blocked = from == Status::Blocked;
             let unclaimed = claim::is_unheld(task.payload.metadata.get("task"));
             let unassigned = claim::is_blank(task.claim_fields().assignee);
             let new_assignee = if claiming && unclaimed && unassigned {
@@ -7321,12 +7534,30 @@ pub async fn handle_task_update(
             // Claiming through task_update must not hollow the machine: an
             // InProgress task with no holder fails the Open/InProgress
             // invariant, and task_update may be the only claim action a
-            // session makes. A scope is attributable only to a real new
-            // claim: an Open row with no holder and a caller-provided
-            // session. A row still claimed by another holder keeps that
-            // holder's attribution untouched.
-            if let (true, true, Some(session)) = (claiming, unclaimed, &caller_session) {
+            // session makes. `claim_into` judges the row's existing claim
+            // (idempotent, live refusal, stale takeover) before any move. An
+            // Open row that still carries another holder's attribution is
+            // left to the bare move below, which keeps that attribution.
+            if claiming && caller_session.is_some() && (from_blocked || unclaimed) {
                 new_claim = true;
+                let session = caller_session.clone().expect("checked above");
+                // The resolution note is the unblock's reason; the claim then
+                // starts from Open, where the machine can accept it. Release any
+                // retained claim from the session that blocked the task so the
+                // resuming caller can take ownership immediately.
+                if from_blocked {
+                    task = match apply(&task, Status::Open, &ctx) {
+                        Ok(moved) => moved,
+                        Err(e) => return format!("ERROR: {}", e),
+                    };
+                    claim::clear_holder(
+                        task_obj_mut(&mut task.payload),
+                        claim::EndReason::Released,
+                        &machine::timestamp(),
+                        None,
+                        true,
+                    );
+                }
                 let scope = judged_scope(&args, &store, &namespace, "task_update");
                 let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
                 let now = chrono::Utc::now().timestamp();
@@ -7342,7 +7573,17 @@ pub async fn handle_task_update(
                 .await
                 {
                     Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
-                    Ok(ClaimOutcome::Held { .. } | ClaimOutcome::Claimed { .. }) => {}
+                    // The caller already held the claim (idempotent or
+                    // revived): the move itself is still the machine's.
+                    Ok(ClaimOutcome::Held { .. }) => {
+                        if task.status() != Status::InProgress {
+                            task = match apply(&task, to, &ctx) {
+                                Ok(moved) => moved,
+                                Err(e) => return format!("ERROR: {}", e),
+                            };
+                        }
+                    }
+                    Ok(ClaimOutcome::Claimed { .. }) => {}
                 }
             } else {
                 task = match apply(&task, to, &ctx) {
@@ -7953,6 +8194,18 @@ async fn build_registry_write(
     Ok(Some((rid, vector, payload, expected_head)))
 }
 
+/// The row this call committed, shaped like a list hit: the post-commit
+/// refresh falls back to it when the listing fails or has not caught up yet,
+/// so a committed completion is never reported back as an error.
+fn committed_completion_row(id: &str, payload: &MemoryPayload) -> SearchResult {
+    SearchResult {
+        id: id.to_string(),
+        score: 0.0,
+        payload: payload.clone(),
+        evidence: None,
+    }
+}
+
 pub async fn handle_task_complete(
     args: Value,
     emb: Arc<dyn Embedder>,
@@ -8305,25 +8558,15 @@ pub async fn handle_task_complete(
                 .as_object_mut()
                 .expect("object checked above")
                 .insert("extracted_from".to_string(), Value::Array(arr));
-            // The store CAS compares against `metadata.task.updated_at`; a
-            // linked non-task row has no such field, so fall back to root-level
-            // `updated_at`. That root value is stored as an RFC3339 string, so
-            // parse it to epoch seconds rather than dropping it to None (which
-            // would silently disable the concurrency check). A malformed stamp
-            // stays None, not garbage.
-            let expected_updated = payload
-                .metadata
-                .get("task")
-                .and_then(|t| t.get("updated_at"))
-                .and_then(Value::as_i64)
-                .or_else(|| {
-                    payload
-                        .metadata
-                        .get("updated_at")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|d| d.timestamp())
-                });
+            // The store CAS reproduces this same extraction rule (task clock
+            // first, then the root stamp, integer or RFC3339), shared through
+            // `extract_row_updated_at_epoch`: a linked non-task row has no
+            // `metadata.task.updated_at`, so its root RFC3339 `updated_at` is
+            // parsed to epoch seconds rather than dropped to None (which would
+            // silently disable the concurrency check). A malformed stamp stays
+            // None, falling back to the fingerprint below, not garbage.
+            let expected_updated =
+                crate::store::ladybug::extract_row_updated_at_epoch(&payload.metadata);
             if let Some(expected_updated) = expected_updated {
                 expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
                     row_id: effective_link_id.clone(),
@@ -8510,10 +8753,14 @@ pub async fn handle_task_complete(
             };
             let mut blocked_candidate: Option<String> = None;
             let mut linked_existing: Option<String> = None;
-            if let Ok(exact_candidates) = store
+            // A failed pre-read is not "no duplicates": swallowing it would
+            // write a second copy of a lesson that already exists. Fail the
+            // completion so the caller retries instead of duplicating work.
+            let exact_candidates = store
                 .find_active_exact_content(&namespace, &payload.content, scope.clone())
                 .await
-            {
+                .map_err(|e| format!("ERROR: could not check for duplicate content: {}", e))?;
+            if !exact_candidates.is_empty() {
                 for ec in exact_candidates {
                     let now_ts = chrono::Utc::now().timestamp();
                     // J-12: content-dedupe intentionally SKIPS retired rows and mints a
@@ -8600,24 +8847,15 @@ pub async fn handle_task_complete(
                     arr.push(json!(id.as_str()));
                 }
                 meta_obj.insert("extracted_from".to_string(), Value::Array(arr));
-                // The store CAS compares against `metadata.task.updated_at`,
-                // which a non-task memory row does not carry; fall back to the
-                // root-level RFC3339 `updated_at` so the concurrency check is
-                // still armed, parsing it to epoch seconds. A malformed stamp
-                // stays None rather than forging a check on garbage.
-                let expected_updated = existing_payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("updated_at"))
-                    .and_then(Value::as_i64)
-                    .or_else(|| {
-                        existing_payload
-                            .metadata
-                            .get("updated_at")
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                            .map(|d| d.timestamp())
-                    });
+                // The store CAS reproduces this same extraction rule (task
+                // clock first, then the root stamp, integer or RFC3339),
+                // shared through `extract_row_updated_at_epoch`: a non-task
+                // row has no `metadata.task.updated_at`, so its root RFC3339
+                // `updated_at` is parsed to epoch seconds rather than
+                // dropped, keeping the concurrency check armed. A malformed
+                // stamp stays None and falls back to the fingerprint.
+                let expected_updated =
+                    crate::store::ladybug::extract_row_updated_at_epoch(&existing_payload.metadata);
                 expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
                     row_id: existing_id.clone(),
                     twin_id: None,
@@ -8648,7 +8886,9 @@ pub async fn handle_task_complete(
                 if let Some(checker) = dedup.as_ref() {
                     let limit = checker.config.max_candidates.max(1);
                     let incoming_is_attempt = crate::attempt::is_failed_attempt(&payload.metadata);
-                    if let Ok(raw_candidates) = store
+                    // Same rule as the exact pre-read: a failed search must
+                    // not be read as "nothing similar exists".
+                    let raw_candidates = store
                         .nearest_by_raw_distance(
                             &namespace,
                             vector.clone(),
@@ -8658,7 +8898,10 @@ pub async fn handle_task_complete(
                             },
                         )
                         .await
-                    {
+                        .map_err(|e| {
+                            format!("ERROR: could not search for duplicate lessons: {}", e)
+                        })?;
+                    if !raw_candidates.is_empty() {
                         let filtered: Vec<_> = raw_candidates
                             .into_iter()
                             .filter(|c| {
@@ -8723,19 +8966,12 @@ pub async fn handle_task_complete(
                         arr.push(json!(id.as_str()));
                     }
                     meta_obj.insert("extracted_from".to_string(), Value::Array(arr));
-                    let expected_updated = existing_payload
-                        .metadata
-                        .get("task")
-                        .and_then(|t| t.get("updated_at"))
-                        .and_then(Value::as_i64)
-                        .or_else(|| {
-                            existing_payload
-                                .metadata
-                                .get("updated_at")
-                                .and_then(|v| v.as_str())
-                                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                                .map(|d| d.timestamp())
-                        });
+                    // One extraction rule with the store comparator (shared
+                    // through `extract_row_updated_at_epoch`): task clock
+                    // first, then the root stamp, integer or RFC3339.
+                    let expected_updated = crate::store::ladybug::extract_row_updated_at_epoch(
+                        &existing_payload.metadata,
+                    );
                     if let Some(expected_updated) = expected_updated {
                         expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
                             row_id: existing_id.clone(),
@@ -8981,10 +9217,27 @@ pub async fn handle_task_complete(
     // errors so a store failure cannot silently drop the domain registry update,
     // and CAS the registry row so concurrent completions cannot overwrite each
     // other's domain additions.
-    if let Some(domains) = pending_registry.take() {
+    //
+    // The row lock is held from before-image capture through the commit: a
+    // same-process writer (another completion, a project-root cache) cannot
+    // land between the fingerprint and the batch. A cross-process writer still
+    // can, so a CAS conflict is answered by rebuilding this leg from the fresh
+    // row and retrying the atomic batch once -- nothing was written on the
+    // failed attempt.
+    let registry_domains = pending_registry.take();
+    let registry_guard = if registry_domains.is_some() {
+        Some(crate::registry::REGISTRY_ROW_LOCK.lock().await)
+    } else {
+        None
+    };
+    let mut registry_leg: Option<(String, Vec<String>)> = None;
+    let mut registry_leg_index: Option<(usize, usize)> = None;
+    if let Some(domains) = &registry_domains {
         if let Some((reg_id, reg_vector, reg_payload, reg_expected_head)) =
-            build_registry_write(&store, &emb, &namespace, &domains).await?
+            build_registry_write(&store, &emb, &namespace, domains).await?
         {
+            registry_leg_index = Some((expected_heads.len(), batch_writes.len()));
+            registry_leg = Some((reg_id.clone(), domains.clone()));
             expected_heads.push(reg_expected_head);
             batch_writes.push(crate::rdf::action::StagedMemoryWrite {
                 id: reg_id,
@@ -9013,6 +9266,7 @@ pub async fn handle_task_complete(
                     "task_id": id,
                     "lesson_id": lesson_id,
                     "namespace": namespace,
+                    "staged_at": chrono::Utc::now().timestamp(),
                 },
                 "eligibility": "private",
             }),
@@ -9208,12 +9462,46 @@ pub async fn handle_task_complete(
         }
     }
 
-    let batch = crate::rdf::action::ActionWriteSet {
+    let mut batch = crate::rdf::action::ActionWriteSet {
         expected_heads,
         writes: batch_writes,
         edge_deltas: batch_edges,
     };
-    match store.commit_action_batch(&namespace, batch).await {
+    let mut registry_retry_pending = registry_leg.is_some();
+    let commit_result = loop {
+        match store.commit_action_batch(&namespace, batch.clone()).await {
+            Err(crate::rdf::action::ActionError::ConflictWithNewerVersion { .. })
+                if registry_retry_pending =>
+            {
+                registry_retry_pending = false;
+                let (_, domains) = registry_leg
+                    .as_ref()
+                    .expect("a pending registry retry has a registry leg");
+                let rebuilt = build_registry_write(&store, &emb, &namespace, domains).await?;
+                let (head_idx, write_idx) =
+                    registry_leg_index.expect("a registry leg has an index");
+                match rebuilt {
+                    Some((new_id, vector, payload, head)) => {
+                        batch.expected_heads[head_idx] = head;
+                        batch.writes[write_idx] = crate::rdf::action::StagedMemoryWrite {
+                            id: new_id,
+                            vector,
+                            payload,
+                        };
+                    }
+                    None => {
+                        // The fresh row already carries every domain: the leg
+                        // is redundant, and its stale head could never match.
+                        batch.writes.remove(write_idx);
+                        batch.expected_heads.remove(head_idx);
+                    }
+                }
+            }
+            other => break other,
+        }
+    };
+    drop(registry_guard);
+    match commit_result {
         Ok(()) => {}
         Err(crate::rdf::action::ActionError::ConflictWithNewerVersion { .. }) => {
             if let Ok(Some((_, latest))) = store.get(&namespace, &id).await {
@@ -9241,7 +9529,40 @@ pub async fn handle_task_complete(
     // Refresh after the commit: the batch may have written a new extraction
     // (inline memory or a link) that the reply's `extracted_memory_ids` and
     // `waiting_memories` must reflect. The pre-commit listing would omit it.
-    memories = list_now().await?;
+    // The commit already succeeded, so a listing failure (or a row the
+    // listing has not caught up with yet) must not be reported as a failed
+    // completion: fall back to the payload this call committed.
+    let fallback_memories = || {
+        let mut rows = memories.clone();
+        rows.retain(|m| m.id != id && !batch.writes.iter().any(|w| w.id == m.id));
+        for w in &batch.writes {
+            if w.id != id {
+                rows.push(committed_completion_row(&w.id, &w.payload));
+            }
+        }
+        rows.push(committed_completion_row(&id, &completed.payload));
+        rows
+    };
+    memories = match list_now().await {
+        Ok(fresh) if fresh.iter().any(|m| m.id == id) => fresh,
+        Ok(mut fresh) => {
+            for w in &batch.writes {
+                if w.id != id && !fresh.iter().any(|m| m.id == w.id) {
+                    fresh.push(committed_completion_row(&w.id, &w.payload));
+                }
+            }
+            fresh.push(committed_completion_row(&id, &completed.payload));
+            fresh
+        }
+        Err(e) => {
+            tracing::warn!(
+                "completion of {} committed but the post-commit listing failed: {}",
+                id,
+                e
+            );
+            fallback_memories()
+        }
+    };
 
     let session_roots = session_file_roots_for(&args, &task);
     clear_finished_task_from_session_file(&store, &namespace, &id, &session_roots).await;
@@ -9264,7 +9585,17 @@ pub async fn handle_task_complete(
             .is_ok()
         {
             clear_completion_event(&store, &namespace, &id).await;
-            memories = list_now().await?;
+            // Best-effort like the refresh above: the outbox row was cleared
+            // after a confirmed emit, so a listing failure here loses nothing
+            // but freshness -- keep the rows already in hand.
+            match list_now().await {
+                Ok(fresh) => memories = fresh,
+                Err(e) => tracing::warn!(
+                    "completion of {} delivered but the post-emit listing failed: {}",
+                    id,
+                    e
+                ),
+            }
         }
     }
     let event_id = arg_str(&args, "event_id")
@@ -17409,6 +17740,55 @@ exit 0
         );
     }
 
+    /// A blocked row is unblocked and then claimed: the move to in_progress
+    /// never re-activates it under the claim of whoever blocked it.
+    #[tokio::test]
+    async fn task_update_blocked_to_in_progress_claims_for_the_caller() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "blocked work", 2).await;
+        let root = git_checkout();
+        claim_from(&store, &id, "ses_old", root.path()).await;
+        let blocked = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "blocked",
+                "note": "waiting on the dependency", "session_id": "ses_old"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+
+        // Without the resolution note the unblock is refused: it is the
+        // reason the machine records for leaving blocked.
+        let refused = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_new"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(refused.contains("requires a non-empty reason"), "{refused}");
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "note": "dependency resolved", "session_id": "ses_new"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let (task, _) = load_task(&store, "MyProj", &id).await.unwrap();
+        assert_eq!(task.status(), Status::InProgress);
+        assert_eq!(task.claim_fields().session_id, Some("ses_new"), "{task:?}");
+        let claim = task.payload.metadata["task"]["claim"].clone();
+        assert_eq!(claim["holder"]["session_id"], "ses_new", "{claim}");
+    }
+
     #[test]
     fn task_update_claim_stamps_scope_for_the_strict_gate() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
@@ -19210,6 +19590,9 @@ exit 0
         let task = stored_task(&store, &without).await;
         assert_eq!(task["status"], "in_progress", "{reply} {task}");
         assert_eq!(task["assignee"], "agent-v");
+        let read = read_task(&store, &without).await;
+        assert!(read["claim"]["holder"].is_null(), "{read}");
+        assert_eq!(read["claim"]["assignee"], "agent-v", "{read}");
         assert!(task.get("claim").is_none(), "{task}");
         assert!(task.get("session_id").is_none(), "{task}");
     }
@@ -19219,8 +19602,9 @@ exit 0
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
         let read = read_task(&store, &id).await;
-        assert!(read["claim"].is_null(), "{read}");
-        assert!(read.get("claim").is_some(), "{read}");
+        assert!(read["claim"].is_object(), "{read}");
+        assert!(read["claim"]["holder"].is_null(), "{read}");
+        assert_eq!(read["claim"]["live"], false, "{read}");
 
         claim_as(&store, &id, "ses_a").await;
         let read = read_task(&store, &id).await;
@@ -19931,7 +20315,8 @@ exit 0
         // And an entry for a task that does not exist.
         let path = test_session_path(root.path());
         let mut file = stored_session(root.path());
-        file["sessions"]["gone"] = json!({ "task_id": "MyProj-none", "status": "in_progress" });
+        file["sessions"]["gone"] =
+            json!({ "task_id": "MyProj-none", "status": "in_progress", "updated_at": 1 });
         std::fs::write(&path, file.to_string()).unwrap();
 
         refresh_active_session_file(&store, root.path(), "MyProj", &[], None, None).await;
@@ -19959,7 +20344,8 @@ exit 0
         claim_from(&store, &t2, "s2", root.path()).await;
         let path = test_session_path(root.path());
         let mut file = stored_session(root.path());
-        file["sessions"]["gone"] = json!({ "task_id": "MyProj-none", "status": "in_progress" });
+        file["sessions"]["gone"] =
+            json!({ "task_id": "MyProj-none", "status": "in_progress", "updated_at": 1 });
         std::fs::write(&path, file.to_string()).unwrap();
 
         // The hook is process-wide: count only this test's thread, and retry
@@ -23205,6 +23591,133 @@ exit 0
         );
     }
 
+    /// A judgment provider that calls every candidate a duplicate, so the
+    /// semantic-dedup path can be driven deterministically.
+    struct AlwaysDuplicateProvider;
+
+    #[async_trait::async_trait]
+    impl crate::judgment::JudgmentProvider for AlwaysDuplicateProvider {
+        async fn judge_duplicates(
+            &self,
+            _new_memory: &MemoryPayload,
+            candidates: &[SearchResult],
+        ) -> anyhow::Result<Vec<crate::judgment::DuplicateJudgment>> {
+            Ok(candidates
+                .iter()
+                .map(|c| crate::judgment::DuplicateJudgment {
+                    existing_memory_id: c.id.clone(),
+                    confidence: 0.99,
+                    reason: Some("test".to_string()),
+                })
+                .collect())
+        }
+
+        async fn health_check(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        fn name(&self) -> &str {
+            "always-duplicate"
+        }
+    }
+
+    /// Regression #620: a non-task memory carrying only a root-level RFC3339
+    /// `metadata.updated_at` stamp used to fail CAS on every reuse path --
+    /// the completion call sites parsed the stamp but the store comparator
+    /// read only `metadata.task.updated_at`, so the expectation was always
+    /// `Some(epoch)` against `None`. Link, exact-content dedup, and semantic
+    /// dedup must all commit cleanly against such a row.
+    #[tokio::test]
+    async fn task_complete_links_and_dedups_against_rfc3339_stamped_non_task_memory() {
+        let store = store_with_namespace("MyProj").await;
+        let stamp = json!({ "updated_from": "test", "updated_at": "2026-01-01T00:00:00Z" });
+
+        // (1) Explicit link.
+        let link_task = create_task(&store, "MyProj", "link work", 2).await;
+        claim(&store, &link_task).await;
+        let link_id = put_decision(&store, "fact", "link target", stamp.clone()).await;
+        let reply = handle_task_complete(
+            json!({ "namespace": "MyProj", "id": link_task, "link_memory_id": link_id }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("linking an RFC3339-stamped non-task row must not fabricate a CAS conflict");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["task"]["status"], json!("done"));
+        assert!(
+            parsed["extracted_memory_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(link_id.as_str())),
+            "the reply names the linked row: {parsed}"
+        );
+
+        // (2) Exact-content dedup.
+        let exact_task = create_task(&store, "MyProj", "exact work", 2).await;
+        claim(&store, &exact_task).await;
+        let exact_content = "an exactly matching lesson";
+        let exact_id = put_decision(&store, "fact", exact_content, stamp.clone()).await;
+        handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": exact_task,
+                "memory": { "content": exact_content }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await
+        .expect("exact-content dedup against an RFC3339-stamped row must commit");
+        let (_, exact_kept) = store.get("MyProj", &exact_id).await.unwrap().unwrap();
+        assert!(
+            exact_kept.metadata["extracted_from"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(exact_task.as_str())),
+            "the exact match records the completing task: {}",
+            exact_kept.metadata
+        );
+
+        // (3) Semantic dedup.
+        let semantic_task = create_task(&store, "MyProj", "semantic work", 2).await;
+        claim(&store, &semantic_task).await;
+        let semantic_id = put_decision(&store, "fact", "semantic subject", stamp.clone()).await;
+        let checker = Arc::new(crate::judgment::DeduplicationChecker::new_with_provider(
+            crate::config::DeduplicationConfig::default(),
+            Arc::new(AlwaysDuplicateProvider),
+        ));
+        handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": semantic_task,
+                "memory": { "content": "a paraphrased lesson" }
+            }),
+            emb(),
+            store.clone(),
+            Some(checker),
+            quiet_bus(),
+        )
+        .await
+        .expect("semantic dedup against an RFC3339-stamped row must commit");
+        let (_, semantic_kept) = store.get("MyProj", &semantic_id).await.unwrap().unwrap();
+        assert!(
+            semantic_kept.metadata["extracted_from"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(semantic_task.as_str())),
+            "the semantic match records the completing task: {}",
+            semantic_kept.metadata
+        );
+    }
+
     #[tokio::test]
     async fn path_3_inline_memory_goes_through_the_add_memory_pipeline() {
         let store = store_with_namespace("MyProj").await;
@@ -24933,6 +25446,79 @@ exit 0
             "a mid-loop failure leaves zero partial follow-ups: {:?}",
             partial
         );
+    }
+
+    #[tokio::test]
+    async fn a_legacy_staged_follow_up_whose_parent_is_done_is_activated() {
+        let store = store_with_namespace("MyProj").await;
+        let parent = create_task(&store, "MyProj", "parent", 2).await;
+        claim(&store, &parent).await;
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        task_meta.insert("status".to_string(), json!("done"));
+        let (child, _) = store_new_task(
+            &store,
+            &emb(),
+            "MyProj",
+            "legacy parked child",
+            "unknown",
+            None,
+            task_meta,
+            Map::new(),
+            "test_follow_up",
+        )
+        .await
+        .expect("a legacy parked child");
+        assert_eq!(status_of(&store, "MyProj", &child).await, Status::Done);
+
+        // The parent finished before the commit list existed: it is done and
+        // names no committed child. The pass treats its done status as the
+        // evidence and opens the child.
+        let (pvector, mut ppayload) = store.get("MyProj", &parent).await.unwrap().unwrap();
+        ppayload
+            .metadata
+            .get_mut("task")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("status".to_string(), json!("done"));
+        store
+            .upsert("MyProj", &parent, pvector, ppayload)
+            .await
+            .unwrap();
+
+        let pass = activate_legacy_staged_follow_ups(&store).await;
+        assert!(pass.activated.contains(&child), "{:?}", pass.activated);
+        assert!(!pass.pending);
+        assert_eq!(status_of(&store, "MyProj", &child).await, Status::Open);
+        let (_, after) = store.get("MyProj", &child).await.unwrap().unwrap();
+        assert!(!follow_up_is_staged(&after));
+        claim(&store, &child).await;
+
+        // A child whose parent is still in progress stays parked: a live
+        // completion still owns it.
+        let parent2 = create_task(&store, "MyProj", "parent 2", 2).await;
+        claim(&store, &parent2).await;
+        let mut task_meta = Map::new();
+        task_meta.insert("spawned_from".to_string(), json!(parent2));
+        task_meta.insert("follow_up_staged".to_string(), json!(true));
+        task_meta.insert("status".to_string(), json!("done"));
+        let (child2, _) = store_new_task(
+            &store,
+            &emb(),
+            "MyProj",
+            "still owned child",
+            "unknown",
+            None,
+            task_meta,
+            Map::new(),
+            "test_follow_up",
+        )
+        .await
+        .expect("a still owned child");
+        let pass = activate_legacy_staged_follow_ups(&store).await;
+        assert!(!pass.activated.contains(&child2), "{:?}", pass.activated);
+        assert_eq!(status_of(&store, "MyProj", &child2).await, Status::Done);
     }
 
     #[tokio::test]
@@ -27736,6 +28322,33 @@ exit 0
         .unwrap();
         replay_pending_completion_events(&store, &bus2).await;
         assert!(seen2.lock().unwrap().is_empty());
+        // The row is fresh: an in-flight completion in another process may
+        // still commit it, so replay retains it for a later pass instead of
+        // deleting a live pulse.
+        assert!(store
+            .get("MyProj", &completion_event_outbox_id(&uncommitted))
+            .await
+            .unwrap()
+            .is_some());
+        // Once the row is older than the in-flight window it cannot belong to
+        // a running completion: replay discards it.
+        let (vector, mut payload) = store
+            .get("MyProj", &completion_event_outbox_id(&uncommitted))
+            .await
+            .unwrap()
+            .unwrap();
+        payload.metadata["event_outbox"]["staged_at"] = json!(chrono::Utc::now().timestamp() - 120);
+        store
+            .upsert(
+                "MyProj",
+                &completion_event_outbox_id(&uncommitted),
+                vector,
+                payload,
+            )
+            .await
+            .unwrap();
+        replay_pending_completion_events(&store, &bus2).await;
+        assert!(seen2.lock().unwrap().is_empty());
         assert!(store
             .get("MyProj", &completion_event_outbox_id(&uncommitted))
             .await
@@ -28414,7 +29027,10 @@ exit 0
                     .and_then(|v| v.as_str())
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                     .map(|d| d.timestamp())
-            });
+            })
+            // The completion may land in the same second as the claim, so the
+            // pre-completion stamp alone is not provably stale: step it back.
+            .map(|t| t - 1);
         let batch = crate::rdf::action::ActionWriteSet {
             expected_heads: vec![crate::rdf::action::ExpectedHead::ActiveRow {
                 row_id: id.clone(),

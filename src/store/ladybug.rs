@@ -52,6 +52,30 @@ fn parse_metadata_or_warn(raw: &str, context: &str) -> Value {
     }
 }
 
+/// The epoch-seconds `updated_at` a row carries, under the one extraction
+/// rule every CAS site shares: the task clock first (`metadata.task.updated_at`,
+/// integer or RFC3339 string), then the root stamp (`metadata.updated_at`,
+/// integer or RFC3339 string). A malformed stamp yields `None` -- callers fall
+/// back to a row fingerprint rather than forging a check on garbage. Keeping
+/// this in one place is what stops the comparator and the completion call
+/// sites from drifting apart: a parsed expectation must always be one the
+/// comparator can reproduce.
+pub(crate) fn extract_row_updated_at_epoch(meta: &Value) -> Option<i64> {
+    fn epoch(value: &Value) -> Option<i64> {
+        match value {
+            Value::Number(n) => n.as_i64(),
+            Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|dt| dt.timestamp()),
+            _ => None,
+        }
+    }
+    meta.get("task")
+        .and_then(|t| t.get("updated_at"))
+        .and_then(epoch)
+        .or_else(|| meta.get("updated_at").and_then(epoch))
+}
+
 /// Read a boolean column out of a query row.
 ///
 /// The value has to be read as a typed boolean, never as its rendered form:
@@ -54332,7 +54356,13 @@ impl LadybugStore {
         let known = crate::store::ladybug::KnownIds::new(ids.iter().map(|s| s.as_str()));
         let mut mentions =
             crate::mention::detect_mentions(&payload.content, &payload.location, &known);
-        mentions.retain(|m| m != id);
+        // Exclude every spelling the row may be known by: the caller's raw
+        // address, the namespace-canonical address, and the id itself. A
+        // self-mention under any of them must not create an edge to itself.
+        let raw_id = id.to_string();
+        let canonical_id = crate::domain::canonicalize_id_for_namespace(id, namespace)
+            .unwrap_or_else(|_| raw_id.clone());
+        mentions.retain(|m| m != &raw_id && m != &canonical_id && m.as_str() != id);
         if let Some(arr) = payload
             .metadata
             .get("related_to")
@@ -55025,10 +55055,7 @@ impl LadybugStore {
                                     }
                                 }
                                 if let Some(exp_upd) = expected_updated_at {
-                                    let actual_upd = meta
-                                        .get("task")
-                                        .and_then(|t| t.get("updated_at"))
-                                        .and_then(|v| v.as_i64());
+                                    let actual_upd = extract_row_updated_at_epoch(&meta);
                                     if actual_upd != Some(*exp_upd) {
                                         return Err(ActionError::ConflictWithNewerVersion {
                                             receipt_id: row_id.clone(),
