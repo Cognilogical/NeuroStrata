@@ -598,14 +598,13 @@ pub fn evaluate_scoped(
                 }
                 // The liveness task_claim judges by: the claim's seen_at, and
                 // the task's last update only for a row without a claim object.
-                // A row with neither clock is not reported: absence of data is
-                // not evidence of a dead claim.
+                // A row with neither clock reads stale there too (a claim can
+                // be taken over), so the advisory reports it the same way
+                // instead of giving the opposite answer.
                 let claim = meta.and_then(super::claim::read_claim);
                 let updated = super::claim::updated_at_of(meta, now);
-                let has_clock = updated.is_some() || claim.as_ref().is_some_and(|c| !c.legacy);
-                if has_clock
-                    && super::claim::liveness(claim.as_ref(), updated, now)
-                        != crate::formal_kernel::KernelClaimState::Live
+                if super::claim::liveness(claim.as_ref(), updated, now)
+                    != crate::formal_kernel::KernelClaimState::Live
                 {
                     report.stale.push(Violation {
                         id: row.id.clone(),

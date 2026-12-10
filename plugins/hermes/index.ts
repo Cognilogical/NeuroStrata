@@ -14,9 +14,7 @@ import {
   loadDaemonToken,
   markWorkingSetTouches,
   parseGuardValidate,
-  prefetchMemoriesForFile,
-  confirmPrefetchDelivery,
-  restorePrefetchDelivery,
+  prefetchMemoriesForFiles,
   resetState,
   resolveConfig,
   resolveHookProjectDir,
@@ -464,6 +462,11 @@ function createHermesShim() {
     const name = toolName(input)
     const args = firstRecord(input?.input, input?.args)
     addSessionWorktree(name, args, sessionProjectDir)
+    // Only a host-provided event id names this session: a tool's
+    // caller-supplied session_id argument must never repoint the
+    // working-set scope (#517).
+    const hostSession =
+      asString(input?.session_id) ?? asString(input?.sessionID)
     await markTool(input)
     await injectSubagent(input)
 
@@ -474,25 +477,27 @@ function createHermesShim() {
         asString(input?.filePath) ??
         asString(input?.path)
       if (filePath) {
-        const delivery: {
-          handle?: import('@neurostrata/plugin-core').PrefetchDeliveryHandle
-        } = {}
         try {
-          const snippets = await prefetchMemoriesForFile(
+          const recalls = await prefetchMemoriesForFiles(
             config.namespace,
-            filePath,
-            { projectRoot: sessionProjectDir, delivery }
+            [filePath],
+            // Hermes reports no compaction or clear, so the daemon could
+            // not tell when a rule left the context: every touch is sent
+            // stateless and shows all its rules.
+            {
+              projectRoot: sessionProjectDir,
+              stateless: true,
+              // Credits the host session's claimed task.
+              sessionId: hostSession ?? activeSessionId
+            }
           )
+          const snippets = recalls.flatMap((r) => r.snippets)
           if (snippets.length > 0) {
             console.info(
               `[NeuroStrata] File-touch recall for ${filePath}\n${snippets.join('\n')}`
             )
-            confirmPrefetchDelivery(config.namespace, filePath, delivery.handle)
-          } else {
-            restorePrefetchDelivery(config.namespace, filePath, delivery.handle)
           }
         } catch (error) {
-          restorePrefetchDelivery(config.namespace, filePath, delivery.handle)
           console.warn('[NeuroStrata] File-touch prefetch failed', {
             file: filePath,
             error: String(error)
@@ -508,11 +513,6 @@ function createHermesShim() {
         'neurostrata_task_complete'
       ].includes(name)
     ) {
-      // Only a host-provided event id names this session: a tool's
-      // caller-supplied session_id argument must never repoint the
-      // working-set scope (#517).
-      const hostSession =
-        asString(input?.session_id) ?? asString(input?.sessionID)
       if (hostSession) activeSessionId = hostSession
       const taskId = asString(args.id)
       if (
@@ -534,11 +534,7 @@ function createHermesShim() {
       const guard = await runMutatingToolGuard({
         name,
         args,
-        session_id:
-          asString(input?.session_id) ??
-          asString(input?.sessionID) ??
-          activeSessionId ??
-          undefined
+        session_id: hostSession ?? activeSessionId ?? undefined
       })
       if (guard.verdict === 'reject') {
         console.warn('[NeuroStrata] Guard rejected mutating tool', guard.log)

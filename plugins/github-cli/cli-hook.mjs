@@ -113,7 +113,9 @@ function normalizedPreToolUse(event) {
     hook_event_name: 'PreToolUse',
     session_id: event.sessionId ?? event.session_id,
     tool_name: event.toolName ?? event.tool_name,
-    tool_input: event.toolArgs ?? event.tool_args ?? event.tool_input ?? {}
+    tool_input: event.toolArgs ?? event.tool_args ?? event.tool_input ?? {},
+    // mapPreToolUseReply keeps no recall text, so none is looked up.
+    recall_dropped: true
   }
 }
 

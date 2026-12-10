@@ -4377,6 +4377,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Every entry in `parent` named like a staging directory for
+    /// `target_name` (`.<name>.restore-*`).
+    fn restore_stage_leftovers(
+        parent: &std::path::Path,
+        target_name: &str,
+    ) -> Vec<std::path::PathBuf> {
+        let prefix = format!(".{target_name}.restore-");
+        std::fs::read_dir(parent)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().starts_with(&prefix))
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// `#212a` review finding: a refused restore must not delete a foreign
     /// entry at a stage path. Staging now lives inside a private directory, so
     /// a link planted at the old sibling path is neither followed nor removed.
@@ -4395,7 +4417,7 @@ mod tests {
         let target = root.join("restored");
         let victim = root.join("victim");
         std::fs::write(&victim, b"untouched").unwrap();
-        let foreign = root.join(format!("restored.restore-tmp-{}", std::process::id()));
+        let foreign = root.join(format!(".restored.restore-{}-foreign", std::process::id()));
         std::os::unix::fs::symlink(&victim, &foreign).unwrap();
 
         let _ = copy_snapshot_into_place(&snapshot, &target)
@@ -4444,9 +4466,7 @@ mod tests {
             "no staged WAL survives a failed companion copy"
         );
         assert!(
-            !root
-                .join(format!(".restored.restore-{}", std::process::id()))
-                .exists(),
+            restore_stage_leftovers(&root, "restored").is_empty(),
             "the private staging directory is removed on failure"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -4494,13 +4514,12 @@ mod tests {
     }
 
     #[test]
-    fn copy_snapshot_into_place_refuses_a_preexisting_stage_directory() {
-        // #212a review finding (Codex P1): a directory already sitting at
-        // the predictable staging path `.{name}.restore-<pid>` is not
-        // ours by construction — a crashed restore's leftover is
-        // indistinguishable from a foreign directory — so the restore
-        // must refuse it and leave its contents exactly as found
-        // instead of recursively deleting them.
+    fn copy_snapshot_into_place_leaves_a_foreign_stage_directory_alone() {
+        // A directory already sitting at a staging-shaped path is not ours
+        // by construction: it carries no creator marker, so the sweep leaves
+        // it (and its contents) exactly as found, and the restore simply uses
+        // a different random stage name instead of being wedged by it (J-3,
+        // J-4, J-5, J-7).
         let root =
             std::env::temp_dir().join(format!("mcp-restore-stage-dir-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -4510,25 +4529,27 @@ mod tests {
         std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
 
         let target = root.join("restored");
-        let stage_dir = root.join(format!(".restored.restore-{}", std::process::id()));
+        let stage_dir = root.join(format!(".restored.restore-{}-planted", std::process::id()));
         std::fs::create_dir_all(&stage_dir).unwrap();
         let foreign = stage_dir.join("foreign.txt");
         std::fs::write(&foreign, b"not yours").unwrap();
 
-        let err = copy_snapshot_into_place(&snapshot, &target)
-            .expect_err("a pre-existing staging directory is refused");
-        assert!(
-            err.to_string().contains("already exists"),
-            "the refusal names the pre-existing path: {err}"
-        );
+        copy_snapshot_into_place(&snapshot, &target)
+            .expect("a planted staging-shaped directory does not wedge the restore");
         assert_eq!(
             std::fs::read(&foreign).unwrap(),
             b"not yours",
-            "the foreign file inside the staging directory survives the refusal"
+            "the foreign file inside the planted directory survives untouched"
         );
         assert!(
-            !target.exists(),
-            "no store is installed when the staging directory is refused"
+            target.exists(),
+            "the restore succeeds despite the planted directory"
+        );
+        assert!(
+            restore_stage_leftovers(&root, "restored")
+                .iter()
+                .all(|path| path == &stage_dir),
+            "the restore's own staging directory is cleaned up, the planted one remains"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4553,26 +4574,22 @@ mod tests {
         let victim = root.join("victim");
         std::fs::create_dir_all(&victim).unwrap();
         std::fs::write(victim.join("precious.txt"), b"untouched").unwrap();
-        let stage_link = root.join(format!(".restored.restore-{}", std::process::id()));
+        let stage_link = root.join(format!(".restored.restore-{}-planted", std::process::id()));
         std::os::unix::fs::symlink(&victim, &stage_link).unwrap();
 
-        let err = copy_snapshot_into_place(&snapshot, &target)
-            .expect_err("a symlinked staging path is refused");
-        assert!(
-            err.to_string().contains("already exists"),
-            "the refusal names the pre-existing path: {err}"
-        );
+        copy_snapshot_into_place(&snapshot, &target)
+            .expect("a planted staging-shaped symlink does not wedge the restore");
         assert_eq!(
             std::fs::read(victim.join("precious.txt")).unwrap(),
             b"untouched",
-            "nothing is deleted through the refused link"
+            "nothing is deleted through the planted link"
         );
         assert!(
             std::fs::symlink_metadata(&stage_link)
                 .unwrap()
                 .file_type()
                 .is_symlink(),
-            "the refused link is left in place, not unlinked"
+            "the planted link is left in place, not unlinked"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4591,20 +4608,47 @@ mod tests {
         std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
 
         let target = root.join("restored");
-        let stage_file = root.join(format!(".restored.restore-{}", std::process::id()));
+        let stage_file = root.join(format!(".restored.restore-{}-planted", std::process::id()));
         std::fs::write(&stage_file, b"someone else's file").unwrap();
 
-        let err = copy_snapshot_into_place(&snapshot, &target)
-            .expect_err("a file at the staging path is refused");
-        assert!(
-            err.to_string().contains("already exists"),
-            "the refusal names the pre-existing path: {err}"
-        );
+        copy_snapshot_into_place(&snapshot, &target)
+            .expect("a planted staging-shaped file does not wedge the restore");
         assert_eq!(
             std::fs::read(&stage_file).unwrap(),
             b"someone else's file",
-            "the file at the staging path is left byte-identical"
+            "the planted file is left byte-identical"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn copy_snapshot_into_place_reclaims_a_dead_restores_stage_directory() {
+        // A crashed restore leaves its staging directory behind with the
+        // creator marker. A later restore must reclaim it (dead pid, our
+        // marker, only our entry shapes) instead of accumulating leftovers or
+        // refusing forever (J-3, J-5).
+        let root = std::env::temp_dir().join(format!("mcp-restore-reclaim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        std::fs::write(snapshot.join("ladybug.store"), b"store-bytes").unwrap();
+
+        let target = root.join("restored");
+        // pid 0 is never a live userspace process, so /proc/0 is absent.
+        let leftover = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("creator-pid"), b"0").unwrap();
+        std::fs::write(leftover.join("member-0"), b"partial copy").unwrap();
+
+        copy_snapshot_into_place(&snapshot, &target)
+            .expect("a dead restore's leftover does not wedge the next restore");
+        assert!(
+            !leftover.exists(),
+            "the dead restore's staging directory is reclaimed"
+        );
+        assert!(target.exists(), "the restore succeeds");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -8603,7 +8647,9 @@ fn export_uncoordinated_fallback(
 /// checksummed member — as recorded identity with no integrity check.
 /// Err carries the verification error, or the report's error text when
 /// verification completed but judged the snapshot invalid.
-fn ensure_snapshot_verified(dir: &std::path::Path) -> anyhow::Result<()> {
+fn ensure_snapshot_verified(
+    dir: &std::path::Path,
+) -> anyhow::Result<Option<crate::storage::snapshot::SnapshotChecksums>> {
     match crate::storage::verify_snapshot(dir) {
         Ok(report) if report.integrity_ok => {
             // #209: an uncoordinated (`--no-open`) snapshot is precisely what
@@ -8617,7 +8663,10 @@ fn ensure_snapshot_verified(dir: &std::path::Path) -> anyhow::Result<()> {
                     report.provenance
                 );
             }
-            Ok(())
+            // Hand the verified checksum map back: the restore must check the
+            // staged copies against exactly what verification accepted, not
+            // re-read a file that could have changed since (J-11).
+            Ok(report.checksums)
         }
         Ok(report) => Err(anyhow::anyhow!(
             "{}",
@@ -8633,9 +8682,9 @@ fn ensure_snapshot_verified(dir: &std::path::Path) -> anyhow::Result<()> {
 /// as WAL preservation (`#212a`): the staged file is created exclusively
 /// (`create_new`), mode 0600, and is never opened through a symlink.
 ///
-/// A leftover regular stage file from a crashed restore is removed first, so
-/// one interrupted run cannot wedge every later restore; a symlinked stage path
-/// is refused instead of unlinked or written through.
+/// The staging directory is private and newly created by this restore, so any
+/// pre-existing entry at the stage path is foreign: it is refused, never
+/// unlinked (J-7). A symlinked stage path is refused for the same reason.
 fn stage_snapshot_member(from: &std::path::Path, stage: &std::path::Path) -> std::io::Result<u64> {
     match std::fs::symlink_metadata(stage) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -8644,11 +8693,233 @@ fn stage_snapshot_member(from: &std::path::Path, stage: &std::path::Path) -> std
                 format!("refusing to stage through symlink path {stage:?}"),
             ));
         }
-        Ok(_) => std::fs::remove_file(stage)?,
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "refusing to overwrite an unexpected entry at stage path {stage:?}; this restore did not create it"
+                ),
+            ));
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     crate::store::ladybug::copy_regular_file_create_new_0600(from, stage)
+}
+
+/// Name of the creator marker written inside a restore staging directory. A
+/// staging directory without it is not provably a leftover of ours and is
+/// never removed.
+const RESTORE_STAGE_MARKER: &str = "creator-pid";
+
+/// Prefix shared by every staging directory for a target: `.<name>.restore-`.
+/// A sweep matches on it, so a dead restore's leftover is findable even though
+/// the rest of the name (pid + random nonce) is not predictable.
+fn restore_stage_prefix(target_name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut prefix = std::ffi::OsString::from(".");
+    prefix.push(target_name);
+    prefix.push(".restore-");
+    prefix
+}
+
+/// Whether `pid` names a live process. On Linux `/proc/<pid>` is
+/// authoritative; elsewhere a pid is assumed live, because reclaiming a
+/// directory on a guess is worse than refusing it.
+fn process_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Reclaim a staging directory left behind by a crashed restore, only when it
+/// is provably one: a real directory (never a symlink), owned by this user,
+/// carrying our creator marker naming a pid that is no longer alive, and
+/// holding only entries this restore's scheme creates (the marker, staged
+/// `member-*` copies, `stash-*` companions). Anything else -- a live pid, a
+/// missing or malformed marker, another owner, a file or symlink, an unknown
+/// entry -- is left alone and reported as not reclaimable, so a planted
+/// directory cannot be destroyed while a crashed restore is still cleaned up
+/// (J-3, J-4, J-5).
+fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> {
+    let meta = std::fs::symlink_metadata(stage_dir)?;
+    if !meta.file_type().is_dir() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid is always safe to call.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Ok(false);
+        }
+    }
+    let marker_path = stage_dir.join(RESTORE_STAGE_MARKER);
+    match std::fs::symlink_metadata(&marker_path) {
+        Ok(m) if m.file_type().is_file() => {}
+        _ => return Ok(false),
+    }
+    let marker = match std::fs::read_to_string(&marker_path) {
+        Ok(marker) => marker,
+        Err(_) => return Ok(false),
+    };
+    let Ok(pid) = marker.trim().parse::<u32>() else {
+        return Ok(false);
+    };
+    if pid == std::process::id() || process_is_alive(pid) {
+        return Ok(false);
+    }
+    for entry in std::fs::read_dir(stage_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            return Ok(false);
+        }
+        let name = entry.file_name();
+        let ours = name == std::ffi::OsStr::new(RESTORE_STAGE_MARKER)
+            || name.to_string_lossy().starts_with("member-")
+            || name.to_string_lossy().starts_with("stash-");
+        if !ours {
+            return Ok(false);
+        }
+    }
+    std::fs::remove_dir_all(stage_dir)?;
+    Ok(true)
+}
+
+/// Remove every reclaimable dead-restore staging directory for a target.
+/// Best-effort: an entry that cannot be proven to be ours is left alone, and
+/// the sweep never blocks the restore that follows (J-3).
+fn sweep_dead_stage_dirs(parent: &std::path::Path, prefix: &std::ffi::OsStr) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let prefix = prefix.as_encoded_bytes();
+    for entry in entries.flatten() {
+        if !entry.file_name().as_encoded_bytes().starts_with(prefix) {
+            continue;
+        }
+        let _ = reclaim_dead_stage_dir(&entry.path());
+    }
+}
+
+/// An unpredictable nonce for the staging directory name. An attacker who can
+/// write in the parent directory must not be able to pre-plant an entry for
+/// every name a restore might pick and durably block it (J-4).
+fn restore_stage_nonce() -> u64 {
+    let mut bytes = [0u8; 8];
+    if openssl::rand::rand_bytes(&mut bytes).is_ok() {
+        return u64::from_le_bytes(bytes);
+    }
+    // No RNG available: fall back to clock + pid. The sweep above still
+    // reclaims leftovers, and an existing entry only costs another attempt.
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ u64::from(std::process::id())
+}
+
+/// Create a fresh private staging directory for `target` in its parent.
+///
+/// Dead leftovers are swept first, then a name with a random nonce is created
+/// exclusively (`create_dir`, so a collision is an error, never a reuse). A
+/// pre-existing entry -- planted or otherwise -- is never deleted or written
+/// into; a collision simply moves on to the next nonce (J-3, J-4, J-5).
+fn create_restore_stage_dir(
+    parent: &std::path::Path,
+    prefix: &std::ffi::OsStr,
+    pid: u32,
+) -> std::io::Result<std::path::PathBuf> {
+    sweep_dead_stage_dirs(parent, prefix);
+    for _ in 0..64 {
+        let mut name = prefix.to_os_string();
+        name.push(format!("{pid}-{:016x}", restore_stage_nonce()));
+        let candidate = parent.join(name);
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&candidate)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::DirBuilder::new().create(&candidate);
+        match created {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a fresh restore staging directory after 64 attempts",
+    ))
+}
+
+/// Hash a staged member through an open handle and keep that handle: the
+/// identity recorded here is the inode the commit must install. A path
+/// swapped between the hash and the rename is caught by comparing the
+/// installed entry against this identity after the rename, so the file that
+/// was verified is the file that stays installed or the restore rolls back
+/// (J-1, J-9, J-10).
+fn hash_staged_file(
+    stage: &std::path::Path,
+) -> anyhow::Result<(String, std::fs::File, std::fs::Metadata)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(stage)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::open(stage)?;
+    let before = file.metadata()?;
+    if !before.file_type().is_file() {
+        return Err(anyhow::anyhow!(
+            "the staged {} is not a regular file; refusing to install it",
+            stage.display()
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let after = file.metadata()?;
+    if !same_staged_identity(&before, &after) {
+        return Err(anyhow::anyhow!(
+            "the staged {} changed while it was being hashed; refusing to install bytes that may not match the verified checksum",
+            stage.display()
+        ));
+    }
+    Ok((hex::encode(hasher.finalize()), file, after))
+}
+
+/// Whether two metadata reads describe the same staged file. Step A1 hashes a
+/// file and then installs it by rename, so the identity (device, inode,
+/// length) must be unchanged across the hash or the installed bytes are not
+/// the verified ones (J-9, J-10).
+fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        before.dev() == after.dev() && before.ino() == after.ino() && before.len() == after.len()
+    }
+    #[cfg(not(unix))]
+    {
+        before.len() == after.len() && before.modified().ok() == after.modified().ok()
+    }
 }
 
 /// Copy a snapshot's files into place for a restore: the store file, its
@@ -8656,11 +8927,12 @@ fn stage_snapshot_member(from: &std::path::Path, stage: &std::path::Path) -> std
 /// pinned marker, and the store-state sidecar. Extracted from the Restore arm
 /// so the copy logic is testable without driving the whole CLI.
 ///
-/// The copies are staged at temporary sibling paths (`<target>.restore-tmp-<pid>`)
-/// and renamed into place only after the whole set copied: a companion
-/// copy that fails must not leave the store file (or a half-written
-/// companion) at the target, and a failed restore must not trample a
-/// pre-existing store's companions (issue #87).
+/// The copies are staged inside a private, randomly named sibling directory
+/// (`.<target-name>.restore-<pid>-<nonce>`) and renamed into place only after
+/// the whole set copied and verified: a companion copy that fails must not
+/// leave the store file (or a half-written companion) at the target, and a
+/// failed restore must not trample a pre-existing store's companions
+/// (issue #87).
 ///
 /// Companion names belong to the restore set as a group (#209): a snapshot
 /// whose WAL was frozen restores `<db>.wal.checkpoint`, so a stale
@@ -8671,6 +8943,31 @@ fn stage_snapshot_member(from: &std::path::Path, stage: &std::path::Path) -> std
 fn copy_snapshot_into_place(
     snapshot_dir: &std::path::Path,
     target: &std::path::Path,
+) -> anyhow::Result<()> {
+    // Direct callers (tests, internal reuse) hold no verification report, so
+    // they read the checksum file if present and keep the same guarantee. The
+    // real restore path passes the map verification already accepted to
+    // `copy_snapshot_into_place_verified` instead of re-reading it (J-11).
+    let checksums_path = snapshot_dir.join("checksums.json");
+    let checksums = if checksums_path.exists() {
+        let raw = std::fs::read_to_string(&checksums_path)?;
+        Some(serde_json::from_str::<
+            crate::storage::snapshot::SnapshotChecksums,
+        >(&raw)?)
+    } else {
+        None
+    };
+    copy_snapshot_into_place_verified(snapshot_dir, target, checksums.as_ref())
+}
+
+/// [`copy_snapshot_into_place`] with the checksums verification already
+/// accepted (or `None` for a snapshot with no checksum file): the caller that
+/// verified the snapshot hands its map in rather than letting this function
+/// re-read a file that could have changed in between.
+fn copy_snapshot_into_place_verified(
+    snapshot_dir: &std::path::Path,
+    target: &std::path::Path,
+    verified_checksums: Option<&crate::storage::snapshot::SnapshotChecksums>,
 ) -> anyhow::Result<()> {
     let pid = std::process::id();
     let appended = |base: &std::path::Path, suffix: &str| {
@@ -8791,89 +9088,92 @@ fn copy_snapshot_into_place(
     // Step A: stage every member the snapshot carries inside a private
     // staging directory beside the target.
     //
-    // The directory is created 0700, so no other account can add or replace an
-    // entry inside it between the checksum re-hash and the rename: the file
-    // that is verified is the file that is installed. A same-account actor can
-    // still move the directory itself, but every rename then fails and the
-    // restore aborts instead of installing bytes nobody verified. Nothing
-    // outside this directory is ever removed, so a foreign entry at a stage
-    // path we refuse is left exactly as found.
-    let stage_dir = match target.file_name().and_then(|n| n.to_str()) {
-        Some(name) => target
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .join(format!(".{name}.restore-{pid}")),
-        None => {
-            return Err(anyhow::anyhow!(
-                "cannot stage a restore for a target without a file name: {}",
-                target.display()
-            ))
-        }
-    };
-    // Refuse a pre-existing stage path (#212a review, Codex P1): the
-    // directory name is predictable (the pid is public), and nothing
-    // distinguishes a crashed restore's leftover from a foreign
-    // directory, so the previous behaviour — recursively deleting
-    // whatever already sat there on an "ours by construction"
-    // assumption — could destroy unrelated contents. `symlink_metadata`
-    // is the probe: it reports a directory, a plain file, and a symlink
-    // (including a dangling one, which `exists()` follows past) alike,
-    // and any of them refuses the restore with the entry left exactly
-    // as found. A leftover from a crashed restore of this same build is
-    // refused too; the operator removes it by hand, which is the
-    // deliberate price of never deleting a directory this restore did
-    // not create.
-    if std::fs::symlink_metadata(&stage_dir).is_ok() {
+    // On Unix the directory is created 0700, so another account cannot list,
+    // add or replace entries inside it; non-Unix platforms have no equivalent
+    // mode and rely on the same-account trust boundary (J-10). That is not a
+    // complete defence against a same-account actor, who can still mutate the
+    // directory or its files; what bounds that window is Step A1: the
+    // checksums were verified from the snapshot before the copy, the staged
+    // bytes are hashed through a held handle, and the installed entry must be
+    // that same inode or the restore rolls back (J-1). The staging directory
+    // is created by this restore and removed as a whole on failure; nothing
+    // outside it is ever removed, and no pre-existing entry is unlinked or
+    // written through. Entries a same-account actor places inside it are
+    // removed with it, which is the honest bound of that guarantee (J-9).
+    //
+    // The name is built from OsString, not a UTF-8 format: a target whose
+    // final component is not valid UTF-8 must still restore (J-6).
+    let Some(target_name) = target.file_name() else {
         return Err(anyhow::anyhow!(
-            "the restore staging directory {} already exists; this restore did not create it and will not remove it — if it is the leftover of a crashed restore, remove it manually and retry",
-            stage_dir.display()
+            "cannot stage a restore for a target without a file name: {}",
+            target.display()
         ));
+    };
+    let stage_parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let stage_prefix = restore_stage_prefix(target_name);
+    // A fresh random-named directory per restore: dead leftovers are swept,
+    // but nothing pre-existing is deleted or reused, so a planted entry can
+    // neither wedge the restore nor be written into (J-3, J-4, J-5).
+    let stage_dir = create_restore_stage_dir(stage_parent, &stage_prefix, pid)?;
+    // The marker is what makes a later reclaim possible: without it the
+    // directory is indistinguishable from a planted one.
+    if let Err(e) = std::fs::write(stage_dir.join(RESTORE_STAGE_MARKER), pid.to_string()) {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(e.into());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
-    }
-    #[cfg(not(unix))]
-    std::fs::DirBuilder::new().create(&stage_dir)?;
 
-    let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    let mut staged_from: Vec<std::path::PathBuf> = Vec::new();
+    struct StagedMember {
+        from: std::path::PathBuf,
+        dest: std::path::PathBuf,
+        stage: std::path::PathBuf,
+        /// Set by Step A1: the open handle pins the hashed inode and the
+        /// metadata is its identity, both checked again after the rename.
+        verified: Option<(std::fs::File, std::fs::Metadata)>,
+    }
+
+    let mut staged: Vec<StagedMember> = Vec::new();
     for (index, (from, to)) in members.iter().enumerate() {
-        if index > 0 && !from.exists() {
+        // A dangling symlink is present, not absent: `exists()` follows the
+        // link and would silently skip it, while `symlink_metadata` sees the
+        // entry and lets the nofollow staging primitive reject it (J-14).
+        if index > 0 && from.symlink_metadata().is_err() {
             continue;
         }
         let stage = stage_dir.join(format!("member-{index}"));
         if let Err(e) = stage_snapshot_member(from, &stage) {
             // Remove only our own directory. The member that was refused is
-            // left untouched: the previous staging copy unlinked whatever sat
-            // at the stage path, including the symlink it had just rejected.
+            // left untouched: nothing at a stage path is ever unlinked.
             let _ = std::fs::remove_dir_all(&stage_dir);
             return Err(e.into());
         }
-        staged.push((to.clone(), stage));
-        staged_from.push(from.clone());
+        staged.push(StagedMember {
+            from: from.clone(),
+            dest: to.clone(),
+            stage,
+            verified: None,
+        });
     }
 
-    // Step A1: re-hash the staged copies against the verified checksums
-    // before anything is committed. `ensure_snapshot_verified` ran before
-    // the copy, so a member changed (or swapped) between verification and
-    // staging would otherwise be installed as bytes that were never
-    // verified. A snapshot with no `checksums.json` has no verified set to
-    // compare against (the real restore path refuses such a snapshot in
-    // `ensure_snapshot_verified`); direct callers with no checksum file
-    // keep the previous behaviour.
-    let checksums_path = snapshot_dir.join("checksums.json");
-    if checksums_path.exists() {
-        let staged_check = (|| -> anyhow::Result<()> {
-            let raw = std::fs::read_to_string(&checksums_path)?;
-            let checksums: crate::storage::snapshot::SnapshotChecksums =
-                serde_json::from_str(&raw)?;
-            for (from, (_, stage)) in staged_from.iter().zip(staged.iter()) {
-                let name = from
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+    // Step A1: hash every staged copy through an open handle and, when the
+    // caller verified the snapshot, compare that hash with the checksums
+    // verification already accepted (passed in, never re-read from the
+    // snapshot directory: J-11). The handle is kept so the commit can prove it
+    // installs the inode that was hashed (J-1). A member changed (or swapped)
+    // between verification and staging would otherwise be installed as bytes
+    // that were never verified.
+    let staged_check = (|| -> anyhow::Result<()> {
+        for member in staged.iter_mut() {
+            let name = member
+                .from
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (actual, handle, identity) = hash_staged_file(&member.stage)
+                .map_err(|e| anyhow::anyhow!("could not hash the staged {name}: {e}"))?;
+            if let Some(checksums) = verified_checksums {
                 let expected: Option<&String> = match name.as_str() {
                     "ladybug.store" => Some(&checksums.ladybug_store_sha256),
                     "ladybug.store.wal" => checksums.wal_sha256.as_ref(),
@@ -8888,36 +9188,41 @@ fn copy_snapshot_into_place(
                         "the staged {name} has no recorded checksum to verify against; a snapshot member with no verified checksum must not be installed"
                     ));
                 };
-                let actual = crate::storage::snapshot::sha256_file(stage)
-                    .map_err(|e| anyhow::anyhow!("could not hash the staged {name}: {e}"))?;
                 if actual != *expected {
                     return Err(anyhow::anyhow!(
                         "the staged {name} does not match the verified snapshot checksum (expected {expected}, got {actual}); the snapshot member changed after verification, refusing to install unverified bytes"
                     ));
                 }
             }
-            Ok(())
-        })();
-        if let Err(e) = staged_check {
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            return Err(e);
+            member.verified = Some((handle, identity));
         }
+        Ok(())
+    })();
+    if let Err(e) = staged_check {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(e);
     }
 
-    // Step A2: stash any pre-existing companion aside so the commit can
-    // replace it or drop it, and a refused commit can put it back.
+    // Step A2: stash any pre-existing companion inside our private staging
+    // directory so the commit can replace it or drop it, and a refused commit
+    // can put it back. The stash lives beside the creator marker, not at a
+    // predictable sibling path: a swapped-in entry cannot be installed by the
+    // rollback, and a crash leaves it where the next restore's sweep can
+    // reclaim it (J-2).
     let mut stashed: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    for suffix in companion_suffixes {
+    for (index, suffix) in companion_suffixes.iter().enumerate() {
         let path = appended(target, suffix);
-        if !path.exists() {
+        // symlink_metadata, not exists: a dangling symlink companion is an
+        // entry to move aside too, and rename moves the link, not its target.
+        if path.symlink_metadata().is_err() {
             continue;
         }
-        let prev = appended(target, &format!("{}.prev-tmp-{pid}", suffix));
+        let prev = stage_dir.join(format!("stash-{index}"));
         if let Err(e) = std::fs::rename(&path, &prev) {
-            let _ = std::fs::remove_dir_all(&stage_dir);
             for (prev_path, dest) in &stashed {
                 let _ = std::fs::rename(prev_path, dest);
             }
+            let _ = std::fs::remove_dir_all(&stage_dir);
             return Err(anyhow::anyhow!(
                 "could not move the existing {} out of the way: {}",
                 suffix,
@@ -8930,8 +9235,8 @@ fn copy_snapshot_into_place(
     // Step B: commit the staged set with full rollback on error.
     let rollback = |committed: usize| {
         // Remove any target files created by a partial commit.
-        for (dest, _) in staged.iter().take(committed) {
-            let _ = std::fs::remove_file(dest);
+        for member in staged.iter().take(committed) {
+            let _ = std::fs::remove_file(&member.dest);
         }
         // Restore stashed companions, if any.
         for (prev, dest) in &stashed {
@@ -8940,13 +9245,43 @@ fn copy_snapshot_into_place(
         let _ = std::fs::remove_dir_all(&stage_dir);
     };
 
-    for (index, (dest, stage)) in staged.iter().enumerate() {
-        if let Err(e) = std::fs::rename(stage, dest) {
+    for (index, member) in staged.iter().enumerate() {
+        if let Err(e) = std::fs::rename(&member.stage, &member.dest) {
             rollback(index);
             return Err(anyhow::anyhow!(
                 "could not move the staged {} into place: {}",
-                dest.display(),
+                member.dest.display(),
                 e
+            ));
+        }
+        // The rename installs whatever the path named at that instant. Prove
+        // it is the inode that was hashed (and checksum-verified) before
+        // declaring it installed; a swap rolls the whole set back (J-1).
+        if let Some((_, identity)) = &member.verified {
+            let installed_matches = std::fs::symlink_metadata(&member.dest)
+                .map(|installed| same_staged_identity(identity, &installed))
+                .unwrap_or(false);
+            if !installed_matches {
+                rollback(index + 1);
+                return Err(anyhow::anyhow!(
+                    "the staged {} was replaced before it could be installed; rolling the restore back",
+                    member.dest.display()
+                ));
+            }
+        }
+    }
+
+    // Step B1: make the renames durable before reporting success (J-12). The
+    // staged file contents were synced at copy time; the directory entries
+    // need the parent directory synced too. Non-Unix platforms have no
+    // directory fsync, and their staging protection is documented as weaker.
+    #[cfg(unix)]
+    {
+        let sync = std::fs::File::open(stage_parent).and_then(|dir| dir.sync_all());
+        if let Err(e) = sync {
+            rollback(staged.len());
+            return Err(anyhow::anyhow!(
+                "could not make the restored store durable: {e}"
             ));
         }
     }
@@ -8981,9 +9316,15 @@ async fn restore_snapshot_into(
             dir
         ));
     }
-    if let Err(e) = ensure_snapshot_verified(dir) {
-        return Err(anyhow::anyhow!("Snapshot verification failed: {}", e));
-    }
+    // The verified checksum map is carried into the copy: re-reading
+    // checksums.json after verification would let a changed file be treated
+    // as verified (J-11).
+    let verified_checksums = match ensure_snapshot_verified(dir) {
+        Ok(checksums) => checksums,
+        Err(e) => {
+            return Err(anyhow::anyhow!("Snapshot verification failed: {}", e));
+        }
+    };
     // Resolved before the copy so a bad configuration leaves the target
     // untouched instead of parking a database no later step can open.
     let dimensions = embed::configured_dimensions()?;
@@ -9007,7 +9348,7 @@ async fn restore_snapshot_into(
         ));
     }
 
-    copy_snapshot_into_place(dir, target)?;
+    copy_snapshot_into_place_verified(dir, target, verified_checksums.as_ref())?;
     #[cfg(test)]
     restore_test_barrier::hit(target, "installed");
 

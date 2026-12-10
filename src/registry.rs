@@ -550,17 +550,6 @@ pub(crate) async fn write_registry_locked(
     } else {
         vec![]
     };
-    let is_v2 = existing_meta
-        .get("domain_registry")
-        .and_then(|r| r.get("version"))
-        .and_then(|v| v.as_u64())
-        == Some(2)
-        || existing_meta
-            .get("domain_registry")
-            .and_then(|r| r.get("domains"))
-            .and_then(|d| d.as_array())
-            .map(|a| a.iter().any(|v| v.is_object()))
-            .unwrap_or(false);
 
     let mut wanted_slugs = merge(&existing_domains_slugs, domains);
     // Also include v1 registry_domains if present (backward compat).
@@ -580,8 +569,46 @@ pub(crate) async fn write_registry_locked(
         Vec::new()
     };
 
-    // At most three attempts.
-    for _ in 0..3 {
+    // At most three attempts. Each retry starts from a fresh read: a
+    // concurrent writer may have merged another field (project_root,
+    // doctor_state) or domain into the row, and writing our stale copy over
+    // it would lose their update.
+    let mut base = existing;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            match store.get(namespace, &registry_id).await {
+                Ok(row) => base = row,
+                Err(e) => return Some(format!("the registry row could not be re-read: {}", e)),
+            }
+            if let Some((_, p)) = &base {
+                let entry_slugs: Vec<String> = registry_domain_entries(&p.metadata)
+                    .iter()
+                    .filter_map(|e| {
+                        e.get("slug")
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .collect();
+                wanted_slugs = merge(&wanted_slugs, &entry_slugs);
+                wanted_slugs = merge(&wanted_slugs, &registry_domains(&p.metadata));
+            }
+        }
+        let existing_meta = base
+            .as_ref()
+            .map(|(_, p)| p.metadata.clone())
+            .unwrap_or(serde_json::json!({}));
+        let is_v2 = existing_meta
+            .get("domain_registry")
+            .and_then(|r| r.get("version"))
+            .and_then(|v| v.as_u64())
+            == Some(2)
+            || existing_meta
+                .get("domain_registry")
+                .and_then(|r| r.get("domains"))
+                .and_then(|d| d.as_array())
+                .map(|a| a.iter().any(|v| v.is_object()))
+                .unwrap_or(false);
+
         // Build metadata preserving v2 entries + unrelated keys.
         let mut meta = existing_meta.clone();
         if meta.is_null() || !meta.is_object() {
@@ -648,7 +675,7 @@ pub(crate) async fn write_registry_locked(
             metadata: meta,
         };
         // vector reuse if existing
-        let vec_to_use = existing
+        let vec_to_use = base
             .as_ref()
             .map(|(v, _)| v.clone())
             .unwrap_or_else(|| vector.clone());
