@@ -1449,15 +1449,15 @@ mod tests {
     }
 
     /// The handover sweep is claim-wide: a claim recorded in a folder outside
-    /// the configured set still moves, and that folder's session file is
-    /// refreshed. Pins today's unbounded behavior; validating the folder
-    /// before writing is the separate P2 issue on this sweep.
+    /// the configured set still moves. The folder's session file is refreshed
+    /// only when the folder is authorized for the namespace (#680); an
+    /// unconfigured folder is left untouched.
     #[tokio::test]
     async fn the_handover_sweep_is_unbounded_across_recorded_folders() {
         let f = fixture().await;
         let unconfigured = tempfile::tempdir().unwrap();
         let folder = unconfigured.path().to_string_lossy().into_owned();
-        // No root marker and no git checkout: nothing configures this folder.
+        // No root marker and no git checkout: nothing authorizes this folder.
         let ns_dir = unconfigured.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
         std::fs::write(
@@ -1482,8 +1482,8 @@ mod tests {
             "the claim moves whatever folder it recorded"
         );
         assert!(
-            session_entry(unconfigured.path(), "ses-a").is_none(),
-            "the recorded folder's session file is refreshed, unbounded"
+            session_entry(unconfigured.path(), "ses-a").is_some(),
+            "an unauthorized folder's session file is not refreshed"
         );
     }
 

@@ -17921,8 +17921,9 @@ exit 0
         );
     }
 
-    /// A blocked row is unblocked and then claimed: the move to in_progress
-    /// never re-activates it under the claim of whoever blocked it.
+    /// Blocked -> in_progress requires the resolution note. A live claim held
+    /// by another session is not cleared (#672 F4 / #678); the holder can still
+    /// unblock their own task and reclaim it.
     #[tokio::test]
     async fn task_update_blocked_to_in_progress_claims_for_the_caller() {
         let store = store_with_namespace("MyProj").await;
@@ -17940,12 +17941,25 @@ exit 0
         .await;
         assert!(!blocked.starts_with("ERROR"), "{blocked}");
 
+        // A different session cannot steal a live-held blocked task.
+        let stolen = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "note": "dependency resolved", "session_id": "ses_new"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(stolen.contains("is held by"), "{stolen}");
+        assert!(stolen.contains("ses_old"), "{stolen}");
+
         // Without the resolution note the unblock is refused: it is the
         // reason the machine records for leaving blocked.
         let refused = handle_task_update(
             json!({
                 "namespace": "MyProj", "id": id, "status": "in_progress",
-                "session_id": "ses_new"
+                "session_id": "ses_old"
             }),
             emb(),
             store.clone(),
@@ -17956,7 +17970,7 @@ exit 0
         let reply = handle_task_update(
             json!({
                 "namespace": "MyProj", "id": id, "status": "in_progress",
-                "note": "dependency resolved", "session_id": "ses_new"
+                "note": "dependency resolved", "session_id": "ses_old"
             }),
             emb(),
             store.clone(),
@@ -17965,9 +17979,9 @@ exit 0
         assert!(!reply.starts_with("ERROR"), "{reply}");
         let (task, _) = load_task(&store, "MyProj", &id).await.unwrap();
         assert_eq!(task.status(), Status::InProgress);
-        assert_eq!(task.claim_fields().session_id, Some("ses_new"), "{task:?}");
+        assert_eq!(task.claim_fields().session_id, Some("ses_old"), "{task:?}");
         let claim = task.payload.metadata["task"]["claim"].clone();
-        assert_eq!(claim["holder"]["session_id"], "ses_new", "{claim}");
+        assert_eq!(claim["holder"]["session_id"], "ses_old", "{claim}");
     }
 
     #[test]
@@ -18739,20 +18753,14 @@ exit 0
         )
         .unwrap();
         assert_eq!(claimed.get("error"), None, "{claimed}");
-        let refused: Value = serde_json::from_str(
-            &handle_task_claim(
-                json!({"id": b, "namespace":"MyProj","session_id":"ses-b","assignee":"b"}),
-                store.clone(),
-            )
-            .await,
+        let refused = handle_task_claim(
+            json!({"id": b, "namespace":"MyProj","session_id":"ses-b","assignee":"b"}),
+            store.clone(),
         )
-        .unwrap();
+        .await;
+        assert!(refused.starts_with("ERROR:"), "expected refusal: {refused}");
         assert!(
-            refused.get("error").is_some(),
-            "expected refusal: {refused}"
-        );
-        assert!(
-            refused.get("related_rulings").is_none(),
+            !refused.contains("related_rulings"),
             "refused claim must not carry related_rulings: {refused}"
         );
     }
