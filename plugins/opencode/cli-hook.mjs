@@ -81,8 +81,14 @@ const MAX_HOOK_TOOL_OUTPUT_CHARS = 16384
 
 function truncateHookOutput(text) {
   if (typeof text !== 'string') return text
-  if (text.length <= MAX_HOOK_TOOL_OUTPUT_CHARS) return text
-  return text.slice(0, MAX_HOOK_TOOL_OUTPUT_CHARS) + '\n[truncated by NeuroStrata hook]'
+  // Count code points, not UTF-16 code units: slicing at the cap must never
+  // leave half a surrogate pair (J-17).
+  const chars = Array.from(text)
+  if (chars.length <= MAX_HOOK_TOOL_OUTPUT_CHARS) return text
+  return (
+    chars.slice(0, MAX_HOOK_TOOL_OUTPUT_CHARS).join('') +
+    '\n[truncated by NeuroStrata hook]'
+  )
 }
 
 function canonicalEventId(name, nativeId) {
