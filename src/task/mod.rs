@@ -734,15 +734,12 @@ mod session_start_section_tests {
                 .is_some_and(|last| last.contains("more Golden Rules")),
             "dropped rules are named, not silently lost: {golden:?}"
         );
-        // J-13/J-21: the notice is the canonical text with the exact count.
+        // J-13/J-21: the notice names exactly the rules that were not
+        // delivered; the count comes from the delivered lines, never from the
+        // notice's own text.
         let last = golden.last().expect("a last line");
-        let dropped: usize = last
-            .trim_start_matches("(+")
-            .split_whitespace()
-            .next()
-            .expect("a dropped count")
-            .parse()
-            .expect("a numeric dropped count");
+        let delivered = golden.iter().filter(|line| line.starts_with('[')).count();
+        let dropped = rules.len() - delivered;
         assert_eq!(last, &golden_rules_dropped_notice(dropped));
     }
 
@@ -768,15 +765,14 @@ mod session_start_section_tests {
             section.len(),
             SESSION_START_SECTION_MAX_BYTES
         );
-        // J-13/J-21: the canonical notice names the exact dropped count.
+        // J-13/J-21: the canonical notice names exactly the rules left out;
+        // the count comes from the rendered rule lines, never from the notice.
         let last = section.rsplit('\n').next().expect("a last line");
-        let dropped: usize = last
-            .trim_start_matches("  - (+")
-            .split_whitespace()
-            .next()
-            .expect("a dropped count")
-            .parse()
-            .expect("a numeric dropped count");
+        let delivered = section
+            .lines()
+            .filter(|line| line.starts_with("  - ["))
+            .count();
+        let dropped = rules.len() - delivered;
         assert_eq!(
             last,
             format!("  - {}", golden_rules_dropped_notice(dropped))

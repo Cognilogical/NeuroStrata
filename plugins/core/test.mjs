@@ -6579,6 +6579,24 @@ export default {}
       assert.equal(ids[0], ids[1], 'the same event yields the same fallback id')
       assert.notEqual(ids[0], ids[2], 'different events yield different ids')
       assert.match(ids[0], /^opencode:PostToolUse:fallback:[0-9a-f]{16}$/)
+
+      // J-17/C-N2: the cap counts code points, so an astral character at the
+      // boundary is kept whole instead of leaving a lone surrogate.
+      rmSync(capture, { force: true })
+      await runPost({
+        tool_response: 'a'.repeat(16383) + '🧠tail',
+        tool_use_id: 'toolu_2'
+      })
+      ;[call] = calls()
+      assert.equal(call.outputIsText, true)
+      assert.ok(
+        call.rawText.startsWith('a'.repeat(16383) + '🧠'),
+        'the astral character at the cap survives whole'
+      )
+      assert.ok(
+        !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u.test(call.rawText),
+        'truncation never leaves a lone surrogate'
+      )
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -9552,6 +9570,31 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       handoff_note: 'finish the packer'
     })
     assert.ok(tier0.text.includes('[NeuroStrata Handoff] finish the packer'))
+
+    // J-9/J-11: frame tokens in the note are escaped, and the cap applies to
+    // the escaped form so an escape-heavy note cannot exceed it.
+    const escaped = renderWorkingSetTier0Prefix(state, {
+      handoff_note: 'keep [brackets] 100%'
+    })
+    assert.ok(
+      escaped.text.includes('[NeuroStrata Handoff] keep %5Bbrackets%5D 100%25'),
+      escaped.text
+    )
+    const heavy = renderWorkingSetTier0Prefix(state, {
+      handoff_note: '%'.repeat(400)
+    })
+    const line = heavy.text
+      .split('\n')
+      .find((entry) => entry.startsWith('[NeuroStrata Handoff]'))
+    const payload = line.slice('[NeuroStrata Handoff] '.length)
+    assert.ok(
+      Buffer.byteLength(payload) <= WORKING_SET_SUMMARY_MAX_BYTES,
+      `escaped handoff is ${Buffer.byteLength(payload)} bytes`
+    )
+    assert.ok(
+      !/%[0-9A-F]?$/u.test(payload),
+      'the cut never leaves a partial escape'
+    )
   })
 
   it('upserts mutable sinks in precedence order and replaces legacy blocks once', () => {
@@ -10812,6 +10855,29 @@ describe('PR #435 regression tests', () => {
     }
   })
 
+  it('anchors the synthetic fallback marker to its segment', async () => {
+    const root = canonicalTempDir('ns-core-ws-fallback-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      // The marker mid-string is a host id, so it is recorded like any other.
+      const hostId = 'host:seg:fallback:seg:extra'
+      await runWorkingSetTurnBoundary(scope, hostId, 'turn-1')
+      const afterHost = await loadWorkingSet(scope)
+      assert.deepEqual(afterHost.recent_event_ids, [hostId])
+      // The producer's real shape is synthetic and is not recorded.
+      await runWorkingSetTurnBoundary(
+        scope,
+        'opencode:PostToolUse:fallback:0123456789abcdef',
+        'turn-1'
+      )
+      const afterSynthetic = await loadWorkingSet(scope)
+      assert.deepEqual(afterSynthetic.recent_event_ids, [hostId])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('execute.after / dehydrateWorkingSetRecall extracts only mem-123 not Context from File Context heading', async () => {
     const block = `[NeuroStrata File Context — src/a.ts]\n[NeuroStrata rule mem-123] Always claim a task before editing.\n[NeuroStrata Golden Rule mem-456] Another rule.`
     const ids = wsRecallMemoryIds(block)
@@ -11412,6 +11478,22 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
       multibyte.text
     )
     assert.ok(multibyte.usedBytes <= 2048)
+    rmSync(scope.projectRoot, { recursive: true, force: true })
+  })
+
+  it('keeps the tier-0 manifest inside the cap when rules overflow the prefix', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-ws5-tier0-cap-')))
+    const roots = Array.from({ length: 120 }, (_, i) =>
+      wsNode(`rule:${i}`, 'golden_rule', { summary: 'x'.repeat(200) })
+    )
+    const tier0 = core.renderWorkingSetTier0Prefix(wsState(scope, { roots }), null)
+    assert.match(tier0.text, /\[NeuroStrata Golden Rule Manifest\]/)
+    assert.ok(
+      tier0.usedBytes <= core.WORKING_SET_TIER0_MAX_BYTES,
+      `tier0 is ${tier0.usedBytes} bytes`
+    )
+    assert.equal(tier0.usedBytes, Buffer.byteLength(tier0.text))
     rmSync(scope.projectRoot, { recursive: true, force: true })
   })
 
@@ -12545,6 +12627,30 @@ describe('session lifecycle reports reach the daemon', () => {
     } finally {
       d.server.closeAllConnections?.()
       d.server.close()
+    }
+  })
+
+  it('invalid timeout overrides fall back to the client timeout', async () => {
+    // A server that accepts the request and never answers, so only the
+    // client-side timeout can end the wait.
+    const server = http.createServer(() => {})
+    await new Promise((done) => server.listen(0, '127.0.0.1', done))
+    try {
+      const client = new LifecycleClient({
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        token: null,
+        timeoutMs: 100
+      })
+      const started = Date.now()
+      await assert.rejects(
+        client.listToolNames(0),
+        /request timed out after 100ms/
+      )
+      const took = Date.now() - started
+      assert.ok(took >= 80, `0 must not abort immediately: ${took} ms`)
+    } finally {
+      server.closeAllConnections?.()
+      server.close()
     }
   })
 
