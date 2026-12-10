@@ -1940,7 +1940,8 @@ fn history_entry_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
 /// task rows are skipped: archiving withdraws the row. A done task's notes
 /// stay: finishing the work does not withdraw a ruling made during it, and
 /// each entry carries `task_status` so the reader can weigh it. Newest
-/// first, at most [`RELATED_RULINGS_MAX`], each note whole. Notes are not
+/// first, at most [`RELATED_RULINGS_MAX`]; title and note are bounded, and a
+/// cut field carries `title_truncated`/`note_truncated: true`. Notes are not
 /// searched, so a ruling made under a sibling task would otherwise not reach
 /// the session that picks this one up.
 async fn related_rulings(
@@ -1948,19 +1949,30 @@ async fn related_rulings(
     namespace: &str,
     task_id: &str,
 ) -> Result<Vec<Value>, String> {
-    let rows = store
-        .list(namespace, None, Some("task"))
-        .await
-        .map_err(|e| e.to_string())?;
+    // P2-8: bounded await so a stuck store read cannot stall get/claim replies.
+    let rows = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.list(namespace, None, Some("task")),
+    )
+    .await
+    .map_err(|_| "timed out listing tasks for related_rulings".to_string())?
+    .map_err(|e| e.to_string())?;
     let Some(this) = rows.iter().find(|r| r.id == task_id) else {
-        return Ok(Vec::new());
+        // P2-9: missing task is a lookup failure, not an empty ruling set.
+        return Err(format!(
+            "task not found while building related_rulings: {task_id}"
+        ));
     };
     let labels = task_labels(&this.payload);
     let parents = task_parents(&this.payload);
     let now = chrono::Utc::now();
     let since = now - chrono::Duration::days(RELATED_RULINGS_DAYS);
     let until = now + chrono::Duration::seconds(RELATED_RULINGS_SKEW_SECS);
-    let mut found: Vec<(chrono::DateTime<chrono::Utc>, Value)> = Vec::new();
+    let mut found: Vec<(chrono::DateTime<chrono::Utc>, String, String, Value)> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+    let mut dropped_unparsed_at: usize = 0;
+    const RELATED_RULINGS_TEXT_MAX_BYTES: usize = 2048;
     for row in &rows {
         if row.id == task_id
             || !gate::is_task(row)
@@ -1988,6 +2000,9 @@ async fn related_rulings(
                 continue;
             };
             let Some(at) = history_entry_time(entry) else {
+                if entry.get("at").is_some() {
+                    dropped_unparsed_at += 1;
+                }
                 continue;
             };
             if at < since
@@ -1996,25 +2011,70 @@ async fn related_rulings(
             {
                 continue;
             }
-            found.push((
-                at,
-                json!({
-                    "task_id": row.id,
-                    "title": row.payload.content,
-                    "task_status": gate::task_status(row).as_str(),
-                    // As stored when a string; an integer stamp as RFC 3339.
-                    "at": match entry.get("at") {
-                        Some(Value::String(s)) => json!(s),
-                        _ => json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-                    },
-                    "note": note,
-                }),
-            ));
+            let at_rfc3339 = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            // P2-2: dedupe identical ruling notes.
+            let dedupe_key = (row.id.clone(), at_rfc3339.clone(), note.to_string());
+            if !seen.insert(dedupe_key) {
+                continue;
+            }
+            let title_raw = row.payload.content.as_str();
+            let title_truncated = title_raw.len() > RELATED_RULINGS_TEXT_MAX_BYTES;
+            let title = if title_truncated {
+                let mut end = RELATED_RULINGS_TEXT_MAX_BYTES;
+                while end > 0 && !title_raw.is_char_boundary(end) {
+                    end -= 1;
+                }
+                title_raw[..end].to_string()
+            } else {
+                title_raw.to_string()
+            };
+            let note_truncated = note.len() > RELATED_RULINGS_TEXT_MAX_BYTES;
+            let note_text = if note_truncated {
+                let mut end = RELATED_RULINGS_TEXT_MAX_BYTES;
+                while end > 0 && !note.is_char_boundary(end) {
+                    end -= 1;
+                }
+                note[..end].to_string()
+            } else {
+                note.to_string()
+            };
+            // P3-2: normalize `at` to RFC3339 regardless of source form.
+            let mut entry = json!({
+                "task_id": row.id.clone(),
+                "title": title,
+                "task_status": gate::task_status(row).as_str(),
+                "at": at_rfc3339,
+                "note": note_text.clone(),
+            });
+            // A bounded field that silently lost text reads as complete; flag it
+            // so the reader knows the ruling was cut.
+            if let Some(obj) = entry.as_object_mut() {
+                if title_truncated {
+                    obj.insert("title_truncated".to_string(), json!(true));
+                }
+                if note_truncated {
+                    obj.insert("note_truncated".to_string(), json!(true));
+                }
+            }
+            found.push((at, row.id.clone(), note_text, entry));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    if dropped_unparsed_at > 0 {
+        tracing::debug!(
+            task = task_id,
+            namespace = namespace,
+            dropped_unparsed_at,
+            "related_rulings: skipped notes with unparseable timestamps"
+        );
+    }
+    // P2-3: deterministic tie-break (newest first, then task_id, then note).
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
     found.truncate(RELATED_RULINGS_MAX);
-    Ok(found.into_iter().map(|(_, v)| v).collect())
+    Ok(found.into_iter().map(|(_, _, _, v)| v).collect())
 }
 
 /// Puts `related_rulings` on a claim or get reply: present (`[]` when none)
@@ -2030,10 +2090,21 @@ async fn add_related_rulings(
         Ok(list) => {
             if let Some(obj) = reply.as_object_mut() {
                 obj.insert("related_rulings".to_string(), json!(list));
+            } else {
+                tracing::warn!(
+                    task = task_id,
+                    namespace = namespace,
+                    "related_rulings: reply was not a JSON object; dropping result"
+                );
             }
         }
         Err(e) => {
-            tracing::warn!(task = task_id, error = %e, "related_rulings: could not list tasks");
+            tracing::warn!(
+                task = task_id,
+                namespace = namespace,
+                error = %e,
+                "related_rulings: could not list tasks"
+            );
         }
     }
 }
@@ -19076,6 +19147,148 @@ exit 0
                 .timestamp(),
             stamp,
             "{read}"
+        );
+    }
+
+    /// #672 P2-2/P2-3/P3-2: dedupe identical notes, break timestamp ties
+    /// deterministically, and normalize stored string stamps to RFC3339.
+    #[tokio::test]
+    async fn related_rulings_dedupe_tiebreak_and_normalize_string_at() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let a = create_related_task(&store, "a-task", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "b-task", json!({ "labels": ["y"] })).await;
+        let at = (chrono::Utc::now() - chrono::Duration::days(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        // Same timestamp + same note duplicated in task a (dedupe).
+        for id in [&a, &a, &b] {
+            let (vector, mut payload) = store.get("MyProj", id).await.unwrap().unwrap();
+            let history = payload.metadata["task"]["history"].as_array_mut().unwrap();
+            history.push(json!({
+                "at": at,
+                "note": "Owner: decided to keep the old wire format",
+            }));
+            store.upsert("MyProj", id, vector, payload).await.unwrap();
+        }
+        // Same timestamp but different note on task a to exercise tie-break.
+        let (vector, mut payload) = store.get("MyProj", &a).await.unwrap().unwrap();
+        let history = payload.metadata["task"]["history"].as_array_mut().unwrap();
+        history.push(json!({
+            "at": at,
+            "note": "Owner: decided to allow canary rollout",
+        }));
+        store.upsert("MyProj", &a, vector, payload).await.unwrap();
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let rulings = read["related_rulings"]
+            .as_array()
+            .expect("related_rulings array");
+        // Dedupe removes the duplicate a-task/old-wire entry.
+        assert_eq!(rulings.len(), 3, "{read}");
+        // Tie-break at same timestamp: task_id asc, then note asc.
+        // Generated IDs are random, so derive the expected order from the
+        // actual IDs using the same (task_id, note) ordering.
+        let mut expected = vec![
+            (a.clone(), "Owner: decided to allow canary rollout"),
+            (a.clone(), "Owner: decided to keep the old wire format"),
+            (b.clone(), "Owner: decided to keep the old wire format"),
+        ];
+        expected.sort();
+        for (i, (task_id, note)) in expected.iter().enumerate() {
+            assert_eq!(rulings[i]["task_id"], json!(task_id), "{read}");
+            assert_eq!(rulings[i]["note"], json!(note), "{read}");
+        }
+        // P3-2: string stamp normalized to RFC3339 seconds form.
+        for r in rulings {
+            let at = r["at"].as_str().expect("at string");
+            let parsed = chrono::DateTime::parse_from_rfc3339(at).expect("rfc3339");
+            assert_eq!(
+                at,
+                parsed
+                    .with_timezone(&chrono::Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            );
+        }
+    }
+
+    /// #672 P2-9: missing task is reported as an error (not silent empty list).
+    #[tokio::test]
+    async fn related_rulings_missing_task_is_error() {
+        let store = store_with_namespace("MyProj").await;
+        let err = related_rulings(&store, "MyProj", "no-such-task")
+            .await
+            .expect_err("missing task must error");
+        assert!(err.contains("task not found"), "{err}");
+    }
+
+    /// #672 P3-7: oversized title/note are bounded in the reply.
+    #[tokio::test]
+    async fn related_rulings_caps_oversized_text() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let big = create_related_task(&store, "big", json!({ "labels": ["y"] })).await;
+        // Inflate stored title/content directly (bypasses create-time title limit).
+        let (vector, mut payload) = store.get("MyProj", &big).await.unwrap().unwrap();
+        payload.content = format!("big {}", "t".repeat(3000));
+        store.upsert("MyProj", &big, vector, payload).await.unwrap();
+        let big_note = format!("Owner: decided {}", "n".repeat(3000));
+        add_dated_note(&store, &big, &big_note, 1).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = &read["related_rulings"][0];
+        let title = entry["title"].as_str().unwrap();
+        let note = entry["note"].as_str().unwrap();
+        assert!(title.len() <= 2048, "title len {}", title.len());
+        assert!(note.len() <= 2048, "note len {}", note.len());
+        assert!(title.starts_with("big "));
+        assert!(note.starts_with("Owner: decided "));
+        assert_eq!(
+            entry["title_truncated"], true,
+            "oversized title must be flagged: {entry}"
+        );
+        assert_eq!(
+            entry["note_truncated"], true,
+            "oversized note must be flagged: {entry}"
+        );
+    }
+
+    /// #672: text under the cap carries no truncation signal.
+    #[tokio::test]
+    async fn related_rulings_short_text_has_no_truncation_signal() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let small = create_related_task(&store, "small", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &small, "Owner: decided short", 1).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = &read["related_rulings"][0];
+        assert_eq!(entry["note"].as_str(), Some("Owner: decided short"));
+        assert!(
+            entry.get("note_truncated").is_none(),
+            "short note must not be flagged: {entry}"
+        );
+        assert!(
+            entry.get("title_truncated").is_none(),
+            "short title must not be flagged: {entry}"
         );
     }
 
