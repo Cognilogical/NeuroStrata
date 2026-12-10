@@ -100,6 +100,36 @@ impl SessionEvent {
     }
 }
 
+/// Starts the session's file-touch recall epoch over when the report says
+/// its context was emptied: a start after `startup`, `clear` or `compact`,
+/// or a compaction. Everything delivered before is then sent again. A
+/// `resume` start, a start without a reason (a new session id has nothing
+/// delivered yet) and an end keep it. Applied before the report's folder
+/// is checked: it only causes a resend, never suppresses recall.
+/// `namespace` is the report's namespace as the store resolves it, the
+/// form a file touch keys its session by.
+pub fn begin_recall_epoch(
+    ev: &SessionEvent,
+    namespace: &str,
+    ledger: &crate::context::delivered::DeliveredLedger,
+) {
+    use crate::context::delivered::{EpochStart, SessionScope};
+    let start = match ev.kind {
+        Some(SessionEventKind::Compact) => EpochStart::Compact,
+        Some(SessionEventKind::Start) => match ev.reason.as_deref().and_then(EpochStart::parse) {
+            Some(start) if start != EpochStart::Resume => start,
+            _ => return,
+        },
+        _ => return,
+    };
+    let Some(session_id) = &ev.session_id else {
+        return;
+    };
+    let scope = SessionScope::new(namespace, session_id, None);
+    // The report names no agent: its subagents' scopes start over too.
+    ledger.begin_session_epoch(&scope, start);
+}
+
 /// The HTTP status for a reply of [`handle_session_event`]: 403 for a folder
 /// the namespace does not own; 503 when the store failed a read or a write,
 /// so the plugin keeps the report and sends it again (a replay of what did
@@ -767,6 +797,48 @@ mod tests {
 
     const NS: &str = "LifecycleNs";
     const NOW: i64 = 1_800_000_000;
+
+    /// A start after startup, clear or compact, and a compaction, begin a
+    /// new recall epoch for the session; resume, a start without a reason
+    /// and an end keep it.
+    #[test]
+    fn a_report_that_empties_the_context_begins_a_new_recall_epoch() {
+        use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
+        let scope = SessionScope::new(NS, "s1", None);
+        let report = |kind: &str, reason: Option<&str>| {
+            let mut body =
+                json!({"namespace": NS, "session_id": "s1", "folder": "/x", "kind": kind});
+            if let Some(reason) = reason {
+                body["reason"] = json!(reason);
+            }
+            SessionEvent::from_json(&body)
+        };
+        let ledger = DeliveredLedger::default();
+        let keys = vec!["m1#abc".to_string()];
+        let cases = [
+            (report("start", Some("startup")), true),
+            (report("start", Some("clear")), true),
+            (report("start", Some("compact")), true),
+            (report("compact", Some("auto")), true),
+            (report("compact", None), true),
+            (report("start", Some("resume")), false),
+            (report("start", None), false),
+            (report("end", Some("clear")), false),
+        ];
+        for (ev, resets) in cases {
+            ledger.begin_epoch(&scope, EpochStart::Resume);
+            ledger.mark_delivered(&scope, &keys);
+            begin_recall_epoch(&ev, NS, &ledger);
+            assert_eq!(!ledger.is_delivered(&scope, "m1#abc"), resets, "{ev:?}");
+        }
+        // Another session's report leaves this one's set alone.
+        ledger.mark_delivered(&scope, &keys);
+        let other = SessionEvent::from_json(
+            &json!({"namespace": NS, "session_id": "s2", "folder": "/x", "kind": "start", "reason": "clear"}),
+        );
+        begin_recall_epoch(&other, NS, &ledger);
+        assert!(ledger.is_delivered(&scope, "m1#abc"));
+    }
 
     struct Fixture {
         store: Arc<dyn VectorStore>,

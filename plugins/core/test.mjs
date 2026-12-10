@@ -164,12 +164,12 @@ import {
   adapterStatus,
   pendingRecallBlocks,
   pendingRecallByCall,
-  injectedMemoryIds,
-  pendingIdOwners,
-  prefetchedPaths,
+  prefetchMemoriesForFiles,
+  formatFileTouchRecallBlocks,
+  pendingPrefetchCountForTesting,
+  extractFilePaths,
   cachedTaskInjection,
   cachedSubagentPromptByTask,
-  PREFETCH_LRU_CAP,
   PREFETCH_MAX_CHARS,
   sessionContextHandler,
   sessionOwnParent,
@@ -255,7 +255,9 @@ function mockResolvedPath(path, root) {
 function createMockDaemonServer({
   returnTask = null,
   guardReject = false,
-  root = process.cwd()
+  root = process.cwd(),
+  ledger = null,
+  oldPlanner = false
 } = {}) {
   const counters = {
     memoriesForFile: 0,
@@ -263,6 +265,7 @@ function createMockDaemonServer({
     guardValidate: 0,
     taskCandidates: 0,
     memoriesForFilePaths: [],
+    contextPlanArgs: [],
     guardArgs: [],
     taskListArgs: []
   }
@@ -303,28 +306,46 @@ function createMockDaemonServer({
             })
             return
           }
-          if (name === 'neurostrata_memories_for_file') {
-            counters.memoriesForFile++
+          if (
+            name === 'neurostrata_memories_for_file' ||
+            name === 'neurostrata_context_plan'
+          ) {
             const args = params.arguments ?? {}
-            if (typeof args.path === 'string')
-              counters.memoriesForFilePaths.push(args.path)
+            if (name === 'neurostrata_context_plan')
+              counters.contextPlanArgs.push(args)
+            const paths =
+              name === 'neurostrata_context_plan'
+                ? (args.files ?? [])
+                : [args.path].filter((p) => typeof p === 'string')
+            counters.memoriesForFile += paths.length
+            counters.memoriesForFilePaths.push(...paths)
+            const bodyFor = (path) => ({
+              ...(root !== null
+                ? { resolved_path: mockResolvedPath(path, root) }
+                : {}),
+              memories: [
+                {
+                  id: 'mem-rule-1',
+                  valid_from: '2026-01-01T00:00:00Z',
+                  memory_type: 'rule',
+                  content: 'Always claim a task before editing files.',
+                  delivery_key: 'mem-rule-1#abc'
+                }
+              ]
+            })
             respond({
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify({
-                    ...(root !== null && typeof args.path === 'string'
-                      ? { resolved_path: mockResolvedPath(args.path, root) }
-                      : {}),
-                    hits: [
-                      {
-                        id: 'mem-rule-1',
-                        valid_from: '2026-01-01T00:00:00Z',
-                        memory_type: 'rule',
-                        content: 'Always claim a task before editing files.'
-                      }
-                    ]
-                  })
+                  text: JSON.stringify(
+                    name !== 'neurostrata_context_plan'
+                      ? bodyFor(args.path)
+                      : oldPlanner
+                        ? { items: [] }
+                        : ledger
+                        ? mockLedgerReply(ledger, args, bodyFor)
+                        : fileTouchReply(args, bodyFor)
+                  )
                 }
               ]
             })
@@ -412,10 +433,54 @@ function createMockDaemonServer({
   })
 }
 
+/** The daemon's file_touch reply: one entry per file, holding the body
+ *  `bodyFor(path)` neurostrata_memories_for_file would answer it. */
+function fileTouchReply(args, bodyFor) {
+  return {
+    files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) }))
+  }
+}
+
+/** A file_touch reply as DeliveredLedger shapes it, in `ledger` (a Map by
+ *  session): memories the session holds are left out, forget_request gives
+ *  keys back, and a request given up before its reply records nothing. */
+function mockLedgerReply(ledger, args, bodyFor) {
+  const st = ledger.get(args.session_id) ?? {
+    delivered: new Set(),
+    givenUp: new Set(),
+    recorded: new Map()
+  }
+  ledger.set(args.session_id, st)
+  st.pending ??= new Map()
+  for (const r of [args.forget_request ?? []].flat()) {
+    const keys = st.recorded.get(r)
+    if (keys) for (const k of keys) st.delivered.delete(k)
+    else st.givenUp.add(r)
+    st.pending.delete(r)
+  }
+  // A pending call's keys count once it is settled.
+  for (const r of args.settled ?? []) {
+    for (const k of st.pending.get(r) ?? []) st.delivered.add(k)
+    st.pending.delete(r)
+  }
+  const files = (args.files ?? []).map((path) => {
+    const body = bodyFor(path)
+    const memories = (body.memories ?? []).filter(
+      (m) => !st.delivered.has(m.delivery_key)
+    )
+    return { path, ...body, memories }
+  })
+  const sent = files.flatMap((f) => f.memories.map((m) => m.delivery_key))
+  if (!st.givenUp.has(args.request_id)) {
+    if (args.pending && args.request_id) st.pending.set(args.request_id, sent)
+    else for (const k of sent) st.delivered.add(k)
+    if (args.request_id) st.recorded.set(args.request_id, sent)
+  }
+  return { files }
+}
+
 function resetModuleState() {
   resetClientForTesting()
-  prefetchedPaths.clear()
-  injectedMemoryIds.clear()
   cachedTaskInjection.clear()
   pendingRecallBlocks.length = 0
 }
@@ -1643,51 +1708,512 @@ describe('formatFileTouchRecallBlock', () => {
   })
 })
 
-describe('prefetchMemoriesForFile LRU + dedup', () => {
-  it('queries once per path, dedupes injected memories across paths, caps LRU', async () => {
-    const { server, url, counters } = await createMockDaemonServer()
+describe('file touch through context_plan', () => {
+  async function touchDaemon(opts, projectDir) {
+    const mock = await createMockDaemonServer(opts)
+    resetClientForTesting()
+    await initialize({
+      config: {
+        namespace: 'pref-ns',
+        endpoint: mock.url,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      ...(projectDir ? { projectDir } : {}),
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    return mock
+  }
+
+  it('an older daemon still recalls the first file', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-old-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
     try {
-      const ctx = {
+      const recalls = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts', 'src/bar.ts'],
+        { sessionId: 's-old' }
+      )
+      assert.deepEqual(
+        recalls.map((r) => [r.path, r.snippets.length]),
+        [['src/foo.ts', 1]]
+      )
+      assert.equal(counters.contextPlanArgs.length, 1)
+      assert.equal(counters.memoriesForFile, 3, '2 planned + 1 looked up')
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('gives back the keys of a recall the guard denied', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [first] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        {
+          sessionId: 's1'
+        }
+      )
+      // An overlapping touch of the same path, deduplicated by the daemon,
+      // must not take the first touch's keys.
+      const [second] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        {
+          sessionId: 's1'
+        }
+      )
+      await restorePrefetchDelivery('pref-ns', [first])
+      const back = counters.contextPlanArgs[2]
+      assert.deepEqual(back.files, [])
+      assert.equal(back.session_id, 's1')
+      // By request: only what the denied call recorded is taken back.
+      assert.deepEqual(back.forget_request, [first.request])
+      // Already given back: nothing more is sent.
+      await restorePrefetchDelivery('pref-ns', [first])
+      await restorePrefetchDelivery('pref-ns', [second].filter(Boolean))
+      assert.equal(counters.contextPlanArgs.length, 3)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('sends every touched file in one file_touch call, in the session', async () => {
+    const { server, counters } = await touchDaemon()
+    try {
+      const recalls = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts', ' ', 'src/bar.ts', 'src/foo.ts'],
+        { sessionId: 's1', agentId: 'a1', projectRoot: '/work/tree-b' }
+      )
+      assert.equal(counters.contextPlanArgs.length, 1)
+      assert.equal(counters.contextPlanArgs[0].project_root, '/work/tree-b')
+      const args = counters.contextPlanArgs[0]
+      assert.equal(args.trigger, 'file_touch')
+      assert.deepEqual(args.files, ['src/foo.ts', 'src/bar.ts'])
+      assert.equal(args.session_id, 's1')
+      assert.equal(args.agent_id, 'a1')
+      assert.equal(typeof args.request_id, 'string')
+      assert.deepEqual(
+        recalls.map((r) => [r.path, r.snippets.length]),
+        [
+          ['src/foo.ts', 1],
+          ['src/bar.ts', 1]
+        ]
+      )
+      // Without a session no lifecycle report could reset a ledger: the
+      // touch is stateless.
+      await prefetchMemoriesForFile('pref-ns', 'src/foo.ts')
+      assert.equal(counters.contextPlanArgs[1].session_id, undefined)
+      assert.equal(counters.contextPlanArgs[1].stateless, undefined)
+      assert.deepEqual(await prefetchMemoriesForFile('pref-ns', '   '), [])
+      assert.equal(counters.contextPlanArgs.length, 2, 'a blank path sends nothing')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+
+  it('an older daemon looks up the first file with the whole budget', async () => {
+    const budgets = []
+    const roots = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const args = payload.params?.arguments ?? {}
+        let body = { items: [] }
+        if (payload.params?.name === 'neurostrata_memories_for_file') {
+          budgets.push(args.max_chars)
+          roots.push(args.project_root)
+          // Whole when it fits within max_chars, else a pointer.
+          const m = { id: `m-${args.path}`, memory_type: 'rule' }
+          const content = 'x'.repeat(3000)
+          body =
+            content.length <= args.max_chars
+              ? { memories: [{ ...m, content }] }
+              : { memories: [], not_shown: [m] }
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            result: { content: [{ type: 'text', text: JSON.stringify(body) }] }
+          })
+        )
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    try {
+      resetClientForTesting()
+      await initialize({
         config: {
           namespace: 'pref-ns',
-          endpoint: url,
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
           bearerToken: 'tok',
           strictMode: false,
           requestTimeoutMs: 2000
         },
         tool: { hook: async () => {} },
         hooks: {}
-      }
-      await initialize(ctx)
-
-      const first = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts')
-      assert.equal(first.length, 1)
-      assert.ok(first[0].includes('mem-rule-1'))
-      assert.equal(counters.memoriesForFile, 1)
-
-      const second = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts')
+      })
+      const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
+      const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
+        projectRoot: '/work/tree-b'
+      })
+      assert.deepEqual(budgets, [PREFETCH_MAX_CHARS])
+      assert.deepEqual(roots, ['/work/tree-b'], 'names the caller worktree')
       assert.deepEqual(
-        second,
-        [],
-        'LRU dedup: second touch returns empty, no re-query'
+        recalls.map((r) => r.path),
+        ['src/f0.ts']
       )
-      assert.equal(counters.memoriesForFile, 1, 'LRU dedup must not re-query')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 
-      const third = await prefetchMemoriesForFile('pref-ns', 'src/bar.ts')
-      assert.deepEqual(third, [], 'same memories already injected -> empty')
-      assert.equal(counters.memoriesForFile, 2, 'new path queried once')
-      assert.equal(injectedMemoryIds.size, 1, 'one memory key injected')
 
-      for (let i = 0; i < PREFETCH_LRU_CAP * 2; i++) {
-        await prefetchMemoriesForFile('pref-ns', `file-${i}.ts`)
-      }
-      assert.equal(prefetchedPaths.size, PREFETCH_LRU_CAP)
+  it('keeps nothing for touches that return nothing', async () => {
+    const { server } = await touchDaemon({ ledger: new Map() })
+    try {
+      const touch = () =>
+        prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], { sessionId: 's1' })
+      const [first] = await touch()
+      confirmPrefetchDelivery('pref-ns', [first])
+      for (let i = 0; i < 20; i++) await touch()
+      // The one-file wrapper (Hermes, OpenClaw) confirms what it returns.
+      const shown = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts', {
+        sessionId: 's2'
+      })
+      assert.ok(shown.length > 0)
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
 
-      assert.deepEqual(
-        await prefetchMemoriesForFile('pref-ns', '   '),
-        [],
-        'empty path no-op'
+
+  it('gives the request back when the reply never arrives', async () => {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        calls.push(payload.params?.arguments ?? {})
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id ?? 0,
+            error: { code: -32000, message: 'busy' }
+          })
+        )
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'pref-ns',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const touch = calls.length
+      const out = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      await new Promise((r) => setTimeout(r, 200))
+      assert.deepEqual(out, [])
+      const sent = calls[touch]
+      const back = calls[touch + 1]
+      assert.deepEqual(back.forget_request, [sent.request_id])
+      assert.equal(back.session_id, 's1')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  /** A daemon whose replies `reply(args)` gives; null answers with an error. */
+  async function scriptedDaemon(reply, directory) {
+    const calls = []
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        if (req.url.endsWith('/session/event')) {
+          res.writeHead(503)
+          res.end()
+          return
+        }
+        const payload = JSON.parse(raw)
+        if (payload.method === 'tools/list') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: { tools: [{ name: 'neurostrata_context_plan' }] }
+            })
+          )
+          return
+        }
+        const args = payload.params?.arguments ?? {}
+        calls.push(args)
+        const body = reply(args)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify(
+            body === null
+              ? {
+                  jsonrpc: '2.0',
+                  id: payload.id ?? 0,
+                  error: { code: -32000, message: 'busy' }
+                }
+              : {
+                  jsonrpc: '2.0',
+                  id: payload.id ?? 0,
+                  result: {
+                    content: [{ type: 'text', text: JSON.stringify(body) }]
+                  }
+                }
+          )
+        )
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    resetClientForTesting()
+    await initialize({
+      ...(directory ? { directory } : {}),
+      config: {
+        namespace: 'pref-ns',
+        endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+        bearerToken: 'tok',
+        strictMode: false,
+        requestTimeoutMs: 2000
+      },
+      tool: { hook: async () => {} },
+      hooks: {}
+    })
+    return { server, calls }
+  }
+
+  it('a re-read sends nothing; a pending edit does not hold back a concurrent read', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [read] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(counters.contextPlanArgs[0].pending, undefined)
+      confirmPrefetchDelivery('pref-ns', [read])
+      const [again] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        { sessionId: 's1', pending: true }
       )
+      assert.deepEqual(again.snippets, [], 'a read then an edit: sent once')
+      // Another session: a pending edit, and a read before its verdict.
+      const [edit] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        { sessionId: 's2', pending: true }
+      )
+      assert.equal(counters.contextPlanArgs.at(-1).pending, true)
+      assert.ok(edit.snippets.length > 0)
+      const [concurrent] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        { sessionId: 's2' }
+      )
+      assert.ok(concurrent.snippets.length > 0, 'the read still gets the rule')
+      confirmPrefetchDelivery('pref-ns', [concurrent])
+      // The edit is allowed: settled with the next touch, then held.
+      confirmPrefetchDelivery('pref-ns', [edit])
+      const [next] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/foo.ts'],
+        { sessionId: 's2' }
+      )
+      assert.deepEqual(counters.contextPlanArgs.at(-1).settled, [edit.request])
+      assert.deepEqual(next.snippets, [])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('resends a give-back the daemon did not take with the next touch', async () => {
+    let up = false
+    const { server, calls } = await scriptedDaemon((args) =>
+      up ? { files: (args.files ?? []).map((path) => ({ path })) } : null
+    )
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      const lost = calls[0].request_id
+      assert.ok(lost)
+      up = true
+      await prefetchMemoriesForFiles('pref-ns', ['src/b.ts'], {
+        sessionId: 's1'
+      })
+      const next = calls.at(-1)
+      assert.deepEqual(next.files, ['src/b.ts'])
+      assert.ok([next.forget_request].flat().includes(lost), JSON.stringify(next))
+      // Taken: not sent again.
+      await prefetchMemoriesForFiles('pref-ns', ['src/c.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(calls.at(-1).forget_request, undefined)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('names a file whose lookup failed', async () => {
+    const { server } = await scriptedDaemon((args) => ({
+      files: (args.files ?? []).map((path) => ({
+        path,
+        memories: [],
+        not_shown: [],
+        error: 'store unavailable'
+      }))
+    }))
+    try {
+      const [recall] = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      assert.match(
+        formatFileTouchRecallBlocks([recall]),
+        /lookup failed for src\/a\.ts: store unavailable/
+      )
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('sends a touch stateless while a context reset is not reported yet', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-unsure-'))
+    mkdirSync(join(root, '.git'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    // A compaction report the daemon has not taken (it answers 503).
+    queuePendingSessionEvent(root, {
+      namespace: 'pref-ns',
+      session_id: 's1',
+      folder: root,
+      kind: 'compact'
+    })
+    const { server, calls } = await scriptedDaemon(
+      (args) => ({ files: (args.files ?? []).map((path) => ({ path })) }),
+      root
+    )
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      const touch = calls.find((a) => (a.files ?? []).length > 0)
+      // Stateless for the ledger, still naming the session for credit.
+      assert.equal(touch.stateless, true, JSON.stringify(touch))
+      assert.equal(touch.session_id, 's1', JSON.stringify(touch))
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+
+  it('a reply that arrives after the plugin gave up does not hide the rule', async () => {
+    const ledger = new Map()
+    let delayFirst = true
+    const rule = {
+      id: 'mem-rule-1',
+      memory_type: 'rule',
+      content: 'Always claim a task before editing files.',
+      delivery_key: 'mem-rule-1#abc'
+    }
+    const server = http.createServer((req, res) => {
+      let raw = ''
+      req.on('data', (c) => (raw += c))
+      req.on('end', () => {
+        const payload = JSON.parse(raw)
+        const args = payload.params?.arguments ?? {}
+        const answer = () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          if (payload.params?.name !== 'neurostrata_context_plan') {
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: payload.id ?? 0,
+                error: { code: -32601, message: 'Unknown tool' }
+              })
+            )
+            return
+          }
+          // The daemon records when it finishes, after the give-back.
+          const body = mockLedgerReply(ledger, args, () => ({
+            memories: [rule]
+          }))
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id ?? 0,
+              result: {
+                content: [{ type: 'text', text: JSON.stringify(body) }]
+              }
+            })
+          )
+        }
+        if ((args.files ?? []).length > 0 && delayFirst) {
+          delayFirst = false
+          setTimeout(answer, 600)
+        } else answer()
+      })
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    try {
+      resetClientForTesting()
+      await initialize({
+        config: {
+          namespace: 'pref-ns',
+          endpoint: `http://127.0.0.1:${server.address().port}/mcp`,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 250
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      })
+      const late = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 'late'
+      })
+      assert.deepEqual(late, [], 'the plugin gave up waiting')
+      await new Promise((r) => setTimeout(r, 700))
+      const next = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 'late'
+      })
+      assert.equal(next[0]?.snippets.length, 1, 'the next touch gets the rule')
     } finally {
       server.close()
       resetModuleState()
@@ -1715,18 +2241,19 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         const payload = JSON.parse(raw)
         const params = payload.params ?? {}
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        if (params.name === 'neurostrata_memories_for_file') {
+        if (params.name === 'neurostrata_context_plan') {
           calls.push(params.arguments)
           // Like the daemon, an absolute path resolves to the project-relative
           // file it names, which comes back as resolved_path.
-          const sent = String(params.arguments.path).replace(/\\/g, '/')
-          const key =
-            sent in bodies
-              ? sent
-              : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
-          const body = key
-            ? { resolved_path: key, ...bodies[key] }
-            : { memories: [] }
+          const bodyFor = (path) => {
+            const sent = String(path).replace(/\\/g, '/')
+            const key =
+              sent in bodies
+                ? sent
+                : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
+            return key ? { resolved_path: key, ...bodies[key] } : { memories: [] }
+          }
+          const body = fileTouchReply(params.arguments, bodyFor)
           res.end(
             JSON.stringify({
               jsonrpc: '2.0',
@@ -1773,7 +2300,7 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     note: 'Not shown: it does not fit in this reply. Fetch it with neurostrata_get_memory before relying on it.'
   }
 
-  it('sends max_chars and delivers a memory longer than the old 2,048 cap whole', async () => {
+  it('delivers a memory longer than the old 2,048 cap whole', async () => {
     const { server, calls } = await fileRecallDaemon({
       'src/a.ts': {
         memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
@@ -1782,17 +2309,15 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
     try {
       const out = await prefetchMemoriesForFile('whole-ns', 'src/a.ts')
       assert.equal(calls.length, 1)
-      assert.equal(calls[0].max_chars, PREFETCH_MAX_CHARS)
-      assert.equal(calls[0].limit, 5)
+      assert.equal(calls[0].trigger, 'file_touch')
       assert.deepEqual(out, [`[NeuroStrata rule mem-long] ${longRule}`])
-      assert.ok(injectedMemoryIds.has('mem-long:'))
     } finally {
       server.close()
       resetModuleState()
     }
   })
 
-  it('renders not_shown as a pointer, never marks it delivered, and sends it whole later', async () => {
+  it('renders not_shown as a pointer', async () => {
     const { server } = await fileRecallDaemon({
       'src/a.ts': {
         memories: [
@@ -1811,12 +2336,6 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
         `[NeuroStrata rule mem-long] ${pointer.note}`
       ])
       assert.ok(!first.join('\n').includes('LONG RULE'))
-      assert.ok(injectedMemoryIds.has('mem-short:'))
-      assert.ok(!injectedMemoryIds.has('mem-long:'))
-
-      const second = await prefetchMemoriesForFile('whole-ns', 'src/b.ts')
-      assert.deepEqual(second, [`[NeuroStrata rule mem-long] ${longRule}`])
-      assert.ok(injectedMemoryIds.has('mem-long:'))
     } finally {
       server.close()
       resetModuleState()
@@ -1887,773 +2406,44 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
       resetModuleState()
     }
   })
-
-  it('drops a pointer to a memory already delivered whole', async () => {
-    const { server } = await fileRecallDaemon({
-      'src/b.ts': {
-        memories: [{ id: 'mem-long', memory_type: 'rule', content: longRule }]
-      },
-      'src/a.ts': { memories: [], not_shown: [pointer] }
-    })
-    try {
-      await prefetchMemoriesForFile('whole-ns', 'src/b.ts')
-      assert.deepEqual(
-        await prefetchMemoriesForFile('whole-ns', 'src/a.ts'),
-        []
-      )
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
 })
 
-describe('prefetch shared-ID ownership (#569)', () => {
-  async function fileRecallDaemon(bodies) {
-    const calls = []
-    const server = http.createServer((req, res) => {
-      let raw = ''
-      req.on('data', (c) => {
-        raw += c
-      })
-      req.on('end', () => {
-        const payload = JSON.parse(raw)
-        const params = payload.params ?? {}
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        if (params.name === 'neurostrata_memories_for_file') {
-          calls.push(params.arguments)
-          const sent = String(params.arguments.path).replace(/\\/g, '/')
-          const key =
-            sent in bodies
-              ? sent
-              : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
-          const body = key
-            ? { resolved_path: key, ...bodies[key] }
-            : { memories: [] }
-          res.end(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              id: payload.id ?? 0,
-              result: {
-                content: [{ type: 'text', text: JSON.stringify(body) }]
-              }
-            })
-          )
-          return
-        }
-        res.end(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: payload.id ?? 0,
-            error: { code: -32601, message: 'Unknown tool' }
-          })
-        )
-      })
-    })
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const url = `http://127.0.0.1:${server.address().port}/mcp`
-    resetClientForTesting()
-    await initialize({
-      config: {
-        namespace: 'shared-ns',
-        endpoint: url,
-        bearerToken: 'tok',
-        strictMode: false,
-        requestTimeoutMs: 2000
-      },
-      tool: { hook: async () => {} },
-      hooks: {}
-    })
-    return { server, calls }
-  }
-
-  const xBody = {
-    'src/a.ts': {
-      memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
-    },
-    'src/b.ts': {
-      memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
+describe('extractFilePaths', () => {
+  const patch = (headers) =>
+    `*** Begin Patch\n${headers.map((h) => `${h}\n@@\n+x`).join('\n')}\n*** End Patch`
+  it('reads the one path field of Claude, OpenCode, Codex and notebook tools', () => {
+    for (const key of ['file_path', 'filePath', 'path', 'notebook_path']) {
+      assert.deepEqual(extractFilePaths({ [key]: 'src/a.rs' }), ['src/a.rs'])
     }
-  }
-
-  it('releases a shared id that was never actually delivered (deny original, confirm overlap)', async () => {
-    const { server } = await fileRecallDaemon(xBody)
-    try {
-      const boxA = {}
-      const boxB = {}
-      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
-        delivery: boxA
-      })
-      assert.equal(a.length, 1)
-      assert.ok(injectedMemoryIds.has('mem-x:'))
-
-      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
-        delivery: boxB
-      })
-      assert.deepEqual(
-        b,
-        [],
-        'overlapping prefetch does not re-send the shared snippet'
-      )
-      assert.equal(
-        pendingIdOwners.get('mem-x:'),
-        2,
-        'overlapping prefetch must share ownership of the pending id'
-      )
-
-      restorePrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle) // original denied
-      assert.ok(
-        injectedMemoryIds.has('mem-x:'),
-        'shared claim must keep the id alive while the overlap is still pending'
-      )
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-
-      confirmPrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle) // overlap confirmed (no snippet)
-      assert.equal(pendingIdOwners.has('mem-x:'), false)
-      assert.ok(
-        !injectedMemoryIds.has('mem-x:'),
-        'an id never delivered to any caller must be released from session dedup'
-      )
-    } finally {
-      server.close()
-      resetModuleState()
-    }
+    assert.deepEqual(extractFilePaths({ file_path: 'my docs\\a.md' }), [
+      'my docs\\a.md'
+    ])
   })
-
-  it('keeps a shared id that the original actually delivered (confirm original, deny overlap)', async () => {
-    const { server } = await fileRecallDaemon(xBody)
-    try {
-      const boxA = {}
-      const boxB = {}
-      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
-        delivery: boxA
-      })
-      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
-        delivery: boxB
-      })
-      assert.equal(a.length, 1)
-      assert.deepEqual(
-        b,
-        [],
-        'overlapping prefetch does not re-send the shared snippet'
-      )
-      assert.equal(
-        pendingIdOwners.get('mem-x:'),
-        2,
-        'overlapping prefetch must share ownership of the pending id'
-      )
-
-      confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle) // original delivered X
-      assert.equal(
-        injectedMemoryIds.has('mem-x:'),
-        true,
-        'the delivered id stays in session dedup while the overlap is still pending'
-      )
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle) // overlap denied
-      assert.equal(pendingIdOwners.has('mem-x:'), false)
-
-      assert.ok(
-        injectedMemoryIds.has('mem-x:'),
-        'an id delivered by the original must stay pinned after an overlap is denied'
-      )
-    } finally {
-      server.close()
-      resetModuleState()
-    }
+  it('returns every file of an apply_patch, once each, in patch order', () => {
+    const text = patch([
+      '*** Update File: src/a.rs',
+      '*** Add File: src/b.rs',
+      '*** Delete File: src/c.rs',
+      '*** Update File: src/from.rs\n*** Move to: src/to.rs',
+      '*** Update File: src/a.rs'
+    ])
+    const want = ['src/a.rs', 'src/b.rs', 'src/c.rs', 'src/from.rs', 'src/to.rs']
+    assert.deepEqual(extractFilePaths({ command: text }), want)
+    assert.deepEqual(extractFilePaths({ input: text }), want)
+    assert.deepEqual(extractFilePaths({ patch: text.replace(/\n/g, '\r\n') }), want)
+    assert.deepEqual(extractFilePaths({}, undefined, text), want)
   })
-
-  it('three-party overlap: mixed settlement keeps a delivered id (#635)', async () => {
-    const { server } = await fileRecallDaemon({
-      ...xBody,
-      'src/c.ts': {
-        memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
-      }
-    })
-    try {
-      const boxA = {}
-      const boxB = {}
-      const boxC = {}
-      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
-        delivery: boxA
-      })
-      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
-        delivery: boxB
-      })
-      const c = await prefetchMemoriesForFile('shared-ns', 'src/c.ts', {
-        delivery: boxC
-      })
-      assert.equal(a.length, 1)
-      assert.deepEqual(b, [])
-      assert.deepEqual(c, [])
-      assert.equal(pendingIdOwners.get('mem-x:'), 3)
-
-      confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
-      assert.equal(pendingIdOwners.get('mem-x:'), 2)
-      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-      assert.equal(
-        injectedMemoryIds.has('mem-x:'),
-        true,
-        'a delivered id stays pinned while any owner remains'
-      )
-      restorePrefetchDelivery('shared-ns', 'src/c.ts', boxC.handle)
-      assert.equal(pendingIdOwners.has('mem-x:'), false)
-      assert.equal(
-        injectedMemoryIds.has('mem-x:'),
-        true,
-        'a confirmed delivery stays pinned after every overlap is denied'
-      )
-    } finally {
-      server.close()
-      resetModuleState()
-    }
+  it('reads a unified diff by its file headers', () => {
+    const diff = ['--- a/src/a.rs', '+++ b/src/a.rs', '@@ -1 +1 @@', '-a', '+b'].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), ['src/a.rs'])
   })
-
-  it('three-party overlap: restoring every undelivered claim releases the id (#635)', async () => {
-    const { server } = await fileRecallDaemon({
-      ...xBody,
-      'src/c.ts': {
-        memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
-      }
-    })
-    try {
-      const boxA = {}
-      const boxB = {}
-      const boxC = {}
-      await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
-        delivery: boxA
-      })
-      await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
-        delivery: boxB
-      })
-      await prefetchMemoriesForFile('shared-ns', 'src/c.ts', {
-        delivery: boxC
-      })
-      assert.equal(pendingIdOwners.get('mem-x:'), 3)
-      restorePrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
-      restorePrefetchDelivery('shared-ns', 'src/c.ts', boxC.handle)
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-      assert.equal(injectedMemoryIds.has('mem-x:'), true)
-      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
-      assert.equal(pendingIdOwners.has('mem-x:'), false)
-      assert.equal(
-        injectedMemoryIds.has('mem-x:'),
-        false,
-        'an id no caller ever received is released once the last claim settles'
-      )
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
-
-  it('two-party overlap restored first keeps the original pending claim (#635)', async () => {
-    const { server } = await fileRecallDaemon(xBody)
-    try {
-      const boxA = {}
-      const boxB = {}
-      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
-        delivery: boxA
-      })
-      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
-        delivery: boxB
-      })
-      assert.equal(a.length, 1)
-      assert.deepEqual(b, [])
-      assert.equal(pendingIdOwners.get('mem-x:'), 2)
-
-      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle) // overlap denied first
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-      assert.equal(
-        injectedMemoryIds.has('mem-x:'),
-        true,
-        'the original pending claim still holds the id'
-      )
-
-      confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
-      assert.equal(pendingIdOwners.has('mem-x:'), false)
-      assert.equal(injectedMemoryIds.has('mem-x:'), true)
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
-
-  it('mismatched handles settle nothing and repeated settlement is idempotent (#639, #643)', async () => {
-    const { server } = await fileRecallDaemon(xBody)
-    try {
-      const boxA = {}
-      const boxB = {}
-      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
-        delivery: boxA
-      })
-      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
-        delivery: boxB
-      })
-      assert.equal(a.length, 1)
-      assert.deepEqual(b, [])
-      assert.equal(pendingIdOwners.get('mem-x:'), 2)
-
-      // #639: a handle belongs to the invocation (and path) that created it.
-      confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxB.handle)
-      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxA.handle)
-      assert.equal(
-        pendingIdOwners.get('mem-x:'),
-        2,
-        'mismatched handles leave the real owners untouched'
-      )
-
-      // #643: repeated settlement of one handle never double-decrements.
-      confirmPrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-      confirmPrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-      restorePrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-
-      restorePrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
-      assert.equal(pendingIdOwners.has('mem-x:'), false)
-      assert.equal(injectedMemoryIds.has('mem-x:'), false)
-      restorePrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
-      assert.equal(pendingIdOwners.has('mem-x:'), false)
-
-      // Observable: the released id is delivered again on the next touch.
-      const retry = await prefetchMemoriesForFile('shared-ns', 'src/a.ts')
-      assert.equal(retry.length, 1)
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
-
-  it('handleless settlement is a safe no-op while another delivery holds a claim (#642)', async () => {
-    const { server } = await fileRecallDaemon(xBody)
-    try {
-      const boxA = {}
-      const boxB = {}
-      const a = await prefetchMemoriesForFile('shared-ns', 'src/a.ts', {
-        delivery: boxA
-      })
-      assert.equal(a.length, 1)
-      const b = await prefetchMemoriesForFile('shared-ns', 'src/b.ts', {
-        delivery: boxB
-      })
-      assert.deepEqual(b, [])
-      assert.equal(pendingIdOwners.get('mem-x:'), 2)
-
-      confirmPrefetchDelivery('shared-ns', 'src/b.ts', boxB.handle)
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-
-      // The overlap's queue is now empty: handleless settles take no record
-      // and must not release the live claim owned by boxA.
-      confirmPrefetchDelivery('shared-ns', 'src/b.ts')
-      restorePrefetchDelivery('shared-ns', 'src/b.ts')
-      assert.equal(
-        pendingIdOwners.get('mem-x:'),
-        1,
-        'a handleless settle must not release another handle claim'
-      )
-      assert.equal(injectedMemoryIds.has('mem-x:'), true)
-
-      confirmPrefetchDelivery('shared-ns', 'src/a.ts', boxA.handle)
-      assert.equal(pendingIdOwners.has('mem-x:'), false)
-      assert.equal(injectedMemoryIds.has('mem-x:'), true)
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
-})
-
-describe('prefetch same-path overlap (#534 race 2)', () => {
-  // Same mock daemon as the #569 block, but the memories_for_file reply is
-  // delayed so two prefetches for the same path are genuinely in flight at
-  // once (both pass the prefetchedPaths gate before either records it).
-  async function delayedFileRecallDaemon(bodies, delayMs) {
-    const calls = []
-    const server = http.createServer((req, res) => {
-      let raw = ''
-      req.on('data', (c) => {
-        raw += c
-      })
-      req.on('end', () => {
-        const payload = JSON.parse(raw)
-        const params = payload.params ?? {}
-        if (params.name === 'neurostrata_memories_for_file') {
-          calls.push(params.arguments)
-          const sent = String(params.arguments.path).replace(/\\/g, '/')
-          const key =
-            sent in bodies
-              ? sent
-              : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
-          const body = key
-            ? { resolved_path: key, ...bodies[key] }
-            : { memories: [] }
-          setTimeout(() => {
-            res.writeHead(200, { 'Content-Type': 'application/json' })
-            res.end(
-              JSON.stringify({
-                jsonrpc: '2.0',
-                id: payload.id ?? 0,
-                result: {
-                  content: [{ type: 'text', text: JSON.stringify(body) }]
-                }
-              })
-            )
-          }, delayMs)
-          return
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: payload.id ?? 0,
-            error: { code: -32601, message: 'Unknown tool' }
-          })
-        )
-      })
-    })
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const url = `http://127.0.0.1:${server.address().port}/mcp`
-    resetClientForTesting()
-    await initialize({
-      config: {
-        namespace: 'race2-ns',
-        endpoint: url,
-        bearerToken: 'tok',
-        strictMode: false,
-        requestTimeoutMs: 5000
-      },
-      tool: { hook: async () => {} },
-      hooks: {}
-    })
-    return { server, calls }
-  }
-
-  const xBody = {
-    'src/a.ts': {
-      memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
-    }
-  }
-
-  it('concurrent same-path prefetches: deny original, confirm overlap releases the id', async () => {
-    const { server } = await delayedFileRecallDaemon(xBody, 120)
-    try {
-      const boxA = {}
-      const boxB = {}
-      const [a, b] = await Promise.all([
-        prefetchMemoriesForFile('race2-ns', 'src/a.ts', { delivery: boxA }),
-        prefetchMemoriesForFile('race2-ns', 'src/a.ts', { delivery: boxB })
-      ])
-      assert.deepEqual(
-        [a.length, b.length].sort(),
-        [0, 1],
-        'one prefetch delivers the snippet, the overlap shares the claim only'
-      )
-      const original = a.length === 1 ? boxA : boxB
-      const overlap = a.length === 1 ? boxB : boxA
-
-      restorePrefetchDelivery('race2-ns', 'src/a.ts', original.handle)
-      confirmPrefetchDelivery('race2-ns', 'src/a.ts', overlap.handle)
-
-      assert.ok(
-        !injectedMemoryIds.has('mem-x:'),
-        'an id delivered only to a denied call must be released from session dedup'
-      )
-      const retry = await prefetchMemoriesForFile('race2-ns', 'src/a.ts')
-      assert.equal(
-        retry.length,
-        1,
-        'the allowed retry must receive the governing rule'
-      )
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
-
-  it('concurrent same-path prefetches: confirm overlap, deny original releases the id', async () => {
-    const { server } = await delayedFileRecallDaemon(xBody, 120)
-    try {
-      const boxA = {}
-      const boxB = {}
-      const [a, b] = await Promise.all([
-        prefetchMemoriesForFile('race2-ns', 'src/a.ts', { delivery: boxA }),
-        prefetchMemoriesForFile('race2-ns', 'src/a.ts', { delivery: boxB })
-      ])
-      assert.deepEqual([a.length, b.length].sort(), [0, 1])
-      const original = a.length === 1 ? boxA : boxB
-      const overlap = a.length === 1 ? boxB : boxA
-
-      confirmPrefetchDelivery('race2-ns', 'src/a.ts', overlap.handle)
-      restorePrefetchDelivery('race2-ns', 'src/a.ts', original.handle)
-
-      assert.ok(
-        !injectedMemoryIds.has('mem-x:'),
-        'confirming the overlap must not pin an id it never delivered'
-      )
-      const retry = await prefetchMemoriesForFile('race2-ns', 'src/a.ts')
-      assert.equal(retry.length, 1)
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
-
-  it('sequential same-path overlap: the LRU-hit call settles only its own record', async () => {
-    const { server } = await delayedFileRecallDaemon(xBody, 0)
-    try {
-      const boxA = {}
-      const boxB = {}
-      const a = await prefetchMemoriesForFile('race2-ns', 'src/a.ts', {
-        delivery: boxA
-      })
-      assert.equal(a.length, 1)
-      const b = await prefetchMemoriesForFile('race2-ns', 'src/a.ts', {
-        delivery: boxB
-      })
-      assert.deepEqual(b, [], 'second prefetch is served by the path dedup')
-
-      // The overlapping call is allowed and settles first; the original is
-      // then denied. Because the cache hit did not enqueue a no-op record, an
-      // explicit handle is required: boxB.handle is undefined so confirming
-      // boxB without a handle is a no-op, and restoring boxA's explicit handle
-      // rolls its delivery back.
-      assert.equal(
-        boxB.handle,
-        undefined,
-        'a path-cache hit enqueues no pending record and issues no handle'
-      )
-      restorePrefetchDelivery('race2-ns', 'src/a.ts', boxA.handle)
-
-      assert.ok(
-        !injectedMemoryIds.has('mem-x:'),
-        'an id delivered only to a denied call must be released from session dedup'
-      )
-      const retry = await prefetchMemoriesForFile('race2-ns', 'src/a.ts')
-      assert.equal(
-        retry.length,
-        1,
-        'the allowed retry must receive the governing rule'
-      )
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
-
-  it('cross-path prefetches in flight together share one claim and settle it (#640)', async () => {
-    const bodies = {
-      'src/a.ts': {
-        memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
-      },
-      'src/b.ts': {
-        memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
-      }
-    }
-    const { server } = await delayedFileRecallDaemon(bodies, 60)
-    try {
-      const boxA = {}
-      const boxB = {}
-      const [a, b] = await Promise.all([
-        prefetchMemoriesForFile('race2-ns', 'src/a.ts', {
-          delivery: boxA
-        }),
-        prefetchMemoriesForFile('race2-ns', 'src/b.ts', {
-          delivery: boxB
-        })
-      ])
-      assert.deepEqual(
-        [a.length, b.length].sort(),
-        [0, 1],
-        'one cross-path prefetch delivers the shared id, the other shares the claim'
-      )
-      assert.equal(
-        pendingIdOwners.get('mem-x:'),
-        2,
-        'both in-flight deliveries must own the shared pending id'
-      )
-
-      const aDelivered = a.length === 1
-      const deliveredBox = aDelivered ? boxA : boxB
-      const deliveredPath = aDelivered ? 'src/a.ts' : 'src/b.ts'
-      const overlapBox = aDelivered ? boxB : boxA
-      const overlapPath = aDelivered ? 'src/b.ts' : 'src/a.ts'
-
-      confirmPrefetchDelivery('race2-ns', deliveredPath, deliveredBox.handle)
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-      restorePrefetchDelivery('race2-ns', overlapPath, overlapBox.handle)
-      assert.equal(pendingIdOwners.has('mem-x:'), false)
-      assert.equal(
-        injectedMemoryIds.has('mem-x:'),
-        true,
-        'the confirmed delivery stays pinned after the overlap settles'
-      )
-    } finally {
-      server.close()
-      resetModuleState()
-    }
-  })
-})
-
-describe('prefetch settle discipline at handler sites (F5/W3)', () => {
-  async function settleDaemon(bodies) {
-    const server = http.createServer((req, res) => {
-      let raw = ''
-      req.on('data', (c) => {
-        raw += c
-      })
-      req.on('end', () => {
-        const payload = JSON.parse(raw)
-        const params = payload.params ?? {}
-        res.writeHead(200, { 'Content-Type': 'application/json' })
-        if (params.name === 'neurostrata_memories_for_file') {
-          const sent = String(params.arguments.path).replace(/\\/g, '/')
-          const key =
-            sent in bodies
-              ? sent
-              : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
-          const body = key
-            ? { resolved_path: key, ...bodies[key] }
-            : { memories: [] }
-          res.end(
-            JSON.stringify({
-              jsonrpc: '2.0',
-              id: payload.id ?? 0,
-              result: {
-                content: [{ type: 'text', text: JSON.stringify(body) }]
-              }
-            })
-          )
-          return
-        }
-        res.end(
-          JSON.stringify({
-            jsonrpc: '2.0',
-            id: payload.id ?? 0,
-            error: { code: -32601, message: 'Unknown tool' }
-          })
-        )
-      })
-    })
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const url = `http://127.0.0.1:${server.address().port}/mcp`
-    return { server, url }
-  }
-
-  const xBody = {
-    'src/a.ts': {
-      memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
-    },
-    'src/b.ts': {
-      memories: [{ id: 'mem-x', memory_type: 'rule', content: 'Rule X.' }]
-    }
-  }
-
-  it('F5: JIT execute-after settles an all-shared-claims prefetch (no snippets)', async () => {
-    const { server, url } = await settleDaemon(xBody)
-    const tmpDir = mkdtempSync(join(tmpdir(), 'ns-core-f5-'))
-    mkdirSync(join(tmpDir, '.NeuroStrata'), { recursive: true })
-    try {
-      // One initialize for both the API prefetch and the execute.after
-      // handler (a second initialize would reset the prefetch state).
-      let afterHandler = null
-      resetClientForTesting()
-      await initialize({
-        location: {
-          directory: tmpDir,
-          project: { root: tmpDir, canonical: tmpDir }
-        },
-        session: { hook: () => {} },
-        tool: {
-          hook: (name, cb) => {
-            if (name === 'execute.after') afterHandler = cb
-          }
-        },
-        hooks: {},
-        config: {
-          namespace: 'settle-ns',
-          endpoint: url,
-          bearerToken: 'tok',
-          strictMode: false,
-          requestTimeoutMs: 2000,
-          intentDetection: { enabled: false, injectReminder: false }
-        }
-      })
-      // An earlier prefetch for src/a.ts delivered mem-x and is still
-      // pending (its own settle has not happened yet).
-      const boxA = {}
-      const a = await prefetchMemoriesForFile('settle-ns', 'src/a.ts', {
-        delivery: boxA
-      })
-      assert.equal(a.length, 1)
-      assert.equal(pendingIdOwners.get('mem-x:'), 1)
-
-      // The JIT execute-after handler touches src/b.ts: its prefetch shares
-      // the claim on mem-x and returns no snippets.
-      const evt = {
-        name: 'read',
-        callID: 'call-f5',
-        sessionID: 'ses-f5',
-        args: { path: 'src/b.ts' },
-        status: 'completed',
-        result: { content: 'file text', output: 'file text' }
-      }
-      await afterHandler(evt)
-      assert.equal(
-        pendingIdOwners.get('mem-x:'),
-        1,
-        'the JIT touch must settle its shared claim even when it returns no snippets'
-      )
-      // The original prefetch can still roll its delivery back.
-      restorePrefetchDelivery('settle-ns', 'src/a.ts', boxA.handle)
-      assert.ok(!injectedMemoryIds.has('mem-x:'))
-    } finally {
-      server.close()
-      rmSync(tmpDir, { recursive: true, force: true })
-      resetModuleState()
-    }
-  })
-
-  it('W3: cache warming settles the claims it creates', async () => {
-    const { server, url } = await settleDaemon(xBody)
-    try {
-      resetClientForTesting()
-      await initialize({
-        config: {
-          namespace: 'settle-ns',
-          endpoint: url,
-          bearerToken: 'tok',
-          strictMode: false,
-          requestTimeoutMs: 2000
-        },
-        tool: { hook: async () => {} },
-        hooks: {}
-      })
-      // A PreToolUse code-mode execution whose code queried src/a.ts: the
-      // handler warms the recall cache for that file. Warming delivers to
-      // nobody, so its claim must be settled, not leaked.
-      await handleHookEvent({
-        hook_event_name: 'PreToolUse',
-        tool_name: 'execute',
-        tool_input: {
-          code: 'const r = await neurostrata_memories_for_file({ path: "src/a.ts" })'
-        }
-      })
-      assert.ok(
-        !injectedMemoryIds.has('mem-x:'),
-        'warming releases its unconfirmed claim so a later real file touch still delivers the snippet'
-      )
-      assert.equal(
-        pendingIdOwners.get('mem-x:') ?? 0,
-        0,
-        'warming must not leave an owner count that can never be decremented'
-      )
-    } finally {
-      server.close()
-      resetModuleState()
-    }
+  it('prefers a named path over patch text, and finds nothing in a shell command', () => {
+    assert.deepEqual(
+      extractFilePaths({ file_path: 'src/a.rs', input: patch(['*** Update File: src/b.rs']) }),
+      ['src/a.rs']
+    )
+    assert.deepEqual(extractFilePaths({ command: 'ls -la' }), [])
+    assert.deepEqual(extractFilePaths({}), [])
   })
 })
 
@@ -2862,6 +2652,21 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
         resolve(root, 'sub', 'lib.rs'),
         join(root, 'lib.rs')
       ])
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('one tool call sends one file touch', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-once-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true })
+      await h['execute.before']({ tool: 'read', input: { path: 'lib.rs' } })
+      await h['execute.after'](afterRead('lib.rs'))
+      assert.equal(counters.contextPlanArgs.length, 1)
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })
@@ -5078,6 +4883,22 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
         'note-less PreToolUse Code Mode task_update preserves mutationsSinceNote'
       )
 
+      // A Code Mode file lookup is not recorded as delivered before it runs:
+      // neither handler sends a lookup of its own for the file.
+      const lookupsBefore = counters.memoriesForFilePaths.length
+      const lookup =
+        'neurostrata_memories_for_file({ namespace: "round5-ns", path: "src/cm.ts" })'
+      await beforeHandler({ tool: 'execute', input: { code: lookup } })
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'execute',
+        tool_input: { code: lookup }
+      })
+      assert.ok(
+        !counters.memoriesForFilePaths.slice(lookupsBefore).includes('src/cm.ts'),
+        'Code Mode lookup must not be pre-recorded as delivered'
+      )
+
       // 3. Call-correlated recall: read A queues recall, shell B finishes first without stealing A's recall
       const readBefore = await beforeHandler({
         tool: 'read',
@@ -5390,7 +5211,7 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
     }
   })
 
-  it('prefetchMemoriesForFile formats callers, importers, blast_radius_count into [NeuroStrata AST ...] snippet', async () => {
+  it('memories_for_file AST data from an older daemon is formatted into a [NeuroStrata AST ...] snippet', async () => {
     const { server, url } = await createMockDaemonServer()
     try {
       const ctx = {
@@ -5424,35 +5245,40 @@ describe('round-6: task_update title invalidation, AST summary formatting, dev s
             const id = payload.id ?? 0
             const params = payload.params ?? {}
             const name = params.name ?? params.arguments?.name
-            if (name === 'neurostrata_memories_for_file') {
+            // A daemon older than file_touch answers context_plan as the
+            // old planner; the plugin then looks the file up with
+            // memories_for_file, which still carries the AST summary.
+            if (
+              name === 'neurostrata_context_plan' ||
+              name === 'neurostrata_memories_for_file'
+            ) {
+              const reply =
+                name === 'neurostrata_context_plan'
+                  ? { items: [] }
+                  : {
+                      hits: [
+                        {
+                          id: 'mem-rule-1',
+                          valid_from: '2026-01-01T00:00:00Z',
+                          memory_type: 'rule',
+                          content: 'Always claim a task before editing.'
+                        }
+                      ],
+                      ast_summary: {
+                        callers: ['fnA@src/a.rs', 'fnB@src/b.rs'],
+                        importers: ['modC@src/c.rs'],
+                        blast_radius_count: 42,
+                        blast_radius: ['fnX@src/x.rs'],
+                        symbols: ['symbol1', 'symbol2'],
+                        callees: ['callee1'],
+                        imports: ['import1']
+                      }
+                    }
               const astResponse = {
                 jsonrpc: '2.0',
                 id,
                 result: {
-                  content: [
-                    {
-                      type: 'text',
-                      text: JSON.stringify({
-                        hits: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing.'
-                          }
-                        ],
-                        ast_summary: {
-                          callers: ['fnA@src/a.rs', 'fnB@src/b.rs'],
-                          importers: ['modC@src/c.rs'],
-                          blast_radius_count: 42,
-                          blast_radius: ['fnX@src/x.rs'],
-                          symbols: ['symbol1', 'symbol2'],
-                          callees: ['callee1'],
-                          imports: ['import1']
-                        }
-                      })
-                    }
-                  ]
+                  content: [{ type: 'text', text: JSON.stringify(reply) }]
                 }
               }
               res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -6383,8 +6209,11 @@ describe('round-9: governed_prefixes records the queried path verbatim', () => {
 describe('round-9: denied edit restores prefetch dedup state', () => {
   it('the allowed retry still receives the governing memories', async () => {
     let reject = true
+    // The mock leaves out what the session already got, as the daemon does,
+    // so only the give-back lets the retry see the rule again.
     const { server, url, counters } = await createMockDaemonServer({
-      guardReject: () => reject
+      guardReject: () => reject,
+      ledger: new Map()
     })
     try {
       resetClientForTesting()
@@ -6402,6 +6231,7 @@ describe('round-9: denied edit restores prefetch dedup state', () => {
 
       const denied = await handleHookEvent({
         hook_event_name: 'PreToolUse',
+        session_id: 'r9-session',
         tool_name: 'write',
         tool_input: { file_path: 'src/foo.ts', content: 'x' }
       })
@@ -6416,6 +6246,7 @@ describe('round-9: denied edit restores prefetch dedup state', () => {
       reject = false
       const allowed = await handleHookEvent({
         hook_event_name: 'PreToolUse',
+        session_id: 'r9-session',
         tool_name: 'write',
         tool_input: { file_path: 'src/foo.ts', content: 'x' }
       })

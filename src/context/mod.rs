@@ -9,6 +9,7 @@
 //! shared service -- one plan, one renderer, one answer, so the adapter and
 //! the server can never disagree about what was planned.
 
+pub mod delivered;
 pub mod freshness;
 pub mod model;
 pub mod plan;
