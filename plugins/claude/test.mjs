@@ -1099,6 +1099,58 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
   }
 })
 
+test('Stop drops additionalContext from the handler reply and keeps its other fields', () => {
+  // The shipped handler answers Stop with { continue: true }; a stub bundle
+  // that re-exports the real one stands in for a handler that returns a frame.
+  const root = canonicalTempDir('ns-claude-ws-stop-strip-')
+  try {
+    writeClaudeWorkingSetParent(root)
+    const runnerDir = join(root, 'runner')
+    mkdirSync(join(runnerDir, 'dist'), { recursive: true })
+    copyFileSync(RUNNER, join(runnerDir, 'cli-hook.mjs'))
+    const real = new URL('./dist/index.js', import.meta.url).href
+    writeFileSync(
+      join(runnerDir, 'dist', 'index.js'),
+      [
+        `export * from '${real}'`,
+        `import real from '${real}'`,
+        'export default {',
+        '  ...real,',
+        '  handleHookEvent: async () => ({',
+        '    continue: true,',
+        "    systemMessage: 'kept',",
+        "    hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'WAKE' }",
+        '  })',
+        '}'
+      ].join('\n')
+    )
+    const run = spawnSync(
+      process.execPath,
+      [join(runnerDir, 'cli-hook.mjs')],
+      {
+        input: JSON.stringify({
+          hook_event_name: 'Stop',
+          session_id: 'ses-claude-gc',
+          cwd: root
+        }),
+        cwd: root,
+        env: { ...process.env, CLAUDE_PROJECT_DIR: root },
+        encoding: 'utf8',
+        timeout: 30000
+      }
+    )
+    assert.equal(run.status, 0, run.stderr)
+    assert.deepEqual(JSON.parse(run.stdout), {
+      continue: true,
+      systemMessage: 'kept',
+      hookSpecificOutput: { hookEventName: 'Stop' }
+    })
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC SessionEnd and PreCompact reply without hookSpecificOutput', () => {
   // Claude Code rejects hookSpecificOutput on these events ("hookEventName:
   // expected one of ..."), so their no-op reply must be empty.

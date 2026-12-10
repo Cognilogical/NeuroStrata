@@ -9460,6 +9460,36 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     assert.notEqual(frames[0].fingerprint, frames[1].fingerprint)
   })
 
+  it('sends a stored frame the agent has not seen on a tool call that leaves it unchanged, once', async () => {
+    const root = canonicalTempDir('ns-core-ws-unsent-frame-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const cycle = (eventId) =>
+        runWorkingSetToolCycle({
+          scope,
+          eventId,
+          toolName: 'Bash',
+          toolInput: { command: 'true' },
+          rawText: 'ok\n',
+          outputIsText: true,
+          isError: false,
+          advanceTurn: false
+        })
+      await cycle('unsent-1')
+      // As after a Stop boundary: the frame is stored but was never sent.
+      const stored = await loadWorkingSet(scope)
+      stored.last_injected_fingerprint = 'a'.repeat(64)
+      wsParent(root, stored)
+      const pending = await cycle('unsent-2')
+      assert.equal(pending.fingerprint, stored.frame_fingerprint)
+      assert.equal(pending.changed, true)
+      assert.equal((await cycle('unsent-3')).changed, false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('rotates the deferred Golden Rules window on consecutive tool calls that do not advance the turn', async () => {
     const root = canonicalTempDir('ns-core-ws-deferred-rotate-')
     try {
