@@ -917,13 +917,28 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
 
     // Claude Code turns Stop additionalContext into a new model turn, so a
     // changed frame must wait for the next tool call instead of waking the
-    // agent with no user message.
-    writeClaudeWorkingSetParent(root, 'changed claude rule')
+    // agent with no user message. Only the rule changes: the working set
+    // written by SessionStart stays, as in a real session.
+    const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
+    const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
+    const injectedAtStart = session.working_set.last_injected_fingerprint
+    session.golden_rules = ['changed claude rule']
+    writeFileSync(sessionFile, JSON.stringify(session))
     const stop = runClaudeReply(
       { hook_event_name: 'Stop', session_id: 'ses-claude-gc', cwd: root },
       root
     )
     assert.deepEqual(stop, { continue: true })
+    // Claude's Stop input has no turn or event id, so the boundary leaves the
+    // stored frame alone and nothing is marked as sent.
+    const afterStop = JSON.parse(readFileSync(sessionFile, 'utf8')).working_set
+    assert.equal(
+      afterStop.frame_fingerprint,
+      session.working_set.frame_fingerprint
+    )
+    assert.equal(afterStop.last_injected_fingerprint, injectedAtStart)
+    // A Bash call touches no file; its reply must still carry the changed
+    // frame the agent has not seen.
     const next = runClaudeReply(
       {
         hook_event_name: 'PostToolUse',
