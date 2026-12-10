@@ -1940,7 +1940,8 @@ fn history_entry_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
 /// task rows are skipped: archiving withdraws the row. A done task's notes
 /// stay: finishing the work does not withdraw a ruling made during it, and
 /// each entry carries `task_status` so the reader can weigh it. Newest
-/// first, at most [`RELATED_RULINGS_MAX`], each note whole. Notes are not
+/// first, at most [`RELATED_RULINGS_MAX`]; title and note are bounded, and a
+/// cut field carries `title_truncated`/`note_truncated: true`. Notes are not
 /// searched, so a ruling made under a sibling task would otherwise not reach
 /// the session that picks this one up.
 async fn related_rulings(
@@ -2016,17 +2017,19 @@ async fn related_rulings(
             if !seen.insert(dedupe_key) {
                 continue;
             }
-            let title = row.payload.content.clone();
-            let title = if title.len() > RELATED_RULINGS_TEXT_MAX_BYTES {
+            let title_raw = row.payload.content.as_str();
+            let title_truncated = title_raw.len() > RELATED_RULINGS_TEXT_MAX_BYTES;
+            let title = if title_truncated {
                 let mut end = RELATED_RULINGS_TEXT_MAX_BYTES;
-                while end > 0 && !title.is_char_boundary(end) {
+                while end > 0 && !title_raw.is_char_boundary(end) {
                     end -= 1;
                 }
-                title[..end].to_string()
+                title_raw[..end].to_string()
             } else {
-                title
+                title_raw.to_string()
             };
-            let note_text = if note.len() > RELATED_RULINGS_TEXT_MAX_BYTES {
+            let note_truncated = note.len() > RELATED_RULINGS_TEXT_MAX_BYTES;
+            let note_text = if note_truncated {
                 let mut end = RELATED_RULINGS_TEXT_MAX_BYTES;
                 while end > 0 && !note.is_char_boundary(end) {
                     end -= 1;
@@ -2036,18 +2039,24 @@ async fn related_rulings(
                 note.to_string()
             };
             // P3-2: normalize `at` to RFC3339 regardless of source form.
-            found.push((
-                at,
-                row.id.clone(),
-                note_text.clone(),
-                json!({
-                    "task_id": row.id,
-                    "title": title,
-                    "task_status": gate::task_status(row).as_str(),
-                    "at": at_rfc3339,
-                    "note": note_text,
-                }),
-            ));
+            let mut entry = json!({
+                "task_id": row.id.clone(),
+                "title": title,
+                "task_status": gate::task_status(row).as_str(),
+                "at": at_rfc3339,
+                "note": note_text.clone(),
+            });
+            // A bounded field that silently lost text reads as complete; flag it
+            // so the reader knows the ruling was cut.
+            if let Some(obj) = entry.as_object_mut() {
+                if title_truncated {
+                    obj.insert("title_truncated".to_string(), json!(true));
+                }
+                if note_truncated {
+                    obj.insert("note_truncated".to_string(), json!(true));
+                }
+            }
+            found.push((at, row.id.clone(), note_text, entry));
         }
     }
     if dropped_unparsed_at > 0 {
@@ -19181,10 +19190,7 @@ exit 0
         // Inflate stored title/content directly (bypasses create-time title limit).
         let (vector, mut payload) = store.get("MyProj", &big).await.unwrap().unwrap();
         payload.content = format!("big {}", "t".repeat(3000));
-        store
-            .upsert("MyProj", &big, vector, payload)
-            .await
-            .unwrap();
+        store.upsert("MyProj", &big, vector, payload).await.unwrap();
         let big_note = format!("Owner: decided {}", "n".repeat(3000));
         add_dated_note(&store, &big, &big_note, 1).await;
         let read: Value = serde_json::from_str(
@@ -19202,6 +19208,41 @@ exit 0
         assert!(note.len() <= 2048, "note len {}", note.len());
         assert!(title.starts_with("big "));
         assert!(note.starts_with("Owner: decided "));
+        assert_eq!(
+            entry["title_truncated"], true,
+            "oversized title must be flagged: {entry}"
+        );
+        assert_eq!(
+            entry["note_truncated"], true,
+            "oversized note must be flagged: {entry}"
+        );
+    }
+
+    /// #672: text under the cap carries no truncation signal.
+    #[tokio::test]
+    async fn related_rulings_short_text_has_no_truncation_signal() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let small = create_related_task(&store, "small", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &small, "Owner: decided short", 1).await;
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = &read["related_rulings"][0];
+        assert_eq!(entry["note"].as_str(), Some("Owner: decided short"));
+        assert!(
+            entry.get("note_truncated").is_none(),
+            "short note must not be flagged: {entry}"
+        );
+        assert!(
+            entry.get("title_truncated").is_none(),
+            "short title must not be flagged: {entry}"
+        );
     }
 
     fn decision_ids(reply: &Value) -> Vec<String> {
