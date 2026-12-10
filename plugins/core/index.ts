@@ -750,6 +750,17 @@ const CLAUDE_SESSION_DIRS_KEEP = 20
  * or a real file. A repo-controlled link can point into another project, so
  * SessionStart must not read or write session state through one (#378 F8).
  */
+/**
+ * A preflight `lstat` may miss an entry another writer is deleting right now.
+ * Windows reports that delete-pending entry as `EPERM`, the same busy state
+ * the lock protocol's opens see, so it is not a refusal: acquisition waits it
+ * out and re-checks the path itself. Only a real miss or a lasting denial is
+ * decided here.
+ */
+function preflightMissIsExpected(err: unknown): boolean {
+  return errnoCode(err) === 'ENOENT' || lockEntryIsBusy(err)
+}
+
 function safeProjectStateDir(
   root: string,
   stateDir: string,
@@ -771,7 +782,7 @@ function safeProjectStateDir(
       const st = lstatSync(sessionPath)
       if (st.isSymbolicLink() || !st.isFile()) return false
     } catch (err) {
-      if ((err as { code?: string })?.code !== 'ENOENT') return false
+      if (!preflightMissIsExpected(err)) return false
     }
     // The lock and break markers are written by this protocol only. A linked
     // or non-regular entry would turn a lock into an arbitrary-file
@@ -781,7 +792,7 @@ function safeProjectStateDir(
         const st = lstatSync(`${sessionPath}${suffix}`)
         if (st.isSymbolicLink() || !st.isFile()) return false
       } catch (err) {
-        if ((err as { code?: string })?.code !== 'ENOENT') return false
+        if (!preflightMissIsExpected(err)) return false
       }
     }
     return true
@@ -800,7 +811,25 @@ function safeProjectStateDir(
  * without an external runtime or native addon, so both sides use a file and
  * recover it by age or a provably dead PID.
  */
+// setTimeout clamps delays above 2^31-1 ms to 1 ms; never pass more.
+const MAX_TIMER_DELAY_MS = 2_147_483_647
 const SESSION_LOCK_TIMEOUT_MS = 2500
+
+/** J-19: one normalized wait for every timer. Invalid overrides fall back;
+ *  valid ones are clamped to what setTimeout can represent (above 2^31-1 ms
+ *  Node fires almost immediately, which is the opposite of a long wait). */
+export function wsEffectiveTimeoutMs(
+  requested: number | undefined,
+  fallback: number
+): number {
+  const value =
+    typeof requested === 'number' &&
+    Number.isFinite(requested) &&
+    requested > 0
+      ? requested
+      : fallback
+  return Math.min(value, MAX_TIMER_DELAY_MS)
+}
 /** A lock older than this is stale even when its holder cannot be checked. */
 const SESSION_LOCK_STALE_AGE_MS = 10_000
 /** A fresh lock may be broken only once a provably dead PID is this old. */
@@ -808,6 +837,8 @@ const SESSION_LOCK_DEAD_PID_AGE_MS = 500
 /** Never honor a `.break` marker past the acquisition timeout (10s > 2.5s). */
 const SESSION_LOCK_BREAK_TTL_MS = SESSION_LOCK_STALE_AGE_MS
 const SESSION_LOCK_BACKOFF_MS = [5, 10, 20, 25] as const
+/** How long a release retries a Windows delete-pending (EPERM) entry. */
+const SESSION_LOCK_RELEASE_WAIT_MS = 500
 /** The same 4 KiB payload cap the Rust reader uses. */
 const SESSION_LOCK_PAYLOAD_CAP = 4096
 const SESSION_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4))
@@ -1159,28 +1190,57 @@ function writeLockPayload(path: string, token: string): void {
  * already-absent entry.
  */
 function releaseSessionEntry(path: string, token: string): boolean {
-  const entry = readLockEntry(path)
-  if (entry.kind === 'missing') return true
-  if (entry.kind !== 'file') return false
-  if (entry.snapshot.token !== token) return false
-  try {
-    const st = lstatSync(path)
+  const deadline = sessionLockNow() + SESSION_LOCK_RELEASE_WAIT_MS
+  for (let attempt = 0; ; attempt++) {
+    const entry = readLockEntry(path)
+    if (entry.kind === 'missing') return true
+    if (entry.kind === 'busy') {
+      // Windows reports an entry its last holder is deleting as EPERM until
+      // that handle closes. Giving up here would orphan the lock (or break
+      // marker) for every later acquirer, so retry within a short deadline.
+      if (sessionLockNow() >= deadline) {
+        warnSessionFile(
+          `unlock-busy:${path}`,
+          `could not remove the session file lock ${path} (still busy after ${SESSION_LOCK_RELEASE_WAIT_MS}ms)`
+        )
+        return false
+      }
+      sleepLockBackoff(deadline, attempt)
+      continue
+    }
+    if (entry.kind !== 'file' || entry.snapshot.token !== token) return false
+    let st
+    try {
+      st = lstatSync(path)
+    } catch (err) {
+      if (errnoCode(err) === 'ENOENT') return true
+      if (lockEntryIsBusy(err) && sessionLockNow() < deadline) {
+        sleepLockBackoff(deadline, attempt)
+        continue
+      }
+      return false
+    }
     if (st.isSymbolicLink() || !st.isFile()) return false
-  } catch (err) {
-    return errnoCode(err) === 'ENOENT'
-  }
-  try {
-    unlinkSync(path)
-    return true
-  } catch (err) {
-    if (errnoCode(err) === 'ENOENT') return true
-    warnSessionFile(
-      `unlock-error:${path}`,
-      `could not remove the session file lock ${path} (${String(
-        (err as Error)?.message ?? err
-      )})`
-    )
-    return false
+    try {
+      unlinkSync(path)
+      return true
+    } catch (err) {
+      if (errnoCode(err) === 'ENOENT') return true
+      const busy =
+        lockEntryIsBusy(err) ||
+        (process.platform === 'win32' && errnoCode(err) === 'EBUSY')
+      if (busy && sessionLockNow() < deadline) {
+        sleepLockBackoff(deadline, attempt)
+        continue
+      }
+      warnSessionFile(
+        `unlock-error:${path}`,
+        `could not remove the session file lock ${path} (${String(
+          (err as Error)?.message ?? err
+        )})`
+      )
+      return false
+    }
   }
 }
 
@@ -2741,13 +2801,7 @@ export class NeuroStrataMCPClient {
     body: JsonRpcRequest,
     timeoutMs = this.timeoutMs
   ): Promise<JsonRpcResponse> {
-    // J-19: guard invalid timeout overrides (0/negative/NaN/Infinity).
-    const effectiveTimeoutMs =
-      typeof timeoutMs === 'number' &&
-      Number.isFinite(timeoutMs) &&
-      timeoutMs > 0
-        ? timeoutMs
-        : this.timeoutMs
+    const effectiveTimeoutMs = wsEffectiveTimeoutMs(timeoutMs, this.timeoutMs)
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs)
     try {
@@ -3525,8 +3579,10 @@ function wsEscapePointerToken(value: string): string {
   )
 }
 function wsEscapeFrameToken(value: string): string {
+  // J-9: line breaks are escaped too. A frame line is one line: a stored note
+  // carrying "\n[NeuroStrata ...]" must not be able to forge a new frame line.
   return value.replace(
-    /[%\[\]]/gu,
+    /[%\[\]\r\n]/gu,
     (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`
   )
 }
@@ -5470,11 +5526,10 @@ export function renderWorkingSetFrame(
       // window after the last one. rule_window_seq advances once per tool
       // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
       // turn_seq alone would stall), keeping the renderer pure.
+      // workingLines is provably empty in this branch: only the two arms
+      // above push to it, and neither ran. Do not charge it here.
       const availableBytes =
-        WORKING_SET_MAX_FRAME_BYTES -
-        baseBytes -
-        Buffer.byteLength(manifest) -
-        workingLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
+        WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest)
       const start =
         golden.length > 0
           ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
@@ -6208,7 +6263,13 @@ export async function runWorkingSetTurnBoundary(
   const before = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
   const state = before
-  if (!wsRememberEvent(state, eventId)) {
+  // A synthetic fallback id is deliberately not recorded by wsRememberEvent
+  // (it is not a stable event identity), so it must not open a turn either:
+  // a repeated fallback id would otherwise advance the turn on every call.
+  const boundaryEventId = isSyntheticFallbackEventId(eventId)
+    ? undefined
+    : eventId
+  if (!wsRememberEvent(state, boundaryEventId)) {
     const rendered = renderWorkingSetFrame(state, parent)
     return {
       frame: rendered.text,
@@ -6220,8 +6281,8 @@ export async function runWorkingSetTurnBoundary(
   }
   const hasTurnId = !!turnId && wsText(turnId, 128)
   const newTurn = hasTurnId && turnId !== state.active_turn_id
-  if (hasTurnId ? !newTurn : !eventId) {
-    if (eventId) {
+  if (hasTurnId ? !newTurn : !boundaryEventId) {
+    if (boundaryEventId) {
       await persistWorkingSet(scope, state)
     }
     const rendered = renderWorkingSetFrame(state, parent)
@@ -9090,11 +9151,15 @@ const executeAfterHandler = async (
   const epoch = currentSessionEpoch(sessionId)
   const scope = workingSetHookScope(config, sessionId)
   const resultContent = event?.result?.content
+  // J-22: empty content[] and all-empty text parts are not successful text
+  // output — a blank tool result must not be reported as text to the model.
   const outputIsText = Array.isArray(resultContent)
-    ? resultContent.every(
+    ? resultContent.length > 0 &&
+      resultContent.every(
         (part: any) =>
           part && part.type === 'text' && typeof part.text === 'string'
-      )
+      ) &&
+      resultContent.some((part: any) => part.text !== '')
     : [
         event?.result?.output,
         event?.output,

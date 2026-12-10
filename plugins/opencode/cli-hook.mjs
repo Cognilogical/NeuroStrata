@@ -77,18 +77,24 @@ function workingSetScope(projectDir, event) {
   }
 }
 
-const MAX_HOOK_TOOL_OUTPUT_CHARS = 16384
+// J-17: the cap is a BYTE budget (16 KiB), not a character count. A string
+// of astral code points is 4 bytes each, so a 16,384-character cap could emit
+// ~64 KiB. Count UTF-8 bytes per code point so the cut is both in budget and
+// never inside a surrogate pair.
+const MAX_HOOK_TOOL_OUTPUT_BYTES = 16384
 
 function truncateHookOutput(text) {
   if (typeof text !== 'string') return text
-  // Count code points, not UTF-16 code units: slicing at the cap must never
-  // leave half a surrogate pair (J-17).
-  const chars = Array.from(text)
-  if (chars.length <= MAX_HOOK_TOOL_OUTPUT_CHARS) return text
-  return (
-    chars.slice(0, MAX_HOOK_TOOL_OUTPUT_CHARS).join('') +
-    '\n[truncated by NeuroStrata hook]'
-  )
+  if (Buffer.byteLength(text) <= MAX_HOOK_TOOL_OUTPUT_BYTES) return text
+  let used = 0
+  let out = ''
+  for (const char of text) {
+    const size = Buffer.byteLength(char)
+    if (used + size > MAX_HOOK_TOOL_OUTPUT_BYTES) break
+    used += size
+    out += char
+  }
+  return out + '\n[truncated by NeuroStrata hook]'
 }
 
 function canonicalEventId(name, nativeId) {
@@ -139,14 +145,16 @@ function textResult(value) {
     value.content.length > 0 &&
     value.content.every(
       (part) => part && part.type === 'text' && typeof part.text === 'string'
-    )
+    ) &&
+    value.content.some((part) => part.text !== '')
   ) {
     return {
       rawText: truncateHookOutput(value.content.map((part) => part.text).join('\n')),
       outputIsText: true
     }
   }
-  // J-22: empty content[] is not classified as successful text output.
+  // J-22: empty content[] and all-empty text parts are not successful text
+  // output: the model would see a blank tool result as if it had one.
   return { rawText: null, outputIsText: false }
 }
 

@@ -796,6 +796,21 @@ mod session_start_section_tests {
     }
 
     #[test]
+    fn assemble_golden_rules_section_never_ships_past_the_budget() {
+        let header = "### Golden Rules:";
+        let lines = vec!["x".repeat(SESSION_START_SECTION_MAX_BYTES); 3];
+        let notice = "\n  - (+3 more Golden Rules: call neurostrata_get_snapshot)";
+        let section = assemble_golden_rules_section(header, &lines, notice);
+        assert!(
+            section.len() <= SESSION_START_SECTION_MAX_BYTES,
+            "section is {} bytes",
+            section.len()
+        );
+        assert!(section.starts_with(header));
+        assert!(section.ends_with(notice), "the notice survives the trim");
+    }
+
+    #[test]
     fn latest_task_note_returns_the_latest_trimmed_note_and_skips_blanks() {
         let task_with_history = |history: Value| MemoryPayload {
             content: "task work".to_string(),
@@ -1742,8 +1757,11 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
     let header = "### Golden Rules (Global & Pinned — ALWAYS ENFORCED):";
     // J-3: the header and a possible dropped notice share the rule budget.
     // Reserve the notice for the worst case (every rule dropped) so it can
-    // never be appended past the limit or silently lost (J-13, J-21).
-    let notice_reserve = golden_rules_dropped_notice(golden_rules.len()).len() + 5;
+    // never be appended past the limit or silently lost (J-13, J-21). The
+    // reserve is the exact rendered notice, prefix included, not a magic pad.
+    let notice_prefix = "\n  - ";
+    let notice_reserve =
+        notice_prefix.len() + golden_rules_dropped_notice(golden_rules.len()).len();
     let budget = SESSION_START_SECTION_MAX_BYTES
         .saturating_sub(header.len())
         .saturating_sub(notice_reserve);
@@ -1755,15 +1773,42 @@ pub fn format_golden_rules_section(golden_rules: &[SearchResult]) -> String {
             snippet.replace('\n', " ")
         )
     });
+    let notice = if dropped > 0 {
+        format!("{notice_prefix}{}", golden_rules_dropped_notice(dropped))
+    } else {
+        String::new()
+    };
+    assemble_golden_rules_section(header, &lines, &notice)
+}
+
+/// Join the header, packed rule lines and notice under the hard budget.
+/// Packing already reserves the notice, so this normally adds every line; the
+/// final trim is the release-active backstop a `debug_assert!` never was.
+fn assemble_golden_rules_section(header: &str, lines: &[String], notice: &str) -> String {
     let mut out = String::from(header);
     for line in lines {
-        out.push('\n');
-        out.push_str(&line);
+        let addition = format!("\n{line}");
+        if out.len() + addition.len() + notice.len() > SESSION_START_SECTION_MAX_BYTES {
+            break;
+        }
+        out.push_str(&addition);
     }
-    if dropped > 0 {
-        out.push_str(&format!("\n  - {}", golden_rules_dropped_notice(dropped)));
+    out.push_str(notice);
+    if out.len() > SESSION_START_SECTION_MAX_BYTES {
+        // Keep the header and the notice; cut rule lines at a char boundary.
+        let keep = SESSION_START_SECTION_MAX_BYTES.saturating_sub(notice.len());
+        let mut cut = keep;
+        while cut > header.len() && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if let Some(nl) = out[..cut].rfind('\n') {
+            if nl >= header.len() {
+                cut = nl;
+            }
+        }
+        out.truncate(cut);
+        out.push_str(notice);
     }
-    debug_assert!(out.len() <= SESSION_START_SECTION_MAX_BYTES);
     out
 }
 
