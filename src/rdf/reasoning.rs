@@ -2562,6 +2562,10 @@ fn same_as_post_pass(
     inferred_len: usize,
 ) -> Result<Vec<oxrdf::Triple>, ReasoningMaterializeError> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+    // Time-axis bound: avoid quadratic pair generation on pathological graphs.
+    // The remaining inferred budget still bounds output; this bounds work.
+    let max_group_values: usize = 4096;
+    let max_pairs_per_property: usize = 65_536;
 
     // prp-fp: a functional property maps one subject to at most one value.
     for ax in g.triples_with_pred(RDF_TYPE) {
@@ -2572,30 +2576,60 @@ fn same_as_post_pass(
         if p.is_empty() {
             continue;
         }
-        let values: Vec<&oxrdf::Triple> = g.triples_with_pred(p).collect();
-        for (i, m1) in values.iter().enumerate() {
-            let Some(y1) = term_to_nb(&m1.object) else {
+        let mut by_subject: BTreeMap<
+            String,
+            (oxrdf::NamedOrBlankNode, Vec<oxrdf::NamedOrBlankNode>),
+        > = BTreeMap::new();
+        for t in g.triples_with_pred(p) {
+            let Some(y) = term_to_nb(&t.object) else {
                 continue;
             };
-            for m2 in &values[i + 1..] {
-                if m1.subject != m2.subject {
-                    continue;
-                }
-                let Some(y2) = term_to_nb(&m2.object) else {
-                    continue;
-                };
-                if y1 == y2 {
-                    continue;
-                }
-                for (s, o) in [(&y1, &y2), (&y2, &y1)] {
-                    push_bounded_candidate(
-                        &mut out,
-                        existing,
-                        oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
-                        remaining_budget,
-                        max_inferred_triples,
-                        inferred_len,
-                    )?;
+            let key = nt_subject(&t.subject);
+            let entry = by_subject
+                .entry(key)
+                .or_insert_with(|| (t.subject.clone(), Vec::new()));
+            if !entry.1.iter().any(|v| v == &y) {
+                entry.1.push(y);
+            }
+        }
+        for (_k, (_subject, values)) in &by_subject {
+            if values.len() <= 1 {
+                continue;
+            }
+            if values.len() > max_group_values {
+                return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                    max: max_inferred_triples,
+                    actual: inferred_len
+                        .saturating_add(out.len())
+                        .saturating_add(values.len()),
+                });
+            }
+            let mut pairs: usize = 0;
+            for (i, y1) in values.iter().enumerate() {
+                for y2 in &values[i + 1..] {
+                    pairs += 1;
+                    if pairs > max_pairs_per_property || out.len() >= remaining_budget {
+                        if out.len() >= remaining_budget {
+                            return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                                max: max_inferred_triples,
+                                actual: inferred_len.saturating_add(out.len()).saturating_add(1),
+                            });
+                        }
+                        return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                            max: max_inferred_triples,
+                            actual: inferred_len.saturating_add(out.len()).saturating_add(pairs),
+                        });
+                    }
+                    for (s, o) in [(y1, y2), (y2, y1)] {
+                        push_bounded_candidate(
+                            &mut out,
+                            existing,
+                            oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
+                            remaining_budget,
+                            max_inferred_triples,
+                            inferred_len,
+                        )?;
+                    }
                 }
             }
         }
@@ -2610,21 +2644,55 @@ fn same_as_post_pass(
         if p.is_empty() {
             continue;
         }
-        let values: Vec<&oxrdf::Triple> = g.triples_with_pred(p).collect();
-        for (i, m1) in values.iter().enumerate() {
-            for m2 in &values[i + 1..] {
-                if m1.object != m2.object || m1.subject == m2.subject {
-                    continue;
-                }
-                for (s, o) in [(&m1.subject, &m2.subject), (&m2.subject, &m1.subject)] {
-                    push_bounded_candidate(
-                        &mut out,
-                        existing,
-                        oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
-                        remaining_budget,
-                        max_inferred_triples,
-                        inferred_len,
-                    )?;
+        let mut by_object: BTreeMap<String, (oxrdf::Term, Vec<oxrdf::NamedOrBlankNode>)> =
+            BTreeMap::new();
+        for t in g.triples_with_pred(p) {
+            let key = nt_term(&t.object);
+            let entry = by_object
+                .entry(key)
+                .or_insert_with(|| (t.object.clone(), Vec::new()));
+            if !entry.1.iter().any(|v| v == &t.subject) {
+                entry.1.push(t.subject.clone());
+            }
+        }
+        for (_k, (_object, subjects)) in &by_object {
+            if subjects.len() <= 1 {
+                continue;
+            }
+            if subjects.len() > max_group_values {
+                return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                    max: max_inferred_triples,
+                    actual: inferred_len
+                        .saturating_add(out.len())
+                        .saturating_add(subjects.len()),
+                });
+            }
+            let mut pairs: usize = 0;
+            for (i, s1) in subjects.iter().enumerate() {
+                for s2 in &subjects[i + 1..] {
+                    pairs += 1;
+                    if pairs > max_pairs_per_property || out.len() >= remaining_budget {
+                        if out.len() >= remaining_budget {
+                            return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                                max: max_inferred_triples,
+                                actual: inferred_len.saturating_add(out.len()).saturating_add(1),
+                            });
+                        }
+                        return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                            max: max_inferred_triples,
+                            actual: inferred_len.saturating_add(out.len()).saturating_add(pairs),
+                        });
+                    }
+                    for (s, o) in [(s1, s2), (s2, s1)] {
+                        push_bounded_candidate(
+                            &mut out,
+                            existing,
+                            oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
+                            remaining_budget,
+                            max_inferred_triples,
+                            inferred_len,
+                        )?;
+                    }
                 }
             }
         }
@@ -2673,6 +2741,9 @@ fn equality_closure_post_pass(
     inferred_len: usize,
 ) -> Result<Vec<oxrdf::Triple>, ReasoningMaterializeError> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+    // Time-axis bound: sameAs classes can explode quadratically (P1-2).
+    let max_class_size: usize = 256;
+    let max_pairs_per_class: usize = 16_384;
 
     // Index every owl:sameAs participant deterministically and union the edges.
     let mut key_index: BTreeMap<String, usize> = BTreeMap::new();
@@ -2728,10 +2799,26 @@ fn equality_closure_post_pass(
         }
         let mut members = members.clone();
         members.sort_by_key(|&i| terms[i].to_string());
+        if members.len() > max_class_size {
+            return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                max: max_inferred_triples,
+                actual: inferred_len
+                    .saturating_add(out.len())
+                    .saturating_add(members.len()),
+            });
+        }
+        let mut class_pairs: usize = 0;
 
         // Equality closure: one canonical direction per unordered pair.
         for i in 0..members.len() {
             for j in i + 1..members.len() {
+                class_pairs += 1;
+                if class_pairs > max_pairs_per_class || out.len() >= remaining_budget {
+                    return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                        max: max_inferred_triples,
+                        actual: inferred_len.saturating_add(out.len()).saturating_add(1),
+                    });
+                }
                 let Some(s) = term_to_nb(&terms[members[i]]) else {
                     continue;
                 };
@@ -2750,8 +2837,16 @@ fn equality_closure_post_pass(
         // Replacement consequences for every unordered pair, applied in both
         // directions: the audit accepts either orientation of the equality
         // premise, so one stored direction certifies both substitutions.
+        let mut rep_pairs: usize = 0;
         for i in 0..members.len() {
             for j in i + 1..members.len() {
+                rep_pairs += 1;
+                if rep_pairs > max_pairs_per_class || out.len() >= remaining_budget {
+                    return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                        max: max_inferred_triples,
+                        actual: inferred_len.saturating_add(out.len()).saturating_add(1),
+                    });
+                }
                 let ti = terms[members[i]].clone();
                 let tj = terms[members[j]].clone();
                 let (Some(ni), Some(nj)) = (term_to_nb(&ti), term_to_nb(&tj)) else {

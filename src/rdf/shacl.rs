@@ -240,13 +240,13 @@ pub fn normalize_ontobug_field(raw_field: &str) -> String {
 /// Merge W3C SHACL findings into the hand-rolled violation list.
 ///
 /// The Rust checks mirror the shipped shapes, so a W3C finding is only
-/// appended when neither its normalized field nor its message is already
-/// reported: raw-IRI field names must never appear as duplicates next to the
-/// legacy violation that restates them.
+/// appended when the same normalized field+message is not already reported.
+/// Field OR message matching would suppress a distinct violation that merely
+/// shares one axis (see #672 P2-3 / #687 N2-A).
 fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Vec<ShaclViolation>) {
     for v in violations {
         let field = normalize_ontobug_field(&v.field);
-        if !out.iter().any(|e| e.field == field || e.why == v.why) {
+        if !out.iter().any(|e| e.field == field && e.why == v.why) {
             out.push(ShaclViolation { field, why: v.why });
         }
     }

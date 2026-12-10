@@ -52,10 +52,11 @@ pub fn check(predicate: &str, user: &str, resource: &str) -> bool {
 /// Returns the process/request-authenticated principal for this runtime.
 /// Precedence:
 /// 1. NEUROSTRATA_PRINCIPAL env var, trimmed, non-empty => exact value.
-/// 2. Config.default_principal (from ~/.config/neurostrata/config.json), trimmed, non-empty => exact value (fail-soft on missing/invalid file).
-/// 3. If NEUROSTRATA_STRICT_REBAC is set (non-empty and not "0"/"false") and NEUROSTRATA_PRINCIPAL is unset/empty, return "anonymous"
-///    (a principal that has no implicit admin bypass and no wildcard grant unless explicitly ACL'd).
-/// 4. "admin" ONLY when NEUROSTRATA_STRICT_REBAC is not set (local single-user stdio default).
+/// 2. If NEUROSTRATA_STRICT_REBAC is set (non-empty and not "0"/"false"), return
+///    "anonymous" (strict mode is fail-closed and overrides any config default).
+/// 3. Config.default_principal (from ~/.config/neurostrata/config.json), trimmed,
+///    non-empty => exact value (fail-soft on missing/invalid file).
+/// 4. "anonymous" when nothing is configured (no implicit admin bypass).
 ///
 /// Note: `src/rebac.rs` is compiled standalone into `tests/shacl_validation_test.rs` via `#[path = "../src/rebac.rs"]`,
 /// so `src/rebac.rs` MUST NOT depend on `crate::config` (which is not included in `tests/shacl_validation_test.rs`).
@@ -66,9 +67,6 @@ pub fn current_authenticated_principal() -> String {
             return trimmed.to_string();
         }
     }
-    if let Some(cfg_principal) = read_default_principal_from_config_json() {
-        return cfg_principal;
-    }
     let strict = std::env::var("NEUROSTRATA_STRICT_REBAC")
         .ok()
         .map(|v| {
@@ -77,10 +75,12 @@ pub fn current_authenticated_principal() -> String {
         })
         .unwrap_or(false);
     if strict {
-        "anonymous".to_string()
-    } else {
-        "admin".to_string()
+        return "anonymous".to_string();
     }
+    if let Some(cfg_principal) = read_default_principal_from_config_json() {
+        return cfg_principal;
+    }
+    "anonymous".to_string()
 }
 
 fn read_default_principal_from_config_json() -> Option<String> {
@@ -362,6 +362,12 @@ pub fn can_publish_to_mesh(metadata: &Value, peer_principals: &[String]) -> bool
     acl.iter().any(|e| peer_principals.iter().any(|p| p == e))
 }
 
+/// Shared lock for tests that mutate process-global env vars (`NEUROSTRATA_*`,
+/// `HOME`/`USERPROFILE`). Daemon tests also take this lock so env-mutating
+/// principal tests do not race across modules.
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,8 +462,6 @@ mod tests {
         assert_eq!(resolve_principal("admin", Some("   ")), "admin");
     }
 
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct EnvGuard {
         key: &'static str,
         prev: Option<String>,
@@ -484,9 +488,56 @@ mod tests {
         }
     }
 
+    /// Isolates `HOME`/`USERPROFILE` so tests do not read the real user config.
+    struct HomeGuard {
+        _dir: tempfile::TempDir,
+        prev_home: Option<String>,
+        prev_userprofile: Option<String>,
+    }
+    impl HomeGuard {
+        fn empty() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let prev_home = std::env::var("HOME").ok();
+            let prev_userprofile = std::env::var("USERPROFILE").ok();
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("USERPROFILE", dir.path());
+            Self {
+                _dir: dir,
+                prev_home,
+                prev_userprofile,
+            }
+        }
+        fn with_default_principal(principal: &str) -> Self {
+            let g = Self::empty();
+            let cfg_dir = g._dir.path().join(".config").join("neurostrata");
+            std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
+            std::fs::write(
+                cfg_dir.join("config.json"),
+                format!(r#"{{"default_principal":"{}"}}"#, principal),
+            )
+            .expect("write config");
+            g
+        }
+    }
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            if let Some(v) = &self.prev_home {
+                std::env::set_var("HOME", v);
+            } else {
+                std::env::remove_var("HOME");
+            }
+            if let Some(v) = &self.prev_userprofile {
+                std::env::set_var("USERPROFILE", v);
+            } else {
+                std::env::remove_var("USERPROFILE");
+            }
+        }
+    }
+
     #[test]
     fn current_authenticated_principal_trims_and_ignores_empty() {
         let _lock = ENV_LOCK.lock().unwrap();
+        let _home = HomeGuard::empty();
         let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "  alice  ");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
         assert_eq!(current_authenticated_principal(), "alice");
@@ -495,6 +546,7 @@ mod tests {
     #[test]
     fn resolve_mcp_principal_uses_env_principal() {
         let _lock = ENV_LOCK.lock().unwrap();
+        let _home = HomeGuard::empty();
         {
             let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
             let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
@@ -509,8 +561,36 @@ mod tests {
         {
             let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
             let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
-            assert_eq!(resolve_mcp_principal(None), "admin");
+            let principal = resolve_mcp_principal(None);
+            assert_ne!(
+                principal, "admin",
+                "no-env/no-config default must not be admin"
+            );
+            assert_eq!(principal, "anonymous");
         }
+    }
+
+    /// #683/#672 P1-1: strict mode overrides a config-file default principal.
+    #[test]
+    fn strict_mode_overrides_config_default_principal() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _home = HomeGuard::with_default_principal("config-admin");
+        let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        assert_eq!(current_authenticated_principal(), "anonymous");
+        assert_eq!(resolve_mcp_principal(None), "anonymous");
+    }
+
+    /// #683: when nothing is configured, the default is non-privileged.
+    #[test]
+    fn default_principal_without_config_or_env_is_not_admin() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _home = HomeGuard::empty();
+        let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let principal = current_authenticated_principal();
+        assert_ne!(principal, "admin");
+        assert_eq!(principal, "anonymous");
     }
 
     // §5.6 / §5.7 backward compatibility — visible_to absent → allowed.
