@@ -212,21 +212,20 @@ async fn session_authorized_for_mutation(
     namespace: &str,
     root: &Path,
     session: &str,
-) -> bool {
+) -> Result<bool, String> {
     if session_evidenced_in_root(root, session) {
-        return true;
+        return Ok(true);
     }
-    let rows = match in_progress_tasks(store, namespace).await {
-        Ok(rows) => rows,
-        // Fail open on store error so the real operation reports the 503.
-        Err(_) => return true,
-    };
+    // Propagate scan failures so the caller returns a retryable store error
+    // (503) instead of a skipped 200 that would discard the report.
+    let rows = in_progress_tasks(store, namespace).await?;
     // The folder is already authorized for the namespace. Require that the
     // named session actually holds an in-progress claim in this namespace so
     // a random session id cannot be ended; cross-worktree claims are still
     // allowed because end is namespace-wide by design.
-    rows.into_iter()
-        .any(|row| held_claim(&row_task(&row), session).is_some())
+    Ok(rows
+        .into_iter()
+        .any(|row| held_claim(&row_task(&row), session).is_some()))
 }
 
 /// Applies one lifecycle report. Replies
@@ -279,10 +278,17 @@ pub(crate) async fn handle_session_event_at(
     );
     let excerpt = ev.excerpt.as_deref().map(|e| cut(e, EXCERPT_MAX_CHARS));
     let mut did = Outcome::default();
-    if matches!(kind, SessionEventKind::End | SessionEventKind::Compact)
-        && !session_authorized_for_mutation(&store, &namespace, &root, session).await
-    {
-        return reply(vec![], Some("session not evidenced in reporting folder"));
+    if matches!(kind, SessionEventKind::End | SessionEventKind::Compact) {
+        match session_authorized_for_mutation(&store, &namespace, &root, session).await {
+            Ok(true) => {}
+            Ok(false) => return reply(vec![], Some("session not evidenced in reporting folder")),
+            Err(e) => {
+                let mut out = reply(vec![], None);
+                out["ok"] = json!(false);
+                out["error"] = json!(e);
+                return out;
+            }
+        }
     }
     match kind {
         SessionEventKind::Start => {
