@@ -175,18 +175,37 @@ pub fn names_an_owner(text: &str) -> bool {
 
 /// The verbs that make a [`RULING_MARKERS_NEEDING_ACTION`] marker a ruling.
 const RULING_ACTION_VERBS: &[&str] = &[
-    "wait", "rerun", "run", "re-run", "fix", "update", "check", "build", "test", "push",
+    "wait", "rerun", "run", "re-run", "fix", "update", "check", "build", "test", "push", "rebuild",
+    "re-build", "recheck", "re-check", "retry", "revert", "remove", "delete", "merge", "deploy",
+    "review",
 ];
 
-/// Whether the first word of `rest` is one of [`RULING_ACTION_VERBS`].
+/// Whether the first word or first two words of `rest` start with one of
+/// [`RULING_ACTION_VERBS`] (e.g. "rebuild it", "re run it").
 fn starts_with_action_verb(rest: &str) -> bool {
-    let word: String = rest
+    let mut words = rest
         .trim_start()
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '-')
-        .collect::<String>()
-        .to_lowercase();
-    RULING_ACTION_VERBS.contains(&word.as_str())
+        .split_whitespace()
+        .map(|w| {
+            w.chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '-')
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .filter(|w| !w.is_empty());
+    let first = match words.next() {
+        Some(w) => w,
+        None => return false,
+    };
+    if RULING_ACTION_VERBS.contains(&first.as_str()) {
+        return true;
+    }
+    let second = match words.next() {
+        Some(w) => w,
+        None => return false,
+    };
+    let joined = format!("{first}-{second}");
+    RULING_ACTION_VERBS.contains(&joined.as_str())
 }
 
 /// Words that, between the clause start and a ruling marker, make it the
@@ -445,6 +464,29 @@ mod tests {
         for verb in RULING_ACTION_VERBS {
             let note = format!("no need to {verb} it");
             assert_eq!(markers(&note), vec!["no need to"], "{note}");
+        }
+    }
+
+    #[test]
+    fn expanded_action_verbs_and_two_word_forms_are_rulings() {
+        for note in [
+            "no need to rebuild it",
+            "no need to recheck it",
+            "no need to retry it",
+            "no need to revert it",
+            "no need to remove it",
+            "no need to delete it",
+            "no need to merge it",
+            "no need to deploy it",
+            "no need to review it",
+            "no need to re run it",
+            "no need to re build it",
+            "no need to re check it",
+            "no need to re-run it",
+        ] {
+            let sigs = detect_ruling_signals(note);
+            assert_eq!(sigs.len(), 1, "{note}");
+            assert_eq!(sigs[0].marker, "no need to", "{note}");
         }
     }
 
