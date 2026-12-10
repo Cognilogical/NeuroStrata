@@ -985,12 +985,26 @@ mod tests {
     }
 
     /// An in-progress task whose claim `holder` (session, agent) took at
-    /// `seen` in `worktree`.
+    /// `seen` in `worktree`. An empty `worktree` seeds a claim that recorded
+    /// none.
     async fn seed(
         store: &Arc<dyn VectorStore>,
         id: &str,
         holder: (&str, Option<&str>),
         worktree: &str,
+        seen: i64,
+    ) {
+        let stored = (!worktree.is_empty()).then_some(worktree);
+        seed_stored_worktree(store, id, holder, stored, seen).await;
+    }
+
+    /// [`seed`] with the worktree exactly as stored: `Some("")` is a claim
+    /// that recorded an empty folder, which the handover reads as none.
+    async fn seed_stored_worktree(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        holder: (&str, Option<&str>),
+        worktree: Option<&str>,
         seen: i64,
     ) {
         let at = utc(seen);
@@ -1002,8 +1016,7 @@ mod tests {
                 session_id: holder.0.into(),
                 agent_id: holder.1.map(str::to_string),
             },
-            // An empty folder seeds a claim that recorded none.
-            worktree: (!worktree.is_empty()).then(|| worktree.into()),
+            worktree: worktree.map(str::to_string),
             branch: None,
             claimed_at: Some(at.clone()),
             seen_at: Some(at),
@@ -1390,6 +1403,33 @@ mod tests {
         assert_eq!(moved.holder.agent_id.as_deref(), Some("agent-1"));
         assert!(moved.ended.is_none());
         assert_eq!(moved.history[0].ended.reason, EndReason::HandedOver);
+        // A claim that recorded no folder is written to the starting
+        // folder's session file (AC4).
+        let ids = session_file_ids(f.repo.path(), "ses-c");
+        assert!(ids.contains(&"t-sub".to_string()), "{ids:?}");
+    }
+
+    /// A claim stored with an empty worktree string recorded no folder: the
+    /// handover moves it into the starting folder's session file, exactly as
+    /// a claim that stored none. `seed("")` now seeds `None`, so the
+    /// stored-empty shape needs its own fixture.
+    #[tokio::test]
+    async fn a_stored_empty_worktree_is_classified_as_no_folder() {
+        let f = fixture().await;
+        seed_stored_worktree(&f.store, "t-empty", ("ses-a", None), Some(""), NOW).await;
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        let mut ev = event("start", "ses-c", &f.root());
+        ev["replaces"] = json!("ses-a");
+        ev["reason"] = json!("clear");
+        let reply = send(&f, ev, NOW + 5).await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            claim_of(&f.store, "t-empty").await.holder.session_id,
+            "ses-c",
+            "{reply}"
+        );
+        let ids = session_file_ids(f.repo.path(), "ses-c");
+        assert!(ids.contains(&"t-empty".to_string()), "{ids:?}");
     }
 
     #[tokio::test]

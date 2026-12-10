@@ -264,6 +264,31 @@ mod tests {
         );
     }
 
+    /// The resolver's first tier is the caller's own claim in its folder, so
+    /// a subagent's claim there is primary even when the session's own claim
+    /// elsewhere is newer: the handover's here-subset ranking agrees.
+    #[test]
+    fn a_subagents_claim_in_the_folder_outranks_the_sessions_own_claim_elsewhere() {
+        let rows = vec![
+            task(
+                "task-elsewhere",
+                Some("ses-a"),
+                "/repo/two",
+                "2026-01-02T00:00:00Z",
+            ),
+            claimed(
+                "task-sub-here",
+                "ses-a",
+                Some("agent-1"),
+                "2026-01-01T00:00:00Z",
+            ),
+        ];
+        assert_eq!(
+            resolve(&rows, "ses-a").map(|r| r.id.as_str()),
+            Some("task-sub-here")
+        );
+    }
+
     /// A session that holds nothing gets no task, whoever holds the
     /// folder's tasks: after `/clear` the handover gives the new session its
     /// predecessor's claims, so nothing needs a guess.
