@@ -3431,12 +3431,14 @@ async fn file_touch_plan(
         // A call the guard may still deny (pending) holds its keys back
         // from suppressing other calls until it is settled.
         let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
-        match text_arg("request_id") {
-            Some(request) if pending => {
-                delivered.mark_pending_for(scope, Some(epoch), request, &sent)
-            }
-            request => delivered.mark_delivered_for(scope, Some(epoch), request, &sent),
-        }
+        let request = text_arg("request_id");
+        delivered.record(
+            scope,
+            Some(epoch),
+            request,
+            pending && request.is_some(),
+            &sent,
+        );
         reply["already_delivered"] = serde_json::json!(already_delivered);
     }
     reply.to_string()

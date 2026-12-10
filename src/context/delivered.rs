@@ -146,7 +146,6 @@ impl ScopeState {
             .collect();
         for r in old {
             self.drop_request(&r);
-            self.requests.remove(&r);
         }
     }
 
@@ -342,34 +341,7 @@ impl DeliveredLedger {
     }
 
     pub fn mark_delivered(&self, scope: &SessionScope, keys: &[String]) {
-        self.mark_delivered_for(scope, None, None, keys);
-    }
-
-    /// `mark_delivered` for a named request: a request its caller already
-    /// gave up on records nothing, and one given up later is forgotten. A
-    /// reply planned in `epoch` records nothing once a clear or compact has
-    /// ended that epoch: the new context never got it.
-    pub fn mark_delivered_for(
-        &self,
-        scope: &SessionScope,
-        epoch: Option<u64>,
-        request: Option<&str>,
-        keys: &[String],
-    ) {
-        self.record(scope, epoch, request, false, keys);
-    }
-
-    /// [`Self::mark_delivered_for`] for a call the guard may still deny:
-    /// its keys keep no other request from sending them until
-    /// [`Self::settle`] or [`SETTLE_AFTER`].
-    pub fn mark_pending_for(
-        &self,
-        scope: &SessionScope,
-        epoch: Option<u64>,
-        request: &str,
-        keys: &[String],
-    ) {
-        self.record(scope, epoch, Some(request), true, keys);
+        self.record(scope, None, None, false, keys);
     }
 
     /// The guard allowed a pending request: its keys now count.
@@ -381,7 +353,13 @@ impl DeliveredLedger {
         }
     }
 
-    fn record(
+    /// Records `keys` as sent. A request its caller already gave up on
+    /// records nothing, and one given up later is forgotten. A reply planned
+    /// in `epoch` records nothing once a clear or compact has ended that
+    /// epoch: the new context never got it. A `pending` request (the guard
+    /// may still deny the call) keeps no other request from sending its keys
+    /// until [`Self::settle`] or [`SETTLE_AFTER`].
+    pub fn record(
         &self,
         scope: &SessionScope,
         epoch: Option<u64>,
@@ -452,8 +430,7 @@ mod tests {
 
     #[test]
     fn startup_clear_compact_start_a_new_epoch_and_resume_keeps_it() {
-        let l = DeliveredLedger::new(8);
-        let s = scope("s1", None);
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
         assert_eq!(l.begin_epoch(&s, EpochStart::Startup), 1);
         l.mark_delivered(&s, &keys("m1#a"));
         assert_eq!(l.begin_epoch(&s, EpochStart::Resume), 1);
@@ -469,16 +446,15 @@ mod tests {
 
     #[test]
     fn a_reply_planned_before_a_clear_records_nothing_in_the_new_epoch() {
-        let l = settled_at_once();
-        let s = scope("s1", None);
+        let (l, s) = (settled_at_once(), scope("s1", None));
         // A scope's first call opens epoch 1 even as a resume.
         let planned = l.begin_epoch(&s, EpochStart::Resume);
         assert_eq!(planned, 1);
-        l.mark_delivered_for(&s, Some(1), Some("r1"), &keys("m1#a"));
+        l.record(&s, Some(1), Some("r1"), false, &keys("m1#a"));
         assert_eq!(l.begin_epoch(&s, EpochStart::Clear), 2);
-        l.mark_delivered_for(&s, Some(planned), None, &keys("m1#a"));
+        l.record(&s, Some(planned), None, false, &keys("m1#a"));
         assert!(!l.is_delivered(&s, "m1#a"));
-        l.mark_delivered_for(&s, Some(2), None, &keys("m1#a"));
+        l.record(&s, Some(2), None, false, &keys("m1#a"));
         assert!(l.is_delivered(&s, "m1#a"));
         l.forget_request(&s, "r1");
         assert!(l.is_delivered(&s, "m1#a"), "an old-epoch give-back");
@@ -486,8 +462,7 @@ mod tests {
 
     #[test]
     fn marked_key_is_delivered_until_the_next_epoch() {
-        let l = DeliveredLedger::new(8);
-        let s = scope("s1", None);
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
         l.begin_epoch(&s, EpochStart::Startup);
         assert!(!l.is_delivered(&s, "m1#a"));
         l.mark_delivered(&s, &keys("m1#a"));
@@ -528,13 +503,12 @@ mod tests {
 
     #[test]
     fn a_request_given_up_before_it_finished_records_nothing() {
-        let l = settled_at_once();
-        let s = scope("s1", None);
+        let (l, s) = (settled_at_once(), scope("s1", None));
         l.forget_request(&s, "req-1");
-        l.mark_delivered_for(&s, None, Some("req-1"), &keys("m1#a"));
+        l.record(&s, None, Some("req-1"), false, &keys("m1#a"));
         assert!(!l.is_delivered(&s, "m1#a"));
         // Another request still records.
-        l.mark_delivered_for(&s, None, Some("req-2"), &keys("m1#a"));
+        l.record(&s, None, Some("req-2"), false, &keys("m1#a"));
         assert!(l.is_delivered(&s, "m1#a"));
     }
 
@@ -545,10 +519,9 @@ mod tests {
 
     #[test]
     fn a_request_given_up_after_it_finished_sends_its_keys_again() {
-        let l = settled_at_once();
-        let s = scope("s1", None);
-        l.mark_delivered_for(&s, None, Some("req-1"), &keys("m1#a"));
-        l.mark_delivered_for(&s, None, Some("req-2"), &keys("m2#b"));
+        let (l, s) = (settled_at_once(), scope("s1", None));
+        l.record(&s, None, Some("req-1"), false, &keys("m1#a"));
+        l.record(&s, None, Some("req-2"), false, &keys("m2#b"));
         l.forget_request(&s, "req-1");
         assert!(!l.is_delivered(&s, "m1#a"));
         assert!(l.is_delivered(&s, "m2#b"));
@@ -581,20 +554,19 @@ mod tests {
     /// other request's record in place.
     #[test]
     fn a_pending_request_does_not_suppress_another() {
-        let l = DeliveredLedger::new(8);
-        let s = scope("s1", None);
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.mark_pending_for(&s, Some(e), "edit", &keys("r#a"));
+        l.record(&s, Some(e), Some("edit"), true, &keys("r#a"));
         assert!(!l.is_delivered(&s, "r#a"), "an edit the guard may deny");
-        l.mark_delivered_for(&s, Some(e), Some("read"), &keys("r#a"));
+        l.record(&s, Some(e), Some("read"), false, &keys("r#a"));
         assert!(l.is_delivered(&s, "r#a"), "a read counts at once");
         l.forget_request(&s, "edit");
         assert!(l.is_delivered(&s, "r#a"), "the read still holds it");
         let settled =
             DeliveredLedger::with_timing(8, SESSION_IDLE_EXPIRY, Duration::ZERO, REQUEST_RETENTION);
         let e = settled.begin_epoch(&s, EpochStart::Startup);
-        settled.mark_pending_for(&s, Some(e), "edit", &keys("r#a"));
-        settled.mark_pending_for(&s, Some(e), "read", &keys("r#a"));
+        settled.record(&s, Some(e), Some("edit"), true, &keys("r#a"));
+        settled.record(&s, Some(e), Some("read"), true, &keys("r#a"));
         settled.forget_request(&s, "edit");
         assert!(settled.is_delivered(&s, "r#a"), "the read still holds it");
         settled.forget_request(&s, "read");
@@ -605,12 +577,11 @@ mod tests {
     /// give-back.
     #[test]
     fn a_give_back_finds_its_request_after_many_others() {
-        let l = settled_at_once();
-        let s = scope("s1", None);
+        let (l, s) = (settled_at_once(), scope("s1", None));
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.mark_delivered_for(&s, Some(e), Some("lost"), &keys("r#a"));
+        l.record(&s, Some(e), Some("lost"), false, &keys("r#a"));
         for n in 0..100 {
-            l.mark_delivered_for(&s, Some(e), Some(&format!("r{n}")), &keys("x#b"));
+            l.record(&s, Some(e), Some(&format!("r{n}")), false, &keys("x#b"));
         }
         l.forget_request(&s, "lost");
         assert!(!l.is_delivered(&s, "r#a"));
@@ -627,9 +598,9 @@ mod tests {
         );
         let s = scope("s1", None);
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.mark_delivered_for(&s, Some(e), Some("old"), &keys("r#a"));
+        l.record(&s, Some(e), Some("old"), false, &keys("r#a"));
         std::thread::sleep(Duration::from_millis(20));
-        l.mark_delivered_for(&s, Some(e), Some("new"), &keys("x#b"));
+        l.record(&s, Some(e), Some("new"), false, &keys("x#b"));
         assert!(l.is_delivered(&s, "r#a"));
     }
 
@@ -637,8 +608,7 @@ mod tests {
     /// a reply planned in the old scope's epoch records nothing.
     #[test]
     fn a_recreated_scope_never_reuses_an_epoch() {
-        let l = settled_at_once();
-        let s = scope("s1", None);
+        let (l, s) = (settled_at_once(), scope("s1", None));
         let old = l.begin_epoch(&s, EpochStart::Startup);
         let mut ledger = l.inner.lock().unwrap();
         ledger.scopes.clear();
@@ -646,7 +616,7 @@ mod tests {
         drop(ledger);
         let new = l.begin_epoch(&s, EpochStart::Clear);
         assert_ne!(old, new);
-        l.mark_delivered_for(&s, Some(old), Some("stale"), &keys("r#a"));
+        l.record(&s, Some(old), Some("stale"), false, &keys("r#a"));
         assert!(!l.is_delivered(&s, "r#a"));
     }
 
@@ -672,12 +642,11 @@ mod tests {
     /// it, or after the settle window.
     #[test]
     fn a_read_counts_at_once_and_a_pending_edit_once_settled() {
-        let l = DeliveredLedger::new(8);
-        let s = scope("s1", None);
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
         let e = l.begin_epoch(&s, EpochStart::Startup);
-        l.mark_delivered_for(&s, Some(e), Some("read"), &keys("r#a"));
+        l.record(&s, Some(e), Some("read"), false, &keys("r#a"));
         assert!(l.is_delivered(&s, "r#a"));
-        l.mark_pending_for(&s, Some(e), "edit", &keys("r#b"));
+        l.record(&s, Some(e), Some("edit"), true, &keys("r#b"));
         assert!(!l.is_delivered(&s, "r#b"));
         l.settle(&s, "edit");
         assert!(l.is_delivered(&s, "r#b"));
