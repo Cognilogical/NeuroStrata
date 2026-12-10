@@ -738,7 +738,9 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
                 field: "metadata".to_string(),
                 why: "metadata must be an object or null".to_string(),
             });
-            return out;
+            // Non-object metadata still reaches the embedded W3C pass below:
+            // it is projected as `ns:metadataRaw`, and returning here would
+            // make that projection unreachable (#672 review PRRT_kwDOSGVZFM7CmU0l).
         }
     }
 
@@ -1987,6 +1989,37 @@ ns:task_node ns:status "bogus" .
         assert!(
             ttl.contains("ns:metadataRaw \"[1,2]\""),
             "array metadata must be projected, not silently skipped: {ttl}"
+        );
+    }
+
+    #[test]
+    fn validate_memory_runs_w3c_shapes_for_non_object_metadata() {
+        // #672 review PRRT_kwDOSGVZFM7CmU0l: the non-object metadata arm
+        // returned before the embedded W3C pass, so the projected
+        // `ns:metadataRaw` was never validated. MemoryShape constrains that
+        // predicate, so its violation can only come from the W3C pass.
+        let payload = payload_with_metadata(json!("bare-string"));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("ns:metadataRaw \"\\\"bare-string\\\"\""),
+            "non-object metadata must be projected for validation: {ttl}"
+        );
+        let v = validate_memory(&payload);
+        assert!(
+            v.iter()
+                .any(|x| x.field == "metadataRaw" && x.why == "metadata must be an object or null"),
+            "non-object metadata must still reach embedded W3C validation: {v:?}"
+        );
+        assert!(
+            !v.iter().any(|x| x.field == "shacl.runtime"),
+            "W3C pass must not fail at runtime: {v:?}"
+        );
+        // Object metadata projects `ns:metadata` instead, so the shape is silent.
+        let object = payload_with_metadata(json!({"k": 1}));
+        let vo = validate_memory(&object);
+        assert!(
+            !vo.iter().any(|x| x.field == "metadataRaw"),
+            "object metadata must not be flagged: {vo:?}"
         );
     }
 }

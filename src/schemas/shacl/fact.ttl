@@ -38,6 +38,11 @@ ns:MemoryShape a sh:NodeShape ;
         sh:maxCount 1 ;
         sh:nodeKind sh:BlankNodeOrIRI ;
         sh:message "metadata must be an object or null" ;
+    ] ;
+    sh:property [
+        sh:path ns:metadataRaw ;
+        sh:maxCount 0 ;
+        sh:message "metadata must be an object or null" ;
     ] .
 
 # Domain metadata property shape
