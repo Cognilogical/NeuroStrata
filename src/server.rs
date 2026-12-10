@@ -135,6 +135,14 @@ pub(crate) fn current_authenticated_principal() -> String {
         .unwrap_or_else(|_| crate::rebac::current_authenticated_principal())
 }
 
+/// Production MCP/HTTP request-path principal resolver.
+///
+/// Uses the request-scoped authenticated principal (`current_authenticated_principal`)
+/// plus `rebac::resolve_principal` for delegation rules. This is distinct from
+/// `rebac::current_authenticated_principal()`'s config/env fallback (used when no
+/// request context is installed, e.g. CLI/tests): server request auth is the
+/// source of truth for request handling; rebac config fallback is only for
+/// non-request contexts.
 pub(crate) fn resolve_request_principal(client_requested_principal: Option<&str>) -> String {
     let auth = current_authenticated_principal();
     crate::rebac::resolve_principal(
@@ -11582,6 +11590,9 @@ pub(crate) async fn handle_chat_ask(
             tracing::warn!("Config::from_default_path failed in chat_ask, using defaults: {e}");
             Default::default()
         });
+    // Chat endpoint uses Config.default_principal (server config source) when no
+    // explicit principal argument is supplied; request-path MCP tool auth uses
+    // resolve_request_principal/current_authenticated_principal (F12 split, documented).
     let principal = arguments
         .get("principal")
         .and_then(|v| v.as_str())

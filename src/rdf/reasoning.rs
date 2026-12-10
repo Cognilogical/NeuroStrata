@@ -1326,6 +1326,7 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         // property list [p1, ..., pk] (supports >2-step chains). Backtrack so a
         // dead-end lexicographically-first branch at an intermediate hop does not
         // mask a valid later branch (#602).
+        const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
         fn dfs_prp_spo2(
             g: &AuditGraph,
             chain: &[oxrdf::NamedNode],
@@ -1334,10 +1335,8 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             target: &oxrdf::Term,
             path: &mut Vec<oxrdf::Triple>,
             visited: &mut HashSet<(usize, oxrdf::NamedOrBlankNode)>,
-            depth: usize,
         ) -> bool {
-            const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
-            if hop == chain.len() || depth >= MAX_PRP_SPO2_CHAIN_DEPTH {
+            if hop == chain.len() || hop >= MAX_PRP_SPO2_CHAIN_DEPTH {
                 return false;
             }
             let last = hop + 1 == chain.len();
@@ -1361,16 +1360,7 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
                     continue;
                 }
                 path.push(m.clone());
-                if dfs_prp_spo2(
-                    g,
-                    chain,
-                    hop + 1,
-                    &next_nb,
-                    target,
-                    path,
-                    visited,
-                    depth + 1,
-                ) {
+                if dfs_prp_spo2(g, chain, hop + 1, &next_nb, target, path, visited) {
                     return true;
                 }
                 path.pop();
@@ -1390,7 +1380,6 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             &t.object,
             &mut members,
             &mut visited,
-            0,
         ) {
             continue;
         }
@@ -1750,9 +1739,8 @@ fn audit_scm_spo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
             (!grounded, total, non_base, lex, p)
         })
         .collect();
-    if keyed.iter().any(|k| !k.0) {
-        keyed.retain(|k| !k.0);
-    }
+    // Grounded candidates already sort before non-grounded by the `!grounded`
+    // key, and we return only the first candidate; no retain needed.
     keyed.sort_by(|a, b| (&a.0, a.1, a.2, &a.3).cmp(&(&b.0, b.1, b.2, &b.3)));
     keyed
         .into_iter()
@@ -2051,10 +2039,15 @@ fn audit_cls_uni(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
 
 /// cls-oo: T(c owl:oneOf L) ^ yi in L => T(yi rdf:type c).
 fn audit_cls_oo(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
-    audit_cls_oo_with_stats(g, t).0
+    audit_cls_oo_impl(g, t).0
 }
 
+#[cfg(test)]
 fn audit_cls_oo_with_stats(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<DerivationStep>, usize) {
+    audit_cls_oo_impl(g, t)
+}
+
+fn audit_cls_oo_impl(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<DerivationStep>, usize) {
     if t.predicate.as_str() != RDF_TYPE {
         return (None, 0);
     }
@@ -2079,7 +2072,6 @@ fn audit_cls_oo_with_stats(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<Derivat
         queue.push_back((ax.object.clone(), None));
         let fuel_budget = g.all.len().saturating_mul(4).saturating_add(16);
         let mut fuel = fuel_budget;
-        let mut fuel_exhausted = false;
         'bfs: while let Some((cur, prefix_tail)) = queue.pop_front() {
             if cur == named_term(RDF_NIL) {
                 continue;
@@ -2126,7 +2118,6 @@ fn audit_cls_oo_with_stats(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<Derivat
             for first in &firsts {
                 for rest in &rests {
                     if fuel == 0 {
-                        fuel_exhausted = true;
                         break 'bfs;
                     }
                     fuel = fuel.saturating_sub(1);
@@ -2157,9 +2148,8 @@ fn audit_cls_oo_with_stats(g: &AuditGraph, t: &oxrdf::Triple) -> (Option<Derivat
             max_arena = arena.len();
         }
         // Sound positive witnesses discovered before fuel exhaustion are kept
-        // in `cand`; unexplored branches after `fuel_exhausted` simply emit no
-        // candidates (fail-closed for unreached members, J-P2-7).
-        let _ = fuel_exhausted;
+        // in `cand`; unexplored branches after fuel exhaustion simply emit no
+        // candidates (fail-closed for unreached members).
     }
     (pick_minimal_step(Owl2RlRuleId::ClsOo, cand, t), max_arena)
 }
@@ -2510,6 +2500,13 @@ fn is_rdfs_profile_rule(rule: &Owl2RlRuleId) -> bool {
 /// Whether the intermediate of a would-be `eq-trans` step sorts strictly
 /// between its endpoints. Such a step strictly decreases the span it covers,
 /// so chained steps cannot depend on each other in a cycle.
+///
+/// Soundness trace (F14/#687): equality is an equivalence relation, so any
+/// sameAs closure is complete when every pair is connected by some path; this
+/// lexical-betweenness gate admits one canonical path (the intermediate is
+/// always between endpoints in N-Triples term order), which is acyclic and
+/// reaches full closure together with eq-sym/eq-rep without admitting
+/// self/cyclic transitive derivations.
 fn trans_intermediate_is_between(
     subject: &oxrdf::NamedOrBlankNode,
     mid: &oxrdf::Term,
@@ -2905,6 +2902,11 @@ fn restrict_to_rdfs_profile(
 /// order matches dependency order and the kernel continuity check is meaningful.
 /// Schematic verifier for a persisted step (J-P2-8): checks the step's own
 /// rule/premises/conclusion shape without re-running producer search.
+///
+/// Contract: this is a coarse schema/shape gate (rule-family predicate/premise
+/// presence + min premise count), not a full per-rule semantic proof. Some
+/// grouped arms intentionally share predicates; full soundness is enforced by
+/// producer-side audit + certificate verification.
 fn verify_step_schema(step: &DerivationStep) -> bool {
     let concl = match parse_nt_triple(&step.conclusion) {
         Some(t) => t,

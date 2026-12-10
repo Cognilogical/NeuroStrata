@@ -4171,7 +4171,8 @@ fn plan_legacy_taxonomy_migration(
         }
     }
 
-    // P2-5/F1: duplicate legacy rows mapping to same canonical target are conflicts.
+    // Duplicate legacy rows mapping to the same canonical target are ambiguous:
+    // refusing prevents silently picking one survivor and corrupting lineage.
     for (canonical, legacy_ids) in &canonical_to_legacy {
         if legacy_ids.len() > 1 {
             plan.conflicting_canonical_ids.insert(canonical.clone());
@@ -4693,9 +4694,9 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                             continue;
                         }
                     };
-                    // P2-6/P2-11: no grafting outgoing deltas onto surviving canonical row; CAS canonical row.
-                    // #632 P2-1: inbound edges from other records still move off the
-                    // retired tilde id onto the surviving canonical row.
+                    // Do not graft outgoing deltas onto the surviving canonical row;
+                    // update the canonical row under CAS. Inbound edges from other
+                    // records still move off the retired tilde id onto canonical.
                     let batch = ActionWriteSet {
                         expected_heads: vec![
                             ExpectedHead::RowFingerprint {
@@ -4737,7 +4738,8 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                     }
                     continue;
                 } else {
-                    // P2-7/F2: canonical exists but inactive; do NOT retire family's only active legacy row.
+                    // Canonical target exists but is inactive; do not retire the
+                    // family's only active legacy row or the namespace would lose it.
                     report.conflicts += 1;
                     report.details.push(format!("conflict {id}: canonical target {canonical_id} exists but is inactive; refusing to retire active legacy row"));
                     continue;
@@ -4753,7 +4755,8 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             }
         }
 
-        // Re-read legacy row for consistent CAS (P3-7).
+        // Re-read legacy row for consistent CAS so the retirement write targets
+        // the exact payload/version we just inspected.
         let (legacy_vector, legacy_payload_now) = match store.get(namespace, &id).await {
             Ok(Some(vp)) => vp,
             Ok(None) => {

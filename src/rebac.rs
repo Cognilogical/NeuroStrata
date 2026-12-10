@@ -84,33 +84,22 @@ pub fn current_authenticated_principal() -> String {
 }
 
 fn read_default_principal_from_config_json() -> Option<String> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(std::path::PathBuf::from)?;
-    let path = home.join(".config").join("neurostrata").join("config.json");
-    let raw = std::fs::read_to_string(path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    val.get("default_principal")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-/// MCP/HTTP request principal resolution. Preserves existing resolve_principal semantics
-/// but binds the authenticated side to current_authenticated_principal() by default.
-/// - authenticated admin may delegate to client_requested_principal (existing behavior).
-/// - authenticated non-admin cannot escalate; client_requested_principal is ignored.
-/// - client_requested_principal is trimmed before emptiness check; the returned delegated
-///   value is the trimmed value (this intentionally tightens whitespace handling; see 2.3).
-pub fn resolve_mcp_principal(client_requested_principal: Option<&str>) -> String {
-    let auth = current_authenticated_principal();
-    resolve_principal(
-        &auth,
-        client_requested_principal
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty()),
-    )
+    static DEFAULT_PRINCIPAL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    DEFAULT_PRINCIPAL
+        .get_or_init(|| {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(std::path::PathBuf::from)?;
+            let path = home.join(".config").join("neurostrata").join("config.json");
+            let raw = std::fs::read_to_string(path).ok()?;
+            let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            val.get("default_principal")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .clone()
 }
 
 /// §5.3 — principal resolution; admin honors client claim, others ignored.
@@ -492,26 +481,8 @@ mod tests {
         assert_eq!(current_authenticated_principal(), "alice");
     }
 
-    #[test]
-    fn resolve_mcp_principal_uses_env_principal() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        {
-            let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
-            let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
-            assert_eq!(resolve_mcp_principal(Some("admin")), "alice");
-            assert_eq!(resolve_mcp_principal(None), "alice");
-        }
-        {
-            let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
-            let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
-            assert_eq!(resolve_mcp_principal(None), "anonymous");
-        }
-        {
-            let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
-            let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
-            assert_eq!(resolve_mcp_principal(None), "admin");
-        }
-    }
+    // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
+    // is the request-path resolver). F12: split responsibilities documented at server resolver.
 
     // §5.6 / §5.7 backward compatibility — visible_to absent → allowed.
     #[test]

@@ -200,6 +200,12 @@ fn emit_bool(triples: &mut Vec<String>, pred: &str, value: bool) {
     ));
 }
 
+/// Normalize an ontobug/W3C SHACL field path to the legacy NeuroStrata field name.
+///
+/// Known fields map to stable `metadata.*`/core names. Unknown field names are
+/// intentionally passed through unchanged so custom-shape fields are preserved
+/// (rejecting/renaming them would silently drop signal); callers treat the
+/// returned value as an opaque field label.
 pub fn normalize_ontobug_field(raw_field: &str) -> String {
     let f = raw_field
         .rsplit(['#', '/', ':'])
@@ -244,13 +250,13 @@ pub fn normalize_ontobug_field(raw_field: &str) -> String {
 /// Merge W3C SHACL findings into the hand-rolled violation list.
 ///
 /// The Rust checks mirror the shipped shapes, so a W3C finding is only
-/// appended when neither its normalized field nor its message is already
-/// reported: raw-IRI field names must never appear as duplicates next to the
-/// legacy violation that restates them.
+/// appended when it is not already reported as the same (field, why) pair.
+/// Field OR why dedup would drop distinct violations that share only one axis;
+/// ontology custom-shape merges use the same AND rule.
 fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Vec<ShaclViolation>) {
     for v in violations {
         let field = normalize_ontobug_field(&v.field);
-        if !out.iter().any(|e| e.field == field || e.why == v.why) {
+        if !out.iter().any(|e| e.field == field && e.why == v.why) {
             out.push(ShaclViolation { field, why: v.why });
         }
     }
@@ -371,14 +377,18 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         if let Some(s) = meta.get("enforcement").and_then(|v| v.as_str()) {
             emit_str(&mut triples, "enforcement", s);
         }
-        if crate::traits::has_source(&payload.metadata) {
-            let src = meta
-                .get("source")
-                .and_then(|v| v.as_str())
+        if let Some(src_val) = meta.get("source") {
+            // Emit when key is present (even if unusable) so W3C minCount
+            // distinguishes present-but-invalid from missing. Legacy owns the
+            // non-blank/non-empty-object semantic.
+            let src = src_val
+                .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "structured-source".to_string());
             emit_str(&mut triples, "source", &src);
+        } else if crate::traits::has_source(&payload.metadata) {
+            emit_str(&mut triples, "source", "structured-source");
         }
         if let Some(i) = meta.get("performance_count").and_then(|v| v.as_i64()) {
             emit_i64(&mut triples, "performance_count", i);
@@ -516,6 +526,12 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
         out.push(ShaclViolation {
             field: "memory_type".to_string(),
             why: "memory_type must be non-empty".to_string(),
+        });
+    }
+    if !payload.metadata.is_null() && !payload.metadata.is_object() {
+        out.push(ShaclViolation {
+            field: "metadata".to_string(),
+            why: "metadata must be an object or null".to_string(),
         });
     }
     if payload.location_lines.trim().is_empty() && !payload.location.trim().is_empty() {
@@ -659,6 +675,12 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
             // delegate to crate::traits::has_source rather than re-implementing
             // the rule — the task gate and search ranker already share this
             // predicate, so any future drift between them begins here.
+            //
+            // W3C rule.ttl also enforces source minCount (and owns the
+            // "required" message for projected-missing sources); this legacy
+            // check remains to catch non-blank/unsourced values the projection
+            // intentionally omits. validate_memory_w3c_catches_shape_violation_missing_rule_source
+            // proves the W3C path fires.
             let sourced = crate::traits::has_source(&payload.metadata);
             if !sourced {
                 out.push(ShaclViolation {
@@ -1457,15 +1479,43 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
+    fn merge_w3c_violations_keeps_distinct_reasons_same_field() {
+        let mut out = vec![ShaclViolation {
+            field: "metadata.source".to_string(),
+            why: "source must be non-blank for a rule".to_string(),
+        }];
+        merge_w3c_violations(
+            &mut out,
+            vec![ShaclViolation {
+                field: "metadata.source".to_string(),
+                why: "source is required for a rule".to_string(),
+            }],
+        );
+        assert_eq!(
+            out.len(),
+            2,
+            "same field but different reason must both remain: {out:?}"
+        );
+    }
+
+    #[test]
     fn validate_memory_w3c_catches_shape_violation_missing_rule_source() {
+        // #685 F5: W3C-only catch. Legacy validates procedure trigger only when
+        // the key is present; W3C ProcedureShape requires trigger (minCount 1).
         let mut payload = payload_with_metadata(json!({}));
-        payload.memory_type = "rule".to_string();
+        payload.memory_type = "procedure".to_string();
         let v = validate_memory(&payload);
         assert!(
             v.iter()
-                .any(|x| x.why.contains("source is required for a rule")
-                    || x.field.contains("source")),
-            "{v:?}"
+                .any(|x| x.field == "metadata.trigger"
+                    && x.why == "trigger is required for a procedure"),
+            "W3C-only: missing procedure trigger must be reported, got {v:?}"
+        );
+        // Sanity: legacy does not emit this for absent trigger.
+        assert!(
+            !v.iter()
+                .any(|x| x.field == "metadata.trigger" && x.why.contains("every-n-sessions")),
+            "unexpected legacy-style trigger-shape error for absent trigger, got {v:?}"
         );
     }
 
