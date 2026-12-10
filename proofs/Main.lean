@@ -107,8 +107,17 @@ def main : IO Unit := do
   for s in statuses do
     for r in relations do
       for cs in claimStates do
-        let tag := evaluateClaim s r cs |>.asTag
-        IO.println s!"TASK_CLAIM|{s.asStr}|{r.asStr}|{cs.asStr}|{tag}"
+        for takeover in [false, true] do
+          for hasReason in [false, true] do
+            for namesHolder in [false, true] do
+              let tag := evaluateClaim s r cs takeover hasReason namesHolder |>.asTag
+              IO.println s!"TASK_CLAIM|{s.asStr}|{r.asStr}|{cs.asStr}|{boolToStr takeover}|{boolToStr hasReason}|{boolToStr namesHolder}|{tag}"
+  for hasSession in [false, true] do
+    for hasObject in [false, true] do
+      for r in relations do
+        for cs in claimStates do
+          let tag := if mayChangeStatus hasSession hasObject r cs then "allow" else "refuse_not_holder"
+          IO.println s!"HOLDER_STATUS|{boolToStr hasSession}|{boolToStr hasObject}|{r.asStr}|{cs.asStr}|{tag}"
   for cs in claimStates do
     for secs in ([none, some 0, some 60, some 61] : List (Option Int)) do
       let secsStr := match secs with
@@ -369,10 +378,14 @@ def main : IO Unit := do
   -- full certificate verification (C3: no 64-step bypass)
   let stepSco : CertificateStep := ⟨8, 2, true⟩
   let stepTrp : CertificateStep := ⟨2, 3, true⟩
+  let stepClsInt1 : CertificateStep := ⟨22, 4, true⟩
+  let stepClsOo : CertificateStep := ⟨29, 3, true⟩
   let stepBadRule : CertificateStep := ⟨255, 2, true⟩
   let stepBadPc : CertificateStep := ⟨8, 1, true⟩
   let stepBadChain : CertificateStep := ⟨8, 2, false⟩
   let fValid := verifyDerivationCertificate 1 true [stepSco, stepTrp] true |>.asStr
+  let fClsInt1 := verifyDerivationCertificate 1 true [stepClsInt1] true |>.asStr
+  let fClsOo := verifyDerivationCertificate 1 true [stepClsOo] true |>.asStr
   let fUnknown := verifyDerivationCertificate 1 true [stepBadRule] true |>.asStr
   let fPc := verifyDerivationCertificate 1 true [stepBadPc] true |>.asStr
   let fChain := verifyDerivationCertificate 1 true [stepBadChain] true |>.asStr
@@ -389,6 +402,8 @@ def main : IO Unit := do
   IO.println s!"CERT_FULL|2|true|[8:2:true]|true|{fProfile}"
   IO.println s!"CERT_FULL|1|true|[8:2:true]|false|{fProof}"
   IO.println s!"CERT_FULL|1|true|70x[8:2:true]|true|{fBig}"
+  IO.println s!"CERT_FULL|1|true|[22:4:true]|true|{fClsInt1}"
+  IO.println s!"CERT_FULL|1|true|[29:3:true]|true|{fClsOo}"
   -- Generational working-set GC: 2,560 rows appended in canonical order.
   let workingSetTiers : List WorkingSetTier :=
     [.immortal, .pinnedRoot, .youngGen, .evictedStub]

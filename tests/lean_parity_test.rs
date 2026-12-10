@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 3,993-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,415-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -28,15 +28,15 @@ use formal_kernel::{
     evaluate_connector_pre_gate, evaluate_import_precheck, evaluate_insight_define,
     evaluate_procedure_fire, evaluate_reducer_total, evaluate_retention_gate,
     evaluate_scenario_commit, evaluate_seq_continuity, evaluate_sovereignty_gate, handover_allowed,
-    import_precheck_tag, intersect_var_bounds, is_action_memory_shareable, is_memory_valid_at,
-    join_task_status, kernel_rule_tag, lifecycle_can_transition, procedure_fire_tag,
-    resolve_cross_file_call, resolve_scenario_row, retention_verdict_tag, seq_decision_tag,
-    sovereignty_decision_tag, task_step_tag, verify_derivation_certificate, ActionMemoryKind,
-    ActionReceiptState, ActionTaskTargetStatus, EpistemicStatus, KernelActionReceiptState,
-    KernelCertificateStep, KernelCertificateVerdict, KernelClaimState, KernelConnectorOp,
-    KernelConnectorPostGateInput, KernelConnectorPostVerdict, KernelConnectorPreGateInput,
-    KernelConnectorPreVerdict, KernelHolderRelation, KernelProcedureTrust, ReducerOpKind,
-    TwinBoundError,
+    holder_status_tag, import_precheck_tag, intersect_var_bounds, is_action_memory_shareable,
+    is_memory_valid_at, join_task_status, kernel_rule_tag, lifecycle_can_transition,
+    may_change_status, procedure_fire_tag, resolve_cross_file_call, resolve_scenario_row,
+    retention_verdict_tag, seq_decision_tag, sovereignty_decision_tag, task_step_tag,
+    verify_derivation_certificate, ActionMemoryKind, ActionReceiptState, ActionTaskTargetStatus,
+    EpistemicStatus, KernelActionReceiptState, KernelCertificateStep, KernelCertificateVerdict,
+    KernelClaimState, KernelConnectorOp, KernelConnectorPostGateInput, KernelConnectorPostVerdict,
+    KernelConnectorPreGateInput, KernelConnectorPreVerdict, KernelHolderRelation,
+    KernelProcedureTrust, ReducerOpKind, TwinBoundError,
 };
 
 /// Compact witness tuple for the short CERT_CHAIN fail-closed cases.
@@ -154,10 +154,11 @@ fn repo_root() -> PathBuf {
 }
 
 /// Generates the canonical truth table in `proofs/Main.lean` order:
-/// 1,297 existing rows followed by 2,560 working-set GC rows, 8 cache-tier
-/// rows, and 128 quantized stride-fold rows.
+/// 1,681 existing rows followed by 2,560 working-set GC rows, 8 cache-tier
+/// rows, 128 quantized stride-fold rows, 20 OWL-RL rule rows, 2 new CERT_FULL
+/// rows, and 16 HANDOVER rows.
 fn generate_rust_truth_table() -> Vec<String> {
-    let mut lines: Vec<String> = Vec::with_capacity(3993);
+    let mut lines: Vec<String> = Vec::with_capacity(4383);
 
     for &from in TASK_STATUSES.iter() {
         for &to in TASK_STATUSES.iter() {
@@ -225,7 +226,8 @@ fn generate_rust_truth_table() -> Vec<String> {
         ));
     }
 
-    // TASK_CLAIM: 48 rows (4 statuses × 3 holder relations × 4 claim states)
+    // TASK_CLAIM: 384 rows (4 statuses × 3 holder relations × 4 claim states
+    // × takeover × has_reason × names_holder)
     let relations: [(&str, KernelHolderRelation); 3] = [
         ("unheld", KernelHolderRelation::Unheld),
         ("caller", KernelHolderRelation::Caller),
@@ -243,14 +245,55 @@ fn generate_rust_truth_table() -> Vec<String> {
     for &status in TASK_STATUSES.iter() {
         for &(relation_label, relation) in relations.iter() {
             for &(state_label, state) in claim_states.iter() {
-                let tag = claim_decision_tag(evaluate_claim_decision(status, relation, state));
-                lines.push(format!(
-                    "TASK_CLAIM|{}|{}|{}|{}",
-                    status.as_str(),
-                    relation_label,
-                    state_label,
-                    tag
-                ));
+                for &takeover in [false, true].iter() {
+                    for &has_reason in [false, true].iter() {
+                        for &names_holder in [false, true].iter() {
+                            let tag = claim_decision_tag(evaluate_claim_decision(
+                                status,
+                                relation,
+                                state,
+                                takeover,
+                                has_reason,
+                                names_holder,
+                            ));
+                            lines.push(format!(
+                                "TASK_CLAIM|{}|{}|{}|{}|{}|{}|{}",
+                                status.as_str(),
+                                relation_label,
+                                state_label,
+                                bool_str(takeover),
+                                bool_str(has_reason),
+                                bool_str(names_holder),
+                                tag
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // HOLDER_STATUS: 48 rows (caller has a session × claim object × 3 holder
+    // relations × 4 claim states)
+    for &has_session in [false, true].iter() {
+        for &has_object in [false, true].iter() {
+            for &(relation_label, relation) in relations.iter() {
+                for &(state_label, state) in claim_states.iter() {
+                    let tag = holder_status_tag(may_change_status(
+                        has_session,
+                        has_object,
+                        relation,
+                        state,
+                    ));
+                    lines.push(format!(
+                        "HOLDER_STATUS|{}|{}|{}|{}|{}",
+                        bool_str(has_session),
+                        bool_str(has_object),
+                        relation_label,
+                        state_label,
+                        tag
+                    ));
+                }
             }
         }
     }
@@ -1262,8 +1305,20 @@ fn generate_rust_truth_table() -> Vec<String> {
         premise_count: 2,
         premises_available: false,
     };
+    let tag_cls_int1 = kernel_rule_tag(formal_kernel::KernelOwl2RlRuleId::ClsInt1);
+    let tag_cls_oo = kernel_rule_tag(formal_kernel::KernelOwl2RlRuleId::ClsOo);
+    let step_cls_int1 = KernelCertificateStep {
+        rule_tag: tag_cls_int1,
+        premise_count: 4,
+        premises_available: true,
+    };
+    let step_cls_oo = KernelCertificateStep {
+        rule_tag: tag_cls_oo,
+        premise_count: 3,
+        premises_available: true,
+    };
     let big_steps: Vec<KernelCertificateStep> = (0..70).map(|_| step_sco).collect();
-    let full_cases: [(u8, bool, &[KernelCertificateStep], bool, &str); 8] = [
+    let full_cases: [(u8, bool, &[KernelCertificateStep], bool, &str); 10] = [
         (1, true, &[step_sco, step_trp], true, "[8:2:true,2:3:true]"),
         (1, true, &[step_bad_rule], true, "[255:2:true]"),
         (1, true, &[step_bad_pc], true, "[8:1:true]"),
@@ -1272,6 +1327,8 @@ fn generate_rust_truth_table() -> Vec<String> {
         (2, true, &[step_sco], true, "[8:2:true]"),
         (1, true, &[step_sco], false, "[8:2:true]"),
         (1, true, &big_steps, true, "70x[8:2:true]"),
+        (1, true, &[step_cls_int1], true, "[22:4:true]"),
+        (1, true, &[step_cls_oo], true, "[29:3:true]"),
     ];
     for (profile, digest, steps, proof, label) in full_cases.iter() {
         let verdict = verify_derivation_certificate(*profile, *digest, steps, *proof);
@@ -1553,12 +1610,12 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     let rust_lines = generate_rust_truth_table();
     assert_eq!(
         rust_lines.len(),
-        4029,
-        "expected 4029 canonical lines (1297 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 16 HANDOVER)"
+        4415,
+        "expected 4415 canonical lines (1681 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 16 HANDOVER)"
     );
 
     // Section-count verification: 64 TASK_FSM + 16 LIFECYCLE + 128 MESH_MERGE
-    // + 3 EPOCH_GATE + 48 TASK_CLAIM + 16 HANDOVER + 32 SOVEREIGNTY_GATE + 8 IMPORT_PRECHECK
+    // + 3 EPOCH_GATE + 384 TASK_CLAIM + 48 HOLDER_STATUS + 16 HANDOVER + 32 SOVEREIGNTY_GATE + 8 IMPORT_PRECHECK
     // + 60 PROCEDURE_FIRE + 16 TWIN_CRDT_STATUS + 6 TWIN_CRDT_SEQ + 32 RETENTION_GATE
     // + 32 CLAIM_SCOPE_GATE + 32 ACTION_GATE + 32 ACTION_REVERT + 16 ACTION_TASK_EFFECT
     // + 4 ACTION_SHAREABLE + 72 HYBRID_SLOTS + ...,
@@ -1589,8 +1646,13 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("TASK_CLAIM").unwrap_or(&0),
+        384,
+        "expected 384 TASK_CLAIM rows"
+    );
+    assert_eq!(
+        *section_counts.get("HOLDER_STATUS").unwrap_or(&0),
         48,
-        "expected 48 TASK_CLAIM rows"
+        "expected 48 HOLDER_STATUS rows"
     );
     assert_eq!(
         *section_counts.get("HANDOVER").unwrap_or(&0),
@@ -1724,8 +1786,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("CERT_FULL").unwrap_or(&0),
-        8,
-        "expected 8 CERT_FULL rows"
+        10,
+        "expected 10 CERT_FULL rows (includes cls-int1/cls-oo tag fixtures)"
     );
     assert_eq!(
         *section_counts.get("WORKING_SET_GC").unwrap_or(&0),
@@ -1801,14 +1863,18 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "MESH_MERGE|archived|superseded|false|false|true|apply",
         "TASK_FSM|open|done|true|false|err_extraction_required",
         "TASK_FSM|in_progress|done|true|false|err_extraction_required",
-        "TASK_CLAIM|in_progress|caller|live|idempotent_same_session",
-        "TASK_CLAIM|in_progress|caller|stale|idempotent_same_session",
-        "TASK_CLAIM|in_progress|caller|ended_by_holder_session|revive_own_ended",
-        "TASK_CLAIM|in_progress|caller|ended_other|takeover_stale_holder",
-        "TASK_CLAIM|in_progress|other|live|refuse_live_holder",
-        "TASK_CLAIM|in_progress|unheld|live|refuse_live_holder",
-        "TASK_CLAIM|in_progress|other|stale|takeover_stale_holder",
-        "TASK_CLAIM|in_progress|other|ended_by_holder_session|takeover_stale_holder",
+        "TASK_CLAIM|in_progress|caller|live|false|false|false|idempotent_same_session",
+        "TASK_CLAIM|in_progress|caller|stale|false|false|false|idempotent_same_session",
+        "TASK_CLAIM|in_progress|caller|ended_by_holder_session|false|false|false|revive_own_ended",
+        "TASK_CLAIM|in_progress|caller|ended_other|false|false|false|takeover_stale_holder",
+        "TASK_CLAIM|in_progress|other|live|false|false|false|refuse_live_holder",
+        "TASK_CLAIM|in_progress|other|live|false|true|false|refuse_live_holder",
+        "TASK_CLAIM|in_progress|other|live|true|false|false|refuse_takeover_without_reason",
+        "TASK_CLAIM|in_progress|other|live|true|true|true|explicit_takeover",
+        "TASK_CLAIM|in_progress|other|live|true|true|false|refuse_takeover_holder_changed",
+        "TASK_CLAIM|in_progress|unheld|live|true|true|false|refuse_live_holder",
+        "TASK_CLAIM|in_progress|other|stale|false|false|false|takeover_stale_holder",
+        "TASK_CLAIM|in_progress|other|ended_by_holder_session|false|false|false|takeover_stale_holder",
         "HANDOVER|live|none|60|false",
         "HANDOVER|live|0|60|false",
         "HANDOVER|ended_by_holder_session|60|60|true",
@@ -1816,6 +1882,11 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "HANDOVER|ended_by_holder_session|none|60|false",
         "HANDOVER|ended_other|0|60|false",
         "HANDOVER|stale|0|60|false",
+        "HOLDER_STATUS|true|true|other|live|refuse_not_holder",
+        "HOLDER_STATUS|true|true|caller|live|allow",
+        "HOLDER_STATUS|true|true|other|stale|allow",
+        "HOLDER_STATUS|true|false|other|live|allow",
+        "HOLDER_STATUS|false|true|other|live|allow",
         "SOVEREIGNTY_GATE|true|false|false|true|true|not_shareable",
         "SOVEREIGNTY_GATE|true|true|true|true|true|forbidden_runtime_counter",
         "IMPORT_PRECHECK|true|false|false|refuse_private_sovereign",
@@ -1866,6 +1937,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "DERIVATION_STEP|cax-dw|2|premise_count_mismatch",
         "DERIVATION_STEP|owl-universe|0|valid",
         "CERT_FULL|1|true|70x[8:2:true]|true|valid",
+        "CERT_FULL|1|true|[22:4:true]|true|valid",
+        "CERT_FULL|1|true|[29:3:true]|true|valid",
         "CERT_FULL|1|true|[255:2:true]|true|unknown_rule",
         "CERT_HASH|42|42|valid",
         "CERT_HASH|42|99|mismatch",

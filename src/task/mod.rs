@@ -6257,10 +6257,20 @@ pub(crate) enum ClaimOutcome {
     Refused(String),
 }
 
+/// A `task_claim` takeover request: why, and which session it replaces.
+#[derive(Clone, Copy)]
+pub(crate) struct Takeover<'a> {
+    pub reason: &'a str,
+    pub holder: Option<&'a str>,
+}
+
 /// The only place a claim is decided (task_claim, and task_update's
 /// open -> in_progress): the kernel judges the caller's relation to the holder
 /// and the claim's liveness, and this writes the result. `ctx` is the history
-/// entry of the claiming move. A caller without a session (absent, empty or
+/// entry of the claiming move. `takeover` asks to take another session's
+/// live claim: it is granted only with a reason and only while the session it
+/// names still holds the claim, and the old holder ends `taken_over`, by the
+/// caller, with the reason as its note. A caller without a session (absent, empty or
 /// `"unknown"`) is judged by the same liveness as any caller and writes
 /// main's fields; a claim object stays only as the record of earlier
 /// holders.
@@ -6273,9 +6283,13 @@ pub(crate) async fn claim_into(
     assignee: Option<&str>,
     ctx: &Ctx,
     now: i64,
+    takeover: Option<Takeover<'_>>,
 ) -> Result<ClaimOutcome, String> {
     let session = holder.session_id.clone();
     let real = claim::is_session(Some(&session));
+    // A caller without a session keeps main's path, which has no takeover.
+    let takeover = takeover.filter(|_| real);
+    let has_reason = takeover.is_some_and(|t| !t.reason.trim().is_empty());
     let at = chrono::DateTime::from_timestamp(now, 0)
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(machine::timestamp);
@@ -6318,7 +6332,22 @@ pub(crate) async fn claim_into(
     } else {
         KernelHolderRelation::Other
     };
-    let decision = evaluate_claim_decision(task.status().to_kernel(), relation, claim_state);
+    // The session the owner declared gone must still be the holder: a late
+    // or retried takeover must not evict a session that took the claim since.
+    let current_holder = claim::claim_holder(current.as_ref(), &row_holder);
+    let names_holder = claim::names_holder(
+        current.as_ref(),
+        &row_holder,
+        takeover.and_then(|t| t.holder),
+    );
+    let decision = evaluate_claim_decision(
+        task.status().to_kernel(),
+        relation,
+        claim_state,
+        takeover.is_some(),
+        has_reason,
+        names_holder,
+    );
     let mut ctx = ctx.clone();
     let mut took_over_worktree = None;
     match decision {
@@ -6384,17 +6413,40 @@ pub(crate) async fn claim_into(
             };
             let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by {} (session '{}') and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old.",
+                "ERROR: task {} is claimed by {} (session '{}') and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason and holder_session_id '{}'.",
                 task.id,
                 holder_assignee,
                 row_holder,
                 clock,
                 age.unwrap_or(0),
                 clock,
-                gate::STALE_AFTER_SECS / 60
+                gate::STALE_AFTER_SECS / 60,
+                current_holder
             )));
         }
-        KernelClaimDecision::TakeoverStaleHolder => {
+        KernelClaimDecision::RefuseTakeoverWithoutReason => {
+            return Ok(ClaimOutcome::Refused(format!(
+                "ERROR: task {} is claimed by {} (session '{}') and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and holder_session_id '{}'.",
+                task.id, holder_assignee, current_holder, current_holder
+            )));
+        }
+        KernelClaimDecision::RefuseTakeoverHolderChanged => {
+            let named = takeover.and_then(|t| t.holder).unwrap_or("");
+            return Ok(ClaimOutcome::Refused(if named.trim().is_empty() {
+                format!(
+                    "ERROR: task {} is claimed by {} (session '{}') and that claim is live. A takeover names the session it replaces: pass holder_session_id '{}' if that is the session the owner says is gone.",
+                    task.id, holder_assignee, current_holder, current_holder
+                )
+            } else {
+                format!(
+                    "ERROR: task {} is now held by {} (session '{}'), not by session '{}' that this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.",
+                    task.id, holder_assignee, current_holder, named
+                )
+            }));
+        }
+        KernelClaimDecision::TakeoverStaleHolder | KernelClaimDecision::ExplicitTakeover => {
+            let explicit = decision == KernelClaimDecision::ExplicitTakeover;
+            let why = takeover.map_or("", |t| t.reason);
             let stale = match (&read, row_holder.is_empty()) {
                 (_, false) => row_holder.clone(),
                 (Some(c), true) => c.holder.session_id.clone(),
@@ -6406,7 +6458,12 @@ pub(crate) async fn claim_into(
                 claim_state,
                 KernelClaimState::EndedOther | KernelClaimState::EndedByHolderSession
             );
-            let release_reason = if stale.is_empty() {
+            let release_reason = if explicit {
+                format!(
+                    "release: session '{}' was taken over by session '{}': {}",
+                    stale, session, why
+                )
+            } else if stale.is_empty() {
                 "release: the holder never recorded a session".to_string()
             } else if ended {
                 format!("release: the claim by session '{}' had ended", stale)
@@ -6421,12 +6478,16 @@ pub(crate) async fn claim_into(
                 .as_deref()
                 .filter(|w| !w.trim().is_empty())
                 .map(std::path::PathBuf::from);
-            // The stale holder's claim ends as stale, naming the caller who
-            // took it, before the release edge, which would otherwise record
-            // it as released.
+            // The old holder's claim ends as stale (or taken over), naming
+            // the caller who took it, before the release edge, which would
+            // otherwise record it as released.
             claim::clear_holder(
                 task_obj_mut(&mut task.payload),
-                claim::EndReason::Stale,
+                if explicit {
+                    claim::EndReason::TakenOver
+                } else {
+                    claim::EndReason::Stale
+                },
                 &at,
                 Some(holder.clone()),
                 false,
@@ -6438,10 +6499,17 @@ pub(crate) async fn claim_into(
                 ..ctx.clone()
             };
             *task = apply(task, Status::Open, &release).map_err(|e| format!("ERROR: {}", e))?;
-            ctx.reason = format!(
-                "{} (took over a stale claim by {})",
-                ctx.reason, holder_assignee
-            );
+            ctx.reason = if explicit {
+                format!(
+                    "{} (took over a live claim by {}: {})",
+                    ctx.reason, holder_assignee, why
+                )
+            } else {
+                format!(
+                    "{} (took over a stale claim by {})",
+                    ctx.reason, holder_assignee
+                )
+            };
         }
         // From open the machine moves the task; from blocked or done it
         // refuses with the legal set, which teaches the machine.
@@ -6495,6 +6563,16 @@ pub(crate) async fn claim_into(
             } else {
                 claim::EndReason::TakenOver
             };
+            // The history records who took the claim and why.
+            if decision == KernelClaimDecision::ExplicitTakeover {
+                claim::end_claim(
+                    &mut c,
+                    claim::EndReason::TakenOver,
+                    &at,
+                    Some(holder.clone()),
+                    takeover.map(|t| t.reason.to_string()),
+                );
+            }
             claim::replace_holder(&mut c, holder, &at, reason);
             c.legacy = false;
             c
@@ -6705,6 +6783,16 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     }
 
     let assignee = arg_str(&args, "assignee").unwrap_or("unknown").to_string();
+    let takeover = match args.get("takeover") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return "ERROR: 'takeover' must be true or false.".to_string(),
+    };
+    // The reason is stored in the claim's history like a note: each secret
+    // in it is replaced, never stored. Without a takeover it is not used.
+    let mut redactions = Vec::new();
+    let takeover_reason =
+        takeover.then(|| redact_into(arg_str(&args, "reason").unwrap_or(""), &mut redactions));
 
     // Resolve the effective row id before taking the claim lock: two spellings
     // of one task must contend on the same lock, or both can observe it
@@ -6721,7 +6809,15 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     let mut claim_scan = Map::new();
     claim_scan.insert("assignee".to_string(), json!(&assignee));
     claim_scan.insert("session_id".to_string(), json!(&session));
-    for key in ["branch", "worktree", "project_root", "cwd", "event_id"] {
+    for key in [
+        "branch",
+        "worktree",
+        "project_root",
+        "cwd",
+        "event_id",
+        "agent_id",
+        "holder_session_id",
+    ] {
         if let Some(value) = arg_str(&args, key) {
             claim_scan.insert(key.to_string(), json!(value));
         }
@@ -6761,90 +6857,101 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         actor: assignee.clone(),
         session: session.clone(),
     };
-    let holder = claim::Holder {
-        session_id: session.clone(),
-        agent_id: None,
-    };
+    // A subagent names itself beside its session; it is the holder only of a
+    // task it claims that no one holds.
+    let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
     let now = chrono::Utc::now().timestamp();
     // The worktree a stale holder claimed in; its session file still names
     // the task under the old session until it is cleared after this claim.
     let scope = judged_scope(&args, &store, &namespace, "task_claim");
-    let (taken_over_worktree, scope_root, scope) =
-        match claim_into(&mut task, holder, scope, Some(&assignee), &ctx, now).await {
-            Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
-            Ok(ClaimOutcome::Held { wrote, scope }) => {
-                if wrote {
-                    if let Err(e) = save_task(
-                        &store,
-                        &namespace,
-                        &id,
-                        vector.clone(),
-                        task.payload.clone(),
-                    )
-                    .await
-                    {
-                        return e;
-                    }
+    let (taken_over_worktree, scope_root, scope) = match claim_into(
+        &mut task,
+        holder,
+        scope,
+        Some(&assignee),
+        &ctx,
+        now,
+        takeover_reason.as_deref().map(|reason| Takeover {
+            reason,
+            holder: arg_str(&args, "holder_session_id"),
+        }),
+    )
+    .await
+    {
+        Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
+        Ok(ClaimOutcome::Held { wrote, scope }) => {
+            if wrote {
+                if let Err(e) = save_task(
+                    &store,
+                    &namespace,
+                    &id,
+                    vector.clone(),
+                    task.payload.clone(),
+                )
+                .await
+                {
+                    return e;
                 }
-                // Refresh the session map even when the claim is idempotent:
-                // a missing/stale session-map entry (e.g. after cleanup race)
-                // must be restored so this session's context lookup resolves
-                // to its own task.
-                let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
-                let registry_root = registry_project_root(&store, &namespace).await;
-                let session_root = if let Some(ref exp) = explicit_root {
-                    scope
-                        .worktree
-                        .as_deref()
-                        .map(std::path::PathBuf::from)
-                        .or_else(|| Some(resolve_session_root_dir(exp)))
-                } else {
-                    registry_root.clone()
-                };
-                if let Some(root) = session_root {
-                    if session_root_denied(
+            }
+            // Refresh the session map even when the claim is idempotent:
+            // a missing/stale session-map entry (e.g. after cleanup race)
+            // must be restored so this session's context lookup resolves
+            // to its own task.
+            let explicit_root = explicit_root_arg(&args).map(std::path::PathBuf::from);
+            let registry_root = registry_project_root(&store, &namespace).await;
+            let session_root = if let Some(ref exp) = explicit_root {
+                scope
+                    .worktree
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .or_else(|| Some(resolve_session_root_dir(exp)))
+            } else {
+                registry_root.clone()
+            };
+            if let Some(root) = session_root {
+                if session_root_denied(
+                    &root,
+                    &namespace,
+                    registry_root.as_deref(),
+                    &session_home_dirs(),
+                )
+                .is_none()
+                {
+                    let golden = collect_golden_rules(&store, &namespace, None).await;
+                    refresh_active_session_file(
+                        &store,
                         &root,
                         &namespace,
-                        registry_root.as_deref(),
-                        &session_home_dirs(),
+                        &golden,
+                        Some((&id, &task.payload)),
+                        None,
                     )
-                    .is_none()
-                    {
-                        let golden = collect_golden_rules(&store, &namespace, None).await;
-                        refresh_active_session_file(
-                            &store,
-                            &root,
-                            &namespace,
-                            &golden,
-                            Some((&id, &task.payload)),
-                            None,
-                        )
-                        .await;
-                    }
+                    .await;
                 }
-                let mut body = json!({
-                    "id": id,
-                    "namespace": namespace,
-                    "status": from.as_str(),
-                    "claimed": true,
-                    "note": "already claimed by this session",
-                    "task": task_summary(&id, &task.payload, false),
-                    "claim": claim::view_of(task.payload.metadata.get("task"), now),
-                });
-                // Unlike the notes, the holder may not have these yet: a
-                // ruling can be tied to the task after the first claim. A
-                // read: other claims need not wait for it.
-                drop(_claim_guard);
-                add_task_decisions(&mut body, &store, &namespace, &id).await;
-                add_related_rulings(&mut body, &store, &namespace, &id).await;
-                return encode(&body);
             }
-            Ok(ClaimOutcome::Claimed {
-                took_over_worktree,
-                scope_root,
-                scope,
-            }) => (took_over_worktree, scope_root, scope),
-        };
+            let mut body = json!({
+                "id": id,
+                "namespace": namespace,
+                "status": from.as_str(),
+                "claimed": true,
+                "note": "already claimed by this session",
+                "task": task_summary(&id, &task.payload, false),
+                "claim": claim::view_of(task.payload.metadata.get("task"), now),
+            });
+            // Unlike the notes, the holder may not have these yet: a
+            // ruling can be tied to the task after the first claim. A
+            // read: other claims need not wait for it.
+            drop(_claim_guard);
+            add_task_decisions(&mut body, &store, &namespace, &id).await;
+            add_related_rulings(&mut body, &store, &namespace, &id).await;
+            return encode(&body);
+        }
+        Ok(ClaimOutcome::Claimed {
+            took_over_worktree,
+            scope_root,
+            scope,
+        }) => (took_over_worktree, scope_root, scope),
+    };
 
     // No re-read guard here: the per-task claim lock above is held across
     // this save, so no claim-path writer can interleave between the load
@@ -7094,9 +7201,17 @@ pub async fn handle_task_update(
             payload.insert("session_id".to_string(), json!(s));
         }
         // Scope and receipt metadata the update can stamp or record: an
-        // explicit branch/worktree rides onto a claiming transition, and
-        // event_id keys the receipt this call writes.
-        for key in ["branch", "worktree", "project_root", "cwd", "event_id"] {
+        // explicit branch/worktree rides onto a claiming transition, the
+        // agent id names a subagent's claim, and event_id keys the receipt
+        // this call writes.
+        for key in [
+            "branch",
+            "worktree",
+            "project_root",
+            "cwd",
+            "event_id",
+            "agent_id",
+        ] {
             if let Some(value) = arg_str(&args, key) {
                 payload.insert(key.to_string(), json!(value));
             }
@@ -7149,6 +7264,18 @@ pub async fn handle_task_update(
         );
     }
     let from = task.status();
+    if target.is_some_and(|to| to != from) {
+        let now = chrono::Utc::now().timestamp();
+        let row = task
+            .payload
+            .metadata
+            .get("task")
+            .cloned()
+            .unwrap_or_default();
+        if let Some(why) = claim::refuse_non_holder(&row, arg_str(&args, "session_id"), now) {
+            return format!("ERROR: task {} {}", id, why);
+        }
+    }
     let mut new_claim = false;
     let history_before = task
         .task_field("history")
@@ -7201,12 +7328,18 @@ pub async fn handle_task_update(
             if let (true, true, Some(session)) = (claiming, unclaimed, &caller_session) {
                 new_claim = true;
                 let scope = judged_scope(&args, &store, &namespace, "task_update");
-                let holder = claim::Holder {
-                    session_id: session.clone(),
-                    agent_id: None,
-                };
+                let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
                 let now = chrono::Utc::now().timestamp();
-                match claim_into(&mut task, holder, scope, new_assignee.as_deref(), &ctx, now).await
+                match claim_into(
+                    &mut task,
+                    holder,
+                    scope,
+                    new_assignee.as_deref(),
+                    &ctx,
+                    now,
+                    None,
+                )
+                .await
                 {
                     Err(e) | Ok(ClaimOutcome::Refused(e)) => return e,
                     Ok(ClaimOutcome::Held { .. } | ClaimOutcome::Claimed { .. }) => {}
@@ -7911,6 +8044,13 @@ pub async fn handle_task_complete(
             id
         ));
     }
+    if let Some(why) = claim::refuse_non_holder(
+        task.payload.metadata.get("task").unwrap_or(&Value::Null),
+        arg_str(&args, "session_id"),
+        now,
+    ) {
+        return Err(format!("ERROR: task {} {}", id, why));
+    }
 
     let mut redactions = Vec::new();
     let reason = redact_into(
@@ -8127,6 +8267,17 @@ pub async fn handle_task_complete(
             if gate::is_retired(&payload.metadata, now_ts)
                 || crate::store::ladybug::is_retired_at(&payload.metadata, now_ts)
             {
+                let successor = payload
+                    .metadata
+                    .get("superseded_by")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(succ) = successor {
+                    return Err(format!(
+                        "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction (superseded by '{}'; link the active successor instead).",
+                        effective_link_id, succ
+                    ));
+                }
                 return Err(format!(
                     "BLOCKED (Lock 2): linked memory '{}' is already retired or superseded and cannot satisfy Lock 2 extraction.",
                     effective_link_id
@@ -8365,6 +8516,11 @@ pub async fn handle_task_complete(
             {
                 for ec in exact_candidates {
                     let now_ts = chrono::Utc::now().timestamp();
+                    // J-12: content-dedupe intentionally SKIPS retired rows and mints a
+                    // fresh active memory (caller provided new content to complete the
+                    // task now). This differs from explicit link_memory_id (J-8), which
+                    // hard-blocks and names the superseded_by successor so the caller
+                    // can deliberately relink to the active row they asked for.
                     if gate::is_retired(&ec.payload.metadata, now_ts)
                         || crate::store::ladybug::is_retired_at(&ec.payload.metadata, now_ts)
                     {
@@ -8924,6 +9080,133 @@ pub async fn handle_task_complete(
     // atomic completion commit so any concurrent ingest or rule write that
     // landed while building the completion batch cannot bypass AC4.
     precheck::normalize_and_precheck_namespace(&*store, &namespace).await?;
+
+    // P2-1: AC4 recheck must hold under the write lock at commit time. Assert
+    // existence/activity of every referenced non-task target row as ExpectedHead
+    // guards in the same commit_action_batch so a concurrent retire/delete cannot
+    // slip between precheck and commit.
+    {
+        let mut ac4_targets: std::collections::BTreeMap<String, Vec<serde_json::Value>> =
+            std::collections::BTreeMap::new();
+        for w in &batch_writes {
+            for edge in crate::store::ladybug::edge_specs(&w.payload.metadata) {
+                if edge.target_id != id {
+                    ac4_targets
+                        .entry(edge.target_id)
+                        .or_default()
+                        .push(w.payload.metadata.clone());
+                }
+            }
+        }
+        for edge in &batch_edges {
+            if edge.target != id {
+                let src_meta = batch_writes
+                    .iter()
+                    .find(|w| w.id == edge.source)
+                    .map(|w| w.payload.metadata.clone())
+                    .unwrap_or_else(|| json!({}));
+                ac4_targets
+                    .entry(edge.target.clone())
+                    .or_default()
+                    .push(src_meta);
+            }
+        }
+        // Rows this same batch creates (stub file nodes for declared targets)
+        // do not exist in the store yet; they are validated as staged writes,
+        // not as pre-existing heads. A staged id may be qualified while the
+        // declaration is not, so resolve the declaration the same way upsert
+        // does before deciding it is staged.
+        let live_memories = store.list(&namespace, None, None).await.map_err(|e| {
+            format!(
+                "ERROR: could not list namespace '{}' for AC4 commit precheck: {}",
+                namespace, e
+            )
+        })?;
+        let mut all_known_ids: std::collections::BTreeSet<&str> =
+            live_memories.iter().map(|m| m.id.as_str()).collect();
+        for w in &batch_writes {
+            all_known_ids.insert(w.id.as_str());
+        }
+        let known = crate::store::ladybug::KnownIds::new(all_known_ids.into_iter());
+        let staged_ids: std::collections::BTreeSet<&str> =
+            batch_writes.iter().map(|w| w.id.as_str()).collect();
+        let staged_known = crate::store::ladybug::KnownIds::new(staged_ids.iter().copied());
+        for (target, source_metas) in ac4_targets {
+            if target.is_empty() || target == id {
+                continue;
+            }
+            let staged = staged_ids.contains(target.as_str())
+                || staged_known
+                    .resolve(&target)
+                    .is_some_and(|resolved| staged_ids.contains(resolved.as_str()));
+            match store.get(&namespace, &target).await {
+                Ok(Some((_, p))) => {
+                    let now_ts = chrono::Utc::now().timestamp();
+                    if gate::is_retired(&p.metadata, now_ts)
+                        || crate::store::ladybug::is_retired_at(&p.metadata, now_ts)
+                    {
+                        return Err(format!(
+                            "BLOCKED (AC4): completion target '{}' is retired/superseded at commit time; re-run completion after fixing targets.",
+                            target
+                        ));
+                    }
+                    // ActiveRow CAS compares integer metadata.task.updated_at only;
+                    // use RowFingerprint when task.updated_at is absent or non-integer
+                    // so non-task targets and RFC3339-timestamped rows still validate.
+                    if let Some(expected_updated) = p
+                        .metadata
+                        .get("task")
+                        .and_then(|t| t.get("updated_at"))
+                        .and_then(Value::as_i64)
+                    {
+                        expected_heads.push(crate::rdf::action::ExpectedHead::ActiveRow {
+                            row_id: target.clone(),
+                            twin_id: None,
+                            expected_twin_version: None,
+                            expected_task_status: None,
+                            expected_updated_at: Some(expected_updated),
+                        });
+                    } else {
+                        expected_heads.push(crate::rdf::action::ExpectedHead::RowFingerprint {
+                            row_id: target.clone(),
+                            expected_fingerprint: crate::rdf::scenario::fingerprint_live_row(
+                                Some(&p),
+                                0,
+                            ),
+                        });
+                    }
+                }
+                Ok(None) => {
+                    if staged {
+                        continue;
+                    }
+                    // Only reject missing targets that classify_target considers
+                    // resolvable/declared; orphaned targets remain non-blocking
+                    // per classify_unmatched.
+                    let is_resolvable_declared = source_metas.iter().any(|meta| {
+                        matches!(
+                            crate::diagnostic::classify::classify_target(
+                                &known, &namespace, meta, &target
+                            ),
+                            crate::diagnostic::classify::TargetClass::Declared(_)
+                        )
+                    });
+                    if is_resolvable_declared {
+                        return Err(format!(
+                            "BLOCKED (AC4): completion target '{}' is unmaterialized/dirty at commit time; re-run completion after fixing targets.",
+                            target
+                        ));
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "ERROR: could not verify AC4 target '{}' at commit time: {}",
+                        target, e
+                    ));
+                }
+            }
+        }
+    }
 
     let batch = crate::rdf::action::ActionWriteSet {
         expected_heads,
@@ -18114,6 +18397,16 @@ exit 0
         payload.metadata["task"].clone()
     }
 
+    /// The notes in the task's history, oldest first.
+    fn history_notes(task: &Value) -> Vec<String> {
+        task["history"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h["note"].as_str().map(String::from))
+            .collect()
+    }
+
     /// Ages the claim past the staleness window: the task's last update and
     /// the holder's `seen_at`, whichever the row's liveness follows.
     async fn age_claim(store: &Arc<dyn VectorStore>, id: &str) {
@@ -18159,6 +18452,468 @@ exit 0
             store.clone(),
         )
         .await
+    }
+
+    /// A claim by `session` with `extra` arguments (agent_id, takeover, reason).
+    async fn claim_with(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        session: &str,
+        extra: Value,
+    ) -> String {
+        let mut args = json!({ "namespace": "MyProj", "id": id,
+                               "assignee": format!("agent-{session}"), "session_id": session });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        handle_task_claim(args, store.clone()).await
+    }
+
+    async fn update_with(store: &Arc<dyn VectorStore>, id: &str, extra: Value) -> String {
+        let mut args = json!({ "namespace": "MyProj", "id": id });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        handle_task_update(args, emb(), store.clone()).await
+    }
+
+    async fn complete_with(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        extra: Value,
+    ) -> Result<String, String> {
+        let mut args = json!({ "namespace": "MyProj", "id": id, "reason": "shipped",
+                               "memory": { "content": "the lesson of this work" } });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        handle_task_complete(args, emb(), store.clone(), None, quiet_bus()).await
+    }
+
+    #[tokio::test]
+    async fn a_subagent_of_the_holder_reclaims_idempotently() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let before = stored_task(&store, &id).await;
+        let reply: Value = serde_json::from_str(
+            &claim_with(&store, &id, "ses_a", json!({ "agent_id": "agent_x" })).await,
+        )
+        .unwrap();
+        assert_eq!(reply["note"], "already claimed by this session", "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(
+            task["claim"]["holder"],
+            json!({ "session_id": "ses_a" }),
+            "{task}"
+        );
+        assert_eq!(task["claim"]["claimed_at"], before["claim"]["claimed_at"]);
+    }
+
+    #[tokio::test]
+    async fn a_subagent_claims_another_task_as_its_own_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the subagent's own work", 2).await;
+        let reply = claim_with(&store, &id, "ses_a", json!({ "agent_id": "agent_x" })).await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(
+            task["claim"]["holder"],
+            json!({ "session_id": "ses_a", "agent_id": "agent_x" }),
+            "{task}"
+        );
+        assert_eq!(task["session_id"], "ses_a", "the copy names the session");
+    }
+
+    /// A task_update to in_progress on an open task is a claim too, and
+    /// records the subagent the same way task_claim does.
+    #[tokio::test]
+    async fn a_subagent_claiming_through_task_update_is_its_own_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the subagent's own work", 2).await;
+        let reply = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "agent_id": "agent_x", "status": "in_progress" }),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "expected non-ERROR reply");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(
+            task["claim"]["holder"],
+            json!({ "session_id": "ses_a", "agent_id": "agent_x" }),
+            "{task}"
+        );
+
+        // The stored agent id is scanned like task_claim's.
+        let other = create_task(&store, "MyProj", "more work", 2).await;
+        let reply = update_with(
+            &store,
+            &other,
+            json!({ "session_id": "ses_a", "agent_id": scanner_fixture(), "status": "in_progress" }),
+        )
+        .await;
+        assert_security_refusal(&reply);
+        assert_eq!(stored_task(&store, &other).await["status"], "open");
+    }
+
+    #[tokio::test]
+    async fn explicit_takeover_needs_a_reason_and_is_recorded() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+
+        let plain = claim_as(&store, &id, "ses_b").await;
+        assert!(plain.starts_with("ERROR"), "{plain}");
+        assert!(
+            plain.contains("takeover"),
+            "the refusal names the way out: {plain}"
+        );
+        for reason in [json!(null), json!(""), json!("   ")] {
+            let mut extra = json!({ "takeover": true, "holder_session_id": "ses_a" });
+            if !reason.is_null() {
+                extra["reason"] = reason.clone();
+            }
+            let refused = claim_with(&store, &id, "ses_b", extra).await;
+            assert!(refused.starts_with("ERROR"), "{reason}: {refused}");
+            assert!(refused.contains("reason"), "{refused}");
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+        }
+
+        let reason = "owner: session A's process was killed";
+        let took = claim_with(
+            &store,
+            &id,
+            "ses_b",
+            json!({ "takeover": true, "reason": reason, "holder_session_id": "ses_a" }),
+        )
+        .await;
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+        assert_eq!(task["session_id"], "ses_b");
+        let past = task["claim"]["history"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(past["holder"]["session_id"], "ses_a", "{task}");
+        assert_eq!(past["ended"]["reason"], "taken_over", "{task}");
+        assert_eq!(past["ended"]["by"]["session_id"], "ses_b", "{task}");
+        assert_eq!(past["ended"]["note"], reason, "{task}");
+        // The task's own history says who took it and why.
+        let notes: Vec<String> = task["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["note"].as_str().map(String::from))
+            .collect();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(reason) && n.contains("ses_a")),
+            "{notes:?}"
+        );
+    }
+
+    /// The owner says session A is gone; two takeovers act on that word. The
+    /// first replaces A; the second, late or retried, still names A and must
+    /// not evict the session that took the claim since.
+    #[tokio::test]
+    async fn a_late_takeover_does_not_evict_the_new_holder() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let replace_a = json!({ "takeover": true, "reason": "owner: A was killed",
+                                "holder_session_id": "ses_a" });
+        let first = claim_with(&store, &id, "ses_b", replace_a.clone()).await;
+        assert!(!first.starts_with("ERROR"), "{first}");
+        let before = stored_task(&store, &id).await;
+        assert_eq!(before["claim"]["holder"]["session_id"], "ses_b", "{before}");
+
+        let late = claim_with(&store, &id, "ses_c", replace_a).await;
+        assert!(late.starts_with("ERROR"), "{late}");
+        assert!(
+            late.contains("ses_b") && late.contains("ses_a"),
+            "names who holds it now and whom the takeover named: {late}"
+        );
+        let after = stored_task(&store, &id).await;
+        assert_eq!(after["claim"], before["claim"], "{after}");
+
+        // Naming no holder is refused too, and says which session to name.
+        let unnamed = claim_with(
+            &store,
+            &id,
+            "ses_c",
+            json!({ "takeover": true, "reason": "owner: B is gone" }),
+        )
+        .await;
+        assert!(unnamed.starts_with("ERROR"), "{unnamed}");
+        assert!(unnamed.contains("holder_session_id 'ses_b'"), "{unnamed}");
+        assert_eq!(stored_task(&store, &id).await["claim"], before["claim"]);
+    }
+
+    #[tokio::test]
+    async fn a_takeover_reason_is_redacted() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let took = claim_with(
+            &store,
+            &id,
+            "ses_b",
+            json!({ "takeover": true, "reason": format!("owner said so, token {secret}"),
+                    "holder_session_id": "ses_a" }),
+        )
+        .await;
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        assert!(!task.to_string().contains(secret), "{task}");
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+        // The reason survives with only the token replaced: the claim history
+        // and the task's own history keep the owner's explanation.
+        let kept = "owner said so, token [REDACTED:github_pat]";
+        let past = task["claim"]["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(past["ended"]["reason"], "taken_over", "{task}");
+        assert_eq!(past["ended"]["note"], kept, "{task}");
+        let last = task["history"].as_array().unwrap().last().unwrap();
+        assert!(
+            last["note"]
+                .as_str()
+                .is_some_and(|n| n.ends_with(&format!(": {kept})"))),
+            "{task}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_holder_changes_status() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        for status in ["open", "blocked"] {
+            let refused = update_with(
+                &store,
+                &id,
+                json!({ "session_id": "ses_b", "status": status, "note": "mine now" }),
+            )
+            .await;
+            assert!(refused.starts_with("ERROR"), "expected ERROR refusal");
+            assert!(refused.contains("ses_a"), "names the holder");
+            assert!(refused.contains("last seen"), "names last seen age");
+            assert!(
+                refused.contains("stale") && refused.contains("takeover"),
+                "names stale and takeover paths"
+            );
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["status"], "in_progress", "{task}");
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+        }
+        let blocked = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "status": "blocked", "note": "waits" }),
+        )
+        .await;
+        assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
+        assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+    }
+
+    #[tokio::test]
+    async fn anyone_may_add_a_note() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let before = stored_task(&store, &id).await;
+        let note = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "note": "seen it" }),
+        )
+        .await;
+        assert!(!note.starts_with("ERROR"), "expected non-ERROR reply");
+        // A same-status update is a note, not a change of status.
+        let same = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "note": "still going" }),
+        )
+        .await;
+        assert!(!same.starts_with("ERROR"), "expected non-ERROR reply");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"], before["claim"]["holder"], "{task}");
+        assert_eq!(
+            task["claim"]["seen_at"], before["claim"]["seen_at"],
+            "{task}"
+        );
+        let notes = history_notes(&task);
+        assert_eq!(
+            notes[notes.len() - 2..],
+            ["seen it", "still going"],
+            "{task}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_holder_completes() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let refused = complete_with(&store, &id, json!({ "session_id": "ses_b" }))
+            .await
+            .expect_err("another session may not complete");
+        assert!(refused.contains("ses_a"), "names the holder");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+
+        complete_with(&store, &id, json!({ "session_id": "ses_a" }))
+            .await
+            .expect("the holder completes");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "done", "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "completed", "{task}");
+    }
+
+    /// The shipped task agent works under its parent's session: it notes,
+    /// changes the status of and completes the tasks its parent claimed.
+    #[tokio::test]
+    async fn the_holders_subagent_completes() {
+        let store = store_with_namespace("MyProj").await;
+        let sub = |extra: Value| {
+            let mut args = json!({ "session_id": "ses_a", "agent_id": "agent_x" });
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            args
+        };
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let note = update_with(&store, &id, sub(json!({ "note": "step 3 of 5" }))).await;
+        assert!(!note.starts_with("ERROR"), "expected non-ERROR reply");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"], json!({ "session_id": "ses_a" }));
+        assert_eq!(
+            history_notes(&task).last().map(String::as_str),
+            Some("step 3 of 5"),
+            "{task}"
+        );
+        complete_with(&store, &id, sub(json!({})))
+            .await
+            .expect("the holder's subagent completes");
+        assert_eq!(stored_task(&store, &id).await["status"], "done");
+
+        let other = create_task(&store, "MyProj", "more work", 2).await;
+        claim_as(&store, &other, "ses_a").await;
+        let blocked = update_with(
+            &store,
+            &other,
+            sub(json!({ "status": "blocked", "note": "waits on CI" })),
+        )
+        .await;
+        assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
+        assert_eq!(stored_task(&store, &other).await["status"], "blocked");
+    }
+
+    /// An OpenCode subagent runs as a child session with an id of its own.
+    /// Sent as the plugin stamps it (the top session as session_id, the
+    /// child as agent_id), its status change and completion on its parent's
+    /// task pass the holder check; under the child's own id it is another
+    /// session.
+    #[tokio::test]
+    async fn an_opencode_child_session_stamped_as_its_parent_passes_the_holder_check() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_oc_top").await;
+        let own_id = json!({ "session_id": "ses_oc_child" });
+        let refused = complete_with(&store, &id, own_id.clone())
+            .await
+            .expect_err("under its own id the child is another session");
+        assert!(refused.contains("is held by"), "names holder refusal");
+        // The refusal names the holder's session: a takeover needs it.
+        assert!(
+            refused.contains("holder_session_id 'ses_oc_top'"),
+            "names holder_session_id"
+        );
+        let stamped = json!({ "session_id": "ses_oc_top", "agent_id": "ses_oc_child" });
+        complete_with(&store, &id, stamped.clone())
+            .await
+            .expect("the child session completes its parent's task");
+        assert_eq!(stored_task(&store, &id).await["status"], "done");
+
+        let other = create_task(&store, "MyProj", "more work", 2).await;
+        claim_as(&store, &other, "ses_oc_top").await;
+        let with_status = |mut args: Value| {
+            args["status"] = json!("blocked");
+            args["note"] = json!("waits on CI");
+            args
+        };
+        let refused = update_with(&store, &other, with_status(own_id)).await;
+        assert!(refused.contains("is held by"), "names holder refusal");
+        let blocked = update_with(&store, &other, with_status(stamped)).await;
+        assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
+        assert_eq!(stored_task(&store, &other).await["status"], "blocked");
+    }
+
+    #[tokio::test]
+    async fn a_call_without_a_session_is_unchanged() {
+        let store = store_with_namespace("MyProj").await;
+        for session in [None, Some(""), Some("unknown")] {
+            let with_session = |mut args: Value| {
+                if let Some(s) = session {
+                    args["session_id"] = json!(s);
+                }
+                args
+            };
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            let blocked = update_with(
+                &store,
+                &id,
+                with_session(json!({ "status": "blocked", "note": "waits" })),
+            )
+            .await;
+            assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
+            assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+
+            let id = create_task(&store, "MyProj", "other work", 2).await;
+            claim_as(&store, &id, "ses_a").await;
+            complete_with(&store, &id, with_session(json!({})))
+                .await
+                .expect("a call without a session completes");
+            assert_eq!(stored_task(&store, &id).await["status"], "done");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_legacy_claim_is_not_holder_checked() {
+        let store = store_with_namespace("MyProj").await;
+        let legacy = |t: &mut Value| {
+            t["status"] = json!("in_progress");
+            t["assignee"] = json!("agent-a");
+            t["session_id"] = json!("ses_a");
+            t["updated_at"] = stamp_secs_ago(10);
+        };
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        edit_task(&store, &id, legacy).await;
+        let blocked = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "blocked", "note": "x" }),
+        )
+        .await;
+        assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
+
+        let id = create_task(&store, "MyProj", "other work", 2).await;
+        edit_task(&store, &id, legacy).await;
+        assert!(stored_task(&store, &id).await["claim"].is_null());
+        complete_with(&store, &id, json!({ "session_id": "ses_b" }))
+            .await
+            .expect("a legacy claim keeps main's behavior");
     }
 
     #[tokio::test]
@@ -20426,7 +21181,9 @@ exit 0
 
     /// Concurrent update and completion of one task serialize on the claim
     /// lock: the completion always wins, the file never names the finished
-    /// task, and neither handler deadlocks.
+    /// task, and neither handler deadlocks. The completion carries the
+    /// winning holder's session, as a hooked call does, so the holder check
+    /// runs under the race.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_update_and_complete_leave_a_consistent_session_file() {
         let _env_guard = crate::daemon::project_root_env_test_lock();
@@ -20487,14 +21244,32 @@ exit 0
                     .await
                 })
             };
+            // The claim race settles first: the completion is stamped with a
+            // session, as every hooked call is, so it must be the winner's.
+            let (update_reply, claim_reply) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    (update.await.unwrap(), claim.await.unwrap())
+                })
+                .await
+                .expect("no handler deadlocked");
+            let winner = stored_task(&store, &id).await["claim"]["holder"]["session_id"]
+                .as_str()
+                .expect("one session won the claim")
+                .to_string();
+            let loser = if winner == "ses_update" {
+                "ses_claim"
+            } else {
+                "ses_update"
+            };
             let complete = {
                 let store = store.clone();
                 let root = root.path().to_path_buf();
                 let id = id.clone();
+                let winner = winner.clone();
                 tokio::spawn(async move {
                     handle_task_complete(
                         json!({
-                            "namespace": "MyProj", "id": id, "session_id": "ses_complete",
+                            "namespace": "MyProj", "id": id, "session_id": winner,
                             "reason": "the lesson was extracted",
                             "cwd": root.to_string_lossy()
                         }),
@@ -20506,17 +21281,35 @@ exit 0
                     .await
                 })
             };
-            let (update_reply, complete_reply, claim_reply) =
-                tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                    (
-                        update.await.unwrap(),
-                        complete.await.unwrap(),
-                        claim.await.unwrap(),
+            // The loser blocking the task races the completion: refused
+            // before it as not the holder, after it as done.
+            let block = {
+                let store = store.clone();
+                let root = root.path().to_path_buf();
+                let id = id.clone();
+                tokio::spawn(async move {
+                    handle_task_update(
+                        json!({
+                            "namespace": "MyProj", "id": id, "status": "blocked",
+                            "session_id": loser,
+                            "cwd": root.to_string_lossy()
+                        }),
+                        emb(),
+                        store,
                     )
+                    .await
+                })
+            };
+            let (complete_reply, block_reply) =
+                tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    (complete.await.unwrap(), block.await.unwrap())
                 })
                 .await
                 .expect("no handler deadlocked");
-
+            assert!(
+                block_reply.starts_with("ERROR"),
+                "iteration {iteration}: the loser may not block the winner's task: {block_reply}"
+            );
             assert!(
                 complete_reply.is_ok(),
                 "iteration {iteration}: completion must succeed: {complete_reply:?}"
@@ -22079,6 +22872,61 @@ exit 0
             status_of(&store, "MyProj", &id_inline).await,
             Status::InProgress
         );
+    }
+
+    /// J-6/J-12: content dedupe skips a retired duplicate and mints a fresh
+    /// active memory instead of reusing (or blocking on) the retired row.
+    #[tokio::test]
+    async fn task_complete_content_dedupe_skips_a_retired_duplicate_and_writes_a_fresh_active_memory(
+    ) {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        // A duplicate with the same canonical identity, retired by the kernel's
+        // tombstone marker. The store's own retirement filter does not read
+        // `retired`, so the handler's dedupe loop is the leg that must skip it.
+        let retired_id = put_decision(
+            &store,
+            "fact",
+            "the lesson of this work",
+            json!({ "retired": true }),
+        )
+        .await;
+
+        let reply = complete_with_lesson(&store, &id).await;
+        let extracted = reply["extracted_memory_ids"]
+            .as_array()
+            .expect("extracted ids");
+        assert_eq!(extracted.len(), 1, "{reply}");
+        let fresh_id = extracted[0].as_str().expect("fresh id").to_string();
+        assert_ne!(fresh_id, retired_id, "dedupe must not reuse a retired row");
+
+        let now = chrono::Utc::now().timestamp();
+        let (_, fresh) = store.get("MyProj", &fresh_id).await.unwrap().unwrap();
+        assert!(
+            !gate::is_retired(&fresh.metadata, now)
+                && !crate::store::ladybug::is_retired_at(&fresh.metadata, now),
+            "the fresh memory must be active: {:?}",
+            fresh.metadata
+        );
+        let (_, retired) = store.get("MyProj", &retired_id).await.unwrap().unwrap();
+        assert!(
+            gate::is_retired(&retired.metadata, now),
+            "the duplicate stays retired: {:?}",
+            retired.metadata
+        );
+
+        // Exactly one live fact carries the lesson: the skip did not resurrect
+        // the retired row.
+        let facts = store.list("MyProj", None, Some("fact")).await.unwrap();
+        let live: Vec<&str> = facts
+            .iter()
+            .filter(|m| m.payload.content == "the lesson of this work")
+            .filter(|m| !gate::is_retired(&m.payload.metadata, now))
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(live, vec![fresh_id.as_str()]);
     }
 
     /// Writes a decision row with the given metadata; returns its id.
@@ -27279,7 +28127,7 @@ exit 0
                 json!({
                     "id": id,
                     "namespace": "MyProj",
-                    "session_id": "sess-atomic-fault",
+                    "session_id": "ses_a",
                     "follow_up_tasks": [{"title": "should not exist"}],
                     "memory": { "content": "lesson" }
                 }),
@@ -27357,7 +28205,7 @@ exit 0
             json!({
                 "id": id,
                 "namespace": "MyProj",
-                "session_id": "sess-enrich",
+                "session_id": "ses_a",
                 "memory": {
                     "content": "govern the seeded file and a missing one",
                     "memory_type": "rule",
@@ -27439,12 +28287,12 @@ exit 0
         let id = create_task(&store, "MyProj", "done twice", 2).await;
         claim(&store, &id).await;
         handle_task_complete(
-            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson once"}}),
+            json!({"id": id, "namespace": "MyProj", "session_id":"ses_a", "memory":{"content":"lesson once"}}),
             Arc::new(StubEmbedder), store.clone(), None, Arc::new(crate::events::ThalamicBus::new(16)),
         ).await.unwrap();
         let before = store.list("MyProj", None, None).await.unwrap().len();
         let err = handle_task_complete(
-            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson twice"}, "follow_up_tasks":[{"title":"nope"}]}),
+            json!({"id": id, "namespace": "MyProj", "session_id":"ses_a", "memory":{"content":"lesson twice"}, "follow_up_tasks":[{"title":"nope"}]}),
             Arc::new(StubEmbedder), store.clone(), None, Arc::new(crate::events::ThalamicBus::new(16)),
         ).await.unwrap_err();
         assert!(err.contains("already done"), "{err}");
@@ -27461,7 +28309,7 @@ exit 0
 
         // Failed completion (pre-commit validation failure) leaves no writes.
         let err = handle_task_complete(
-            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":"not-an-object", "follow_up_tasks":[{"title":"old spec"}]}),
+            json!({"id": id, "namespace": "MyProj", "session_id":"ses_a", "memory":"not-an-object", "follow_up_tasks":[{"title":"old spec"}]}),
             Arc::new(StubEmbedder),
             inner.clone(),
             None,
@@ -27478,7 +28326,7 @@ exit 0
 
         // Retry with changed follow-up specs succeeds and creates exactly the new follow-ups.
         let reply = handle_task_complete(
-            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson"}, "follow_up_tasks":[{"title":"new spec A"},{"title":"new spec B"}]}),
+            json!({"id": id, "namespace": "MyProj", "session_id":"ses_a", "memory":{"content":"lesson"}, "follow_up_tasks":[{"title":"new spec A"},{"title":"new spec B"}]}),
             Arc::new(StubEmbedder),
             inner.clone(),
             None,
@@ -27530,7 +28378,7 @@ exit 0
         let (task, vec) = load_task(&store, "MyProj", &id).await.unwrap();
         // Complete legitimately first.
         handle_task_complete(
-            json!({"id": id, "namespace": "MyProj", "session_id":"s1", "memory":{"content":"lesson"}}),
+            json!({"id": id, "namespace": "MyProj", "session_id":"ses_a", "memory":{"content":"lesson"}}),
             Arc::new(StubEmbedder),
             store.clone(),
             None,
@@ -27631,7 +28479,7 @@ exit 0
             json!({
                 "id": id,
                 "namespace": "MyProj",
-                "session_id": "s1",
+                "session_id": "ses_a",
                 "resolution": "wont_do"
             }),
             Arc::new(StubEmbedder),
@@ -27649,7 +28497,7 @@ exit 0
             json!({
                 "id": id,
                 "namespace": "MyProj",
-                "session_id": "s1",
+                "session_id": "ses_a",
                 "resolution": "wont_do",
                 "reason": "duplicate of myproj-other"
             }),

@@ -609,7 +609,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_claim",
-                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
+                        "description": "Claim a task for this session (open -> in_progress). Refused while another live session holds it; a stale claim (no call from its holder for 60 minutes; for a claim made before claims were recorded, no task update for 60 minutes) is released and taken over. takeover: true with a reason and holder_session_id (the holding session, as the refusal names it) takes a live claim at once: use it only when the owner says the holding session is gone. A subagent of the holding session counts as the holder. A successful claim's reply (a refusal is an error and carries neither) lists the memories tied to the task in task_decisions and recent ruling notes from related tasks in related_rulings, as task_get does.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -617,6 +617,10 @@ async fn _with_watch(
                                 "namespace": { "type": "string", "description": "The exact project name." },
                                 "assignee": { "type": "string", "description": "Who is doing the work (the agent or operator name)." },
                                 "session_id": { "type": "string", "description": "Unique id of this session; the exclusivity check compares it against the holder's." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the subagent claims a task no one holds." },
+                                "takeover": { "type": "boolean", "description": "Take another session's live claim at once. Only on the owner's word, when the holding session is gone; needs reason. Defaults to false." },
+                                "reason": { "type": "string", "description": "Why the claim is taken over; recorded in the claim's history. Required with takeover." },
+                                "holder_session_id": { "type": "string", "description": "The session whose claim is taken over, as the refusal names it. Required with takeover: the takeover is refused if another session holds the claim by then." },
                                 "worktree": { "type": "string", "description": "Optional caller worktree path for strict push-gate scoping." },
                                 "branch": { "type": "string", "description": "Optional caller git branch for strict push-gate scoping." },
                                 "project_root": { "type": "string", "description": "Optional caller project root path used to capture worktree and branch scope." },
@@ -628,7 +632,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked), a note appended to history (the Breath prompt lands here), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -642,6 +646,7 @@ async fn _with_watch(
                                 "add_labels": { "type": "array", "items": { "type": "string" }, "description": "Labels to add without replacing the existing ones." },
                                 "blocked_by": { "type": "array", "items": { "type": "string" }, "description": "Replaces the blocker list outright (an empty array clears it)." },
                                 "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Recorded as the holder's agent only when the update claims a task no one holds (open -> in_progress)." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the update receipt." },
                             },
                             "required": ["id", "namespace"]
@@ -680,7 +685,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_complete",
-                        "description": "Finish a task (-> done). Lock 2: succeeds only when at least one memory is extracted from it first -- pass memory.content (what did this task teach?), link_memory_id, or write the extraction yourself with neurostrata_add_memory and metadata extracted_from: [id]. Otherwise it fails with -32603 naming both ways to comply.",
+                        "description": "Finish a task (-> done). While another session holds a live claim on the task, only that session (or its subagents) may finish it. Lock 2: succeeds only when at least one memory is extracted from it first -- pass memory.content (what did this task teach?), link_memory_id, or write the extraction yourself with neurostrata_add_memory and metadata extracted_from: [id]. Otherwise it fails with -32603 naming both ways to comply.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -6116,10 +6121,12 @@ async fn handle_add_memory(
         return rejection.to_string();
     }
 
-    // Caller-supplied exact_edge_targets must not suppress AC4 precheck.
-    // Only vault-sync sets this on its own rows.
+    // Caller-supplied exact_edge_targets/vault_source must not suppress AC4
+    // precheck or impersonate trusted vault provenance. Only the trusted
+    // internal vault-sync path may set these on its own rows.
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("exact_edge_targets");
+        obj.remove("vault_source");
     }
 
     if let Some(locations) = arguments.get("locations").and_then(|l| l.as_array()) {
@@ -7752,10 +7759,21 @@ async fn get_snapshot_reading(
             ));
         }
         if targets.declared > 0 {
-            findings.push(format!(
-                "  resolvable declared targets (older form): {}",
-                targets.declared
-            ));
+            let mut raw = targets.raw_declared_targets.clone();
+            raw.sort();
+            raw.truncate(3);
+            if raw.is_empty() {
+                findings.push(format!(
+                    "  resolvable declared targets (older form): {}",
+                    targets.declared
+                ));
+            } else {
+                findings.push(format!(
+                    "  resolvable declared targets (older form): {} (e.g. {})",
+                    targets.declared,
+                    raw.join(", ")
+                ));
+            }
         }
         if targets.orphaned > 0 {
             findings.push(format!(
@@ -12053,16 +12071,29 @@ async fn handle_supersede_memory(
     let mut carried: Vec<String> = Vec::new();
     let mut new_payload = old_payload.clone();
     new_payload.content = content.to_string();
-    // Caller-supplied exact_edge_targets must not suppress AC4 precheck.
-    // Preserve vault-synced rows' exact-edge marker; strip otherwise.
-    let preserve_exact_edge_targets = old_payload
-        .metadata
-        .get("vault_source")
-        .and_then(|v| v.as_bool())
-        == Some(true);
-    if !preserve_exact_edge_targets {
-        if let Some(obj) = new_payload.metadata.as_object_mut() {
+    // Caller-supplied exact_edge_targets/vault_source must not suppress AC4
+    // precheck or impersonate trusted vault provenance. Preserve exact-edge
+    // marker only for verified vault-synced rows AND only when the caller did
+    // not supply new edge targets/locations (a caller retarget supersede must
+    // be re-validated, so never carry exact_edge_targets forward then).
+    let caller_supplied_targets = arguments.get("locations").is_some()
+        || arguments.get("related_to").is_some()
+        || arguments.get("contained_by").is_some()
+        || arguments.get("governs").is_some()
+        || arguments.get("depends_on").is_some();
+    let preserve_exact_edge_targets = !caller_supplied_targets
+        && old_payload
+            .metadata
+            .get("vault_source")
+            .and_then(|v| v.as_bool())
+            == Some(true);
+    if let Some(obj) = new_payload.metadata.as_object_mut() {
+        if !preserve_exact_edge_targets {
             obj.remove("exact_edge_targets");
+        }
+        // vault_source is trusted provenance; never allow caller to inject it.
+        if !preserve_exact_edge_targets {
+            obj.remove("vault_source");
         }
     }
     // Locations follow the same wholesale semantics as the pointers below
@@ -18674,6 +18705,7 @@ mod tests {
             "multirelationprobe head body",
             serde_json::json!({
                 "exact_edge_targets": true,
+                "vault_source": true,
                 "related_to": ["shared-target"],
                 "depends_on": ["shared-target"]
             }),
@@ -22805,6 +22837,99 @@ mod tests {
         );
     }
 
+    /// J-6: supersede preserves exact-edge provenance only for an untouched
+    /// verified vault row; a caller retarget supersede strips it so AC4
+    /// re-validates the new targets.
+    #[tokio::test]
+    async fn supersede_preserves_vault_exact_edge_provenance_only_when_untouched() {
+        let (store, old_id) = store_with_one_rule("probe").await;
+        let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
+
+        // Promote the seeded row to a verified vault row.
+        let (vector, mut seeded) = store.get("probe", &old_id).await.unwrap().unwrap();
+        seeded.metadata["vault_source"] = serde_json::json!(true);
+        seeded.metadata["exact_edge_targets"] = serde_json::json!(true);
+        store
+            .upsert("probe", &old_id, vector, seeded)
+            .await
+            .unwrap();
+
+        // Preserve branch: no caller-supplied targets.
+        let reply = handle_supersede_memory(
+            serde_json::json!({ "id": old_id, "namespace": "probe", "content": "always use podman, clarified" }),
+            emb.clone(),
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "{}", reply);
+        let rows = store.list("probe", None, None).await.unwrap();
+        let kept = rows
+            .iter()
+            .find(|m| {
+                m.payload
+                    .metadata
+                    .get("supersedes")
+                    .and_then(|v| v.as_str())
+                    == Some(old_id.as_str())
+            })
+            .expect("successor row");
+        assert_eq!(
+            kept.payload.metadata.get("vault_source"),
+            Some(&serde_json::json!(true)),
+            "an untouched vault row keeps its provenance: {:?}",
+            kept.payload.metadata
+        );
+        assert_eq!(
+            kept.payload.metadata.get("exact_edge_targets"),
+            Some(&serde_json::json!(true)),
+            "an untouched vault row keeps exact-edge semantics: {:?}",
+            kept.payload.metadata
+        );
+        let kept_id = kept.id.clone();
+
+        // Strip branch: the caller supplies new edge targets, so the successor
+        // must be re-validated and cannot inherit exact-edge provenance.
+        let reply = handle_supersede_memory(
+            serde_json::json!({
+                "id": kept_id,
+                "namespace": "probe",
+                "content": "always use podman, retargeted",
+                "governs": ["probe::src/elsewhere.rs"]
+            }),
+            emb,
+            store.clone(),
+            quiet_bus(),
+        )
+        .await;
+        assert!(reply.starts_with("Superseded"), "{}", reply);
+        let rows = store.list("probe", None, None).await.unwrap();
+        let retargeted = rows
+            .iter()
+            .find(|m| {
+                m.payload
+                    .metadata
+                    .get("supersedes")
+                    .and_then(|v| v.as_str())
+                    == Some(kept_id.as_str())
+            })
+            .expect("retargeted successor");
+        assert!(
+            retargeted.payload.metadata.get("vault_source").is_none(),
+            "a caller retarget must not keep vault provenance: {:?}",
+            retargeted.payload.metadata
+        );
+        assert!(
+            retargeted
+                .payload
+                .metadata
+                .get("exact_edge_targets")
+                .is_none(),
+            "a caller retarget must not keep exact-edge semantics: {:?}",
+            retargeted.payload.metadata
+        );
+    }
+
     // ── Task 3a: non-object metadata rejection ─────────────────────────
 
     #[tokio::test]
@@ -22866,7 +22991,8 @@ mod tests {
                 "namespace": "probe",
                 "metadata": {
                     "governs": ["probe::src/lib.rs"],
-                    "exact_edge_targets": true
+                    "exact_edge_targets": true,
+                    "vault_source": true
                 }
             }),
             Arc::new(StubEmbedder),
@@ -22889,19 +23015,20 @@ mod tests {
             "caller-supplied exact_edge_targets must be stripped: {:?}",
             saved.metadata
         );
+        assert!(
+            saved.metadata.get("vault_source").is_none(),
+            "caller-supplied vault_source must be stripped: {:?}",
+            saved.metadata
+        );
 
         let all = store.list("probe", None, None).await.unwrap();
         let targets = crate::diagnostic::classify::classify_namespace_targets("probe", &all);
-        // Caller flag stripped; system may materialize the edge itself, but the
-        // target must never be misclassified as orphaned/lost by AC4.
+        // Caller flags stripped, so the plain target resolves to the ingested
+        // generation node: materialized, never declared (fixable) or orphaned.
         assert_eq!(
-            targets.orphaned, 0,
-            "must not be misclassified orphaned: {:?}",
-            targets
-        );
-        assert!(
-            targets.declared == 1 || targets.materialized == 1,
-            "AC4 must catch target (declared or system-materialized), not lose it: {:?}",
+            (targets.materialized, targets.declared, targets.orphaned),
+            (1, 0, 0),
+            "AC4 must classify the resolvable plain target as materialized, not lose it: {:?}",
             targets
         );
     }
@@ -29123,7 +29250,7 @@ mod tests {
         let vec2 = Arc::new(StubEmbedder).embed("governs x").await.unwrap();
         store.upsert("ns", "rule-1", vec2, rule).await.unwrap();
 
-        let text = handle_get_snapshot(serde_json::json!({ "namespace": "ns" }), store)
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "ns" }), store.clone())
             .await
             .expect("snapshot");
         assert!(
@@ -29133,6 +29260,38 @@ mod tests {
         assert!(
             !text.contains("declared targets matching nothing"),
             "plain stored target must not be reported as missing: {text}"
+        );
+
+        // Positive control: a genuinely orphaned reference in another
+        // namespace MUST be reported, so the absence assertions above cannot
+        // pass vacuously because the doctor never rendered.
+        store.init("ns2").await.expect("create second namespace");
+        let orphan = crate::traits::MemoryPayload {
+            content: "governs nothing".to_string(),
+            user_id: "agent".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({ "governs": ["other-ns::src/not-ingested.rs"] }),
+        };
+        let vec3 = Arc::new(StubEmbedder)
+            .embed("governs nothing")
+            .await
+            .unwrap();
+        store
+            .upsert("ns2", "rule-orphan", vec3, orphan)
+            .await
+            .unwrap();
+
+        let text = handle_get_snapshot(serde_json::json!({ "namespace": "ns2" }), store)
+            .await
+            .expect("snapshot");
+        assert!(
+            text.contains(
+                "declared targets matching nothing: 1 (e.g. other-ns::src/not-ingested.rs)"
+            ),
+            "the doctor must report the real orphan: {text}"
         );
     }
 
