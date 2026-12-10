@@ -4764,6 +4764,85 @@ mod tests {
         );
     }
 
+    /// #698 F2: the legacy-v1 strip is enforced at the gate, not only in the
+    /// disposition. A record carrying ordering metadata under a v1 signature
+    /// (the payload never covered those fields) must reach apply with both
+    /// fields gone; deleting the two strip lines leaves this test red.
+    #[test]
+    fn pre_apply_gate_strips_unauthenticated_ordering_metadata_from_a_legacy_v1_record() {
+        use crate::synaptic_mesh::record::AppliedOrigin;
+
+        /// The v1 payload as an older peer reconstructed it: the record minus
+        /// the ordering fields (and the scheme stamp, which did not exist
+        /// then). Deliberately local, so the test pins the legacy definition
+        /// instead of trusting the helper that implements it.
+        fn stripped(record: &MeshRecord) -> Value {
+            let mut value = serde_json::to_value(record).unwrap();
+            let object = value.as_object_mut().unwrap();
+            object.remove("bus_generation");
+            object.remove("applied_origins");
+            object.remove("signature_scheme");
+            value
+        }
+
+        let id = Uuid::new_v4();
+        let mut record = bundle_record(simple_rule(id, "legacy v1 rule"));
+        // Ordering metadata a peer could attach: the v1 payload strips it, so
+        // the signature says nothing about it.
+        record.bus_generation = Some(7);
+        record
+            .applied_origins
+            .insert(7, AppliedOrigin::new(42, 1_700_000_000));
+        let key_dir = scratch("legacy-v1-strip-key");
+        let key_path = key_dir.join("signing.key");
+        let (pkey, did, pubkey) = crate::did::load_or_generate_keypair(&key_path).unwrap();
+        record.signer_did = Some(did);
+        record.public_key = Some(hex::encode(&pubkey));
+        let payload = crate::did::canonical_signing_bytes(&stripped(&record)).unwrap();
+        let signature = crate::did::sign(&payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&signature));
+        record.signature_scheme = None;
+        let epoch = record.origin_mesh_epoch;
+        let signers = vec![signer_entry_for(&record)];
+
+        let mut report = ApplyReport {
+            applied: 0,
+            skipped_update_id: 0,
+            ignored: Vec::new(),
+            full_tree: false,
+            head: String::new(),
+            applied_ids: Vec::new(),
+            conflicted: 0,
+            conflicted_ids: Vec::new(),
+            combinations: Vec::new(),
+            verified_signed: 0,
+            rdf_only_verified: 0,
+            legacy_v1_verified: 0,
+            unsigned_accepted: 0,
+            signature_rejected: 0,
+            unauthorized_signer: 0,
+        };
+        let (gated, disposition) = pre_apply_gate(
+            Ok((record, None)),
+            epoch,
+            &signers,
+            "probe/legacy.json",
+            &mut report,
+        )
+        .expect("a legacy v1 record passes the gate");
+
+        assert_eq!(disposition, SignatureDisposition::VerifiedLegacyV1);
+        assert_eq!(report.legacy_v1_verified, 1, "report: {report:?}");
+        assert!(
+            gated.bus_generation.is_none(),
+            "the unauthenticated generation is disregarded"
+        );
+        assert!(
+            gated.applied_origins.is_empty(),
+            "the unauthenticated watermark is disregarded"
+        );
+    }
+
     /// T2 (control): a legacy RDF-signed record whose content is altered
     /// after signing — with its RDF projection altered to match, as a
     /// tampered record on the wire would carry — fails BOTH payload

@@ -20,7 +20,10 @@ pub async fn normalize_and_precheck_namespace(
     // failed read blocks instead of falling back (#632). Read active_generations
     // before and after list() and retry if a concurrent ingest publication
     // flipped a pointer between the two reads.
-    let (memories, active_generations) = loop {
+    const MAX_GENERATION_BRACKET_ATTEMPTS: usize = 8;
+    let mut memories = None;
+    let mut active_generations = None;
+    for _ in 0..MAX_GENERATION_BRACKET_ATTEMPTS {
         let gen_before = store
             .active_generations(namespace)
             .await
@@ -34,7 +37,18 @@ pub async fn normalize_and_precheck_namespace(
             .await
             .map_err(|e| e.to_string())?;
         if gen_before == gen_after {
-            break (rows, gen_after);
+            memories = Some(rows);
+            active_generations = Some(gen_after);
+            break;
+        }
+    }
+    let (memories, active_generations) = match (memories, active_generations) {
+        (Some(rows), Some(gens)) => (rows, gens),
+        _ => {
+            return Err(format!(
+                "generation set unstable for namespace '{namespace}': \
+                 active_generations changed across list() after {MAX_GENERATION_BRACKET_ATTEMPTS} attempts"
+            ));
         }
     };
     let summary = crate::diagnostic::classify::classify_namespace_targets(
@@ -162,6 +176,43 @@ mod tests {
         assert_eq!(
             rule.metadata["governs"],
             serde_json::json!(["ns::missing/src/x.rs"])
+        );
+    }
+
+    /// #700: a generation-pointer flip between the before/after reads retries;
+    /// when the set stabilizes, precheck succeeds with the stable set.
+    #[tokio::test]
+    async fn precheck_retries_when_generation_set_flips_then_stabilizes() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generations_seq(vec![
+            std::collections::HashSet::from([1_u64]),
+            std::collections::HashSet::from([2_u64]), // flip
+            std::collections::HashSet::from([2_u64]),
+            std::collections::HashSet::from([2_u64]), // stable
+        ]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        assert_eq!(normalize_and_precheck_namespace(store, "ns").await, Ok(()));
+    }
+
+    /// #700: a never-stable generation set must fail closed with a bounded,
+    /// distinct error (no infinite retry).
+    #[tokio::test]
+    async fn precheck_generation_set_unstable_returns_bounded_error() {
+        let mock = crate::guard::testkit::MockStore::new();
+        // Alternating sets: every before/after pair differs, forever.
+        let mut seq = Vec::new();
+        for _ in 0..20 {
+            seq.push(std::collections::HashSet::from([1_u64]));
+            seq.push(std::collections::HashSet::from([2_u64]));
+        }
+        mock.set_active_generations_seq(seq);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        let err = normalize_and_precheck_namespace(store, "ns")
+            .await
+            .expect_err("unstable generation set must fail closed");
+        assert!(
+            err.contains("generation set unstable"),
+            "expected distinct unstable-generation error, got: {err}"
         );
     }
 }

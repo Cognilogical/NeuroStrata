@@ -511,6 +511,48 @@ mod tests {
         );
     }
 
+    /// The discriminator's ambiguous keys: `id`, `version` and `status` also
+    /// appear on non-guard payloads, so a `rule` row carrying ONLY one of them
+    /// is no proof of a guard rule. It is dropped through the logged
+    /// corrupt-rule path, never offered as a candidate, and a complete guard
+    /// row remains the only candidate.
+    #[tokio::test]
+    async fn a_rule_row_with_only_an_ambiguous_guard_key_is_not_a_candidate() {
+        use crate::guard::testkit::MockStore;
+        let store: Arc<dyn VectorStore> = Arc::new(MockStore::new());
+        for (i, key) in ["id", "version", "status"].iter().enumerate() {
+            let value = if *key == "version" {
+                json!(1)
+            } else {
+                json!("x")
+            };
+            let mut metadata = serde_json::Map::new();
+            metadata.insert((*key).to_string(), value);
+            seed(
+                &store,
+                "guard",
+                &format!("ambiguous-{i}"),
+                "rule",
+                serde_json::Value::Object(metadata),
+            )
+            .await;
+        }
+        seed(&store, "guard", "plain", "rule", json!({})).await;
+        seed(
+            &store,
+            "guard",
+            "full",
+            "rule",
+            guard_fields("full", "docker"),
+        )
+        .await;
+        assert_eq!(
+            candidates(store, "guard").await,
+            vec!["full".to_string()],
+            "only a complete guard row is a candidate"
+        );
+    }
+
     /// Rows the replaced `search` call dropped before it could return them
     /// stay out: a retired rule must not start firing because the guard now
     /// lists instead of searching.

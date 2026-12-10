@@ -221,13 +221,23 @@ fn relative_parts(raw: &str) -> Vec<String> {
 /// components with `.` and `..` collapsed, since [`relative_lexical`] reads
 /// `\` as a separator on every host.
 pub fn below_root<'a>(path: &'a Path, root: &Path) -> Option<std::borrow::Cow<'a, Path>> {
+    // Stage 1: the lexical gate decides containment, reading both spellings
+    // with `/` and `\` as separators on every host.
     let rel = relative_lexical(&path.to_string_lossy(), &root.to_string_lossy())?;
+    // Stage 2: when the spellings already prefix component by component,
+    // keep the caller's own bytes (a `\` inside a file name stays part of it).
     if let Ok(rest) = path.strip_prefix(root) {
         return Some(std::borrow::Cow::Borrowed(rest));
     }
+    // Stage 2 (Windows): the lexical remainder is already in the host's
+    // separator form, so no host round-trip is needed.
     if cfg!(windows) {
         return Some(std::borrow::Cow::Owned(PathBuf::from(rel)));
     }
+    // Stage 3 (non-Windows): the root may have been spelled with `..`
+    // (`repo/src/..`), which only the host's own component collapse can line
+    // up. The lexical gate above already proved containment, so this cannot
+    // escape the root; it only recovers the relative part.
     collapse_host_components(path)
         .strip_prefix(collapse_host_components(root))
         .ok()
