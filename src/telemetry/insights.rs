@@ -1181,7 +1181,7 @@ pub async fn execute_insights(
     let namespace = crate::server::resolve_namespace(store, &request.namespace).await;
     let action = request.action.trim().to_ascii_lowercase();
     let principal = resolve_principal(
-        trusted_principal.unwrap_or(&crate::rebac::current_authenticated_principal()),
+        trusted_principal.unwrap_or(&crate::server::current_authenticated_principal()),
         request.principal.as_deref(),
     );
 

@@ -82,7 +82,10 @@ pub fn validate_rdf_with_ontobug(
         .into_iter()
         .map(|finding| ShaclViolation {
             field: normalize_ontobug_field_for_focus(
-                &finding.path.clone().unwrap_or_else(|| finding.focus.clone()),
+                &finding
+                    .path
+                    .clone()
+                    .unwrap_or_else(|| finding.focus.clone()),
                 Some(&finding.focus),
             ),
             why: finding
@@ -220,10 +223,7 @@ fn emit_f64(triples: &mut Vec<String>, pred: &str, value: f64) {
         // Shortest round-trip form (Rust's f64 Display), not a fixed
         // six-decimal truncation: a fixed width silently rounds custom values
         // and makes the projected graph disagree with the payload (#672 P3-7).
-        triples.push(format!(
-            "ns:focus ns:{} \"{}\"^^xsd:decimal .",
-            pred, value
-        ));
+        triples.push(format!("ns:focus ns:{} \"{}\"^^xsd:decimal .", pred, value));
     }
 }
 fn emit_bool(triples: &mut Vec<String>, pred: &str, value: bool) {
@@ -237,23 +237,19 @@ fn emit_bool(triples: &mut Vec<String>, pred: &str, value: bool) {
 /// Emit a JSON number on an arbitrary subject node without silently dropping
 /// values that do not fit i64/u64 (they degrade to xsd:decimal, which a shape
 /// can reject) (#672 P3-8).
-fn emit_node_number(triples: &mut Vec<String>, subject: &str, pred: &str, value: &serde_json::Number) {
+fn emit_node_number(
+    triples: &mut Vec<String>,
+    subject: &str,
+    pred: &str,
+    value: &serde_json::Number,
+) {
     if let Some(i) = value.as_i64() {
-        triples.push(format!(
-            "{} ns:{} \"{}\"^^xsd:integer .",
-            subject, pred, i
-        ));
+        triples.push(format!("{} ns:{} \"{}\"^^xsd:integer .", subject, pred, i));
     } else if let Some(u) = value.as_u64() {
-        triples.push(format!(
-            "{} ns:{} \"{}\"^^xsd:integer .",
-            subject, pred, u
-        ));
+        triples.push(format!("{} ns:{} \"{}\"^^xsd:integer .", subject, pred, u));
     } else if let Some(f) = value.as_f64() {
         if f.is_finite() {
-            triples.push(format!(
-                "{} ns:{} \"{}\"^^xsd:decimal .",
-                subject, pred, f
-            ));
+            triples.push(format!("{} ns:{} \"{}\"^^xsd:decimal .", subject, pred, f));
         } else {
             triples.push(format!(
                 "{} ns:projectionDropped {} .",
@@ -279,19 +275,16 @@ fn emit_node_number(triples: &mut Vec<String>, subject: &str, pred: &str, value:
 /// [`normalize_ontobug_field_for_focus`]. Already-normalized labels and core
 /// payload fields are returned unchanged, so the function is idempotent.
 ///
-/// Unknown field names are intentionally passed through unchanged so
-/// custom-shape fields are preserved (rejecting/renaming them would silently
-/// drop signal); callers treat the returned value as an opaque field label.
+/// Unknown field names keep their signal but shed any IRI prefix: the local
+/// name is returned, never a raw `<scheme:...>` string, so a custom-shape field
+/// reads as an opaque label instead of leaking transport syntax (#672 P3-4).
 pub fn normalize_ontobug_field(raw_field: &str) -> String {
     normalize_ontobug_field_for_focus(raw_field, None)
 }
 
 fn field_local_name(raw: &str) -> &str {
     let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
-    trimmed
-        .rsplit(['#', '/', ':'])
-        .next()
-        .unwrap_or(trimmed)
+    trimmed.rsplit(['#', '/', ':']).next().unwrap_or(trimmed)
 }
 
 /// Context-aware form of [`normalize_ontobug_field`]. `focus` is the SHACL
@@ -352,7 +345,7 @@ pub fn normalize_ontobug_field_for_focus(raw_field: &str, focus: Option<&str>) -
         }
         "topology" | "attempt" => format!("metadata.{f}"),
         _ if DEDICATED.contains(&f) => format!("metadata.{f}"),
-        _ => raw_field.to_string(),
+        _ => f.to_string(),
     }
 }
 
@@ -551,11 +544,9 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
                     continue;
                 }
                 match v {
-                    Value::String(s) => triples.push(format!(
-                        "ns:attempt_node ns:{} {} .",
-                        k,
-                        ttl_string(s)
-                    )),
+                    Value::String(s) => {
+                        triples.push(format!("ns:attempt_node ns:{} {} .", k, ttl_string(s)))
+                    }
                     Value::Bool(b) => triples.push(format!(
                         "ns:attempt_node ns:{} \"{}\"^^xsd:boolean .",
                         k,
@@ -622,11 +613,7 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
                         // vanishing from the validation input (#672 P3-8).
                         triples.push(format!("{} ns:{} \"{}\"^^xsd:decimal .", node, pred, n));
                     } else if o.get(k).is_some() {
-                        triples.push(format!(
-                            "{} ns:projectionDropped {} .",
-                            node,
-                            ttl_string(k)
-                        ));
+                        triples.push(format!("{} ns:projectionDropped {} .", node, ttl_string(k)));
                     }
                 }
             }
@@ -682,6 +669,15 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
                 Value::Null | Value::Object(_) => drop_marker(&mut triples),
             }
         }
+    } else if !payload.metadata.is_null() {
+        // Non-object metadata cannot be projected as `ns:metadata` (the shapes
+        // require a blank node or IRI), but skipping it silently also skipped
+        // W3C validation for the entire payload (#672 P2-7). Project the raw
+        // JSON under a distinct predicate so shapes still see the value.
+        triples.push(format!(
+            "ns:focus ns:metadataRaw {} .",
+            ttl_string(&payload.metadata.to_string())
+        ));
     }
 
     triples.join("\n") + "\n"
@@ -1185,7 +1181,9 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
     // W3C SHACL (embedded shapes) over projected Turtle. Fail closed on runtime error.
     // Embedded shapes are compile-time constants; TTL is cached once per process.
     // Validation still runs per call because ontobug parses shapes from TTL input.
-    if payload.metadata.is_object() || payload.metadata.is_null() {
+    // Runs for every metadata value: non-object metadata is projected as
+    // `ns:metadataRaw`, so a bare string/array cannot skip validation (#672 P2-7).
+    {
         let data_ttl = project_memory_payload_to_turtle(payload);
         for (name, shape_ttl) in embedded_ttl_shapes() {
             match validate_rdf_with_ontobug(&data_ttl, shape_ttl) {
@@ -1721,26 +1719,38 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
-    fn ttl_string_escapes_all_c0_controls() {
+    fn ttl_string_escapes_all_c0_c1_controls_and_del() {
         let mut s = String::new();
         for b in 0u8..=0x1F {
             s.push(b as char);
         }
         s.push('\u{7F}');
+        for b in 0x80u8..=0x9F {
+            s.push(b as char);
+        }
         let out = super::ttl_string(&s);
-        // No raw C0 control chars should remain inside the quoted string.
+        // No raw control char should remain inside the quoted string; the
+        // named C0 escapes (\n, \r, \t) are the only allowed representation.
         let inner = &out[1..out.len() - 1];
-        for b in 0u8..=0x1F {
-            let c = b as char;
+        for c in (0u8..=0x1F)
+            .map(|b| b as char)
+            .chain([char::from(0x7F)])
+            .chain((0x80u8..=0x9F).map(|b| b as char))
+        {
             if c == '\n' || c == '\r' || c == '\t' {
                 continue;
             }
-            assert!(!inner.contains(c), "raw control U+{b:04X} remained: {out}");
+            assert!(
+                !inner.contains(c),
+                "raw control U+{:04X} remained: {out}",
+                c as u32
+            );
         }
-        assert!(!inner.contains('\u{7F}'));
         assert!(out.contains("\\u0000"));
         assert!(out.contains("\\u001F"));
         assert!(out.contains("\\u007F"));
+        assert!(out.contains("\\u0080"));
+        assert!(out.contains("\\u009F"));
     }
 
     #[test]
@@ -1766,6 +1776,217 @@ ns:CriticalityShape a sh:NodeShape ;
             !v.iter()
                 .any(|x| x.field.contains("source") || x.field.contains("enforcement")),
             "{v:?}"
+        );
+    }
+
+    #[test]
+    fn normalize_ontobug_field_is_focus_aware_and_idempotent() {
+        // Same local predicate, different focus nodes: the task status must not
+        // be confused with a free custom `status` key on the memory focus.
+        assert_eq!(
+            normalize_ontobug_field_for_focus("ns:status", Some("ns:task_node")),
+            "metadata.task.status"
+        );
+        assert_eq!(
+            normalize_ontobug_field_for_focus("ns:status", Some("ns:focus")),
+            "metadata.status"
+        );
+        assert_eq!(
+            normalize_ontobug_field_for_focus("ns:status", None),
+            "metadata.status"
+        );
+        assert_eq!(
+            normalize_ontobug_field_for_focus(
+                "<https://neurostrata.org/vocab#component>",
+                Some("ns:topology_node")
+            ),
+            "metadata.topology.component"
+        );
+        // Already-normalized labels survive re-normalization unchanged.
+        for label in ["metadata.task.status", "metadata.domain", "content"] {
+            assert_eq!(normalize_ontobug_field(label), label);
+        }
+    }
+
+    #[test]
+    fn normalize_ontobug_field_returns_local_name_for_unknown_iri() {
+        assert_eq!(
+            normalize_ontobug_field("<https://example.com/vocab#customThing>"),
+            "customThing"
+        );
+        assert_eq!(
+            normalize_ontobug_field("https://example.com/vocab#customThing"),
+            "customThing"
+        );
+        assert_eq!(normalize_ontobug_field("plainKey"), "plainKey");
+    }
+
+    #[test]
+    fn validate_rdf_with_ontobug_attributes_task_status_to_focus_node() {
+        let shapes = r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:StatusShape a sh:NodeShape ;
+    sh:targetNode ns:task_node ;
+    sh:property [ sh:path ns:status ; sh:in ( "open" ) ] .
+"#;
+        let data = r#"
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:focus a ns:Task .
+ns:focus ns:task ns:task_node .
+ns:task_node ns:status "bogus" .
+"#;
+        let violations = validate_rdf_with_ontobug(data, shapes).expect("shapes must parse");
+        assert!(
+            violations.iter().any(|v| v.field == "metadata.task.status"),
+            "task-node status must normalize to metadata.task.status: {violations:?}"
+        );
+        assert!(
+            !violations.iter().any(|v| v.field == "metadata.status"),
+            "must not be re-attributed to the memory-level status key: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn project_memory_payload_to_turtle_projects_dotted_operator_keys() {
+        let payload = payload_with_metadata(json!({
+            "retry.budget": 3,
+            "trailing.dot.": "x",
+        }));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("ns:retry.budget \"3\"^^xsd:integer"),
+            "dotted key must be projected: {ttl}"
+        );
+        assert!(
+            ttl.contains("ns:projectionDropped \"trailing.dot.\""),
+            "a key that cannot be a local part must be marked, not dropped silently: {ttl}"
+        );
+    }
+
+    /// #672 N-C3: one custom dotted key flows through the generic projection
+    /// into `emit_f64` (shortest round-trip) and through
+    /// `normalize_ontobug_field_for_focus` unchanged, proving the field fixes
+    /// compose on the same key rather than each covering a different one.
+    #[test]
+    fn generic_projection_composes_dotted_key_normalize_and_shortest_f64() {
+        let payload = payload_with_metadata(json!({ "retry.budget": 0.1 }));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("ns:retry.budget \"0.1\"^^xsd:decimal"),
+            "dotted key must reach emit_f64 with the shortest round-trip form: {ttl}"
+        );
+        assert!(
+            !ttl.contains("0.100000"),
+            "fixed six-decimal truncation must not return: {ttl}"
+        );
+        assert_eq!(
+            normalize_ontobug_field_for_focus("ns:retry.budget", None),
+            "retry.budget",
+            "a dotted custom predicate must keep its full local name"
+        );
+    }
+
+    #[test]
+    fn project_memory_payload_to_turtle_marks_unprojectable_values() {
+        let payload = payload_with_metadata(json!({
+            "obj": {"a": 1},
+            "nil": null,
+            "mixed": ["ok", 2],
+        }));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        for needle in [
+            "ns:projectionDropped \"obj\"",
+            "ns:projectionDropped \"nil\"",
+            "ns:projectionDropped \"mixed\"",
+            "ns:mixed \"ok\"",
+        ] {
+            assert!(ttl.contains(needle), "projection missing {needle}: {ttl}");
+        }
+    }
+
+    #[test]
+    fn project_memory_payload_to_turtle_core_metadata_keys_cannot_spoof_core_predicates() {
+        let payload = MemoryPayload {
+            content: "real".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "src/lib.rs".to_string(),
+            location_lines: "1-2".to_string(),
+            metadata: json!({
+                "content": "spoof",
+                "user_id": "spoof",
+                "memory_type": "spoof",
+                "location": "spoof",
+                "metadata": "spoof",
+            }),
+        };
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            !ttl.contains("spoof"),
+            "core-named metadata keys must not be re-projected as ns:<key>: {ttl}"
+        );
+    }
+
+    #[test]
+    fn project_memory_payload_to_turtle_attempt_emits_scalar_fields() {
+        let payload = payload_with_metadata(json!({
+            "attempt": {
+                "step": "parse",
+                "count": 2,
+                "ratio": 0.5,
+                "ok": true,
+                "tags": ["a", "b"],
+                "bad": null,
+            }
+        }));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        for needle in [
+            "ns:attempt_node ns:step \"parse\"",
+            "ns:attempt_node ns:count \"2\"^^xsd:integer",
+            "ns:attempt_node ns:ratio \"0.5\"^^xsd:decimal",
+            "ns:attempt_node ns:ok \"true\"^^xsd:boolean",
+            "ns:attempt_node ns:tags \"a\"",
+            "ns:attempt_node ns:tags \"b\"",
+            "ns:attempt_node ns:projectionDropped \"bad\"",
+        ] {
+            assert!(
+                ttl.contains(needle),
+                "attempt projection missing {needle}: {ttl}"
+            );
+        }
+    }
+
+    #[test]
+    fn project_memory_payload_to_turtle_emits_shortest_round_trip_f64() {
+        let payload = payload_with_metadata(json!({"ratio": 0.1234567890123}));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("ns:ratio \"0.1234567890123\"^^xsd:decimal"),
+            "f64 must round-trip exactly: {ttl}"
+        );
+        assert!(
+            !ttl.contains("0.123457"),
+            "fixed six-decimal truncation must be gone: {ttl}"
+        );
+    }
+
+    #[test]
+    fn project_memory_payload_to_turtle_projects_non_object_metadata_as_raw() {
+        let payload = payload_with_metadata(json!("bare-string"));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        // The raw arm carries the JSON encoding of the value, so a bare string
+        // is projected with its JSON quotes escaped into the Turtle literal.
+        assert!(
+            ttl.contains("ns:metadataRaw \"\\\"bare-string\\\"\""),
+            "{ttl}"
+        );
+        let payload = payload_with_metadata(json!([1, 2]));
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("ns:metadataRaw \"[1,2]\""),
+            "array metadata must be projected, not silently skipped: {ttl}"
         );
     }
 }
