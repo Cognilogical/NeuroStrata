@@ -5994,8 +5994,11 @@ pub async fn record_tool_receipt(
                         agent_id: None,
                     };
                     let own = resolve::active_task_for(&rows, &caller, is_active);
-                    if let Some(row) = own.filter(|r| resolve::renewal_due(r, &caller, now)) {
-                        resolve::renew_seen_at(store, &ns, &row.id, session_id, now).await;
+                    if let Some(row) = own.filter(|r| resolve::renewal_due(r, &caller, now, true)) {
+                        resolve::renew_seen_at(
+                            store, &ns, &row.id, session_id, now, worktree, true,
+                        )
+                        .await;
                     }
                     own.map(|r| r.id.clone())
                 }
