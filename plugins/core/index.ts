@@ -6873,14 +6873,14 @@ function giveBackKey(namespace: string, session: TouchSession): string {
   return `${namespace}\u0000${JSON.stringify(session)}`
 }
 
-function keepFailedGiveBack(
-  namespace: string,
-  session: TouchSession,
+/** Adds `requests` to `map`'s list for `key`, once each, newest kept. */
+function appendBounded(
+  map: Map<string, string[]>,
+  key: string,
   requests: string[]
 ): void {
-  const key = giveBackKey(namespace, session)
-  const kept = [...(failedGiveBacks.get(key) ?? []), ...requests]
-  failedGiveBacks.set(key, [...new Set(kept)].slice(-FAILED_GIVE_BACKS_MAX))
+  const kept = [...(map.get(key) ?? []), ...requests]
+  map.set(key, [...new Set(kept)].slice(-FAILED_GIVE_BACKS_MAX))
 }
 
 /** Gives `requests` back; on failure they are kept for the next call. */
@@ -6899,7 +6899,7 @@ async function giveBackRequests(
       forget_request: requests
     })
   } catch {
-    keepFailedGiveBack(namespace, session, requests)
+    appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests)
   }
 }
 
