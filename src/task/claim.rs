@@ -536,13 +536,15 @@ pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a st
 /// The holder check on a status change (`task_update`) and on `task_complete`:
 /// the refusal text when `caller_session` may not change `task`'s status,
 /// else `None`. The message names the holder, when it was last seen, and both
-/// ways forward. Only an in-progress task is held, as the claim view shows it.
+/// ways forward. A live claim protects its holder on every status (#678); an
+/// unclaimed non-in-progress row keeps main's behavior.
 pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -> Option<String> {
     let read = read_claim(task);
-    let state = if task.get("status").and_then(Value::as_str) == Some("in_progress") {
-        liveness(read.as_ref(), updated_at_of(Some(task), now), now)
-    } else {
-        KernelClaimState::Stale
+    let in_progress = task.get("status").and_then(Value::as_str) == Some("in_progress");
+    let state = match read.as_ref() {
+        Some(_) => liveness(read.as_ref(), updated_at_of(Some(task), now), now),
+        None if in_progress => liveness(None, updated_at_of(Some(task), now), now),
+        None => KernelClaimState::Stale,
     };
     let allowed = may_change_status(
         is_session(caller_session),
@@ -568,13 +570,11 @@ pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -
         .and_then(|t| age_of_timestamp(t, now))
         .unwrap_or(0);
     Some(format!(
-        "is held by {} (session '{}'{}), last seen {}s ago: only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason and holder_session_id '{}'.",
+        "is held by {}{} (last seen {}s ago): only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder session id.",
         legacy_view(task).assignee.unwrap_or("unknown"),
-        c.holder.session_id,
         agent,
         seen,
-        STALE_AFTER_SECS / 60,
-        c.holder.session_id
+        STALE_AFTER_SECS / 60
     ))
 }
 

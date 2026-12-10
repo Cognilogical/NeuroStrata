@@ -433,17 +433,17 @@ pub const fn handover_allowed(
 }
 
 /// Whether a caller may change the task's status or complete it. Only the
-/// holder's session may while its claim object is live; a caller without a
-/// session, a legacy claim (no claim object), an unheld row and a claim that
-/// is not live keep main's behavior.
+/// holder's session may while its claim object is live; a legacy claim (no
+/// claim object), an unheld row and a claim that is not live keep main's
+/// behavior. A sessionless caller is judged by the same rule (#672 F2).
 pub const fn may_change_status(
     caller_has_session: bool,
     has_claim_object: bool,
     relation: KernelHolderRelation,
     state: KernelClaimState,
 ) -> bool {
-    !caller_has_session
-        || !has_claim_object
+    let _ = caller_has_session;
+    !has_claim_object
         || !matches!(relation, KernelHolderRelation::Other)
         || !matches!(state, KernelClaimState::Live)
 }
@@ -4441,12 +4441,26 @@ mod tests {
                     KernelClaimState::EndedOther,
                     KernelClaimState::Stale,
                 ] {
-                    assert!(may_change_status(false, has_claim_object, relation, state));
+                    let expected = !has_claim_object
+                        || !matches!(relation, KernelHolderRelation::Other)
+                        || !matches!(state, KernelClaimState::Live);
+                    assert_eq!(
+                        may_change_status(false, has_claim_object, relation, state),
+                        expected,
+                        "sessionless caller must follow the same holder rule"
+                    );
                     // A legacy claim (no claim object) keeps main's behavior.
                     assert!(may_change_status(true, false, relation, state));
                 }
             }
         }
+        // Sessionless caller cannot mutate another holder's live claim (#672 F2).
+        assert!(!may_change_status(
+            false,
+            true,
+            KernelHolderRelation::Other,
+            KernelClaimState::Live
+        ));
         assert!(may_change_status(
             true,
             true,

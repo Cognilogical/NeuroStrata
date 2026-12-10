@@ -7546,6 +7546,18 @@ pub async fn handle_task_update(
                 // retained claim from the session that blocked the task so the
                 // resuming caller can take ownership immediately.
                 if from_blocked {
+                    // Defense in depth (#672 F4 / #678): never clear a live claim
+                    // held by another session, even if the earlier gate was bypassed.
+                    let now_ts = chrono::Utc::now().timestamp();
+                    let task_val = task
+                        .payload
+                        .metadata
+                        .get("task")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    if let Some(msg) = claim::refuse_non_holder(&task_val, Some(&session), now_ts) {
+                        return format!("ERROR: {msg}");
+                    }
                     task = match apply(&task, Status::Open, &ctx) {
                         Ok(moved) => moved,
                         Err(e) => return format!("ERROR: {}", e),
@@ -9532,35 +9544,27 @@ pub async fn handle_task_complete(
     // The commit already succeeded, so a listing failure (or a row the
     // listing has not caught up with yet) must not be reported as a failed
     // completion: fall back to the payload this call committed.
-    let fallback_memories = || {
-        let mut rows = memories.clone();
-        rows.retain(|m| m.id != id && !batch.writes.iter().any(|w| w.id == m.id));
+    let merge_committed_rows = |mut listing: Vec<crate::traits::SearchResult>| {
+        listing.retain(|m| m.id != id && !batch.writes.iter().any(|w| w.id == m.id));
         for w in &batch.writes {
-            if w.id != id {
-                rows.push(committed_completion_row(&w.id, &w.payload));
+            if w.id != id && !listing.iter().any(|m| m.id == w.id) {
+                listing.push(committed_completion_row(&w.id, &w.payload));
             }
         }
-        rows.push(committed_completion_row(&id, &completed.payload));
-        rows
+        if !listing.iter().any(|m| m.id == id) {
+            listing.push(committed_completion_row(&id, &completed.payload));
+        }
+        listing
     };
     memories = match list_now().await {
-        Ok(fresh) if fresh.iter().any(|m| m.id == id) => fresh,
-        Ok(mut fresh) => {
-            for w in &batch.writes {
-                if w.id != id && !fresh.iter().any(|m| m.id == w.id) {
-                    fresh.push(committed_completion_row(&w.id, &w.payload));
-                }
-            }
-            fresh.push(committed_completion_row(&id, &completed.payload));
-            fresh
-        }
+        Ok(fresh) => merge_committed_rows(fresh),
         Err(e) => {
             tracing::warn!(
                 "completion of {} committed but the post-commit listing failed: {}",
                 id,
                 e
             );
-            fallback_memories()
+            merge_committed_rows(memories.clone())
         }
     };
 
@@ -18625,6 +18629,22 @@ exit 0
             ["Owner: decided to keep the old wire format", SLOW_CI_RULING],
             "{read}"
         );
+
+        // Child-direction disjunct (#697 C-N1): reading from the parent
+        // surfaces a child's ruling.
+        let read_parent: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": parent, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            ruling_notes(&read_parent),
+            ["Owner: decided to keep the old wire format"],
+            "parent should see child ruling: {read_parent}"
+        );
     }
 
     /// Only the last 14 days count, a note stamped in the future does not,
@@ -18642,7 +18662,8 @@ exit 0
         .unwrap();
         assert_eq!(ruling_notes(&empty), Vec::<String>::new(), "{empty}");
 
-        for day in 1..=6 {
+        // Out of timestamp order so truncate-before-sort would diverge (#697).
+        for day in [6, 1, 4, 2, 5, 3] {
             add_dated_note(
                 &store,
                 &a,
@@ -18659,6 +18680,64 @@ exit 0
             .map(|day| format!("Owner: decided rule {day}; {SLOW_CI_RULING}"))
             .collect();
         assert_eq!(ruling_notes(&read), expected, "{read}");
+    }
+
+    /// Retired related task rows are excluded from related_rulings (#697).
+    #[tokio::test]
+    async fn related_rulings_skip_retired_tasks() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let retired = create_related_task(&store, "retired", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &retired, "Owner: decided stale thing", 1).await;
+        let (vector, mut payload) = store.get("MyProj", &retired).await.unwrap().unwrap();
+        payload.metadata["valid_to"] = json!(1);
+        store
+            .upsert("MyProj", &retired, vector, payload)
+            .await
+            .unwrap();
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(ruling_notes(&read), Vec::<String>::new(), "{read}");
+    }
+
+    /// A refused claim must not carry related_rulings (#697).
+    #[tokio::test]
+    async fn refused_claim_has_no_related_rulings() {
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "a", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "b", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let claimed: Value = serde_json::from_str(
+            &handle_task_claim(
+                json!({"id": b, "namespace":"MyProj","session_id":"ses-a","assignee":"a"}),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(claimed.get("error"), None, "{claimed}");
+        let refused: Value = serde_json::from_str(
+            &handle_task_claim(
+                json!({"id": b, "namespace":"MyProj","session_id":"ses-b","assignee":"b"}),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(
+            refused.get("error").is_some(),
+            "expected refusal: {refused}"
+        );
+        assert!(
+            refused.get("related_rulings").is_none(),
+            "refused claim must not carry related_rulings: {refused}"
+        );
     }
 
     /// Archived task rows are skipped and a blank label relates nothing; a
