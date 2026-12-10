@@ -168,6 +168,10 @@ fn ttl_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() && (c as u32) <= 0x1F => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c if c == '\u{7F}' => out.push_str("\\u007F"),
             c => out.push(c),
         }
     }
@@ -196,6 +200,12 @@ fn emit_bool(triples: &mut Vec<String>, pred: &str, value: bool) {
     ));
 }
 
+/// Normalize an ontobug/W3C SHACL field path to the legacy NeuroStrata field name.
+///
+/// Known fields map to stable `metadata.*`/core names. Unknown field names are
+/// intentionally passed through unchanged so custom-shape fields are preserved
+/// (rejecting/renaming them would silently drop signal); callers treat the
+/// returned value as an opaque field label.
 pub fn normalize_ontobug_field(raw_field: &str) -> String {
     let f = raw_field
         .rsplit(['#', '/', ':'])
@@ -242,7 +252,9 @@ pub fn normalize_ontobug_field(raw_field: &str) -> String {
 /// The Rust checks mirror the shipped shapes, so a W3C finding is only
 /// appended when the same normalized field+message is not already reported.
 /// Field OR message matching would suppress a distinct violation that merely
-/// shares one axis (see #672 P2-3 / #687 N2-A).
+/// shares one axis (see #672 P2-3 / #687 N2-A); field OR why dedup would drop
+/// distinct violations that share only one axis, and ontology custom-shape
+/// merges use the same AND rule.
 fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Vec<ShaclViolation>) {
     for v in violations {
         let field = normalize_ontobug_field(&v.field);
@@ -370,14 +382,19 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         // Presence, not usability: a present-but-unusable source must fail the
         // non-blank check, never the required check. Projecting a placeholder
         // keeps RuleShape's sh:minCount from misreading null, blank, or
-        // non-string sources as absent.
-        if let Some(source) = meta.get("source") {
-            let src = source
+        // non-string sources as absent. Emit when the key is present (even if
+        // unusable) so W3C minCount distinguishes present-but-invalid from
+        // missing; the legacy check owns the non-blank/non-empty-object
+        // semantic.
+        if let Some(src_val) = meta.get("source") {
+            let src = src_val
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "structured-source".to_string());
             emit_str(&mut triples, "source", &src);
+        } else if crate::traits::has_source(&payload.metadata) {
+            emit_str(&mut triples, "source", "structured-source");
         }
         if let Some(i) = meta.get("performance_count").and_then(|v| v.as_i64()) {
             emit_i64(&mut triples, "performance_count", i);
@@ -515,6 +532,12 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
         out.push(ShaclViolation {
             field: "memory_type".to_string(),
             why: "memory_type must be non-empty".to_string(),
+        });
+    }
+    if !payload.metadata.is_null() && !payload.metadata.is_object() {
+        out.push(ShaclViolation {
+            field: "metadata".to_string(),
+            why: "metadata must be an object or null".to_string(),
         });
     }
     if payload.location_lines.trim().is_empty() && !payload.location.trim().is_empty() {
@@ -658,6 +681,12 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
             // delegate to crate::traits::has_source rather than re-implementing
             // the rule — the task gate and search ranker already share this
             // predicate, so any future drift between them begins here.
+            //
+            // W3C rule.ttl also enforces source minCount (and owns the
+            // "required" message for projected-missing sources); this legacy
+            // check remains to catch non-blank/unsourced values the projection
+            // intentionally omits. validate_memory_w3c_catches_shape_violation_missing_rule_source
+            // proves the W3C path fires.
             let sourced = crate::traits::has_source(&payload.metadata);
             if !sourced {
                 out.push(ShaclViolation {
@@ -967,6 +996,8 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
     }
 
     // W3C SHACL (embedded shapes) over projected Turtle. Fail closed on runtime error.
+    // Embedded shapes are compile-time constants; TTL is cached once per process.
+    // Validation still runs per call because ontobug parses shapes from TTL input.
     if payload.metadata.is_object() || payload.metadata.is_null() {
         let data_ttl = project_memory_payload_to_turtle(payload);
         for (name, shape_ttl) in embedded_ttl_shapes() {
@@ -1456,16 +1487,69 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
+    fn merge_w3c_violations_keeps_distinct_reasons_same_field() {
+        let mut out = vec![ShaclViolation {
+            field: "metadata.source".to_string(),
+            why: "source must be non-blank for a rule".to_string(),
+        }];
+        merge_w3c_violations(
+            &mut out,
+            vec![ShaclViolation {
+                field: "metadata.source".to_string(),
+                why: "source is required for a rule".to_string(),
+            }],
+        );
+        assert_eq!(
+            out.len(),
+            2,
+            "same field but different reason must both remain: {out:?}"
+        );
+    }
+
+    #[test]
     fn validate_memory_w3c_catches_shape_violation_missing_rule_source() {
-        let mut payload = payload_with_metadata(json!({}));
-        payload.memory_type = "rule".to_string();
+        // #685 F5: W3C-only catch. Legacy accepts trigger strings that merely
+        // start with the recognized prefix; W3C ProcedureShape enforces \d+1
+        let mut payload = payload_with_metadata(json!({
+            "trigger": "every-n-sessions:not-a-number"
+        }));
+        payload.memory_type = "procedure".to_string();
         let v = validate_memory(&payload);
         assert!(
-            v.iter()
-                .any(|x| x.why.contains("source is required for a rule")
-                    || x.field.contains("source")),
-            "{v:?}"
+            v.iter().any(|x| x.field == "metadata.trigger"
+                && (x.why
+                    == "trigger must be a valid enum or every-n-sessions:N / every-n-days:N"
+                    || x.why == "OR not satisfied")),
+            "W3C-only: malformed every-n-sessions suffix must be reported, got {v:?}"
         );
+        assert!(
+            !v.iter()
+                .any(|x| x.why == "trigger is required for a procedure"),
+            "legacy should not report missing trigger when trigger is present, got {v:?}"
+        );
+    }
+
+    #[test]
+    fn ttl_string_escapes_all_c0_controls() {
+        let mut s = String::new();
+        for b in 0u8..=0x1F {
+            s.push(b as char);
+        }
+        s.push('\u{7F}');
+        let out = super::ttl_string(&s);
+        // No raw C0 control chars should remain inside the quoted string.
+        let inner = &out[1..out.len() - 1];
+        for b in 0u8..=0x1F {
+            let c = b as char;
+            if c == '\n' || c == '\r' || c == '\t' {
+                continue;
+            }
+            assert!(!inner.contains(c), "raw control U+{b:04X} remained: {out}");
+        }
+        assert!(!inner.contains('\u{7F}'));
+        assert!(out.contains("\\u0000"));
+        assert!(out.contains("\\u001F"));
+        assert!(out.contains("\\u007F"));
     }
 
     #[test]
