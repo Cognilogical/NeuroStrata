@@ -1,4 +1,5 @@
 use crate::config::{DedupProviderMode, DeduplicationConfig};
+use crate::diagnostic::classify::read_rows_with_optional_pin;
 use crate::events::{
     EpisodicPointerEcho, EventOutbox, ExportFreshnessDirty, GuardEventLog, OutboxConfig,
     ThalamicBus,
@@ -753,7 +754,7 @@ fn event_outbox_dir() -> Result<PathBuf, String> {
                     ))
                 }
             }
-            return Ok(dir);
+            Ok(dir)
         }
         #[cfg(not(unix))]
         {
@@ -2016,48 +2017,54 @@ async fn handle_cli_read(
     State(state): State<AppState>,
     Json(req): Json<ReadReq>,
 ) -> Result<String, (axum::http::StatusCode, String)> {
-    let value =
-        match req.op.as_str() {
-            "namespaces" => {
-                let namespaces =
-                    state.vector_store.list_namespaces().await.map_err(|e| {
-                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                    })?;
-                serde_json::json!({ "namespaces": namespaces })
+    let value = match req.op.as_str() {
+        "namespaces" => {
+            let namespaces = state
+                .vector_store
+                .list_namespaces()
+                .await
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            serde_json::json!({ "namespaces": namespaces })
+        }
+        "list" => {
+            // No documented absent default exists for this op: validating the
+            // value that will be used refuses an omitted namespace along with
+            // an explicit empty, whitespace-padded or malformed one.
+            let ns = req.namespace.as_deref().unwrap_or_default();
+            namespace_refusal(ns)?;
+            // Bounded before/after bracket around the row read. When the
+            // generation set never settles the pin is omitted: a plain
+            // listing still gets rows, doctor refuses to classify unpinned.
+            let (rows, pin) = read_rows_with_optional_pin(state.vector_store.as_ref(), ns)
+                .await
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let mut reply = serde_json::json!({ "rows": rows });
+            if let Some(active_generations) = pin {
+                reply["active_generations"] = serde_json::json!(active_generations);
             }
-            "list" => {
-                // No documented absent default exists for this op: validating the
-                // value that will be used refuses an omitted namespace along with
-                // an explicit empty, whitespace-padded or malformed one.
-                let ns = req.namespace.as_deref().unwrap_or_default();
-                namespace_refusal(ns)?;
-                let rows =
-                    state.vector_store.list(ns, None, None).await.map_err(|e| {
-                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                    })?;
-                serde_json::json!({ "rows": rows })
-            }
-            // `root show`: the registry's cached project root for a namespace,
-            // matched case-insensitively the way tool calls are.
-            "project_root" => {
-                let requested = req.namespace.as_deref().unwrap_or_default();
-                namespace_refusal(requested)?;
-                let ns = crate::server::resolve_namespace(&state.vector_store, requested).await;
-                let root = crate::registry::cached_project_root(&state.vector_store, &ns)
-                    .await
-                    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                serde_json::json!({ "namespace": ns, "project_root": root })
-            }
-            other => {
-                return Err((
-                    axum::http::StatusCode::BAD_REQUEST,
-                    format!(
-                        "unknown read op '{}': expected 'namespaces', 'list' or 'project_root'",
-                        other
-                    ),
-                ))
-            }
-        };
+            reply
+        }
+        // `root show`: the registry's cached project root for a namespace,
+        // matched case-insensitively the way tool calls are.
+        "project_root" => {
+            let requested = req.namespace.as_deref().unwrap_or_default();
+            namespace_refusal(requested)?;
+            let ns = crate::server::resolve_namespace(&state.vector_store, requested).await;
+            let root = crate::registry::cached_project_root(&state.vector_store, &ns)
+                .await
+                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            serde_json::json!({ "namespace": ns, "project_root": root })
+        }
+        other => {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                format!(
+                    "unknown read op '{}': expected 'namespaces', 'list' or 'project_root'",
+                    other
+                ),
+            ))
+        }
+    };
     Ok(value.to_string())
 }
 
@@ -6264,6 +6271,59 @@ mod tests {
             mock.delete_calls(),
             0,
             "no refused request may delete a row"
+        );
+    }
+
+    /// F4: the daemon list reply pins its generation set end-to-end through
+    /// the real route; a set that never settles is omitted rather than
+    /// guessed, so doctor refuses it while a plain listing still gets rows.
+    #[tokio::test]
+    async fn cli_read_list_reports_rows_and_a_bracketed_generation_pin() {
+        use tower::ServiceExt;
+
+        let root = scratch_root("cli-read-list");
+        std::fs::create_dir_all(&root).unwrap();
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.set_active_generations(std::collections::HashSet::from([5]));
+        let state = state_with_store(&root, vec![], mock).await;
+        let app = namespace_test_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(json_post(
+                "/cli/read",
+                &serde_json::json!({ "op": "list", "namespace": "probe" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&response_body(response).await).unwrap();
+        assert_eq!(json["rows"], serde_json::json!([]));
+        assert_eq!(json["active_generations"], serde_json::json!([5]));
+
+        // A publication that flips the set on every bounded attempt leaves no
+        // pin in the reply.
+        let mock = Arc::new(crate::guard::testkit::MockStore::new());
+        mock.set_active_generations_sequence(
+            (1..=6)
+                .map(|g| std::collections::HashSet::from([g]))
+                .collect(),
+        );
+        let state = state_with_store(&root, vec![], mock).await;
+        let app = namespace_test_app(state);
+        let response = app
+            .oneshot(json_post(
+                "/cli/read",
+                &serde_json::json!({ "op": "list", "namespace": "probe" }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&response_body(response).await).unwrap();
+        assert_eq!(json["rows"], serde_json::json!([]));
+        assert!(
+            json.get("active_generations").is_none(),
+            "an unsettled pin must be omitted, got {json}"
         );
     }
 
