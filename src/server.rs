@@ -15419,6 +15419,47 @@ mod tests {
     use crate::events::{RecursionToken, ThalamicBus, ThalamicPulse};
     use crate::guard::testkit::MockStore;
 
+    // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
+    // is the request-path resolver). F12: split responsibilities documented at server resolver.
+    // Moved here from rebac.rs tests because integration-test shims compile rebac.rs without mod server.
+    #[test]
+    fn resolve_request_principal_uses_env_principal() {
+        let _lock = crate::rebac::ENV_LOCK.lock().unwrap();
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        {
+            let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
+            let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            assert_eq!(resolve_request_principal(Some("admin")), "alice");
+            assert_eq!(resolve_request_principal(None), "alice");
+        }
+        {
+            let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+            let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+            assert_eq!(resolve_request_principal(None), "anonymous");
+        }
+        {
+            let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+            let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+            let principal = resolve_request_principal(None);
+            assert_ne!(
+                principal, "admin",
+                "no-env/no-config default must not be admin"
+            );
+            assert_eq!(principal, "anonymous");
+        }
+    }
+
+    /// #683/#672 P1-1: strict mode overrides a config-file default principal.
+    #[test]
+    fn strict_mode_overrides_config_default_principal() {
+        let _lock = crate::rebac::ENV_LOCK.lock().unwrap();
+        let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-admin");
+        let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        assert_eq!(current_authenticated_principal(), "anonymous");
+        assert_eq!(resolve_request_principal(None), "anonymous");
+    }
+
     #[test]
     fn lexical_page_line_surfaces_truncation_and_cursor() {
         let complete = append_lexical_page_line("body".to_string(), false, 7, Some("lx-1"));

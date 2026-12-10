@@ -358,7 +358,7 @@ pub fn can_publish_to_mesh(metadata: &Value, peer_principals: &[String]) -> bool
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // §5.2 allowed — owner, stranger, wildcard, admin, empty user, unrestricted, restricted.
@@ -451,17 +451,17 @@ mod tests {
         assert_eq!(resolve_principal("admin", Some("   ")), "admin");
     }
 
-    struct EnvGuard {
+    pub(crate) struct EnvGuard {
         key: &'static str,
         prev: Option<String>,
     }
     impl EnvGuard {
-        fn set(key: &'static str, val: &str) -> Self {
+        pub(crate) fn set(key: &'static str, val: &str) -> Self {
             let prev = std::env::var(key).ok();
             std::env::set_var(key, val);
             Self { key, prev }
         }
-        fn unset(key: &'static str) -> Self {
+        pub(crate) fn unset(key: &'static str) -> Self {
             let prev = std::env::var(key).ok();
             std::env::remove_var(key);
             Self { key, prev }
@@ -478,13 +478,13 @@ mod tests {
     }
 
     /// Isolates `HOME`/`USERPROFILE` so tests do not read the real user config.
-    struct HomeGuard {
+    pub(crate) struct HomeGuard {
         _dir: tempfile::TempDir,
         prev_home: Option<String>,
         prev_userprofile: Option<String>,
     }
     impl HomeGuard {
-        fn empty() -> Self {
+        pub(crate) fn empty() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let prev_home = std::env::var("HOME").ok();
             let prev_userprofile = std::env::var("USERPROFILE").ok();
@@ -496,7 +496,7 @@ mod tests {
                 prev_userprofile,
             }
         }
-        fn with_default_principal(principal: &str) -> Self {
+        pub(crate) fn with_default_principal(principal: &str) -> Self {
             let g = Self::empty();
             let cfg_dir = g._dir.path().join(".config").join("neurostrata");
             std::fs::create_dir_all(&cfg_dir).expect("mkdir config");
@@ -534,47 +534,8 @@ mod tests {
 
     // resolve_mcp_principal removed (dead in production; server::resolve_request_principal
     // is the request-path resolver). F12: split responsibilities documented at server resolver.
-    // Upstream's coverage for the removed wrapper is preserved against the live resolver.
-    #[test]
-    fn resolve_request_principal_uses_env_principal() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _home = HomeGuard::empty();
-        {
-            let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
-            let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
-            assert_eq!(
-                crate::server::resolve_request_principal(Some("admin")),
-                "alice"
-            );
-            assert_eq!(crate::server::resolve_request_principal(None), "alice");
-        }
-        {
-            let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
-            let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
-            assert_eq!(crate::server::resolve_request_principal(None), "anonymous");
-        }
-        {
-            let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
-            let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
-            let principal = crate::server::resolve_request_principal(None);
-            assert_ne!(
-                principal, "admin",
-                "no-env/no-config default must not be admin"
-            );
-            assert_eq!(principal, "anonymous");
-        }
-    }
-
-    /// #683/#672 P1-1: strict mode overrides a config-file default principal.
-    #[test]
-    fn strict_mode_overrides_config_default_principal() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let _home = HomeGuard::with_default_principal("config-admin");
-        let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
-        let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
-        assert_eq!(current_authenticated_principal(), "anonymous");
-        assert_eq!(crate::server::resolve_request_principal(None), "anonymous");
-    }
+    // Coverage for resolve_request_principal lives in src/server.rs #[cfg(test)] mod tests
+    // (kept out of rebac.rs because integration-test shims compile this module without mod server).
 
     /// #683: when nothing is configured, the default is non-privileged.
     #[test]
