@@ -125,16 +125,31 @@ impl GuardEventLog {
                 namespace,
                 &quarantine_id,
                 vec![0.0; self.dimensions],
-                payload,
+                payload.clone(),
             )
             .await
         {
             Ok(()) => Ok(()),
             Err(error) => {
-                // An earlier retry already quarantined this entry: the ack
-                // stands and the conflict is on record.
+                // An earlier retry already quarantined this entry: ack only when
+                // the existing row is the same quarantine payload (not some
+                // unrelated row that happens to share the id).
                 match ctx.store.get(namespace, &quarantine_id).await {
-                    Ok(Some(_)) => Ok(()),
+                    Ok(Some((_id, found_row))) => {
+                        let same = found_row.memory_type == GUARD_EVENT_QUARANTINE_TYPE
+                            && found_row.metadata.get("conflicted_id")
+                                == payload.metadata.get("conflicted_id")
+                            && found_row.metadata.get("generation")
+                                == payload.metadata.get("generation")
+                            && found_row.metadata.get("seq") == payload.metadata.get("seq")
+                            && found_row.metadata.get("namespace")
+                                == payload.metadata.get("namespace");
+                        if same {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        }
+                    }
                     _ => Err(error),
                 }
             }

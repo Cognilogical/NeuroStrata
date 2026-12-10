@@ -57,6 +57,9 @@ pub struct MockStore {
     /// The namespaced graph body `export_graph` returns. Handler tests seed a
     /// global/other fixture and assert the route's own namespace filter.
     export_graph: Mutex<serde_json::Value>,
+    /// Optional scripted `active_generations` responses (FIFO). When exhausted,
+    /// the last response is repeated; when empty, falls back to trait default.
+    active_generations_seq: Mutex<Vec<std::collections::HashSet<u64>>>,
 }
 
 impl MockStore {
@@ -72,7 +75,15 @@ impl MockStore {
             list_calls: AtomicUsize::new(0),
             delete_calls: AtomicUsize::new(0),
             export_graph: Mutex::new(serde_json::json!({"nodes": [], "links": []})),
+            active_generations_seq: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Script `active_generations` responses (FIFO; last repeats; empty uses
+    /// the trait default). Used by precheck tests that simulate generation
+    /// pointer flips.
+    pub fn set_active_generations_seq(&self, seq: Vec<std::collections::HashSet<u64>>) {
+        *self.active_generations_seq.lock().expect("mock store lock") = seq;
     }
 
     /// The number of `list_namespaces` calls this store has served.
@@ -152,6 +163,17 @@ impl Default for MockStore {
 impl VectorStore for MockStore {
     async fn init(&self, _namespace: &str) -> Result<()> {
         Ok(())
+    }
+
+    async fn active_generations(&self, _namespace: &str) -> Result<std::collections::HashSet<u64>> {
+        let mut seq = self.active_generations_seq.lock().expect("mock store lock");
+        if seq.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        if seq.len() == 1 {
+            return Ok(seq[0].clone());
+        }
+        Ok(seq.remove(0))
     }
 
     async fn upsert(

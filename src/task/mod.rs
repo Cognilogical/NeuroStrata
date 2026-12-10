@@ -11046,17 +11046,21 @@ impl HookSkip {
 
 /// A sibling temp path for the atomic hook install: same directory, so the
 /// final `rename` cannot cross a filesystem boundary, and unique per process
-/// and attempt so a leftover never wedges the next rewrite.
+/// and attempt so a leftover never wedges the next rewrite. Uses
+/// `symlink_metadata` (not `exists()`) so a planted dangling symlink is not
+/// treated as a free path.
 fn hook_temp_path(hook: &std::path::Path) -> std::path::PathBuf {
     let mut attempt = 0u32;
     loop {
         let mut name = hook.as_os_str().to_owned();
         name.push(format!(".tmp-{}-{attempt}", std::process::id()));
         let candidate = std::path::PathBuf::from(name);
-        if !candidate.exists() {
-            return candidate;
+        match std::fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return candidate,
+            _ => {
+                attempt += 1;
+            }
         }
-        attempt += 1;
     }
 }
 
@@ -11117,12 +11121,47 @@ fn replace_stale_hook(
         return Err(HookSkip::BackupFailed);
     }
     // Step 5: write the scaffold to a sibling temp, then rename it into place.
+    // Exclusive create + symlink_metadata probe prevents writing through a
+    // planted dangling symlink at the temp path.
     let temp = hook_temp_path(target);
-    if let Err(e) = std::fs::write(&temp, scaffold) {
-        tracing::warn!("failed to write scaffold for {}: {e}", target.display());
-        let _ = std::fs::remove_file(&temp);
-        return Err(HookSkip::WriteFailed);
+    match std::fs::symlink_metadata(&temp) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => {
+            tracing::warn!(
+                "refusing to overwrite existing hook temp at {}",
+                temp.display()
+            );
+            return Err(HookSkip::WriteFailed);
+        }
+        Err(e) => {
+            tracing::warn!("failed to inspect hook temp {}: {e}", temp.display());
+            return Err(HookSkip::WriteFailed);
+        }
     }
+    let mut f = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+    {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(
+                "failed to create scaffold temp for {}: {e}",
+                target.display()
+            );
+            return Err(HookSkip::WriteFailed);
+        }
+    };
+    {
+        use std::io::Write;
+        if let Err(e) = f.write_all(scaffold.as_bytes()).and_then(|_| f.sync_all()) {
+            drop(f);
+            tracing::warn!("failed to write scaffold for {}: {e}", target.display());
+            let _ = std::fs::remove_file(&temp);
+            return Err(HookSkip::WriteFailed);
+        }
+    }
+    drop(f);
     set_executable(&temp);
     if let Err(e) = std::fs::rename(&temp, target) {
         tracing::warn!("failed to install scaffold at {}: {e}", target.display());
