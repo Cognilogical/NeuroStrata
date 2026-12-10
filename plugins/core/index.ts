@@ -9048,10 +9048,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       projectRoot: config.projectRoot,
       // The guard may yet deny a mutating call.
       pending: isMutatingTool(toolName),
-      sessionId:
-        asString(input?.session_id) ??
-        asString(input?.sessionID) ??
-        activeSessionId
+      sessionId: hostSessionId ?? activeSessionId
     })
   }
   const snippets = recalls.flatMap((r) => r.snippets)
@@ -9099,11 +9096,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       asString(input?.worktree)
     const cwd =
       asString(args.cwd) ?? asString(args.workdir) ?? hostCwd ?? projectRoot
-    const session_id =
-      asString(input?.session_id) ??
-      asString(input?.sessionID) ??
-      activeSessionId ??
-      undefined
+    const session_id = hostSessionId ?? activeSessionId ?? undefined
     const active_task_id = asString(args.active_task_id) ?? activeTaskId
     const targetFilePath = extractFilePaths(args, altArgs, input?.input)[0]
     const resolvedTargetPath = targetFilePath
@@ -9348,8 +9341,13 @@ export async function handleHookEvent(
   )
   const toolInputRaw = event.tool_input ?? event.input ?? event.args ?? {}
   const toolInput = firstRecord(toolInputRaw)
+  // Every spelling a runner uses for the host session.
+  const eventSessionId =
+    asString(event.session_id) ??
+    asString(event.sessionID) ??
+    asString(event.sessionId)
   const touchSession = {
-    sessionId: asString(event.session_id) ?? asString(event.sessionId),
+    sessionId: eventSessionId,
     agentId: asString(event.agent_id) ?? asString(event.agentId)
   }
 
@@ -9361,18 +9359,12 @@ export async function handleHookEvent(
     let startHandoffs: string | undefined
     if (toolNameRaw.startsWith('neurostrata_')) {
       await mcpClient.flushSessionEvents(effectiveProjectRoot(config))
-      startHandoffs = takeStartHandoffs(
-        asString(event.session_id) ?? asString(event.sessionID)
-      )
+      startHandoffs = takeStartHandoffs(eventSessionId)
     }
     // task_claim / get_snapshot get the session's project folder as
     // `worktree`; the allow below carries the changed input.
     addSessionWorktree(toolNameRaw, toolInput, effectiveProjectRoot(config))
-    stampHarnessSessionId(
-      toolNameRaw,
-      toolInput,
-      asString(event.session_id) ?? asString(event.sessionID)
-    )
+    stampHarnessSessionId(toolNameRaw, toolInput, eventSessionId)
     // Track native task mutation tools (claim/update/complete) for state bookkeeping.
     trackNativeTaskToolCall(
       toolNameRaw,
@@ -9402,10 +9394,7 @@ export async function handleHookEvent(
         inspection.note !== undefined
       ) {
         resetMutationsSinceNote(
-          inspection.sessionId ??
-            asString(event.session_id) ??
-            asString(event.sessionID) ??
-            activeSessionId,
+          inspection.sessionId ?? eventSessionId ?? activeSessionId,
           inspection.id ?? activeTaskId,
           asString(toolInput.worktree) ??
             asString(toolInput.cwd) ??
@@ -9506,7 +9495,7 @@ export async function handleHookEvent(
         projectRoot
       const session_id =
         asString(callArgs.session_id) ??
-        asString(event.session_id) ??
+        eventSessionId ??
         activeSessionId ??
         undefined
       const active_task_id = asString(callArgs.active_task_id) ?? activeTaskId
