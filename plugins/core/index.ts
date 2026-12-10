@@ -1968,19 +1968,116 @@ export function addSessionWorktree(
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
  * completion attributes its receipt, and a lookup credits the caller's task.
- * Changes `args` in place; true when it did.
+ * A subagent's call also gets the harness's `agent_id` (the daemon's holder
+ * check counts it as its session's); without one the call is the session's
+ * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs
+ * as a child session with an id of its own, so [callerSession] sends it as its
+ * top-level session with the child as `agent_id`. Changes `args` in place;
+ * true when it did.
  */
 export function stampHarnessSessionId(
   toolName: string,
   args: Record<string, unknown>,
-  sessionId: string | undefined
+  hostSessionId: string | undefined,
+  hostAgentId?: string
 ): boolean {
-  if (!sessionId || args === null || typeof args !== 'object') return false
+  if (!hostSessionId || args === null || typeof args !== 'object') return false
   const tool = canonicalToolName(toolName)
   if (!SESSION_STAMPED_TOOLS.includes(tool)) return false
-  if (args.session_id === sessionId) return false
-  args.session_id = sessionId
-  return true
+  const { sessionId, agentId } = callerSession(hostSessionId, hostAgentId)
+  let changed = false
+  if (args.session_id !== sessionId) {
+    args.session_id = sessionId
+    changed = true
+  }
+  if (agentId) {
+    if (args.agent_id !== agentId) {
+      args.agent_id = agentId
+      changed = true
+    }
+  } else if ('agent_id' in args) {
+    delete args.agent_id
+    changed = true
+  }
+  return changed
+}
+
+/**
+ * OpenCode runs a subagent as a child session with its own id. Every plugin
+ * sends one shape: `session_id` is the top-level session and `agent_id` the
+ * subagent. Filled from the event stream's `session.created` (`parentID`)
+ * for this folder's sessions; see [openCodeSessionReport].
+ */
+const sessionParents: Map<string, string> = new Map()
+
+/** Records that `child` is a subagent session of `parent`. */
+export function recordSessionParent(child: string, parent: string): void {
+  if (child && parent && child !== parent) sessionParents.set(child, parent)
+}
+
+/**
+ * The map is also kept in the folder's `active_session.json`: OpenCode
+ * hot-reloads plugins, and a reloaded plugin sees no `session.created` for a
+ * subagent that is already running. `parent` null forgets `child`; the
+ * newest `SESSION_PARENTS_MAX` entries are kept.
+ */
+const SESSION_PARENTS_KEY = 'session_parents'
+const SESSION_PARENTS_MAX = 200
+
+function keepSessionParent(
+  folder: string,
+  child: string,
+  parent: string | null
+): void {
+  mutateSessionFileLocked(folder, sessionStatePath(folder), (current) => {
+    const state = current ?? {}
+    const parents = { ...asRecord(state[SESSION_PARENTS_KEY]) }
+    if (parents[child] === (parent ?? undefined)) return undefined
+    delete parents[child]
+    if (parent !== null) parents[child] = parent
+    const kept = Object.entries(parents).slice(-SESSION_PARENTS_MAX)
+    return { ...state, [SESSION_PARENTS_KEY]: Object.fromEntries(kept) }
+  })
+}
+
+/** Reads the map an earlier load of the plugin kept for `folder`. */
+export function loadSessionParents(folder: string): void {
+  mutateSessionFileLocked(folder, sessionStatePath(folder), (current) => {
+    const kept = asRecord(current?.[SESSION_PARENTS_KEY])
+    for (const [child, parent] of Object.entries(kept))
+      if (typeof parent === 'string' && !sessionParents.has(child))
+        recordSessionParent(child, parent)
+    return undefined
+  })
+}
+
+/** The top-level session of `id`: itself unless it is a known subagent's. */
+export function rootSessionOf(id: string): string {
+  let current = id
+  const seen = new Set<string>([current])
+  for (;;) {
+    const parent = sessionParents.get(current)
+    if (!parent || seen.has(parent)) return current
+    seen.add(parent)
+    current = parent
+  }
+}
+
+/**
+ * The caller of a call in the shape the daemon reads: the top-level session
+ * and, for a subagent, its id. `agentId` is the harness's subagent id when it
+ * gives one (Claude Code, Codex); an OpenCode child session is its own agent
+ * id.
+ */
+export function callerSession(
+  sessionId: string,
+  agentId?: string
+): { sessionId: string; agentId?: string } {
+  const root = rootSessionOf(sessionId)
+  return {
+    sessionId: root,
+    agentId: agentId ?? (root !== sessionId ? sessionId : undefined)
+  }
 }
 
 /**
@@ -8186,6 +8283,7 @@ export function resetState(): void {
   pendingPrefetchDeliveries.clear()
   pendingIdOwners.clear()
   confirmedInjectedIds.clear()
+  sessionParents.clear()
   resetAllSessionEpochs()
 }
 
@@ -9275,11 +9373,15 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       asString(input?.worktree)
     const cwd =
       asString(args.cwd) ?? asString(args.workdir) ?? hostCwd ?? projectRoot
-    const session_id =
+    const hostSessionId =
       asString(input?.session_id) ??
       asString(input?.sessionID) ??
       activeSessionId ??
       undefined
+    // A subagent's child session is checked, and counts its edits, as its
+    // top session's: the task it works on is the parent's claim.
+    const caller = hostSessionId ? callerSession(hostSessionId) : undefined
+    const session_id = caller?.sessionId
     const active_task_id = asString(args.active_task_id) ?? activeTaskId
     const targetFilePath =
       filePath ?? extractFilePath(args, altArgs, input?.input)
@@ -9305,6 +9407,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         const text = await mcpClient.callTool('neurostrata_guard_validate', {
           namespace: config.namespace,
           session_id,
+          agent_id: caller?.agentId,
           active_task_id,
           worktree,
           action_type: toolName,
@@ -9539,7 +9642,8 @@ export async function handleHookEvent(
     stampHarnessSessionId(
       toolNameRaw,
       toolInput,
-      asString(event.session_id) ?? asString(event.sessionID)
+      asString(event.session_id) ?? asString(event.sessionID),
+      asString(event.agent_id)
     )
     // Track native task mutation tools (claim/update/complete) for state bookkeeping.
     trackNativeTaskToolCall(
@@ -10101,8 +10205,8 @@ export async function reportSessionStart(
  * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
  * or undefined. `session.created` in the folder reports a start that
  * replaces nothing (`/new` opens a new session beside the old one); a
- * subagent's child session (`parentID`) is not reported, its calls count as
- * the parent's. `session.compaction.ended` reports `compact`;
+ * subagent's child session (`parentID`) is not reported; its parent is
+ * recorded, so its calls count as the parent's ([callerSession]). `session.compaction.ended` reports `compact`;
  * `session.deleted` reports `end`. Both count for any session but one seen
  * starting in another folder or as a child (`notOurs`), or whose event
  * names another folder: a session resumed after the plugin subscribed sends
@@ -10123,13 +10227,21 @@ export function openCodeSessionReport(
   const elsewhere = where !== undefined && !sameFolder(where, folder)
   const base = { namespace: config.namespace, session_id: session, folder }
   switch (asString(e.type)) {
-    case 'session.created':
-      if (!where || elsewhere || asString(data.parentID)) {
+    case 'session.created': {
+      const parent = asString(data.parentID)
+      // A child session in this folder is a subagent: its calls are sent
+      // as its top session's (see [callerSession]).
+      if (parent && where && !elsewhere) {
+        recordSessionParent(session, parent)
+        keepSessionParent(folder, session, parent)
+      }
+      if (!where || elsewhere || parent) {
         notOurs.add(session)
         return undefined
       }
       notOurs.delete(session)
       return { ...base, kind: 'start' }
+    }
     case 'session.compaction.ended': {
       if (elsewhere || notOurs.has(session)) return undefined
       const reason = asString(data.reason)
@@ -10138,6 +10250,8 @@ export function openCodeSessionReport(
         : { ...base, kind: 'compact' }
     }
     case 'session.deleted':
+      if (!elsewhere && sessionParents.delete(session))
+        keepSessionParent(folder, session, null)
       if (elsewhere || notOurs.delete(session)) return undefined
       return { ...base, kind: 'end', reason: 'deleted' }
     default:
@@ -10156,19 +10270,31 @@ export async function watchOpenCodeSessions(
 ): Promise<void> {
   const events = stream as AsyncIterable<unknown> | undefined
   if (!events || typeof events[Symbol.asyncIterator] !== 'function') return
+  loadSessionParents(folder)
   const notOurs = new Set<string>()
+  // Reports go out in order, but the loop never waits on one: a subagent's
+  // session.created must be mapped before its first task call, also while
+  // the daemon is slow to take an earlier report.
+  let sending: Promise<unknown> = Promise.resolve()
   try {
     for await (const event of events) {
       const body = openCodeSessionReport(event, folder, notOurs)
-      if (!body || !mcpClient) continue
-      const result = await mcpClient.sendSessionEvent(body, folder)
-      // After a compaction or an end the handoffs are history.
-      if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
-      rememberStartHandoffs(body, result)
+      const client = mcpClient
+      if (!body || !client) continue
+      sending = sending
+        .then(async () => {
+          const result = await client.sendSessionEvent(body, folder)
+          // After a compaction or an end the handoffs are history.
+          if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
+          rememberStartHandoffs(body, result)
+        })
+        .catch(() => undefined)
     }
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.
   }
+  // A caller that awaits the watcher sees every report answered.
+  await sending
 }
 
 /**
