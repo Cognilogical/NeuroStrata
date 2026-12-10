@@ -229,7 +229,7 @@ claim never moves: it stays refused to every other session. -/
 @[simp]
 def handoverAllowed (state : ClaimState) (secsSinceEnd : Option Int) (grace : Int) : Bool :=
   match state, secsSinceEnd with
-  | .endedByHolderSession, some s => decide (s ≤ grace)
+  | .endedByHolderSession, some s => decide (0 ≤ s ∧ s ≤ grace)
   | _, _ => false
 
 /-- A live claim is never handed over: a start that names its holder's session
@@ -238,6 +238,14 @@ theorem handover_never_for_live :
     ∀ (secs : Option Int) (grace : Int), handoverAllowed .live secs grace = false := by
   intro secs grace
   cases secs <;> simp
+
+/-- A future-dated end (negative age) is never handed over. -/
+theorem handover_negative_age_refused :
+    ∀ (secs grace : Int), secs < 0 →
+      handoverAllowed .endedByHolderSession (some secs) grace = false := by
+  intro secs grace h
+  have hn : ¬ (0 ≤ secs ∧ secs ≤ grace) := fun hc => (Int.not_le.mpr h) hc.1
+  simp [hn]
 
 /-- A claim its own session ended longer ago than the grace is not handed over. -/
 theorem handover_outside_grace_refused :

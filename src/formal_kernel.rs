@@ -433,7 +433,8 @@ pub const fn handover_allowed(
     grace_secs: i64,
 ) -> bool {
     match (state, secs_since_end) {
-        (KernelClaimState::EndedByHolderSession, Some(s)) => s <= grace_secs,
+        // `0 <= s` (#672 PR #631 P3-5): a future-dated end must not pass.
+        (KernelClaimState::EndedByHolderSession, Some(s)) => 0 <= s && s <= grace_secs,
         _ => false,
     }
 }
@@ -4235,6 +4236,10 @@ mod tests {
         assert!(handover_allowed(S::EndedByHolderSession, Some(0), 60));
         assert!(handover_allowed(S::EndedByHolderSession, Some(60), 60));
         assert!(!handover_allowed(S::EndedByHolderSession, Some(61), 60));
+        assert!(
+            !handover_allowed(S::EndedByHolderSession, Some(-1), 60),
+            "a future-dated end never hands over (P3-5)"
+        );
         assert!(!handover_allowed(S::EndedByHolderSession, None, 60));
         for state in [S::EndedOther, S::Stale] {
             for secs in [None, Some(0), Some(61)] {

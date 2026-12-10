@@ -48,6 +48,7 @@ const CORE_INDEX_JS: &str = include_str!("../../plugins/core/dist/index.js");
 const CORE_PKG_JSON: &str = include_str!("../../plugins/core/package.json");
 
 const CLI_HOOK_RUNNER_MJS: &str = r#"#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -71,6 +72,45 @@ function eventName(event) {
     event?.failedEventName ||
     "PreToolUse"
   );
+}
+
+// The Codex process the hook runs under, pairing a `/clear` start with the
+// last start in the same process (core's `findReplacedSession`). The whole
+// ancestor walk shares one deadline (#672 PR #631 P2-14/P3-19): never a
+// fresh per-step timeout that stacks past the hook budget.
+const CODEX_PROCESS_WALK_BUDGET_MS = 900;
+const CODEX_PROCESS_STEP_TIMEOUT_MS = 300;
+const CODEX_PROCESS_MAX_DEPTH = 4;
+function codexProcessId() {
+  const deadline = Date.now() + CODEX_PROCESS_WALK_BUDGET_MS;
+  try {
+    if (process.platform === "win32") {
+      const script =
+        `$p = ${process.ppid}; for ($i = 0; $i -lt ${CODEX_PROCESS_MAX_DEPTH}; $i++) { ` +
+        `$x = Get-CimInstance Win32_Process -Filter "ProcessId=$p"; ` +
+        `if (-not $x) { break }; if ($x.Name -match 'codex') { $p; break }; ` +
+        `$p = $x.ParentProcessId }`;
+      const out = execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", script],
+        { encoding: "utf8", timeout: CODEX_PROCESS_WALK_BUDGET_MS, windowsHide: true }
+      ).trim();
+      return /^\d+$/.test(out) ? out : undefined;
+    }
+    let pid = process.ppid;
+    for (let level = 0; level < CODEX_PROCESS_MAX_DEPTH && pid > 1; level++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return undefined;
+      const out = execFileSync("ps", ["-o", "ppid=,comm=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: Math.min(CODEX_PROCESS_STEP_TIMEOUT_MS, remaining)
+      }).trim();
+      const [parent, ...name] = out.split(/\s+/);
+      if (/codex/i.test(name.join(" "))) return String(pid);
+      pid = Number(parent);
+    }
+  } catch {}
+  return undefined;
 }
 
 function noOpReply(name) {
@@ -213,8 +253,14 @@ async function main() {
   // follow `/clear`, handoffs are written); a failed report never changes
   // the reply.
   let lifecycleText = "";
+  // Codex names no earlier session on `/clear`; its own process pairs them
+  // (P2-14). Only the codex install carries that env.
+  const lifecycleEnv =
+    name === "SessionStart" && HARNESS === "codex"
+      ? { ...process.env, NEUROSTRATA_HARNESS_PID: codexProcessId() }
+      : process.env;
   if (["SessionStart", "SessionEnd", "PreCompact"].includes(name) && typeof mod.lifecycleHookStep === "function") {
-    lifecycleText = await mod.lifecycleHookStep(name, event, process.env).catch(() => "");
+    lifecycleText = await mod.lifecycleHookStep(name, event, lifecycleEnv).catch(() => "");
   }
   const reply = noOpReply(name);
   // The start frame shows where earlier work stopped, as on every runner.
@@ -5665,6 +5711,10 @@ mod tests {
         assert!(CLI_HOOK_RUNNER_MJS
             .contains(r#"["SessionStart", "SessionEnd", "PreCompact"].includes(name)"#));
         assert!(CORE_INDEX_JS.contains("export async function lifecycleHookStep("));
+        // P2-14: the embedded runner pairs Codex `/clear` starts too.
+        assert!(CLI_HOOK_RUNNER_MJS.contains("function codexProcessId()"));
+        assert!(CLI_HOOK_RUNNER_MJS.contains("NEUROSTRATA_HARNESS_PID: codexProcessId()"));
+        assert!(CLI_HOOK_RUNNER_MJS.contains("HARNESS === \"codex\""));
     }
 
     #[test]

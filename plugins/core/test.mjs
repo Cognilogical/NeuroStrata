@@ -13078,16 +13078,18 @@ describe('session start, end and compaction reports', () => {
         },
         {}
       )
-      assert.deepEqual(d.reports, [
-        {
-          namespace: 'LifecycleNs',
-          session_id: 'ses-a',
-          folder: root,
-          kind: 'compact',
-          reason: 'manual',
-          excerpt: 'Wrote the parser.'
-        }
-      ])
+      assert.equal(d.reports.length, 1)
+      const { occurred_at: occurredAt, ...report } = d.reports[0]
+      assert.deepEqual(report, {
+        namespace: 'LifecycleNs',
+        session_id: 'ses-a',
+        folder: root,
+        kind: 'compact',
+        reason: 'manual',
+        excerpt: 'Wrote the parser.'
+      })
+      assert.equal(typeof occurredAt, 'string', 'direct sends stamp event time')
+      assert.ok(!Number.isNaN(Date.parse(occurredAt)))
     } finally {
       d.server.close()
       lifecycleReset()
@@ -13124,6 +13126,36 @@ describe('session start, end and compaction reports', () => {
     assert.equal(
       findReplacedSession(start, env, state, '/repo', 1_500).sessionId,
       'ses-a'
+    )
+  })
+
+  // P3-7/P3-18: pairing keys are plain decimal PIDs only, and a
+  // future-dated ending entry never pairs.
+  it('a non-PID env key or a future-dated ending replaces nothing', () => {
+    const start = { session_id: 'ses-a2', source: 'clear' }
+    const forged = {
+      ending_sessions: {
+        'forged-key': { session_id: 'ses-a', folder: '/repo', at: 1_000 }
+      }
+    }
+    assert.equal(
+      findReplacedSession(
+        start,
+        { CLAUDE_PID: 'forged-key' },
+        forged,
+        '/repo',
+        1_500
+      ),
+      undefined
+    )
+    const future = {
+      ending_sessions: {
+        100: { session_id: 'ses-a', folder: '/repo', at: 9_999 }
+      }
+    }
+    assert.equal(
+      findReplacedSession(start, { CLAUDE_PID: '100' }, future, '/repo', 1_500),
+      undefined
     )
   })
 
@@ -13187,7 +13219,10 @@ describe('session start, end and compaction reports', () => {
   })
 })
 
-import { queuePendingSessionEvent } from './dist/index.js'
+import {
+  queuePendingSessionEvent,
+  sessionEventAuthBinding
+} from './dist/index.js'
 
 describe('pending lifecycle reports stay until the daemon takes them', () => {
   /** Records each report; `state.status` answers it ('hang' never does). */
@@ -13314,7 +13349,10 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
       const kinds = pendingOf(root).map((e) => e.body.kind)
       assert.equal(kinds.length, 10)
       assert.deepEqual(kinds.slice(0, 2), ['end', 'start'], `${kinds}`)
-      // With nothing else left to drop, the oldest goes.
+      // Orphan ends (no queued start replaces them) are expendable before
+      // the pair is ever touched (#672 PR #631 P3-20): each new end drops
+      // the oldest compactions first, then the oldest orphan ends. The
+      // pair survives whole — never one half while the other stays.
       for (let i = 0; i < 10; i++)
         queuePendingSessionEvent(
           root,
@@ -13322,11 +13360,106 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
           now - 10000 + i
         )
       const sessions = pendingOf(root).map((e) => e.body.session_id)
+      assert.deepEqual(sessions, [
+        'ses-a',
+        'ses-b',
+        ...Array.from({ length: 8 }, (_, i) => `ses-${i + 2}`)
+      ])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // P2-4/P3-20: when every queued report is one half of a pair, eviction
+  // drops the oldest pair wholesale — never a lone end whose start stays.
+  it('at the cap with only pairs queued, the oldest pair goes whole', () => {
+    const root = folder()
+    try {
+      const now = Date.now()
+      const pair = (i, at) => {
+        queuePendingSessionEvent(root, report('end', `ses-a${i}`), at)
+        queuePendingSessionEvent(
+          root,
+          { ...report('start', `ses-b${i}`), replaces: `ses-a${i}` },
+          at + 1
+        )
+      }
+      for (let i = 1; i <= 5; i++) pair(i, now - 10000 + i * 2)
+      assert.equal(pendingOf(root).length, 10)
+      pair(6, now - 9000)
+      const sessions = pendingOf(root).map((e) => e.body.session_id)
+      // Queuing pair 6's end evicts pair 1 whole (freeing two slots);
+      // pairs 2–6 survive complete.
+      assert.deepEqual(sessions, [
+        'ses-a2',
+        'ses-b2',
+        'ses-a3',
+        'ses-b3',
+        'ses-a4',
+        'ses-b4',
+        'ses-a5',
+        'ses-b5',
+        'ses-a6',
+        'ses-b6'
+      ])
+      // No half-pair remains: every start's replaced session is queued.
+      const queued = new Set(sessions)
+      for (const e of pendingOf(root))
+        if (e.body.replaces) assert.ok(queued.has(e.body.replaces))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // P3-18: a future-dated entry is not live and occupies no cap slot.
+  it('a future-dated queued report is dropped, not kept', () => {
+    const root = folder()
+    try {
+      const now = Date.now()
+      queuePendingSessionEvent(root, report('end', 'ses-future'), now + 120000)
+      queuePendingSessionEvent(root, report('end', 'ses-now'), now)
       assert.deepEqual(
-        sessions,
-        Array.from({ length: 10 }, (_, i) => `ses-${i}`)
+        pendingOf(root).map((e) => e.body.session_id),
+        ['ses-now']
       )
     } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  // P2-11: a queued report goes out only under the token that queued it.
+  it('a report queued under one token is not flushed under another', async () => {
+    const d = await daemon(200)
+    const root = folder()
+    try {
+      const binding = sessionEventAuthBinding(d.endpoint, 'token-a')
+      assert.notEqual(binding, sessionEventAuthBinding(d.endpoint, 'token-b'))
+      queuePendingSessionEvent(
+        root,
+        report('end', 'ses-a'),
+        Date.now(),
+        undefined,
+        binding
+      )
+      const stranger = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-b',
+        timeoutMs: 5000
+      })
+      assert.equal(await stranger.flushSessionEvents(root), true)
+      assert.deepEqual(d.reports, [], 'nothing delivered under token-b')
+      assert.equal(pendingOf(root).length, 1, 'the report stays queued')
+      const owner = new LifecycleClient({
+        endpoint: d.endpoint,
+        token: 'token-a',
+        timeoutMs: 5000
+      })
+      assert.equal(await owner.flushSessionEvents(root), true)
+      assert.equal(d.reports.length, 1)
+      assert.equal(d.reports[0].session_id, 'ses-a')
+      assert.deepEqual(pendingOf(root), [])
+    } finally {
+      d.close()
       rmSync(root, { recursive: true, force: true })
     }
   })
