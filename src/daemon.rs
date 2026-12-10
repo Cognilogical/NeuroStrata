@@ -207,9 +207,9 @@ pub(crate) fn credential_file_test_lock() -> std::sync::MutexGuard<'static, ()> 
 
 /// `std::env` is process-global, so tests that mutate or depend on
 /// `NEUROSTRATA_PROJECT_ROOT` (`PROJECT_ROOT_ENV`) across modules must share a
-/// single lock.
+/// single lock. Reuse the rebac lock so principal/config env tests cannot race.
 #[cfg(test)]
-pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) use crate::rebac::ENV_LOCK;
 
 #[cfg(test)]
 pub(crate) fn project_root_env_test_lock() -> std::sync::MutexGuard<'static, ()> {

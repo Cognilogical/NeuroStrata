@@ -30115,6 +30115,32 @@ mod tests {
         );
     }
 
+    /// Dispatch one MCP request as an authenticated principal, matching the
+    /// daemon path (`process_mcp_request_with_watch_and_principal`). The bare
+    /// compat wrapper falls back to rebac's fail-closed "anonymous" default,
+    /// which no ReBAC-protected action can satisfy.
+    async fn dispatch_as(
+        principal: &str,
+        request: JsonRpcRequest,
+        emb: Arc<dyn Embedder>,
+        store: Arc<dyn VectorStore>,
+        ingests: Arc<crate::ingest_jobs::IngestJobs>,
+        bus: Arc<ThalamicBus>,
+    ) -> Value {
+        process_mcp_request_with_watch_and_principal(
+            request,
+            emb,
+            store,
+            ingests,
+            None,
+            bus,
+            None,
+            crate::context::delivered::DeliveredLedger::default(),
+            principal.to_string(),
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn tool_list_and_mcp_dispatch_expose_all_five_action_operations() {
         let ns = format!("ns-mcp-act-{}", uuid::Uuid::new_v4());
@@ -30129,12 +30155,12 @@ mod tests {
             method: "tools/list".to_string(),
             params: Some(serde_json::json!({})),
         };
-        let list_resp = process_mcp_request(
+        let list_resp = dispatch_as(
+            "alice",
             list_req,
             Arc::new(StubEmbedder),
             store.clone(),
             ingests.clone(),
-            None,
             bus.clone(),
         )
         .await;
@@ -30226,12 +30252,12 @@ mod tests {
                 }
             })),
         };
-        let def_resp = process_mcp_request(
+        let def_resp = dispatch_as(
+            "alice",
             def_req,
             Arc::new(StubEmbedder),
             store.clone(),
             ingests.clone(),
-            None,
             bus.clone(),
         )
         .await;
@@ -30263,12 +30289,12 @@ mod tests {
                 }
             })),
         };
-        let val_resp = process_mcp_request(
+        let val_resp = dispatch_as(
+            "alice",
             val_req,
             Arc::new(StubEmbedder),
             store.clone(),
             ingests.clone(),
-            None,
             bus.clone(),
         )
         .await;
@@ -30293,12 +30319,12 @@ mod tests {
                 }
             })),
         };
-        let apply_resp = process_mcp_request(
+        let apply_resp = dispatch_as(
+            "alice",
             apply_req,
             Arc::new(StubEmbedder),
             store.clone(),
             ingests.clone(),
-            None,
             bus.clone(),
         )
         .await;
@@ -30329,12 +30355,12 @@ mod tests {
                 }
             })),
         };
-        let rev_resp = process_mcp_request(
+        let rev_resp = dispatch_as(
+            "alice",
             rev_req,
             Arc::new(StubEmbedder),
             store.clone(),
             ingests.clone(),
-            None,
             bus.clone(),
         )
         .await;
@@ -30361,8 +30387,15 @@ mod tests {
                 }
             })),
         };
-        let log_resp =
-            process_mcp_request(log_req, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let log_resp = dispatch_as(
+            "alice",
+            log_req,
+            Arc::new(StubEmbedder),
+            store,
+            ingests,
+            bus,
+        )
+        .await;
         let log_json: Value =
             serde_json::from_str(log_resp["result"]["content"][0]["text"].as_str().unwrap())
                 .expect("log returns JSON");
