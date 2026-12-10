@@ -7392,11 +7392,26 @@ async fn get_snapshot_reading(
             }
         }
     };
-    let doctor_ran = doctor_rows.is_some();
-    let doctor_read_failed = trigger && !doctor_ran;
+    let mut doctor_ran = doctor_rows.is_some();
+    let mut doctor_read_failed = trigger && !doctor_ran;
     if let Some(all_memories) = doctor_rows {
-        let targets =
-            crate::diagnostic::classify::classify_namespace_targets(namespace, &all_memories);
+        // Pinning needs the live generation set; without it a superseded
+        // declaration could rebind onto another source's row. A failed read
+        // skips the target section rather than classifying unpinned (#632),
+        // and marks the doctor pass incomplete so doctor_state is not advanced.
+        let targets = match store.active_generations(namespace).await {
+            Ok(active_generations) => crate::diagnostic::classify::classify_namespace_targets(
+                namespace,
+                &all_memories,
+                &active_generations,
+            ),
+            Err(e) => {
+                tracing::warn!("doctor target classification skipped for '{namespace}': {e}");
+                doctor_ran = false;
+                doctor_read_failed = true;
+                crate::diagnostic::classify::TargetClassificationSummary::default()
+            }
+        };
         let mut unqualified_ingested = 0usize;
         for m in all_memories.iter() {
             if m.payload.user_id == "auto-ingestor"
@@ -22594,6 +22609,12 @@ mod tests {
             .upsert("probe", node_id, vector, node_payload)
             .await
             .expect("seed node");
+        // The seeded row is a live target only when its generation is
+        // published; classify pins declarations to the active set (#632).
+        store
+            .publish_generation("probe", "src", 7)
+            .await
+            .expect("publish the seeded generation");
 
         let reply = handle_add_memory(
             serde_json::json!({
@@ -22632,7 +22653,12 @@ mod tests {
         );
 
         let all = store.list("probe", None, None).await.unwrap();
-        let targets = crate::diagnostic::classify::classify_namespace_targets("probe", &all);
+        let active_generations = store.active_generations("probe").await.unwrap();
+        let targets = crate::diagnostic::classify::classify_namespace_targets(
+            "probe",
+            &all,
+            &active_generations,
+        );
         // Caller flags stripped, so the plain target resolves to the ingested
         // generation node: materialized, never declared (fixable) or orphaned.
         assert_eq!(
