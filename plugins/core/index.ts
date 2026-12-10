@@ -2204,18 +2204,6 @@ export interface SessionEventBody {
   recall_only?: boolean
 }
 
-/** A report that starts the session's recall epoch over on the daemon. */
-export function sessionEventResetsRecall(body: {
-  kind?: string
-  reason?: string
-}): boolean {
-  if (body.kind === 'compact') return true
-  return (
-    body.kind === 'start' &&
-    ['startup', 'clear', 'compact'].includes(body.reason ?? '')
-  )
-}
-
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export const SESSION_EVENT_TIMEOUT_MS = 1500
 /** Reports kept for a retry, oldest dropped first. */
@@ -2458,7 +2446,7 @@ export class NeuroStrataMCPClient {
    *  call; set once a report could not be delivered. */
   private pendingRoot: string | null = null
   /** Lifecycle reports that empty the context, sent but not answered yet. */
-  private resetReportsInFlight = 0
+  private reportsInFlight = 0
   /** Daemon memory advisory captured on the last errored tool call, drained by
    *  the plugin's execute.after handler so the agent sees it as a suffix line
    *  rather than an opaque throw. Cleared on every callTool. */
@@ -2525,25 +2513,25 @@ export class NeuroStrataMCPClient {
    * older daemon without the route gives `{ok: false, status: 404}`.
    */
   async postSessionEvent(body: SessionEventBody): Promise<SessionEventResult> {
-    const resets = sessionEventResetsRecall(body)
-    if (resets) this.resetReportsInFlight++
+    // Any report counts: which ones start a new epoch is the daemon's rule.
+    this.reportsInFlight++
     try {
       return await this.postSessionEventOnce(body)
     } finally {
-      if (resets) this.resetReportsInFlight--
+      this.reportsInFlight--
     }
   }
 
   /**
    * Whether the daemon may not know yet that the context was emptied: a
-   * report is still queued after a retry, or one that empties the context
-   * is in flight. A file touch is then sent stateless, so nothing is held
-   * back on the strength of the old epoch.
+   * report is still queued after a retry, or one is in flight. A file
+   * touch is then sent stateless, so nothing is held back on the strength
+   * of the old epoch.
    */
   async recallEpochUnsure(): Promise<boolean> {
     if (this.pendingRoot !== null)
       await this.flushSessionEvents(this.pendingRoot)
-    return this.pendingRoot !== null || this.resetReportsInFlight > 0
+    return this.pendingRoot !== null || this.reportsInFlight > 0
   }
 
   private async postSessionEventOnce(
