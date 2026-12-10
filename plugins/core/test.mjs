@@ -1727,7 +1727,7 @@ describe('file touch through context_plan', () => {
     return mock
   }
 
-  it('an older daemon still recalls each file', async () => {
+  it('an older daemon still recalls the first file', async () => {
     const root = mkdtempSync(join(tmpdir(), 'ns-core-old-'))
     mkdirSync(join(root, '.NeuroStrata'))
     const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
@@ -1739,13 +1739,10 @@ describe('file touch through context_plan', () => {
       )
       assert.deepEqual(
         recalls.map((r) => [r.path, r.snippets.length]),
-        [
-          ['src/foo.ts', 1],
-          ['src/bar.ts', 1]
-        ]
+        [['src/foo.ts', 1]]
       )
       assert.equal(counters.contextPlanArgs.length, 1)
-      assert.equal(counters.memoriesForFile, 4, '2 planned + 2 looked up')
+      assert.equal(counters.memoriesForFile, 3, '2 planned + 1 looked up')
     } finally {
       server.close()
       resetModuleState()
@@ -1825,7 +1822,7 @@ describe('file touch through context_plan', () => {
   })
 
 
-  it('an older daemon gets one budget for all files of a touch', async () => {
+  it('an older daemon looks up the first file with the whole budget', async () => {
     const budgets = []
     const roots = []
     const server = http.createServer((req, res) => {
@@ -1874,15 +1871,12 @@ describe('file touch through context_plan', () => {
       const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
         projectRoot: '/work/tree-b'
       })
-      assert.ok(budgets[1] < budgets[0] - 3000, String(budgets))
-      assert.ok(
-        roots.every((r) => r === '/work/tree-b'),
-        'each lookup names the caller worktree'
+      assert.deepEqual(budgets, [PREFETCH_MAX_CHARS])
+      assert.deepEqual(roots, ['/work/tree-b'], 'names the caller worktree')
+      assert.deepEqual(
+        recalls.map((r) => r.path),
+        ['src/f0.ts']
       )
-      assert.equal(budgets.length, 6, 'at most the daemon cap')
-      const shown = formatFileTouchRecallBlocks(recalls)
-      assert.ok(shown.length <= PREFETCH_MAX_CHARS, String(shown.length))
-      assert.match(recalls.at(-1).snippets[0], /Not looked up: src\/f6\.ts/)
     } finally {
       server.close()
       resetModuleState()

@@ -6816,10 +6816,6 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
  * 2,770 characters in the recall baseline.
  */
 export const PREFETCH_MAX_CHARS = 6500
-/** The daemon's cap on files looked up per file touch. */
-const FILE_TOUCH_MAX_FILES = 6
-/** The daemon's cap on the line naming what a file touch left out. */
-const FILE_TOUCH_OVERFLOW_CHARS = 400
 
 /** One file's governing memories as a plain memories_for_file lookup. */
 function memoriesForFileText(
@@ -7234,46 +7230,23 @@ export async function prefetchMemoriesForFiles(
     )
     if (retry.length > 0) failedGiveBacks.delete(retryKey)
     if (settled.length > 0) settledPending.delete(retryKey)
-    // A daemon older than file_touch answers as the old planner: look each
-    // file up as a plain memories_for_file call, at most the daemon's cap.
-    // One file gets the budget it got on its own; several share it, with
-    // their headings and a capped line naming the files left out.
+    // A daemon older than file_touch answers as the old planner: the first
+    // file is looked up as a plain memories_for_file call, as before.
     if (!Array.isArray(body.files)) {
-      const looked: Record<string, unknown>[] = []
-      const several = files.length > 1
-      let budget =
-        PREFETCH_MAX_CHARS - (several ? FILE_TOUCH_OVERFLOW_CHARS : 0)
-      for (const path of files.slice(0, FILE_TOUCH_MAX_FILES)) {
-        const room =
-          budget -
-          (several ? formatFileTouchRecallBlock(path, []).length : 0)
-        if (room <= 0) break
-        let entry: Record<string, unknown> = { path }
-        try {
-          const text = await memoriesForFileText(
-            namespace,
-            path,
-            room,
-            projectRoot
-          )
-          entry = { ...asRecord(JSON.parse(text)), path }
-        } catch {
-          // Shown as a file with nothing found.
-        }
-        const shown = parseRawFileRecallEntries(JSON.stringify(entry), path)
-        if (shown.length > 0)
-          budget -=
-            formatFileTouchRecallBlock(
-              asString(entry.resolved_path) ?? path,
-              shown.map((e) => e.snippet)
-            ).length + 1
-        looked.push(entry)
+      const path = files[0]
+      let entry: Record<string, unknown> = { path }
+      try {
+        const text = await memoriesForFileText(
+          namespace,
+          path,
+          PREFETCH_MAX_CHARS,
+          projectRoot
+        )
+        entry = { ...asRecord(JSON.parse(text)), path }
+      } catch {
+        // Shown as a file with nothing found.
       }
-      body.files = looked
-      const left = files.slice(looked.length)
-      const note = `[NeuroStrata] Not looked up: ${left.join(', ')}. Call neurostrata_memories_for_file for each file.`
-      if (left.length > 0)
-        body.overflow = note.slice(0, FILE_TOUCH_OVERFLOW_CHARS - 1)
+      body.files = [entry]
     }
   } catch {
     // A stateless call recorded nothing to give back.
