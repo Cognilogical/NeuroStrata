@@ -4393,11 +4393,7 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
   })
 
   it('tracks mutations_since_note per (session_id, task_id, worktree) scope without cross-worktree bleed (#572)', async () => {
-    const {
-      server,
-      url: endpoint,
-      counters
-    } = await createMockDaemonServer()
+    const { server, url: endpoint, counters } = await createMockDaemonServer()
     try {
       resetClientForTesting()
       let beforeHook = null
@@ -8603,6 +8599,7 @@ const wsState = (scope, overrides = {}) => ({
   used_frame_bytes: 0,
   frame_fingerprint: '0'.repeat(64),
   last_injected_fingerprint: '0'.repeat(64),
+  golden_injected_fingerprint: '0'.repeat(64),
   roots: [],
   young_gen: [],
   evicted_stubs: [],
@@ -9446,7 +9443,10 @@ describe('working-set GC cycles, sweep, and rendering', () => {
       })
     )
     const frames = [0, 1, 2, 3, 4].map((turn) =>
-      renderWorkingSetFrame(wsState(scope, { roots: rules, turn_seq: turn }), {})
+      renderWorkingSetFrame(
+        wsState(scope, { roots: rules, turn_seq: turn }),
+        {}
+      )
     )
     for (const frame of frames) {
       assert.ok(frame.text.includes('[NeuroStrata Golden Rule Manifest]'))
@@ -9512,7 +9512,9 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     const frame = renderWorkingSetFrame(state, {
       handoff_note: 'finish the packer'
     })
-    const handoffAt = frame.text.indexOf('[NeuroStrata Handoff] finish the packer')
+    const handoffAt = frame.text.indexOf(
+      '[NeuroStrata Handoff] finish the packer'
+    )
     const rulesAt = frame.text.indexOf('[NeuroStrata Golden Rules')
     assert.ok(handoffAt >= 0, frame.text)
     assert.ok(rulesAt > handoffAt)
@@ -11355,6 +11357,446 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
   })
 })
 
+describe('golden rules once per epoch: frame option and state key', () => {
+  it('omits the golden rules section but keeps the full-frame fingerprint', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-gr-omit-')))
+    const state = wsState(scope, {
+      roots: [
+        wsNode('rule:abc', 'golden_rule', { summary: 'always claim first' }),
+        wsNode('file:src/a.ts', 'file', { path: 'src/a.ts' })
+      ]
+    })
+    const parent = {
+      namespace: scope.namespace,
+      task_id: 't',
+      status: 'in_progress'
+    }
+    const full = core.renderWorkingSetFrame(state, parent)
+    const lean = core.renderWorkingSetFrame(state, parent, {
+      omitGoldenRules: true
+    })
+    assert.match(full.text, /Golden Rules — ALWAYS ENFORCED/)
+    assert.ok(!lean.text.includes('Golden Rules'))
+    assert.ok(!lean.text.includes('always claim first'))
+    assert.match(lean.text, /file:src\/a\.ts/)
+    assert.equal(lean.fingerprint, full.fingerprint)
+    assert.equal(lean.goldenFingerprint, full.goldenFingerprint)
+    assert.match(full.goldenFingerprint, /^[0-9a-f]{64}$/)
+    assert.equal(lean.usedBytes, Buffer.byteLength(lean.text))
+  })
+
+  it('loads a state file written before golden_injected_fingerprint existed', async () => {
+    const root = canonicalTempDir('ns-core-gr-legacy-')
+    try {
+      const scope = wsScope(root)
+      const state = wsState(scope, {
+        roots: [wsNode('rule:abc', 'golden_rule', { summary: 'always claim' })]
+      })
+      delete state.golden_injected_fingerprint
+      wsParent(root, state)
+      const loaded = await loadWorkingSet(scope)
+      assert.equal(loaded.roots.length, 1)
+      assert.equal(loaded.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('golden rules once per epoch: workingSetInjection', () => {
+  const setup = (prefix, roots = []) => {
+    const root = canonicalTempDir(prefix)
+    const scope = wsScope(root)
+    const path = wsParent(root, wsState(scope, { roots }))
+    return { root, scope, path }
+  }
+  const toolCycle = (scope, eventId) =>
+    runWorkingSetToolCycle({
+      scope,
+      eventId,
+      toolName: 'Bash',
+      toolInput: { command: 'true' },
+      rawText: 'ok\n',
+      outputIsText: true,
+      isError: false,
+      advanceTurn: false
+    })
+
+  it('golden: sends the rules once, then frames without them', async () => {
+    const { root, scope } = setup('ns-gr-once-')
+    try {
+      const mod = await import('./dist/index.js')
+      const a = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      assert.match(a, /always claim first/)
+      const b = await mod.workingSetInjection(scope, { changed: true })
+      assert.ok(!b.includes('Golden Rules'))
+      assert.ok(!b.includes('always claim first'))
+      assert.match(b, /\[NeuroStrata Working Set\]/)
+      assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: resends the rules when their text changes', async () => {
+    const { root, scope, path } = setup('ns-gr-change-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const next = await mod.workingSetInjection(scope, { changed: true })
+      assert.match(next, /never skip the gate/)
+      assert.match(next, /always claim first/)
+      const after = await mod.workingSetInjection(scope, { changed: true })
+      assert.ok(!after.includes('never skip the gate'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a subagent gets a changed rule but never marks it sent', async () => {
+    const { root, scope, path } = setup('ns-gr-sub-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const sub = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { subagent: true }
+      )
+      assert.match(sub, /never skip the gate/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        after.golden_injected_fingerprint,
+        before.golden_injected_fingerprint
+      )
+      assert.equal(
+        after.last_injected_fingerprint,
+        before.last_injected_fingerprint
+      )
+      assert.equal(
+        await mod.workingSetInjection(
+          scope,
+          { changed: false },
+          { subagent: true }
+        ),
+        ''
+      )
+      const main = await mod.workingSetInjection(scope, { changed: true })
+      assert.match(main, /never skip the gate/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a rule a subagent took is sent on the next unchanged main call', async () => {
+    const { root, scope, path } = setup('ns-gr-owed-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      const sub = await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { subagent: true }
+      )
+      assert.match(sub, /never skip the gate/)
+      const main = await mod.workingSetInjection(scope, { changed: false })
+      assert.match(main, /never skip the gate/)
+      assert.equal(await mod.workingSetInjection(scope, { changed: false }), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: marks the rules of the frame it sent, not a newer render', async () => {
+    const { root, scope, path } = setup('ns-gr-race-')
+    try {
+      const mod = await import('./dist/index.js')
+      await mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.golden_rules = ['always claim first', 'never skip the gate']
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      // A cycle rendered before the rule edit landed: old rules, new frame.
+      const stale = {
+        changed: true,
+        frame: '[NeuroStrata Working Set] STALE always claim first\n',
+        fingerprint: 'a'.repeat(64),
+        goldenFingerprint: 'b'.repeat(64)
+      }
+      const sent = await mod.workingSetInjection(scope, stale)
+      assert.match(sent, /STALE/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, 'b'.repeat(64))
+      const next = await mod.workingSetInjection(scope, { changed: false })
+      assert.match(next, /never skip the gate/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a subagent session start gets the rules and marks nothing', async () => {
+    const { root, scope, path } = setup('ns-gr-substart-')
+    try {
+      const mod = await import('./dist/index.js')
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const text = await mod.workingSetInjection(
+        scope,
+        { changed: false },
+        { sessionStart: true, subagent: true }
+      )
+      assert.match(text, /always claim first/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        after.golden_injected_fingerprint,
+        before.golden_injected_fingerprint
+      )
+      const main = await mod.workingSetInjection(scope, { changed: true })
+      assert.match(main, /always claim first/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an internal error falls back to the cycle frame', async () => {
+    const { root, scope } = setup('ns-gr-throw-')
+    try {
+      const mod = await import('./dist/index.js')
+      const cycle = {
+        changed: true,
+        frame: 'CYCLE FRAME',
+        get fingerprint() {
+          throw new Error('boom')
+        }
+      }
+      assert.equal(await mod.workingSetInjection(scope, cycle), 'CYCLE FRAME')
+      const quiet = {
+        changed: false,
+        frame: 'CYCLE FRAME',
+        get fingerprint() {
+          throw new Error('boom')
+        }
+      }
+      assert.equal(
+        await mod.workingSetInjection(scope, quiet, { sessionStart: true }),
+        'CYCLE FRAME'
+      )
+      assert.equal(await mod.workingSetInjection(scope, quiet), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: marking rules sent keeps roots another writer added', async () => {
+    const { root, scope, path } = setup('ns-gr-lock-')
+    try {
+      const mod = await import('./dist/index.js')
+      // Another hook writes a root after this call's load, before its write.
+      // Deterministic: the call reads the session file synchronously before
+      // its first await, so the write below lands between load and persist.
+      const extra = wsNode('file:late.ts', 'file', { path: 'late.ts' })
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.roots = [...parent.working_set.roots, extra]
+      let text = ''
+      const run = mod.workingSetInjection(
+        scope,
+        { changed: true },
+        { sessionStart: true }
+      )
+      writeFileSync(path, JSON.stringify(parent, null, 2))
+      text = await run
+      assert.match(text, /always claim first/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.ok(
+        saved.roots.some((r) => r.id === 'file:late.ts'),
+        'late root survived'
+      )
+      assert.notEqual(saved.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: session start with an unchanged cycle uses the cycle frame', async () => {
+    const { root, scope } = setup('ns-gr-cycleframe-')
+    try {
+      const mod = await import('./dist/index.js')
+      const text = await mod.workingSetInjection(
+        scope,
+        {
+          changed: false,
+          frame: '[NeuroStrata Working Set] CYCLE-FRAME\n',
+          fingerprint: 'f'.repeat(64),
+          goldenFingerprint: 'e'.repeat(64)
+        },
+        { sessionStart: true }
+      )
+      assert.match(text, /CYCLE-FRAME/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: session start carries the rules even when the frame is unchanged', async () => {
+    const { root, scope } = setup('ns-gr-start-')
+    try {
+      const mod = await import('./dist/index.js')
+      for (let i = 0; i < 2; i++) {
+        const text = await mod.workingSetInjection(
+          scope,
+          { changed: false },
+          { sessionStart: true }
+        )
+        assert.match(text, /always claim first/)
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: rotating over-budget rules are each sent', async () => {
+    // Ids are long enough that even the shortest projections overflow the
+    // frame, which is what makes the renderer rotate a window of rules.
+    const rules = Array.from({ length: 5 }, (_, i) =>
+      wsNode(`rule:rot-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+        label: `r${i}`,
+        summary: 's'.repeat(512)
+      })
+    )
+    const { root, scope, path } = setup('ns-gr-rotate-', rules)
+    try {
+      const mod = await import('./dist/index.js')
+      const lineOf = (text) =>
+        text.split('\n').find((line) => line.startsWith('  - rule:rot-'))
+      const seen = new Set()
+      for (let i = 0; i < 10 && seen.size < 5; i++) {
+        const cycle = await toolCycle(scope, `rot-${i}`)
+        const text = await mod.workingSetInjection(scope, cycle)
+        const line = lineOf(text)
+        assert.ok(line, text)
+        seen.add(line.match(/rule:rot-(\d)/)[1])
+        const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+        assert.equal(saved.golden_injected_fingerprint, cycle.goldenFingerprint)
+      }
+      assert.equal(seen.size, 5, `rules sent: ${[...seen]}`)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an oversize fallback frame does not count as rules sent', async () => {
+    const core = await import('./dist/index.js')
+    const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-gr-over-')))
+    try {
+      // The renderer does not validate epoch, so a huge one forces the
+      // oversize fallback that valid persisted state can never reach.
+      const state = wsState(scope, {
+        epoch: 'e'.repeat(5000),
+        roots: [wsNode('rule:abc', 'golden_rule', { summary: 'claim first' })]
+      })
+      const parent = { namespace: scope.namespace }
+      const full = core.renderWorkingSetFrame(state, parent)
+      const lean = core.renderWorkingSetFrame(state, parent, {
+        omitGoldenRules: true
+      })
+      assert.ok(!full.text.includes('claim first'))
+      assert.equal(full.goldenFingerprint, wsHash(''))
+      assert.equal(lean.goldenFingerprint, wsHash(''))
+      assert.equal(lean.fingerprint, full.fingerprint)
+    } finally {
+      rmSync(scope.projectRoot, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a replayed tool event does not resend the rules', async () => {
+    const { root, scope } = setup('ns-gr-replay-')
+    try {
+      const mod = await import('./dist/index.js')
+      const first = await toolCycle(scope, 'replay-1')
+      assert.match(await mod.workingSetInjection(scope, first), /claim first/)
+      const again = await toolCycle(scope, 'replay-1')
+      assert.equal(again.changed, false)
+      assert.equal(await mod.workingSetInjection(scope, again), '')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: adopting a newer epoch forgets what was sent', async () => {
+    const root = canonicalTempDir('ns-gr-adopt-')
+    try {
+      const scope = wsScope(root)
+      wsParent(
+        root,
+        wsState(scope, {
+          epoch: 1,
+          golden_injected_fingerprint: 'c'.repeat(64)
+        })
+      )
+      const adopted = await loadWorkingSet(wsScope(root, { epoch: 0 }))
+      assert.equal(adopted.epoch, 1)
+      assert.equal(adopted.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: the turn counter wrap forgets what was sent', async () => {
+    const root = canonicalTempDir('ns-gr-wrap-')
+    try {
+      const scope = wsScope(root)
+      wsParent(
+        root,
+        wsState(scope, {
+          turn_seq: 0xffffffff,
+          golden_injected_fingerprint: 'c'.repeat(64)
+        })
+      )
+      const advanced = await advanceWorkingSetTurn(
+        await loadWorkingSet(scope),
+        scope.namespace,
+        scope.sessionId,
+        scope.projectRoot,
+        [],
+        async () => null
+      )
+      assert.equal(advanced.turn_seq, 0)
+      assert.equal(advanced.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('Task 5: quantized stride window projection', () => {
   const messagesOf = (count) =>
     Array.from({ length: count }, (_, i) => ({
@@ -12447,13 +12889,21 @@ describe('pending lifecycle reports stay until the daemon takes them', () => {
         now - 29000
       )
       for (let i = 0; i < 9; i++)
-        queuePendingSessionEvent(root, report('compact', 'ses-b'), now - 20000 + i)
+        queuePendingSessionEvent(
+          root,
+          report('compact', 'ses-b'),
+          now - 20000 + i
+        )
       const kinds = pendingOf(root).map((e) => e.body.kind)
       assert.equal(kinds.length, 10)
       assert.deepEqual(kinds.slice(0, 2), ['end', 'start'], `${kinds}`)
       // With nothing else left to drop, the oldest goes.
       for (let i = 0; i < 10; i++)
-        queuePendingSessionEvent(root, report('end', `ses-${i}`), now - 10000 + i)
+        queuePendingSessionEvent(
+          root,
+          report('end', `ses-${i}`),
+          now - 10000 + i
+        )
       const sessions = pendingOf(root).map((e) => e.body.session_id)
       assert.deepEqual(
         sessions,
