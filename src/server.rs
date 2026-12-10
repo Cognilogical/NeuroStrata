@@ -8947,6 +8947,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                     valid_to,
                     rehearsal_script,
                     None,
+                    None,
                     &Default::default(),
                 );
                 // Honor profile parameter: mesh = canonical N-Quads wire format; local = full MemoryPayload JSON.
@@ -8959,6 +8960,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                             "format":format,
                             "canonical_hash":digest_str,
                             "quads":nquads_text,
+                            "ordering_metadata":"none",
                         });
                         if format == "trig" {
                             // Group the canonical quads into named-graph TriG
@@ -8989,6 +8991,7 @@ async fn handle_export_canonical_rdf(arguments: &Value, store: Arc<dyn VectorSto
                             "payload":rendered,
                             "format":format,
                             "canonical_hash":digest_str,
+                            "ordering_metadata":"none",
                         })
                     }
                     other => {
@@ -9306,6 +9309,7 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 valid_to,
                 rehearsal_script,
                 None,
+                None,
                 &Default::default(),
             );
             let created_by_str = payload.user_id.clone();
@@ -9362,8 +9366,8 @@ async fn handle_validate_canonical_rdf(arguments: &Value, store: Arc<dyn VectorS
                 quads: nquads_text,
             };
             match validate_canonical_rdf(&record, &rdf_block) {
-                Ok(()) => serde_json::json!({"ok":true,"valid":true,"namespace":namespace,"memory_id":memory_id,"violations":[]}).to_string(),
-                Err(violations) => serde_json::json!({"ok":true,"valid":false,"namespace":namespace,"memory_id":memory_id,"violations":violations}).to_string(),
+                Ok(()) => serde_json::json!({"ok":true,"valid":true,"namespace":namespace,"memory_id":memory_id,"ordering_metadata":"none","violations":[]}).to_string(),
+                Err(violations) => serde_json::json!({"ok":true,"valid":false,"namespace":namespace,"memory_id":memory_id,"ordering_metadata":"none","violations":violations}).to_string(),
             }
         }
         Ok(None) => serde_json::json!({"ok":false,"valid":false,"violations":["memory not found"]})

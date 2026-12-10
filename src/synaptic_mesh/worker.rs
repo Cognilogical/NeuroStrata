@@ -225,22 +225,6 @@ fn newest_lifecycle_timestamp(record: &MeshRecord) -> i64 {
     newest
 }
 
-/// Total order over events from independent outboxes: event time first (the
-/// only clock shared ACROSS origins), then the durable revision id.
-///
-/// Sequence numbers are deliberately absent: `bus_seq` is a per-origin
-/// counter, so a lower number from one generation is not older than a higher
-/// number from another. `(bus_generation, bus_seq)` is a causal order only
-/// WITHIN one origin, which the caller handles separately by consulting the
-/// record's `applied_origins` watermark for that exact generation.
-///
-/// Epoch seconds are coarse: two independent events commonly share one, and
-/// without the durable identity tail the stored state would be decided by
-/// drain order.
-fn cross_origin_key(time: i64, update_id: Uuid) -> (i64, Uuid) {
-    (time, update_id)
-}
-
 /// The newest event time this record has accepted, across every origin's
 /// applied watermark and its lifecycle timestamps.
 ///
@@ -255,7 +239,9 @@ fn newest_applied_time(record: &MeshRecord) -> i64 {
     record
         .applied_origins
         .values()
-        .map(|watermark| watermark.at)
+        .flat_map(|watermark| {
+            std::iter::once(watermark.at).chain(watermark.origins.values().map(|o| o.at))
+        })
         .chain(std::iter::once(lifecycle))
         .max()
         .unwrap_or(lifecycle)
@@ -421,7 +407,7 @@ fn apply_one(
             (Some(committed), Some(incoming)) if committed == incoming => existing
                 .applied_origins
                 .get(&incoming)
-                .map_or(true, |watermark| watermark.for_origin(node_id).is_some()),
+                .map_or(false, |watermark| watermark.for_origin(node_id).is_some()),
             (Some(_), Some(_)) => false,
             // A record written before the origin was recorded cannot be told
             // apart from another outbox by its number alone, so fall back to
@@ -566,9 +552,12 @@ fn apply_one(
     // Rebuild the canonical RDF block from the post-mutation record so the
     // exported quads reflect the new lifecycle state (spec §5.2c) AND the
     // ordering watermark stamped above. The existing block is the source of
-    // truth for every other field.
-    if let Some(ref existing_rdf) = existing_rdf {
-        if let Some(new_rdf) = rebuild_rdf_block(&record, existing_rdf) {
+    // truth for every other field. For a first-apply record the initial RDF
+    // was built before the watermark stamp (J7), so rebuild from the record's
+    // own RDF block when there was no prior on-disk record.
+    let rdf_template = existing_rdf.as_ref().or(record.rdf.as_ref());
+    if let Some(template) = rdf_template {
+        if let Some(new_rdf) = rebuild_rdf_block(&record, template) {
             record.rdf = Some(new_rdf);
         }
     }
@@ -752,6 +741,7 @@ fn build_record(
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
         entry.bus_generation(),
+        entry.bus_seq,
         &Default::default(),
     );
 
@@ -870,6 +860,14 @@ pub(crate) fn signing_value(record: &MeshRecord) -> Result<serde_json::Value, St
 /// [`crate::synaptic_mesh::import::SignatureDisposition::VerifiedLegacyV1`]:
 /// the stripped fields are unauthenticated legacy hints. Never sign with it.
 pub(crate) fn legacy_signing_value(record: &MeshRecord) -> Result<serde_json::Value, String> {
+    // J4: an unknown scheme must never be offered the legacy payload.
+    if let Some(scheme) = record.signature_scheme {
+        if scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2
+            && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1
+        {
+            return Err(format!("unknown signature_scheme {scheme}"));
+        }
+    }
     let mut val = serde_json::to_value(record).map_err(|e| e.to_string())?;
     if let Some(object) = val.as_object_mut() {
         object.remove("bus_generation");
@@ -909,7 +907,7 @@ pub fn write_compressed_bundle(
 /// Rebuild the canonical RDF block from a MeshRecord after lifecycle mutation.
 /// Uses the existing block only to preserve content/relationships (all come
 /// from the record itself); the lifecycle fields are taken from the record.
-fn rebuild_rdf_block(record: &MeshRecord, existing: &RdfBlock) -> Option<RdfBlock> {
+pub(super) fn rebuild_rdf_block(record: &MeshRecord, existing: &RdfBlock) -> Option<RdfBlock> {
     let id_str = record.id.to_string();
     let namespace = &record.namespace;
     let memory_type = &record.memory_type;
@@ -1013,6 +1011,7 @@ fn rebuild_rdf_block(record: &MeshRecord, existing: &RdfBlock) -> Option<RdfBloc
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
         record.bus_generation,
+        record.bus_seq,
         &record.applied_origins,
     );
     Some(RdfBlock {
@@ -3396,6 +3395,32 @@ mod tests {
             "tampered applied_origins must not ride along under an RDF-only signature"
         );
 
+        // Tampered watermark.at only (seq unchanged): must be rejected (J8).
+        record.applied_origins.clear();
+        record.bus_generation = Some(2);
+        record
+            .applied_origins
+            .insert(2, AppliedOrigin::new(5, 1_700_000_000));
+        let rebuilt_at = super::rebuild_rdf_block(&record, &rdf).unwrap();
+        let rebuilt_at_payload = crate::did::signing_payload(
+            &rebuilt_at.quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let rebuilt_at_sig = crate::did::sign(&rebuilt_at_payload, &pkey).unwrap();
+        record.rdf = Some(rebuilt_at);
+        record.signature = Some(crate::did::encode_base64(&rebuilt_at_sig));
+        record
+            .applied_origins
+            .insert(2, AppliedOrigin::new(5, 1_900_000_000));
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "tampered watermark.at alone must not ride along under an RDF-only signature"
+        );
+
         // Positive control: quads that DO carry the ordering triples and a
         // signature over them keep RDF-only verification working.
         record.applied_origins.clear();
@@ -3417,6 +3442,77 @@ mod tests {
             SignatureDisposition::VerifiedRdfOnly,
             "ordering quads covered by the RDF signature are accepted"
         );
+
+        // J6/J2 cutover pin: an old-format RDF block signed WITHOUT the
+        // busSeq quad must not authenticate a record carrying bus_seq.
+        let good_quads = record.rdf.as_ref().unwrap().quads.clone();
+        record.bus_seq = Some(77);
+        let old_payload = crate::did::signing_payload(
+            &good_quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let old_sig = crate::did::sign(&old_payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&old_sig));
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "old 2-field RDF block must not authenticate bus_seq (J2/J6 cutover)"
+        );
+
+        // J1/K14: a payload carrying BOTH the expected busGeneration quad
+        // and a conflicting second one (re-signed consistently) must fail
+        // the exact-consistency check, not pass on subset presence.
+        record.bus_seq = None;
+        let conflict_quads = format!(
+            "{}\n<urn:neurostrata:memory:{}> <urn:neurostrata:ns#busGeneration> \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:neurostrata:graph:{}:domain:gen:0> .\n",
+            good_quads, record.id, record.namespace
+        );
+        let conflict_payload = crate::did::signing_payload(
+            &conflict_quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let conflict_sig = crate::did::sign(&conflict_payload, &pkey).unwrap();
+        record.rdf.as_mut().unwrap().quads = conflict_quads;
+        record.signature = Some(crate::did::encode_base64(&conflict_sig));
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "conflicting duplicate busGeneration quad must fail exact consistency (J1/K14)"
+        );
+
+        // J4: an unknown signature scheme is Invalid, never legacy.
+        record.rdf.as_mut().unwrap().quads = good_quads.clone();
+        record.signature_scheme = Some(99);
+        assert!(
+            matches!(
+                verify_record_signature(&record, &[]),
+                SignatureDisposition::Invalid(_)
+            ),
+            "unknown signature_scheme must be rejected, not offered the legacy payload (J4)"
+        );
+
+        // Explicit legacy scheme 1 is KNOWN: it must still verify, not be
+        // rejected as unknown (Codex P2 on #729).
+        let legacy1_payload = crate::did::signing_payload(
+            &good_quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let legacy1_sig = crate::did::sign(&legacy1_payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&legacy1_sig));
+        record.signature_scheme = Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1);
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::VerifiedRdfOnly,
+            "explicit signature_scheme 1 must keep verifying via legacy/RDF paths"
+        );
+        record.signature_scheme = None;
     }
 
     /// A supersession keeps the original `created_at` and stamps no retirement

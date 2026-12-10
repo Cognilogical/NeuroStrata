@@ -1124,11 +1124,28 @@ fn pre_apply_gate(
             // best: disregard them before apply rather than letting an
             // unauthenticated generation or watermark steer ordering.
             record.bus_generation = None;
+            record.bus_seq = None;
             record.applied_origins.clear();
+            if let Some(existing_rdf) = record.rdf.clone() {
+                if let Some(new_rdf) = super::worker::rebuild_rdf_block(&record, &existing_rdf) {
+                    record.rdf = Some(new_rdf);
+                }
+            }
             SignatureDisposition::VerifiedLegacyV1
         }
         SignatureDisposition::Unsigned => {
             report.unsigned_accepted += 1;
+            // Unsigned records carry no authenticated ordering metadata either:
+            // strip the same fields as legacy-v1 so unauthenticated generation/
+            // watermark hints cannot steer ordering decisions.
+            record.bus_generation = None;
+            record.bus_seq = None;
+            record.applied_origins.clear();
+            if let Some(existing_rdf) = record.rdf.clone() {
+                if let Some(new_rdf) = super::worker::rebuild_rdf_block(&record, &existing_rdf) {
+                    record.rdf = Some(new_rdf);
+                }
+            }
             SignatureDisposition::Unsigned
         }
         SignatureDisposition::Invalid(reason) => {
@@ -2404,6 +2421,7 @@ fn preserved_edit_record(
         None,
         None,
         None,
+        None,
         &Default::default(),
     );
     MeshRecord {
@@ -2535,9 +2553,17 @@ pub fn verify_record_signature(
     // NOT stamped v2: on a v2 record the stripped payload is exactly what a
     // downgrade attack would present, so it is never accepted (J2). The
     // outcome is labelled VerifiedLegacyV1: the fields v1 never covered are
-    // unauthenticated hints, not verified data.
+    // unauthenticated hints, not verified data. Unknown schemes are rejected
+    // (J4) instead of falling through to the legacy path.
     let is_v2 = record.signature_scheme
         == Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2);
+    if let Some(scheme) = record.signature_scheme {
+        if scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2
+            && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1
+        {
+            return SignatureDisposition::Invalid(format!("unknown signature_scheme {scheme}"));
+        }
+    }
     let payload_json_legacy = if is_v2 {
         None
     } else {
@@ -7757,12 +7783,18 @@ mod tests {
         let elapsed = started.elapsed();
         let msg = format!("{err:#}");
 
+        use crate::synaptic_mesh::storage::GIT_WORST_CASE_OVERHEAD_MS;
         // Worst legitimate path through the shared funnel: the configured 1s
         // bound plus `GIT_WORST_CASE_OVERHEAD_MS` (term grace, reap bound,
-        // both streams' EOF wait + rendezvous) = 4.6s; 7s leaves scheduling
-        // margin under load (#4823145909).
+        // both streams' EOF wait + rendezvous + probe-quiet). 7s leaves
+        // scheduling margin under load (#4823145909).
+        const INDEPENDENT_TIMEOUT_CEILING_MS: u64 = 8_000;
         assert!(
-            elapsed < Duration::from_millis(7000),
+            1_000 + GIT_WORST_CASE_OVERHEAD_MS + 2_000 <= INDEPENDENT_TIMEOUT_CEILING_MS,
+            "derived budget must remain within the independent ceiling (K17)"
+        );
+        assert!(
+            elapsed < Duration::from_millis(INDEPENDENT_TIMEOUT_CEILING_MS),
             "the bound must fire fast, took {elapsed:?}"
         );
         assert!(
@@ -7838,19 +7870,30 @@ mod tests {
         let head = current_head(mesh.root()).unwrap().unwrap();
         // Pin cursor to current head so changed_paths uses diff (not ls-files).
         write_cursor(mesh.root(), &mesh_id, &head).unwrap();
-        // Add a new commit after cursor so apply_changed has work to do. The
-        // pending record travels ONLY inside a tracked bundle: the retry below
-        // proves the bundle route recovered it, so a regression that dropped
-        // bundle-only records would leave nothing to apply and fail the test.
+        // Add a new commit after cursor so apply_changed has work to do.
+        // Cover BOTH delivery routes (K16): a committed .json record and a
+        // bundle-only record. The retry below proves neither route loses data
+        // when the cursor is withheld after a failed bundle listing.
         let id = Uuid::new_v4();
         let rec: MeshRecord = serde_json::from_value(simple_rule(id, "cursor pin record")).unwrap();
+        commit_record_json(
+            &mesh,
+            "probe",
+            "memories",
+            &id.to_string(),
+            &serde_json::to_string(&rec).unwrap(),
+        );
+        let bundle_id = Uuid::new_v4();
+        let bundle_rec: MeshRecord =
+            serde_json::from_value(simple_rule(bundle_id, "cursor pin bundle record")).unwrap();
         crate::synaptic_mesh::worker::write_compressed_bundle(
             &mesh.root().join("bundles"),
             "pending",
-            &[rec],
+            &[bundle_rec],
         )
         .expect("pending bundle writes");
-        mesh.commit_all("pending bundle", "node-peer-1").unwrap();
+        mesh.commit_all("pending bundle+json", "node-peer-1")
+            .unwrap();
         force_track_bundle(&mesh, "bundles/pending.bundle.zst");
 
         let pid_file = base.join("git.pid");
@@ -7890,7 +7933,12 @@ mod tests {
             .expect("a healthy bundle listing must let the retry apply");
         assert!(
             report.applied_ids.contains(&id.to_string()),
-            "the record pending behind the failed listing must be recovered on retry, \
+            "the committed .json record pending behind the failed listing must be recovered on retry (K16), \
+             report: {report:?}"
+        );
+        assert!(
+            report.applied_ids.contains(&bundle_id.to_string()),
+            "the bundle-only record pending behind the failed listing must be recovered on retry (K16), \
              report: {report:?}"
         );
         assert_eq!(

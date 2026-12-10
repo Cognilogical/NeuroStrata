@@ -206,89 +206,15 @@ static OUTBOX_LOCK: Mutex<()> = Mutex::new(());
 /// outbox lives in a daemon-owned scratch dir sibling to the mesh checkout;
 /// a planted symlink there must not redirect a WAL append or a committed
 /// sidecar rename onto an unrelated file.
-#[cfg(unix)]
+///
+/// J9/K19: the path-safety check itself is the shared
+/// `events::outbox::validate_outbox_path` core (single implementation, no
+/// drift). Error semantics differ only AT the adapter boundary, by each
+/// module's public contract: events preserves `io::Error` (kind + raw OS
+/// error) via `EventOutboxError::Io`; mesh returns `String` and stringifies
+/// at conversion. The check logic must never be re-dupled here.
 fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    // The final component is not enough: every existing ancestor must also
-    // be free of symlinks before creation or chmod follows the redirect.
-    for ancestor in path.ancestors() {
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "refusing symlinked outbox ancestor {}",
-                    ancestor.display()
-                ))
-            }
-            Ok(_) => {}
-            // A missing ancestor is created below. Any other error means this
-            // check cannot vouch for the path, and silently skipping it would
-            // let the following create/open follow an unverified redirect.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "outbox ancestor {} unreadable: {e}",
-                    ancestor.display()
-                ))
-            }
-        }
-    }
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("outbox path {} unreadable: {e}", path.display())),
-    };
-    let kind = meta.file_type();
-    let wrong = kind.is_symlink()
-        || if expect_dir {
-            !kind.is_dir()
-        } else {
-            !kind.is_file()
-        };
-    if wrong || meta.uid() != unsafe { libc::geteuid() } {
-        return Err(format!("refusing unsafe outbox path {}", path.display()));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), String> {
-    for ancestor in path.ancestors() {
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(format!(
-                    "refusing symlinked outbox ancestor {}",
-                    ancestor.display()
-                ))
-            }
-            Ok(_) => {}
-            // A missing ancestor is created below. Any other error means this
-            // check cannot vouch for the path, and silently skipping it would
-            // let the following create/open follow an unverified redirect.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "outbox ancestor {} unreadable: {e}",
-                    ancestor.display()
-                ))
-            }
-        }
-    }
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("outbox path {} unreadable: {e}", path.display())),
-    };
-    let kind = meta.file_type();
-    let wrong = kind.is_symlink()
-        || if expect_dir {
-            !kind.is_dir()
-        } else {
-            !kind.is_file()
-        };
-    if wrong {
-        return Err(format!("refusing unsafe outbox path {}", path.display()));
-    }
-    Ok(())
+    crate::events::outbox::validate_outbox_path(path, expect_dir).map_err(|e| e.to_string())
 }
 
 /// `FILE_FLAG_OPEN_REPARSE_POINT`: open the final component itself, never the
@@ -314,20 +240,8 @@ fn reject_unsafe_handle(
     path: &Path,
     expect_dir: bool,
 ) -> Result<(), String> {
-    use std::os::windows::fs::MetadataExt;
-    let meta = handle
-        .metadata()
-        .map_err(|e| format!("outbox path {} handle unreadable: {e}", path.display()))?;
-    let reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-    let wrong_kind = if expect_dir {
-        !meta.is_dir()
-    } else {
-        !meta.is_file()
-    };
-    if reparse || wrong_kind {
-        return Err(format!("refusing unsafe outbox path {}", path.display()));
-    }
-    Ok(())
+    crate::events::outbox::validate_outbox_handle(handle, path, expect_dir)
+        .map_err(|e| e.to_string())
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), String> {

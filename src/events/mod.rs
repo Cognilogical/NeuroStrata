@@ -16,7 +16,7 @@
 
 mod bus;
 mod event;
-mod outbox;
+pub(crate) mod outbox;
 mod subscriber;
 pub(crate) mod subscribers;
 

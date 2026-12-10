@@ -425,10 +425,14 @@ const TASKKILL_GRACE: Duration = Duration::from_millis(100);
 
 /// Worst case one git call can spend BEYOND its configured timeout: term
 /// grace, one reap bound, then both streams' EOF wait and post-cancel
-/// rendezvous. This is the single owned derivation every budget comment and
-/// test ceiling cites; adding a wait without adding it here is a bug.
-pub(crate) const GIT_WORST_CASE_OVERHEAD_MS: u64 =
-    GIT_TERM_GRACE_MS + GIT_DRAIN_GRACE_MS + 2 * GIT_DRAIN_GRACE_MS + 2 * GIT_RENDEZVOUS_GRACE_MS;
+/// rendezvous, plus the per-stream probe-quiet window used to certify an idle
+/// pipe before snapshotting. This is the single owned derivation every budget
+/// comment and test ceiling cites; adding a wait without adding it here is a bug.
+pub(crate) const GIT_WORST_CASE_OVERHEAD_MS: u64 = GIT_TERM_GRACE_MS
+    + GIT_DRAIN_GRACE_MS
+    + 2 * GIT_DRAIN_GRACE_MS
+    + 2 * GIT_RENDEZVOUS_GRACE_MS
+    + 2 * GIT_PROBE_QUIET_MS;
 
 /// The per-call bound for mesh git subprocesses. `NEUROSTRATA_GIT_TIMEOUT_SECS`
 /// is read per call (never cached), so a value set in the process's
@@ -469,6 +473,7 @@ mod append_seam {
 
     /// Disarms the seam on drop: a test that arms it and then fails before the
     /// reader reaches it must not leave the statics armed for the next test.
+    #[must_use = "dropping the seam guard releases the fault-injection window"]
     pub(crate) struct ArmedSeam(());
 
     impl Drop for ArmedSeam {
@@ -480,6 +485,7 @@ mod append_seam {
     }
 
     /// Arm a one-shot pause for the next read that carries [`TOKEN`].
+    #[must_use = "dropping the seam guard releases the fault-injection window"]
     pub(crate) fn arm(
         reached: Sender<()>,
         release_tx: Sender<()>,
@@ -815,18 +821,10 @@ const WIN_ERROR_NO_DATA: i32 = 232;
 #[cfg_attr(not(windows), allow(dead_code))]
 const WIN_ERROR_PIPE_NOT_CONNECTED: i32 = 233;
 #[cfg_attr(not(windows), allow(dead_code))]
-const WIN_ERROR_INVALID_HANDLE: i32 = 6;
-
-#[cfg_attr(not(windows), allow(dead_code))]
 fn is_closed_pipe_os_error(raw_os_error: Option<i32>) -> bool {
     matches!(
         raw_os_error,
-        Some(
-            WIN_ERROR_BROKEN_PIPE
-                | WIN_ERROR_NO_DATA
-                | WIN_ERROR_PIPE_NOT_CONNECTED
-                | WIN_ERROR_INVALID_HANDLE
-        )
+        Some(WIN_ERROR_BROKEN_PIPE | WIN_ERROR_NO_DATA | WIN_ERROR_PIPE_NOT_CONNECTED)
     )
 }
 
@@ -1202,21 +1200,29 @@ const CAPTURED_SNIPPET_LIMIT: usize = 2_000;
 
 /// Render captured bytes for an error message: bounded, lossy-safe, and
 /// explicit about emptiness so a diagnostic never silently reads as "nothing
-/// was captured" when the stream was simply empty.
+/// was captured" when the stream was simply empty. Control characters are
+/// escaped so git output cannot inject raw terminal/control bytes into logs.
 fn captured_snippet(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return "<empty>".to_string();
     }
-    if trimmed.len() <= CAPTURED_SNIPPET_LIMIT {
-        return trimmed.to_string();
-    }
-    let mut end = CAPTURED_SNIPPET_LIMIT;
-    while !trimmed.is_char_boundary(end) {
+    let total_bytes = bytes.len();
+    let truncated = trimmed.len() > CAPTURED_SNIPPET_LIMIT;
+    let mut end = trimmed.len().min(CAPTURED_SNIPPET_LIMIT);
+    while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}... ({} bytes total)", &trimmed[..end], trimmed.len())
+    let visible: String = trimmed[..end]
+        .chars()
+        .flat_map(|c| c.escape_default())
+        .collect();
+    if truncated {
+        format!("{visible}... ({total_bytes} bytes total)")
+    } else {
+        visible
+    }
 }
 
 pub(crate) fn run_ok(root: &Path, args: &[&str]) -> Result<Output> {
@@ -1296,7 +1302,10 @@ pub(crate) mod git_test_support {
     ///   a short delay, like a real git finishing its current syscall) and
     ///   exit, and sleeps. Proves timeout sends SIGTERM and that
     ///   `GIT_TERM_GRACE` outlasts a realistic cleanup, not just an instant
-    ///   trap (#489).
+    ///   trap (#489). The cleanup sleep stays strictly inside the 100ms
+    ///   grace (K18 retired): a sleep AT the grace boundary races the forced
+    ///   kill (sleep + `rm` necessarily lands past it), while 50ms still
+    ///   discriminates TERM-then-grace from an immediate SIGKILL.
     pub(crate) struct GitShim {
         dir: PathBuf,
     }
@@ -1891,16 +1900,17 @@ mod tests {
         let elapsed = started.elapsed();
         let msg = format!("{err:#}");
 
-        // Worst legitimate path: the configured 1s bound plus the funnel's
-        // owned overhead derivation (`GIT_WORST_CASE_OVERHEAD_MS`: term grace,
-        // one reap bound, and both streams' EOF wait + post-cancel rendezvous)
-        // = 4.6s. The 7s ceiling catches ≥2s regressions beyond that budget
-        // (a 30s default timeout slipping in, an unkilled grandchild holding a
-        // reader, a dropped post-cancel wait) while leaving scheduling margin
-        // under load; a tighter ceiling would flake on a loaded runner
-        // (#4823145909).
+        // Worst legitimate path: configured 1s bound + owned overhead derivation
+        // (term grace, reap bound, both streams' EOF wait + rendezvous + probe-quiet).
+        // Independent ceiling (K17): literal cap, not derived from the constant, so a
+        // drifted constant cannot silently raise its own test ceiling.
+        const INDEPENDENT_TIMEOUT_CEILING_MS: u64 = 8_000;
         assert!(
-            elapsed < Duration::from_millis(1_000 + GIT_WORST_CASE_OVERHEAD_MS + 2_000),
+            1_000 + GIT_WORST_CASE_OVERHEAD_MS + 2_000 <= INDEPENDENT_TIMEOUT_CEILING_MS,
+            "derived budget must remain within the independent ceiling (K17)"
+        );
+        assert!(
+            elapsed < Duration::from_millis(INDEPENDENT_TIMEOUT_CEILING_MS),
             "NEUROSTRATA_GIT_TIMEOUT_SECS=1 must bound the call, took {elapsed:?}"
         );
         assert!(
@@ -2357,6 +2367,16 @@ mod tests {
             peek_action(false, 0, Some(WIN_ERROR_PIPE_NOT_CONNECTED)),
             PeekAction::Read
         );
+        // K2: ERROR_INVALID_HANDLE (6) is a live-handle error, NOT a closed
+        // pipe; it must never authorize the read path above.
+        assert!(is_closed_pipe_os_error(Some(WIN_ERROR_BROKEN_PIPE)));
+        assert!(is_closed_pipe_os_error(Some(WIN_ERROR_NO_DATA)));
+        assert!(is_closed_pipe_os_error(Some(WIN_ERROR_PIPE_NOT_CONNECTED)));
+        assert!(
+            !is_closed_pipe_os_error(Some(6)),
+            "ERROR_INVALID_HANDLE must not classify as closed pipe (K2)"
+        );
+        assert!(!is_closed_pipe_os_error(None));
 
         let grace = Duration::from_millis(100);
         assert!(helper_wait_should_poll(Duration::ZERO, grace, Ok(None)));

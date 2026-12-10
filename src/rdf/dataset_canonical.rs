@@ -5,22 +5,47 @@ use crate::synaptic_mesh::record::AppliedOrigin;
 pub const NS_PREFIX: &str = "urn:neurostrata:ns#";
 
 /// The canonical N-Quad lines that bind a record's ordering metadata
-/// (`bus_generation` plus every applied-origin watermark) into the mesh wire
-/// payload.
+/// (`bus_generation`, every applied-origin watermark, and the latest revision's
+/// `bus_seq`) into the mesh wire payload.
 ///
 /// The ordering fields decide which mesh revision wins, so a payload that
 /// leaves them out authenticates nothing about them: an RDF-only signature
-/// over such a payload would let a tampered generation or watermark ride
-/// along. Emitting them here makes them part of the canonical projection,
-/// and [`rdf_authenticates_ordering`] is the import-side check that a stored
-/// payload really carries them.
+/// over such a payload would let a tampered generation, watermark, or
+/// per-origin bus sequence ride along. Emitting them here makes them part of
+/// the canonical projection, and [`rdf_authenticates_ordering`] is the
+/// import-side check that a stored payload really carries them.
+///
+/// Format cutover (issue #672 / J2,J6): records signed only by the RDF payload
+/// now also require the `busSeq` quad when `bus_seq` is present. Old 2-field
+/// RDF-signed records that omitted `busSeq` are no longer accepted as
+/// RDF-ordering-authenticated; they fall back to unsigned/legacy handling at
+/// the import gate. This is intentional: a missing busSeq left replay/stale
+/// decisions unauthenticated.
+
+/// Escape a namespace for use inside a URN graph token (K7).
+fn escape_graph_token(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '>' | '<' | '"' | '{' | '}' | '|' | '^' | '\\' | '`' | ' ' | '\n' | '\r' | '\t' => {
+                out.push_str(&format!("%{:02X}", ch as u32));
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 pub fn mesh_ordering_quad_lines(
     id: &str,
     namespace: &str,
     bus_generation: Option<u64>,
+    bus_seq: Option<u64>,
     applied_origins: &std::collections::BTreeMap<u64, AppliedOrigin>,
 ) -> Vec<String> {
-    let graph = format!("urn:neurostrata:graph:{}:domain:gen:0", namespace);
+    let graph = format!(
+        "urn:neurostrata:graph:{}:domain:gen:0",
+        escape_graph_token(namespace)
+    );
     let str_dt = "http://www.w3.org/2001/XMLSchema#string";
     let int_dt = "http://www.w3.org/2001/XMLSchema#integer";
     let mut lines = Vec::new();
@@ -28,6 +53,12 @@ pub fn mesh_ordering_quad_lines(
         lines.push(format!(
             "<urn:neurostrata:memory:{}> <{}busGeneration> \"{}\"^^<{}> <{}> .",
             id, NS_PREFIX, generation, int_dt, graph
+        ));
+    }
+    if let Some(seq) = bus_seq {
+        lines.push(format!(
+            "<urn:neurostrata:memory:{}> <{}busSeq> \"{}\"^^<{}> <{}> .",
+            id, NS_PREFIX, seq, int_dt, graph
         ));
     }
     for (generation, watermark) in applied_origins {
@@ -44,7 +75,7 @@ pub fn mesh_ordering_quad_lines(
                 id,
                 NS_PREFIX,
                 generation,
-                escape_inline_literal(origin),
+                escape_origin_segment(origin),
                 delivered.seq,
                 delivered.at,
                 str_dt,
@@ -53,6 +84,20 @@ pub fn mesh_ordering_quad_lines(
         }
     }
     lines
+}
+
+/// Percent-escape the per-origin segment's delimiters (`%`, `@`, `:`) so the
+/// composite `generation@origin:seq:at` literal is unambiguous at the VALUE
+/// level (K11): an origin containing `:` or `@` can no longer be re-split
+/// into a different (generation, origin, seq, at) tuple by an external
+/// parser. Percent sequences are literal characters in the parsed value,
+/// unlike `\u` escapes which a parser decodes back to the delimiter.
+fn escape_origin_segment(value: &str) -> String {
+    let percent_escaped = value
+        .replace('%', "%25")
+        .replace('@', "%40")
+        .replace(':', "%3A");
+    escape_inline_literal(&percent_escaped)
 }
 
 /// Escape a value embedded in a quoted N-Quads literal: backslashes and quotes
@@ -90,14 +135,38 @@ pub fn rdf_authenticates_ordering(
         &record.id.to_string(),
         &record.namespace,
         record.bus_generation,
+        record.bus_seq,
         &record.applied_origins,
     );
-    if expected.is_empty() {
+    let (present, present_errors) = canonical_quads(quads);
+    let (expected_set, expected_errors) = canonical_quads(&expected.join("\n"));
+    // Fail closed on any parse diagnostic (J1/K7): a quad the parser could
+    // not read cannot be counted as authenticating anything, and discarding
+    // the error would let a malformed payload pass on its well-formed lines.
+    if !present_errors.is_empty() || !expected_errors.is_empty() {
+        return false;
+    }
+    if expected_set.is_empty() {
         return true;
     }
-    let (present, _) = canonical_quads(quads);
-    let (expected_set, _) = canonical_quads(&expected.join("\n"));
-    !expected_set.is_empty() && expected_set.is_subset(&present)
+    // Consistency, not mere presence (J1/K14): the ordering quads carried
+    // for this record must be EXACTLY the expected set. A subset check
+    // would authenticate a payload also carrying a conflicting second
+    // `busGeneration`/`busSeq`/`appliedOrigin` quad for the same record.
+    let subject = format!("<urn:neurostrata:memory:{}>", record.id);
+    let ordering_predicates = [
+        "<urn:neurostrata:ns#busGeneration>",
+        "<urn:neurostrata:ns#busSeq>",
+        "<urn:neurostrata:ns#appliedOrigin>",
+    ];
+    let present_ordering: std::collections::BTreeSet<&String> = present
+        .iter()
+        .filter(|quad| {
+            quad.starts_with(&subject) && ordering_predicates.iter().any(|p| quad.contains(p))
+        })
+        .collect();
+    let expected_refs: std::collections::BTreeSet<&String> = expected_set.iter().collect();
+    present_ordering == expected_refs
 }
 
 /// Canonical mesh wire N-Quads builder (spec 770f: §5.2, §5.3 Phase 1).
@@ -126,9 +195,13 @@ pub fn build_mesh_canonical_nquads(
     valid_to: Option<&str>,
     rehearsal_script: Option<&str>,
     bus_generation: Option<u64>,
+    bus_seq: Option<u64>,
     applied_origins: &std::collections::BTreeMap<u64, AppliedOrigin>,
 ) -> (String, String) {
-    let graph = format!("urn:neurostrata:graph:{}:domain:gen:0", namespace);
+    let graph = format!(
+        "urn:neurostrata:graph:{}:domain:gen:0",
+        escape_graph_token(namespace)
+    );
     let str_dt = "http://www.w3.org/2001/XMLSchema#string";
     let dt_dt = "http://www.w3.org/2001/XMLSchema#dateTime";
     let int_dt = "http://www.w3.org/2001/XMLSchema#integer";
@@ -353,7 +426,7 @@ pub fn build_mesh_canonical_nquads(
     // Ordering metadata is part of the signed projection: the per-origin
     // watermarks decide which revision wins, so leaving them out would let a
     // tampered generation or sequence ride along under a valid RDF signature.
-    for line in mesh_ordering_quad_lines(id, namespace, bus_generation, applied_origins) {
+    for line in mesh_ordering_quad_lines(id, namespace, bus_generation, bus_seq, applied_origins) {
         push(line);
     }
 
@@ -462,6 +535,7 @@ fn rebuild_canonical_nquads(record: &crate::synaptic_mesh::record::MeshRecord) -
         valid_to.as_deref(),
         rehearsal_script.as_deref(),
         record.bus_generation,
+        record.bus_seq,
         &record.applied_origins,
     );
     canonical
@@ -516,6 +590,7 @@ pub const MESH_WIRE_PREDICATES: &[&str] = &[
     "urn:neurostrata:ns#originMeshEpoch",
     "urn:neurostrata:ns#trust",
     "urn:neurostrata:ns#busGeneration",
+    "urn:neurostrata:ns#busSeq",
     "urn:neurostrata:ns#appliedOrigin",
     "urn:neurostrata:ns#supersedes",
     "urn:neurostrata:ns#references",
@@ -741,6 +816,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &Default::default(),
         );
         let (b, db) = build_mesh_canonical_nquads(
@@ -765,6 +841,7 @@ mod tests {
             "upd-1",
             1,
             "trusted",
+            None,
             None,
             None,
             None,
@@ -808,6 +885,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &Default::default(),
         );
         use crate::synaptic_mesh::record::{LifecycleState, MeshRecord, RdfBlock};
@@ -845,6 +923,123 @@ mod tests {
         assert!(
             validate_canonical_rdf(&record, record.rdf.as_ref().unwrap()).is_ok(),
             "shadow reconstruction (§5.2f) must pass for built record"
+        );
+    }
+
+    fn ordering_test_record() -> crate::synaptic_mesh::record::MeshRecord {
+        use crate::synaptic_mesh::record::{AppliedOrigin, Lifecycle, LifecycleState, MeshRecord};
+        use chrono::{DateTime, Utc};
+        use uuid::Uuid;
+        let mut origins = std::collections::BTreeMap::new();
+        let mut watermark = AppliedOrigin::new(5, 1_700_000_000);
+        watermark.origins.insert(
+            "node-a".to_string(),
+            crate::synaptic_mesh::record::OriginWatermark {
+                seq: 5,
+                at: 1_700_000_000,
+            },
+        );
+        origins.insert(2, watermark);
+        MeshRecord {
+            schema_version: "v1".to_string(),
+            id: Uuid::parse_str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11").unwrap(),
+            namespace: "test.ns".to_string(),
+            memory_type: "rule".to_string(),
+            lifecycle: Lifecycle {
+                state: LifecycleState::Active,
+                created_at: DateTime::parse_from_rfc3339("2026-10-30T12:00:00+00:00")
+                    .unwrap()
+                    .with_timezone(&Utc),
+                created_by: "author-1".to_string(),
+                superseded_by: None,
+                archived_at: None,
+                tombstoned_at: None,
+            },
+            content: serde_json::json!("body"),
+            metadata: serde_json::json!({}),
+            rdf: None,
+            relationships: vec![],
+            update_id: Uuid::parse_str("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a14").unwrap(),
+            bus_seq: Some(7),
+            bus_generation: Some(2),
+            applied_origins: origins,
+            origin_mesh_epoch: 0,
+            trust: crate::synaptic_mesh::manifest::Trust::Trusted,
+            signer_did: None,
+            public_key: None,
+            signature: None,
+            signature_scheme: None,
+            patch: None,
+        }
+    }
+
+    #[test]
+    fn rdf_authenticates_ordering_requires_exact_consistent_set() {
+        let record = ordering_test_record();
+        let quads = mesh_ordering_quad_lines(
+            &record.id.to_string(),
+            &record.namespace,
+            record.bus_generation,
+            record.bus_seq,
+            &record.applied_origins,
+        )
+        .join("\n");
+        assert!(
+            rdf_authenticates_ordering(&record, &quads),
+            "exact expected ordering set authenticates"
+        );
+        // Cardinality (J1): dropping one ordering quad (the busSeq line)
+        // must fail even though the remaining ones are a subset.
+        let dropped: Vec<&str> = quads.lines().filter(|l| !l.contains("busSeq")).collect();
+        assert!(
+            !rdf_authenticates_ordering(&record, &dropped.join("\n")),
+            "missing busSeq quad must not authenticate (J1/J2/J6)"
+        );
+        // Consistency (K14): a conflicting duplicate busGeneration quad
+        // alongside the expected set must fail.
+        let conflict = format!(
+            "{quads}\n<urn:neurostrata:memory:{}> <urn:neurostrata:ns#busGeneration> \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:neurostrata:graph:test.ns:domain:gen:0> .",
+            record.id
+        );
+        assert!(
+            !rdf_authenticates_ordering(&record, &conflict),
+            "conflicting duplicate ordering quad must fail (K14)"
+        );
+        // Fail-closed diagnostics (J1/K7): an unparseable line must fail
+        // rather than be silently discarded.
+        let malformed = format!("{quads}\nthis is not an n-quad");
+        assert!(
+            !rdf_authenticates_ordering(&record, &malformed),
+            "parse errors must fail closed (J1/K7)"
+        );
+    }
+
+    #[test]
+    fn per_origin_segment_escaping_is_unambiguous() {
+        use crate::synaptic_mesh::record::{AppliedOrigin, OriginWatermark};
+        let make = |origin: &str, seq: u64, at: i64| {
+            let mut watermark = AppliedOrigin::new(9, 9);
+            watermark
+                .origins
+                .insert(origin.to_string(), OriginWatermark { seq, at });
+            let mut map = std::collections::BTreeMap::new();
+            map.insert(0, watermark);
+            map
+        };
+        let colon = mesh_ordering_quad_lines("id-1", "ns", None, None, &make("a:1", 2, 100));
+        let joined = colon.join("\n");
+        assert!(
+            joined.contains("%3A"),
+            "origin delimiter ':' must be percent-escaped at value level (K11): {joined}"
+        );
+        assert!(
+            !joined.contains("@a:1:"),
+            "raw delimiter shape must not appear (K11): {joined}"
+        );
+        let plain = mesh_ordering_quad_lines("id-1", "ns", None, None, &make("a", 1, 2));
+        assert_ne!(
+            colon, plain,
+            "distinct (origin, seq, at) tuples must not collide (K11)"
         );
     }
 }
