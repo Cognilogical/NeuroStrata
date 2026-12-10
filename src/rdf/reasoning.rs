@@ -2542,6 +2542,26 @@ fn push_bounded_candidate(
     true
 }
 
+/// Global work/operation budget for sameAs pair generation + equality closure
+/// across ALL fixpoint rounds (including re-paid scans). Bounds time-axis DoS
+/// (#648 P1-2 / #672): pair generation is O(V^2) and eq-rep scans are
+/// O(K^2*N); without a global cap a pathological graph can force many rounds
+/// that each re-pay scan/generation cost even when few triples are emitted.
+/// Local per-pass caps remain (they truncate in-budget results per #686); this
+/// global cap fails closed when total work is exhausted.
+const MAX_SAME_AS_WORK_OPS: usize = 250_000;
+
+fn charge_same_as_work(work: &mut usize) -> Result<(), ReasoningMaterializeError> {
+    *work += 1;
+    if *work > MAX_SAME_AS_WORK_OPS {
+        return Err(ReasoningMaterializeError::InferredLimitExceeded {
+            max: MAX_SAME_AS_WORK_OPS,
+            actual: *work,
+        });
+    }
+    Ok(())
+}
+
 /// Deterministic `owl:sameAs` post-pass for `prp-fp`/`prp-ifp`.
 ///
 /// The upstream reasoner's rule coverage is an external dependency, so the
@@ -2558,7 +2578,8 @@ fn same_as_post_pass(
     remaining_budget: usize,
     max_inferred_triples: usize,
     inferred_len: usize,
-) -> (Vec<oxrdf::Triple>, bool) {
+    work: &mut usize,
+) -> Result<(Vec<oxrdf::Triple>, bool), ReasoningMaterializeError> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
     // Time-axis bound: avoid quadratic pair generation on pathological graphs.
     // The remaining inferred budget still bounds output; this bounds work.
@@ -2567,6 +2588,7 @@ fn same_as_post_pass(
 
     // prp-fp: a functional property maps one subject to at most one value.
     for ax in g.triples_with_pred(RDF_TYPE) {
+        charge_same_as_work(work)?;
         if ax.object != named_term(OWL_FUNCTIONAL_PROPERTY) {
             continue;
         }
@@ -2579,6 +2601,7 @@ fn same_as_post_pass(
             (oxrdf::NamedOrBlankNode, Vec<oxrdf::NamedOrBlankNode>),
         > = BTreeMap::new();
         for t in g.triples_with_pred(p) {
+            charge_same_as_work(work)?;
             let Some(y) = term_to_nb(&t.object) else {
                 continue;
             };
@@ -2598,15 +2621,16 @@ fn same_as_post_pass(
                 // Work cap, not a caller budget: stop with the certified prefix
                 // instead of erroring, matching the #686 truncate-not-error
                 // contract for every bound in this pass.
-                return (out.into_values().collect(), true);
+                return Ok((out.into_values().collect(), true));
             }
             let mut pairs: usize = 0;
             for (i, y1) in values.iter().enumerate() {
                 for y2 in &values[i + 1..] {
                     pairs += 1;
+                    charge_same_as_work(work)?;
                     if pairs > max_pairs_per_property {
                         // Work cap, not a caller budget: truncate, never error.
-                        return (out.into_values().collect(), true);
+                        return Ok((out.into_values().collect(), true));
                     }
                     for (s, o) in [(y1, y2), (y2, y1)] {
                         if !push_bounded_candidate(
@@ -2617,7 +2641,7 @@ fn same_as_post_pass(
                             max_inferred_triples,
                             inferred_len,
                         ) {
-                            return (out.into_values().collect(), true);
+                            return Ok((out.into_values().collect(), true));
                         }
                     }
                 }
@@ -2627,6 +2651,7 @@ fn same_as_post_pass(
 
     // prp-ifp: an inverse-functional property maps at most one subject to a value.
     for ax in g.triples_with_pred(RDF_TYPE) {
+        charge_same_as_work(work)?;
         if ax.object != named_term(OWL_INVERSE_FUNCTIONAL_PROPERTY) {
             continue;
         }
@@ -2637,6 +2662,7 @@ fn same_as_post_pass(
         let mut by_object: BTreeMap<String, (oxrdf::Term, Vec<oxrdf::NamedOrBlankNode>)> =
             BTreeMap::new();
         for t in g.triples_with_pred(p) {
+            charge_same_as_work(work)?;
             let key = nt_term(&t.object);
             let entry = by_object
                 .entry(key)
@@ -2651,15 +2677,16 @@ fn same_as_post_pass(
             }
             if subjects.len() > max_group_values {
                 // Work cap, not a caller budget: truncate, never error.
-                return (out.into_values().collect(), true);
+                return Ok((out.into_values().collect(), true));
             }
             let mut pairs: usize = 0;
             for (i, s1) in subjects.iter().enumerate() {
                 for s2 in &subjects[i + 1..] {
                     pairs += 1;
+                    charge_same_as_work(work)?;
                     if pairs > max_pairs_per_property {
                         // Work cap, not a caller budget: truncate, never error.
-                        return (out.into_values().collect(), true);
+                        return Ok((out.into_values().collect(), true));
                     }
                     for (s, o) in [(s1, s2), (s2, s1)] {
                         if !push_bounded_candidate(
@@ -2670,7 +2697,7 @@ fn same_as_post_pass(
                             max_inferred_triples,
                             inferred_len,
                         ) {
-                            return (out.into_values().collect(), true);
+                            return Ok((out.into_values().collect(), true));
                         }
                     }
                 }
@@ -2678,7 +2705,7 @@ fn same_as_post_pass(
         }
     }
 
-    (out.into_values().collect(), false)
+    Ok((out.into_values().collect(), false))
 }
 
 /// Union-find helpers for the equality post-pass.
@@ -2720,7 +2747,8 @@ fn equality_closure_post_pass(
     remaining_budget: usize,
     max_inferred_triples: usize,
     inferred_len: usize,
-) -> (Vec<oxrdf::Triple>, bool) {
+    work: &mut usize,
+) -> Result<(Vec<oxrdf::Triple>, bool), ReasoningMaterializeError> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
     // Time-axis bound: sameAs classes can explode quadratically (P1-2).
     let max_class_size: usize = 256;
@@ -2732,6 +2760,7 @@ fn equality_closure_post_pass(
     let mut parent: Vec<usize> = Vec::new();
     let mut edges: Vec<(usize, usize, bool)> = Vec::new();
     for t in g.triples_with_pred(OWL_SAME_AS) {
+        charge_same_as_work(work)?;
         let s_term = nb_to_term(&t.subject);
         let Some(o_nb) = term_to_nb(&t.object) else {
             continue;
@@ -2784,7 +2813,7 @@ fn equality_closure_post_pass(
             // Work cap, not a caller budget: stop with the certified prefix
             // instead of erroring, matching the #686 truncate-not-error
             // contract for every bound in this pass.
-            return (out.into_values().collect(), true);
+            return Ok((out.into_values().collect(), true));
         }
         let mut class_pairs: usize = 0;
 
@@ -2804,9 +2833,10 @@ fn equality_closure_post_pass(
                     continue;
                 }
                 class_pairs += 1;
+                charge_same_as_work(work)?;
                 if class_pairs > max_pairs_per_class {
                     // Work cap, not a caller budget: truncate, never error.
-                    return (out.into_values().collect(), true);
+                    return Ok((out.into_values().collect(), true));
                 }
                 if !push_bounded_candidate(
                     &mut out,
@@ -2816,7 +2846,7 @@ fn equality_closure_post_pass(
                     max_inferred_triples,
                     inferred_len,
                 ) {
-                    return (out.into_values().collect(), true);
+                    return Ok((out.into_values().collect(), true));
                 }
             }
         }
@@ -2834,6 +2864,7 @@ fn equality_closure_post_pass(
                 };
                 let emitted_before = out.len();
                 for (from, to) in [(&ni, &nj), (&nj, &ni)] {
+                    charge_same_as_work(work)?;
                     let from_term = nb_to_term(from);
                     let mut emit = |triple: oxrdf::Triple,
                                     out: &mut BTreeMap<String, oxrdf::Triple>|
@@ -2858,11 +2889,12 @@ fn equality_closure_post_pass(
                     let subject_triples: Vec<oxrdf::Triple> =
                         g.triples_with_subject(from).cloned().collect();
                     for m in subject_triples {
+                        charge_same_as_work(work)?;
                         if !emit(
                             oxrdf::Triple::new(to.clone(), m.predicate, m.object),
                             &mut out,
                         ) {
-                            return (out.into_values().collect(), true);
+                            return Ok((out.into_values().collect(), true));
                         }
                     }
                     // eq-rep-o
@@ -2873,11 +2905,12 @@ fn equality_closure_post_pass(
                         .cloned()
                         .collect();
                     for m in object_triples {
+                        charge_same_as_work(work)?;
                         if !emit(
                             oxrdf::Triple::new(m.subject, m.predicate, nb_to_term(to)),
                             &mut out,
                         ) {
-                            return (out.into_values().collect(), true);
+                            return Ok((out.into_values().collect(), true));
                         }
                     }
                     // eq-rep-p
@@ -2889,11 +2922,12 @@ fn equality_closure_post_pass(
                         let predicate_triples: Vec<oxrdf::Triple> =
                             g.triples_with_pred(pf.as_str()).cloned().collect();
                         for m in predicate_triples {
+                            charge_same_as_work(work)?;
                             if !emit(
                                 oxrdf::Triple::new(m.subject, pt.clone(), m.object),
                                 &mut out,
                             ) {
-                                return (out.into_values().collect(), true);
+                                return Ok((out.into_values().collect(), true));
                             }
                         }
                     }
@@ -2903,16 +2937,17 @@ fn equality_closure_post_pass(
                 // already present is not new work.
                 if out.len() > emitted_before {
                     rep_pairs += 1;
+                    charge_same_as_work(work)?;
                     if rep_pairs > max_pairs_per_class {
                         // Work cap, not a caller budget: truncate, never error.
-                        return (out.into_values().collect(), true);
+                        return Ok((out.into_values().collect(), true));
                     }
                 }
             }
         }
     }
 
-    (out.into_values().collect(), false)
+    Ok((out.into_values().collect(), false))
 }
 
 /// Post-filter a full OWL 2 RL closure down to the RDFS profile.
@@ -3416,6 +3451,11 @@ impl ReasoningAdapter {
             // conclusions nor the equality consequences of injecting them.
             // Run both passes to a fixpoint, always bounded by the remaining
             // inferred budget so combinatorial pair generation stops early.
+            // `same_as_work` is a single global work/operation budget across all
+            // rounds (pair generation + equality closure + re-paid scans) so a
+            // pathological graph cannot pay O(V^2)/O(K^2*N) work every round
+            // (#648 P1-2 / #672).
+            let mut same_as_work: usize = 0;
             loop {
                 let mut all = base_triples.to_vec();
                 all.extend(inferred.iter().cloned());
@@ -3428,7 +3468,8 @@ impl ReasoningAdapter {
                     remaining,
                     max_inferred_triples,
                     inferred.len(),
-                );
+                    &mut same_as_work,
+                )?;
 
                 let mut closure_all = graph.all.clone();
                 closure_all.extend(same_as.iter().cloned());
@@ -3444,7 +3485,8 @@ impl ReasoningAdapter {
                     remaining,
                     max_inferred_triples,
                     inferred.len() + same_as.len(),
-                );
+                    &mut same_as_work,
+                )?;
 
                 let mut extra = same_as;
                 extra.extend(equality);
@@ -3899,7 +3941,10 @@ mod tests {
         ];
         let sa_graph = AuditGraph::new_with_base(sa_base.clone(), sa_base.clone());
         let sa_existing: HashSet<String> = sa_base.iter().map(nt_triple).collect();
-        let (same_as, same_as_truncated) = same_as_post_pass(&sa_graph, &sa_existing, 1, 1, 0);
+        let mut work = 0usize;
+        let (same_as, same_as_truncated) =
+            same_as_post_pass(&sa_graph, &sa_existing, 1, 1, 0, &mut work)
+                .expect("budgeted sameAs post-pass should truncate, not error");
         assert!(
             same_as_truncated,
             "sameAs post-pass must signal a budget hit, not silently overrun"
@@ -3920,8 +3965,10 @@ mod tests {
         // the equivalence class is active for the closure.
         let eq_graph = AuditGraph::new_with_base(eq_triples.clone(), vec![]);
         let eq_existing: HashSet<String> = eq_triples.iter().map(nt_triple).collect();
+        let mut work = 0usize;
         let (equality, equality_truncated) =
-            equality_closure_post_pass(&eq_graph, &eq_existing, 1, 1, 0);
+            equality_closure_post_pass(&eq_graph, &eq_existing, 1, 1, 0, &mut work)
+                .expect("budgeted equality post-pass should truncate, not error");
         assert!(
             equality_truncated,
             "equality post-pass must signal a budget hit, not silently overrun"
@@ -4425,7 +4472,9 @@ mod tests {
         let base = triples.clone();
         let graph = AuditGraph::new_with_base(triples, base);
         let existing: HashSet<String> = HashSet::new();
-        let (out, truncated) = same_as_post_pass(&graph, &existing, 10, 10, 0);
+        let mut work = 0usize;
+        let (out, truncated) = same_as_post_pass(&graph, &existing, 10, 10, 0, &mut work)
+            .expect("sameAs post-pass should truncate, not error");
         assert!(
             truncated,
             "sameAs pair generation must signal truncation at the inferred limit"
@@ -4483,7 +4532,10 @@ mod tests {
         triples.push(reverse);
         let graph = AuditGraph::new_with_base(triples.clone(), base.clone());
         let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
-        let (closed, truncated) = equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0);
+        let mut work = 0usize;
+        let (closed, truncated) =
+            equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0, &mut work)
+                .expect("equality closure should not error at generous budget");
         assert!(
             !truncated,
             "bounded equality closure should not truncate at generous budget"
@@ -4540,8 +4592,10 @@ mod tests {
             }
         }
 
+        let mut work = 0usize;
         let (closed_out, truncated) =
-            equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0);
+            equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0, &mut work)
+                .expect("only the new member's pairs are new work; the cap must not trip");
         assert!(
             !truncated,
             "only the new member's pairs are new work; the cap must not trip"
@@ -5266,6 +5320,61 @@ mod tests {
     }
 
     #[test]
+    fn same_as_global_work_budget_fails_closed_across_fixpoint_rounds() {
+        // #648 P1-2 / #672: one post-pass call is under the global work budget,
+        // but a second call that re-pays the same scans/pair generation on the
+        // same shared counter (as the fixpoint does across rounds) must fail
+        // closed (InferredLimitExceeded), never loop unboundedly.
+        let mut base: Vec<oxrdf::Triple> = Vec::new();
+        for i in 0..35_000usize {
+            let p = format!("http://ex.org/p{i}");
+            let x = format!("http://ex.org/x{i}");
+            let a = format!("http://ex.org/a{i}");
+            let b = format!("http://ex.org/b{i}");
+            base.push(ex_tb(&p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY));
+            base.push(ex_tb(&x, &p, &a));
+            base.push(ex_tb(&x, &p, &b));
+        }
+        let graph = AuditGraph::new_with_base(base.clone(), base.clone());
+        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+        let mut work = 0usize;
+        let (_out, _truncated) =
+            same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
+                .expect("first pass is under global work budget");
+        assert!(
+            work > 0 && work <= MAX_SAME_AS_WORK_OPS,
+            "first round should consume work but stay under budget: {work}"
+        );
+        let err = same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
+            .expect_err("second pass must fail closed when shared global budget is exhausted");
+        match err {
+            ReasoningMaterializeError::InferredLimitExceeded { max, actual } => {
+                assert_eq!(max, MAX_SAME_AS_WORK_OPS);
+                assert!(actual > MAX_SAME_AS_WORK_OPS);
+            }
+            other => panic!("expected InferredLimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_as_global_work_budget_allows_in_budget_graph() {
+        // In-budget graph still fully materializes (no false positive).
+        let base = vec![
+            ex_tb("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("in-budget graph must materialize");
+        assert!(!out.truncated);
+        assert!(out.inferred_triples.contains(&ex_tb(
+            "http://ex.org/a",
+            OWL_SAME_AS,
+            "http://ex.org/b"
+        )));
+        all_inferred_are_certified(&out);
+    }
     fn post_pass_limit_truncates_instead_of_error() {
         // #686/#718: a post-pass limit hit must truncate to the in-budget
         // certified prefix, not fail the whole materialization and not silently
