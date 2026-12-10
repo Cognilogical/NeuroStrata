@@ -436,17 +436,14 @@ function createMockDaemonServer({
 /** The daemon's file_touch reply: one entry per file, holding the body
  *  `bodyFor(path)` neurostrata_memories_for_file would answer it. */
 function fileTouchReply(args, bodyFor) {
-  const epoch = args.session_id ? mockEpoch(args.session_id) : {}
   return {
-    files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) })),
-    ...epoch
+    files: (args.files ?? []).map((path) => ({ path, ...bodyFor(path) }))
   }
 }
 
 /** A file_touch reply as DeliveredLedger shapes it, in `ledger` (a Map by
- *  session): memories the session holds are left out, forget_delivered and
- *  forget_request give keys back, and a request given up before its reply
- *  records nothing. */
+ *  session): memories the session holds are left out, forget_request gives
+ *  keys back, and a request given up before its reply records nothing. */
 function mockLedgerReply(ledger, args, bodyFor) {
   const st = ledger.get(args.session_id) ?? {
     delivered: new Set(),
@@ -454,7 +451,6 @@ function mockLedgerReply(ledger, args, bodyFor) {
     recorded: new Map()
   }
   ledger.set(args.session_id, st)
-  for (const k of args.forget_delivered ?? []) st.delivered.delete(k)
   st.pending ??= new Map()
   for (const r of [args.forget_request ?? []].flat()) {
     const keys = st.recorded.get(r)
@@ -480,17 +476,7 @@ function mockLedgerReply(ledger, args, bodyFor) {
     else for (const k of sent) st.delivered.add(k)
     if (args.request_id) st.recorded.set(args.request_id, sent)
   }
-  return { files, epoch: 1 }
-}
-
-/** The mock daemon's epoch per session: a session's first call opens
- *  epoch 1, as DeliveredLedger::begin_epoch does. */
-const mockEpochs = new Map()
-function mockEpoch(sessionId) {
-  let epoch = mockEpochs.get(sessionId) ?? 0
-  if (epoch === 0) epoch++
-  mockEpochs.set(sessionId, epoch)
-  return { epoch }
+  return { files }
 }
 
 function resetModuleState() {

@@ -6858,14 +6858,15 @@ let openCodeSessionStream = false
 type TouchSession = { session_id?: string; agent_id?: string }
 
 /**
- * What a file touch recorded as sent and has not been delivered yet, by
- * `namespace:request:path`: per call, so an overlapping touch of the same path
- * keeps its own keys. A denied edit never delivers its recall block, so the
- * daemon is told to forget these keys: the allowed retry gets the rules.
+ * The file touches that recorded something as sent and have not been
+ * delivered yet, by `namespace:request:path`: per call, so an overlapping
+ * touch of the same path is given back on its own. A denied edit never
+ * delivers its recall block, so its request is given back: the allowed
+ * retry gets the rules.
  */
 const pendingPrefetchDeliveries = new Map<
   string,
-  { session: TouchSession; keys: string[]; epoch?: number; pending?: boolean }
+  { session: TouchSession; pending?: boolean }
 >()
 
 /**
@@ -7324,14 +7325,9 @@ export async function prefetchMemoriesForFiles(
     } catch {
       // ledger is best-effort
     }
-    const keys = memories
-      .map((m) => asString(asRecord(m).delivery_key))
-      .filter((key): key is string => key !== undefined)
-    if (keys.length > 0)
+    if (memories.some((m) => asString(asRecord(m).delivery_key)))
       pendingPrefetchDeliveries.set(`${namespace}:${requestId}:${path}`, {
         session,
-        keys,
-        ...(typeof body.epoch === 'number' ? { epoch: body.epoch } : {}),
         ...(pending ? { pending: true } : {})
       })
     const snippets = parseRawFileRecallEntries(JSON.stringify(entry), path).map(
@@ -7423,29 +7419,14 @@ export async function restorePrefetchDelivery(
 ): Promise<void> {
   const key = `${namespace}:${request}:${filePath.trim()}`
   const pending = pendingPrefetchDeliveries.get(key)
-  // Only a prefetch that is still pending was consumed but not delivered.
-  if (pending === undefined) return
+  // Only a prefetch that is still pending was consumed but not delivered;
+  // every one is named by its request.
+  if (pending === undefined || request === undefined) return
   pendingPrefetchDeliveries.delete(key)
-  if (!mcpClient || pending.keys.length === 0 || !pending.session.session_id)
-    return
-  // By request: only what that call recorded, in the epoch it was planned
-  // in, is taken back; another call's record of the same rule stays.
-  if (request) {
-    await giveBackRequests(namespace, pending.session, [request])
-    return
-  }
-  await mcpClient
-    .callTool('neurostrata_context_plan', {
-      namespace,
-      trigger: 'file_touch',
-      files: [],
-      ...pending.session,
-      forget_delivered: pending.keys,
-      ...(pending.epoch !== undefined ? { epoch: pending.epoch } : {})
-    })
-    .catch(() => {
-      // Fail-soft: the memories stay marked as sent for this epoch.
-    })
+  if (!mcpClient || !pending.session.session_id) return
+  // By request: only what that call recorded is taken back; another
+  // call's record of the same rule stays.
+  await giveBackRequests(namespace, pending.session, [request])
 }
 
 async function recallMemoriesForSubagentFile(

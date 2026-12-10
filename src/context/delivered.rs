@@ -436,20 +436,6 @@ impl DeliveredLedger {
             None => state.remember(request, Request::GivenUp),
         }
     }
-
-    /// Forgets `keys` whoever recorded them, but only in the epoch the
-    /// caller planned them in: a late give-back must not undo a newer
-    /// epoch's record.
-    pub fn forget(&self, scope: &SessionScope, epoch: Option<u64>, keys: &[String]) {
-        if let Some(state) = self.lock().scopes.get_mut(scope) {
-            if epoch.is_some_and(|e| e != state.epoch) {
-                return;
-            }
-            for k in keys {
-                state.delivered.remove(k);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -506,9 +492,6 @@ mod tests {
         assert!(!l.is_delivered(&s, "m1#a"));
         l.mark_delivered(&s, &keys("m1#a"));
         assert!(l.is_delivered(&s, "m1#a"));
-        l.forget(&s, None, &keys("m1#a"));
-        assert!(!l.is_delivered(&s, "m1#a"));
-        l.mark_delivered(&s, &keys("m1#a"));
         l.begin_epoch(&s, EpochStart::Clear);
         assert!(!l.is_delivered(&s, "m1#a"));
     }
@@ -664,21 +647,6 @@ mod tests {
         let new = l.begin_epoch(&s, EpochStart::Clear);
         assert_ne!(old, new);
         l.mark_delivered_for(&s, Some(old), Some("stale"), &keys("r#a"));
-        assert!(!l.is_delivered(&s, "r#a"));
-    }
-
-    /// A late forget_delivered from an old epoch leaves the new epoch's
-    /// record alone.
-    #[test]
-    fn a_give_back_from_an_old_epoch_keeps_the_new_record() {
-        let l = DeliveredLedger::new(8);
-        let s = scope("s1", None);
-        let old = l.begin_epoch(&s, EpochStart::Startup);
-        let new = l.begin_epoch(&s, EpochStart::Compact);
-        l.mark_delivered_for(&s, Some(new), None, &keys("r#a"));
-        l.forget(&s, Some(old), &keys("r#a"));
-        assert!(l.is_delivered(&s, "r#a"));
-        l.forget(&s, Some(new), &keys("r#a"));
         assert!(!l.is_delivered(&s, "r#a"));
     }
 

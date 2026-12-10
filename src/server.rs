@@ -1347,8 +1347,6 @@ async fn _with_watch(
                                 "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only namespace, files, max_bytes and the session fields below are read." },
                                 "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
-                                "forget_delivered": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: delivery_key values the agent never got (the guard denied the call); they are sent again. With `epoch`, only while that epoch lasts." },
-                                "epoch": { "type": "integer", "description": "file_touch only: the epoch a forget_delivered reply was planned in." },
                                 "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds." },
                                 "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
@@ -3220,14 +3218,6 @@ async fn file_touch_plan(
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
     let mut epoch = None;
     if let Some(scope) = &scope {
-        if let Some(Value::Array(keys)) = arguments.get("forget_delivered") {
-            let keys: Vec<String> = keys
-                .iter()
-                .filter_map(|k| k.as_str().map(String::from))
-                .collect();
-            let planned = arguments.get("epoch").and_then(Value::as_u64);
-            delivered.forget(scope, planned, &keys);
-        }
         // One request, or several: give-backs that failed earlier are
         // resent together with the next call.
         let given_back: Vec<&str> = match arguments.get("forget_request") {
@@ -3451,7 +3441,6 @@ async fn file_touch_plan(
             request => delivered.mark_delivered_for(scope, Some(epoch), request, &sent),
         }
         reply["already_delivered"] = serde_json::json!(already_delivered);
-        reply["epoch"] = serde_json::json!(epoch);
     }
     reply.to_string()
 }
@@ -33264,9 +33253,9 @@ mod context_plan_tests {
         }
     }
 
-    /// What the agent never got is sent again: the keys of a call the guard
-    /// denied (forget_delivered, a call with no files), and a request the
-    /// caller gave up on, before or after the daemon finished it.
+    /// What the agent never got is sent again: a request the caller gave
+    /// up on (a call with no files carries only the give-back), before or
+    /// after the daemon finished it.
     #[tokio::test]
     async fn file_touch_gives_back_what_the_agent_never_got() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -33274,20 +33263,8 @@ mod context_plan_tests {
         seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
         let ledger = crate::context::delivered::DeliveredLedger::default();
         let s1 = serde_json::json!({"session_id": "s1"});
-        let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
-        let key = first["files"][0]["memories"][0]["delivery_key"].clone();
-        let release = serde_json::json!({"session_id": "s1", "forget_delivered": [key]});
-        let released = touch(&store, &ledger, &[], release).await;
-        assert_eq!(released["files"], serde_json::json!([]), "{released}");
-        let again = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
-        assert_eq!(
-            touched_ids(&again, 0, "memories"),
-            vec!["rule:a"],
-            "{again}"
-        );
         // Given up after it finished: what it recorded is forgotten.
         let give_up = serde_json::json!({"session_id": "s1", "forget_request": "r1"});
-        ledger.begin_epoch(&touch_scope("s1"), EpochStart::Clear);
         touch(
             &store,
             &ledger,
@@ -33295,7 +33272,8 @@ mod context_plan_tests {
             serde_json::json!({"session_id": "s1", "request_id": "r1"}),
         )
         .await;
-        touch(&store, &ledger, &[], give_up).await;
+        let released = touch(&store, &ledger, &[], give_up).await;
+        assert_eq!(released["files"], serde_json::json!([]), "{released}");
         let after = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
         assert_eq!(
             touched_ids(&after, 0, "memories"),
