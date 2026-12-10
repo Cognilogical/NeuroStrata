@@ -5828,9 +5828,15 @@ pub(crate) async fn embed_dedup_and_upsert(
                             .iter()
                             .find(|c| c.id == dup.existing_memory_id)
                         {
+                            // Record features with the same tokenizer scoring
+                            // used, so the trainer never learns from a
+                            // different tokenization than the scorer produces.
+                            let pair_tokenizer = checker.pair_feature_tokenizer();
                             top_pair_features =
                                 Some(crate::judgment::laya_onnx::compute_pair_features(
-                                    payload, candidate, None,
+                                    payload,
+                                    candidate,
+                                    pair_tokenizer.as_deref(),
                                 ));
                         }
                         let raw_dist = filtered

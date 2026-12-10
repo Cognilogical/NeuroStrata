@@ -721,7 +721,7 @@ fn token_spans(text: &str) -> Vec<(usize, usize, &str)> { // (start,end,raw)
 }
 ```
 
-Use `token_spans` in `extract_candidates` so offsets are exact and punctuation trimming does not alter reported offsets except by using trimmed text; offsets must refer to the trimmed entity text location in original string. Rule: `start_offset` = byte offset of first non-punct char of first word; `end_offset` = byte offset after last non-punct char of last word.
+Use `token_spans` in `extract_candidates` so offsets are exact and punctuation trimming does not alter reported offsets except by using trimmed text; offsets must refer to the trimmed entity text location in original string. Rule: `start_offset` = character offset (Unicode scalar index) of first non-punct char of first word; `end_offset` = character offset after last non-punct char of last word. The code locks character offsets (`GlinerCandidate` offsets index the original `&str` as chars, pinned by the multibyte test), so the contract is char offsets, not bytes.
 
 ### 6.3 ONNX tensor decoding
 
