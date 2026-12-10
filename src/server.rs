@@ -708,6 +708,7 @@ async fn _with_watch(
                                 "follow_up_tasks": { "type": "array", "items": { "type": "object", "properties": { "title": { "type": "string" }, "description": { "type": "string" }, "task_type": { "type": "string", "enum": ["task", "bug", "feature", "epic"] }, "priority": { "type": "integer", "enum": [0,1,2,3,4] }, "labels": { "type": "array", "items": { "type": "string" } } }, "required": ["title"] }, "description": "Optional list of follow-up tasks to create after this task is done. Each becomes an open task with spawned_from=parent and a related_to edge." },
                                 "link_memory_id": { "type": "string", "description": "Bind an already-written memory to this task via EXTRACTED_FROM. Its vector is reused as-is; linking never re-embeds." },
                                 "session_id": { "type": "string", "description": "Caller session ID to verify claim ownership." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call, beside its session's session_id. Accepted for symmetry with claim and update and secret-scanned like them, but it does not change completion's holder check: that check is by session alone, so any subagent of the holder session counts as the holder." },
                                 "user_id": { "type": "string", "description": "Optional user identifier for audit receipts." },
                                 "agent_name": { "type": "string", "description": "Optional agent identifier for audit receipts." },
                                 "event_id": { "type": "string", "description": "Optional idempotency event ID for the completion receipt." },
@@ -25795,6 +25796,43 @@ mod tests {
                 && snapshot_desc.contains("process-local"),
             "snapshot description must explicitly contain 120, 8, and process-local semantics"
         );
+    }
+
+    /// A subagent identifies itself with `agent_id` beside its session on
+    /// every task mutation. Completion's holder check is session-only, so the
+    /// field is accepted and secret-scanned there for symmetry, not for
+    /// attribution.
+    #[tokio::test]
+    async fn task_mutation_schemas_declare_agent_id() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        for name in [
+            "neurostrata_task_claim",
+            "neurostrata_task_update",
+            "neurostrata_task_complete",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is listed"));
+            assert!(
+                tool["inputSchema"]["properties"].get("agent_id").is_some(),
+                "{name} must declare agent_id beside session_id: {}",
+                tool["inputSchema"]["properties"]
+            );
+        }
     }
 
     #[tokio::test]
