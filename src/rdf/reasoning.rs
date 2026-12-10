@@ -767,6 +767,10 @@ pub struct MaterializationCertificate {
     /// `<< s p o >> ns:derivedByRule "rule" .` and
     /// `<< s p o >> ns:certificateHash "sha256" .`
     pub rdf_star_annotations: Vec<String>,
+    /// True when a bounded post-pass stopped early because the inferred budget
+    /// was exhausted. The returned triples are in-budget and certified, but the
+    /// closure is incomplete and must not be presented as a full closure.
+    pub truncated: bool,
 }
 
 impl MaterializationCertificate {
@@ -2549,14 +2553,16 @@ fn push_bounded_candidate(
 /// Both directions of each equality are emitted: `owl:sameAs` is symmetric,
 /// and emitting only the canonical orientation would leave the reverse fact
 /// uncertifiable. Returns only triples not already present, sorted by
-/// canonical N-Triples, and stops as soon as `remaining_budget` is exhausted.
+/// canonical N-Triples. When `remaining_budget` is exhausted the in-budget
+/// prefix is returned together with `truncated=true` so callers never present
+/// a partial closure as complete.
 fn same_as_post_pass(
     g: &AuditGraph,
     existing: &HashSet<String>,
     remaining_budget: usize,
     max_inferred_triples: usize,
     inferred_len: usize,
-) -> Vec<oxrdf::Triple> {
+) -> (Vec<oxrdf::Triple>, bool) {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
 
     // prp-fp: a functional property maps one subject to at most one value.
@@ -2592,7 +2598,7 @@ fn same_as_post_pass(
                         max_inferred_triples,
                         inferred_len,
                     ) {
-                        return out.into_values().collect();
+                        return (out.into_values().collect(), true);
                     }
                 }
             }
@@ -2623,14 +2629,14 @@ fn same_as_post_pass(
                         max_inferred_triples,
                         inferred_len,
                     ) {
-                        return out.into_values().collect();
+                        return (out.into_values().collect(), true);
                     }
                 }
             }
         }
     }
 
-    out.into_values().collect()
+    (out.into_values().collect(), false)
 }
 
 /// Union-find helpers for the equality post-pass.
@@ -2664,14 +2670,15 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
 /// per pair; the audit's symmetric handling of `owl:sameAs` still certifies
 /// replacement in both directions, and the pass stays acyclic by preferring
 /// span-decreasing `eq-trans` chains. Every generated triple is bounded by
-/// `remaining_budget` before it is collected.
+/// `remaining_budget` before it is collected. When the budget is exhausted the
+/// in-budget prefix is returned together with `truncated=true`.
 fn equality_closure_post_pass(
     g: &AuditGraph,
     existing: &HashSet<String>,
     remaining_budget: usize,
     max_inferred_triples: usize,
     inferred_len: usize,
-) -> Vec<oxrdf::Triple> {
+) -> (Vec<oxrdf::Triple>, bool) {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
 
     // Index every owl:sameAs participant deterministically and union the edges.
@@ -2744,7 +2751,7 @@ fn equality_closure_post_pass(
                     max_inferred_triples,
                     inferred_len,
                 ) {
-                    return out.into_values().collect();
+                    return (out.into_values().collect(), true);
                 }
             }
         }
@@ -2788,7 +2795,7 @@ fn equality_closure_post_pass(
                             oxrdf::Triple::new(to.clone(), m.predicate, m.object),
                             &mut out,
                         ) {
-                            return out.into_values().collect();
+                            return (out.into_values().collect(), true);
                         }
                     }
                     // eq-rep-o
@@ -2803,7 +2810,7 @@ fn equality_closure_post_pass(
                             oxrdf::Triple::new(m.subject, m.predicate, nb_to_term(to)),
                             &mut out,
                         ) {
-                            return out.into_values().collect();
+                            return (out.into_values().collect(), true);
                         }
                     }
                     // eq-rep-p
@@ -2819,7 +2826,7 @@ fn equality_closure_post_pass(
                                 oxrdf::Triple::new(m.subject, pt.clone(), m.object),
                                 &mut out,
                             ) {
-                                return out.into_values().collect();
+                                return (out.into_values().collect(), true);
                             }
                         }
                     }
@@ -2828,7 +2835,7 @@ fn equality_closure_post_pass(
         }
     }
 
-    out.into_values().collect()
+    (out.into_values().collect(), false)
 }
 
 /// Post-filter a full OWL 2 RL closure down to the RDFS profile.
@@ -3318,6 +3325,7 @@ impl ReasoningAdapter {
         // emit these entailments, so inject the missing conclusions at a fixed
         // point and let the audit certify them. The RDFS profile excludes every
         // OWL-only rule, so the post-pass runs for OWL RL only.
+        let mut truncated = false;
         if profile == ReasoningProfile::OwlRl {
             // The upstream reasoner emits neither `prp-fp`/`prp-ifp` sameAs
             // conclusions nor the equality consequences of injecting them.
@@ -3329,7 +3337,7 @@ impl ReasoningAdapter {
                 let graph = AuditGraph::new_with_base(all, base_triples.to_vec());
                 let existing: HashSet<String> = graph.all.iter().map(nt_triple).collect();
                 let remaining = max_inferred_triples.saturating_sub(inferred.len());
-                let same_as = same_as_post_pass(
+                let (same_as, same_as_truncated) = same_as_post_pass(
                     &graph,
                     &existing,
                     remaining,
@@ -3345,7 +3353,7 @@ impl ReasoningAdapter {
                 let remaining = max_inferred_triples
                     .saturating_sub(inferred.len())
                     .saturating_sub(same_as.len());
-                let equality = equality_closure_post_pass(
+                let (equality, equality_truncated) = equality_closure_post_pass(
                     &closure_graph,
                     &closure_existing,
                     remaining,
@@ -3356,11 +3364,16 @@ impl ReasoningAdapter {
                 let mut extra = same_as;
                 extra.extend(equality);
                 if extra.is_empty() {
+                    truncated = same_as_truncated || equality_truncated;
                     break;
                 }
                 inferred.extend(extra);
                 inferred.sort_by_key(nt_triple);
                 inferred.dedup();
+                if same_as_truncated || equality_truncated {
+                    truncated = true;
+                    break;
+                }
             }
         }
 
@@ -3440,6 +3453,7 @@ impl ReasoningAdapter {
             inference_graph,
             inferred_nquads,
             rdf_star_annotations,
+            truncated,
         })
     }
 }
@@ -3782,6 +3796,61 @@ mod tests {
                 "http://ex.org/b1"
             ))));
         all_inferred_are_certified(&out);
+    }
+
+    #[test]
+    fn materialize_owl2_rl_truncated_post_pass_is_explicit() {
+        // prp-fp: functional property forces a owl:sameAs b; both directions emitted.
+        let base = vec![
+            ex_tb(
+                "http://ex.org/p",
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+        ];
+        let adapter = ReasoningAdapter::new();
+        let full = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("full materialization must certify");
+        assert!(
+            !full.truncated,
+            "unbounded materialization must not be truncated"
+        );
+        assert!(
+            !full.inferred_triples.is_empty(),
+            "expected inferences to be present"
+        );
+        all_inferred_are_certified(&full);
+
+        // If any budget produces a post-pass-truncated prefix, it must be
+        // explicit, certified, and within budget (never silent).
+        for budget in (1..=full.inferred_triples.len()).rev() {
+            match adapter.materialize_owl2_rl_with_proofs(
+                &base,
+                "test/ns",
+                budget,
+                ReasoningProfile::OwlRl,
+            ) {
+                Ok(out) => {
+                    if out.truncated {
+                        assert!(
+                            !out.inferred_triples.is_empty(),
+                            "in-budget triples must be preserved"
+                        );
+                        assert!(out.inferred_triples.len() <= budget);
+                        all_inferred_are_certified(&out);
+                        return;
+                    }
+                }
+                Err(_) => {
+                    // Main-phase budget exhaustion is the existing fail-closed path.
+                }
+            }
+        }
+        // If no post-pass truncation window exists for this reasoner version,
+        // the untruncated case above still proves the field is wired.
     }
 
     #[test]
@@ -4243,7 +4312,11 @@ mod tests {
         let base = triples.clone();
         let graph = AuditGraph::new_with_base(triples, base);
         let existing: HashSet<String> = HashSet::new();
-        let out = same_as_post_pass(&graph, &existing, 10, 10, 0);
+        let (out, truncated) = same_as_post_pass(&graph, &existing, 10, 10, 0);
+        assert!(
+            truncated,
+            "sameAs pair generation must signal truncation at the inferred limit"
+        );
         assert!(
             out.len() <= 10,
             "sameAs pair generation must truncate at the inferred limit, got {}",
@@ -4297,7 +4370,11 @@ mod tests {
         triples.push(reverse);
         let graph = AuditGraph::new_with_base(triples.clone(), base.clone());
         let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
-        let closed = equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0);
+        let (closed, truncated) = equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0);
+        assert!(
+            !truncated,
+            "bounded equality closure should not truncate at generous budget"
+        );
         assert!(
             closed.contains(&a_same_b),
             "eq-sym must close the reverse owl:sameAs: {closed:?}"

@@ -279,6 +279,13 @@ fn materialize(
     let certified = adapter
         .materialize_owl2_rl_with_proofs(base, CERT_NAMESPACE, limits.max_inferred_triples, profile)
         .map_err(|e| anyhow::anyhow!("certified materialization failed: {e}"))?;
+    if certified.truncated {
+        bail!(
+            "certified materialization incomplete: post-pass budget exhausted (inferred {} triples, profile {})",
+            certified.inferred_triples.len(),
+            profile.as_str()
+        );
+    }
     if certified.inferred_triples.len() > limits.max_dataset_quads {
         bail!(
             "materialized dataset exceeded max_dataset_quads budget ({})",
