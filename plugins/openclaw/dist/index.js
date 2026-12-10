@@ -661,6 +661,16 @@ const CLAUDE_SESSION_DIRS_KEEP = 20;
  * or a real file. A repo-controlled link can point into another project, so
  * SessionStart must not read or write session state through one (#378 F8).
  */
+/**
+ * A preflight `lstat` may miss an entry another writer is deleting right now.
+ * Windows reports that delete-pending entry as `EPERM`, the same busy state
+ * the lock protocol's opens see, so it is not a refusal: acquisition waits it
+ * out and re-checks the path itself. Only a real miss or a lasting denial is
+ * decided here.
+ */
+function preflightMissIsExpected(err) {
+    return errnoCode(err) === 'ENOENT' || lockEntryIsBusy(err);
+}
 function safeProjectStateDir(root, stateDir, sessionPath) {
     try {
         if (lstatSync(root).isSymbolicLink())
@@ -684,7 +694,7 @@ function safeProjectStateDir(root, stateDir, sessionPath) {
                 return false;
         }
         catch (err) {
-            if (err?.code !== 'ENOENT')
+            if (!preflightMissIsExpected(err))
                 return false;
         }
         // The lock and break markers are written by this protocol only. A linked
@@ -697,7 +707,7 @@ function safeProjectStateDir(root, stateDir, sessionPath) {
                     return false;
             }
             catch (err) {
-                if (err?.code !== 'ENOENT')
+                if (!preflightMissIsExpected(err))
                     return false;
             }
         }
@@ -738,6 +748,8 @@ const SESSION_LOCK_DEAD_PID_AGE_MS = 500;
 /** Never honor a `.break` marker past the acquisition timeout (10s > 2.5s). */
 const SESSION_LOCK_BREAK_TTL_MS = SESSION_LOCK_STALE_AGE_MS;
 const SESSION_LOCK_BACKOFF_MS = [5, 10, 20, 25];
+/** How long a release retries a Windows delete-pending (EPERM) entry. */
+const SESSION_LOCK_RELEASE_WAIT_MS = 500;
 /** The same 4 KiB payload cap the Rust reader uses. */
 const SESSION_LOCK_PAYLOAD_CAP = 4096;
 const SESSION_LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
@@ -1060,30 +1072,55 @@ function writeLockPayload(path, token) {
  * already-absent entry.
  */
 function releaseSessionEntry(path, token) {
-    const entry = readLockEntry(path);
-    if (entry.kind === 'missing')
-        return true;
-    if (entry.kind !== 'file')
-        return false;
-    if (entry.snapshot.token !== token)
-        return false;
-    try {
-        const st = lstatSync(path);
+    const deadline = sessionLockNow() + SESSION_LOCK_RELEASE_WAIT_MS;
+    for (let attempt = 0;; attempt++) {
+        const entry = readLockEntry(path);
+        if (entry.kind === 'missing')
+            return true;
+        if (entry.kind === 'busy') {
+            // Windows reports an entry its last holder is deleting as EPERM until
+            // that handle closes. Giving up here would orphan the lock (or break
+            // marker) for every later acquirer, so retry within a short deadline.
+            if (sessionLockNow() >= deadline) {
+                warnSessionFile(`unlock-busy:${path}`, `could not remove the session file lock ${path} (still busy after ${SESSION_LOCK_RELEASE_WAIT_MS}ms)`);
+                return false;
+            }
+            sleepLockBackoff(deadline, attempt);
+            continue;
+        }
+        if (entry.kind !== 'file' || entry.snapshot.token !== token)
+            return false;
+        let st;
+        try {
+            st = lstatSync(path);
+        }
+        catch (err) {
+            if (errnoCode(err) === 'ENOENT')
+                return true;
+            if (lockEntryIsBusy(err) && sessionLockNow() < deadline) {
+                sleepLockBackoff(deadline, attempt);
+                continue;
+            }
+            return false;
+        }
         if (st.isSymbolicLink() || !st.isFile())
             return false;
-    }
-    catch (err) {
-        return errnoCode(err) === 'ENOENT';
-    }
-    try {
-        unlinkSync(path);
-        return true;
-    }
-    catch (err) {
-        if (errnoCode(err) === 'ENOENT')
+        try {
+            unlinkSync(path);
             return true;
-        warnSessionFile(`unlock-error:${path}`, `could not remove the session file lock ${path} (${String(err?.message ?? err)})`);
-        return false;
+        }
+        catch (err) {
+            if (errnoCode(err) === 'ENOENT')
+                return true;
+            const busy = lockEntryIsBusy(err) ||
+                (process.platform === 'win32' && errnoCode(err) === 'EBUSY');
+            if (busy && sessionLockNow() < deadline) {
+                sleepLockBackoff(deadline, attempt);
+                continue;
+            }
+            warnSessionFile(`unlock-error:${path}`, `could not remove the session file lock ${path} (${String(err?.message ?? err)})`);
+            return false;
+        }
     }
 }
 /**

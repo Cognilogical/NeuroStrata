@@ -3734,11 +3734,16 @@ describe('session file lock protocol', () => {
           "import { join } from 'node:path'",
           'const [root, writer, count] = process.argv.slice(2)',
           "const sessionPath = join(root, '.NeuroStrata', 'active_session.json')",
-          'for (let i = 0; i < Number(count); i++)',
-          '  mutateSessionFileLocked(root, sessionPath, (current) => ({',
+          'for (let i = 0; i < Number(count); i++) {',
+          '  const applied = mutateSessionFileLocked(root, sessionPath, (current) => ({',
           '    ...(current ?? {}),',
           '    [`writer_${writer}_${i}`]: i',
-          '  }))'
+          '  }))',
+          '  if (!applied) {',
+          '    console.error(`writer ${writer} iteration ${i} was skipped`)',
+          '    process.exitCode = 1',
+          '  }',
+          '}'
         ].join('\n')
       )
       const run = (writer) =>
