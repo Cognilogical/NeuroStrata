@@ -290,30 +290,32 @@ async function main() {
   } else if (name === 'PostToolUse') {
     out = await postToolUseReply(projectDir, event)
   } else if (name === 'Stop') {
-    await handler(event)
+    const reply = await handler(event)
     const scope = workingSetScope(projectDir, event)
     if (scope) {
-      const eventId = stopEventId(event)
       await mod.runWorkingSetTurnBoundary(
         scope,
-        eventId,
-        asString(event.turn_id ?? event.turnId)
+        stopEventId(event),
+        asString(event.turn_id ?? event.turnId),
+        true
       )
-      const cycle = await mod.runWorkingSetContextCycle(scope, eventId)
-      const text = await mod.workingSetInjection(scope, cycle, {
-        subagent: isSubagent(event)
-      })
-      if (text) {
-        out = {
-          continue: true,
-          hookSpecificOutput: {
-            hookEventName: 'Stop',
-            additionalContext: text
-          }
+    }
+    // Claude Code feeds Stop additionalContext back to the model as a new
+    // turn, so a frame sent here wakes the agent with no user message. The
+    // frame is not marked as sent, so the next tool call's reply carries it.
+    if (reply && typeof reply === 'object') {
+      out = { continue: true, ...reply }
+      if (out.hookSpecificOutput && typeof out.hookSpecificOutput === 'object') {
+        const { additionalContext: _ignored, ...rest } = out.hookSpecificOutput
+        if (Object.keys(rest).length > 0) {
+          out.hookSpecificOutput = rest
+        } else {
+          delete out.hookSpecificOutput
         }
       }
+    } else {
+      out = { continue: true }
     }
-    out ??= { continue: true }
   } else if (name === 'SubagentStop') {
     out = await handler(event)
   } else {

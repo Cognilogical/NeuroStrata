@@ -4037,7 +4037,13 @@ impl LegacyTaxonomyMigrationPlan {
         if self.known_existing_row_ids.contains(target) {
             return Some(target.to_string());
         }
-        self.concept_target.get(target).cloned()
+        if let Some(canonical) = self.concept_target.get(target) {
+            // #624: a slug resolves only to a row that will exist afterwards.
+            if self.known_existing_row_ids.contains(canonical) || canonical == canonical_id {
+                return Some(canonical.clone());
+            }
+        }
+        None
     }
 }
 
@@ -4046,36 +4052,35 @@ fn is_foreign_or_restricted_row(payload: &MemoryPayload) -> bool {
         || crate::rebac::is_restricted(&payload.metadata)
 }
 
-/// Record canonical-id mapping for one legacy taxonomy row and report whether
-/// the row is an active migration candidate. Shared by thesis/concept planner
-/// arms so mapping/advertise rules stay identical (PR #695 N5).
-fn record_legacy_taxonomy_mapping(
+/// Record one legacy row's share of the migration plan.
+///
+/// Active legacy rows are the only ones that actually create a canonical row,
+/// so only they compete for a canonical target and advertise it as existing.
+/// Inactive rows are deferred: their canonical may be created by an active
+/// sibling visited later in the inventory, so deciding them during the same
+/// pass would make the result depend on `store.list` order.
+/// (#695 N5: single helper used by thesis + concept planner arms.)
+fn note_legacy_mapping(
     plan: &mut LegacyTaxonomyMigrationPlan,
     canonical_to_legacy: &mut BTreeMap<String, BTreeSet<String>>,
-    row_id: &str,
-    canonical: String,
+    pending_inactive: &mut Vec<(String, String)>,
+    legacy_id: &str,
+    canonical: &str,
     active: bool,
-) -> bool {
-    if canonical != row_id {
+) {
+    if !active {
+        pending_inactive.push((legacy_id.to_string(), canonical.to_string()));
+        return;
+    }
+    if canonical != legacy_id {
         canonical_to_legacy
-            .entry(canonical.clone())
+            .entry(canonical.to_string())
             .or_default()
-            .insert(row_id.to_string());
+            .insert(legacy_id.to_string());
     }
-    // #624/P2-4: only map/advertise rows that will actually migrate
-    // (active legacy) or whose canonical already exists.
-    if active {
-        plan.canonical_by_legacy
-            .insert(row_id.to_string(), canonical.clone());
-        plan.known_existing_row_ids.insert(canonical);
-        true
-    } else if plan.known_existing_row_ids.contains(&canonical) {
-        plan.canonical_by_legacy
-            .insert(row_id.to_string(), canonical);
-        false
-    } else {
-        false
-    }
+    plan.canonical_by_legacy
+        .insert(legacy_id.to_string(), canonical.to_string());
+    plan.known_existing_row_ids.insert(canonical.to_string());
 }
 
 fn plan_legacy_taxonomy_migration(
@@ -4108,6 +4113,9 @@ fn plan_legacy_taxonomy_migration(
     let mut concept_candidates: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
     let mut thesis_candidates: Vec<(u64, String)> = Vec::new();
     let mut canonical_to_legacy: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Inactive legacy rows whose canonical may only be created by a sibling
+    // later in the inventory; resolved after every active sibling is known.
+    let mut pending_inactive_legacy: Vec<(String, String)> = Vec::new();
 
     for row in rows {
         // #617/P2-10/P2-12: sovereign rows are never planned for migration.
@@ -4124,13 +4132,15 @@ fn plan_legacy_taxonomy_migration(
                         continue;
                     };
                     let canonical = thesis_row_id(namespace, version);
-                    if record_legacy_taxonomy_mapping(
+                    note_legacy_mapping(
                         &mut plan,
                         &mut canonical_to_legacy,
+                        &mut pending_inactive_legacy,
                         &row.id,
-                        canonical.clone(),
+                        &canonical,
                         active,
-                    ) {
+                    );
+                    if active {
                         thesis_candidates.push((version, canonical));
                     }
                 } else if active {
@@ -4155,13 +4165,15 @@ fn plan_legacy_taxonomy_migration(
                         continue;
                     };
                     let canonical = concept_row_id(namespace, &slug, version);
-                    if record_legacy_taxonomy_mapping(
+                    note_legacy_mapping(
                         &mut plan,
                         &mut canonical_to_legacy,
+                        &mut pending_inactive_legacy,
                         &row.id,
-                        canonical.clone(),
+                        &canonical,
                         active,
-                    ) {
+                    );
+                    if active {
                         concept_candidates
                             .entry(slug)
                             .or_default()
@@ -4190,8 +4202,9 @@ fn plan_legacy_taxonomy_migration(
         }
     }
 
-    // Duplicate legacy rows mapping to the same canonical target are ambiguous:
-    // refusing prevents silently picking one survivor and corrupting lineage.
+    // Active legacy rows competing for one canonical target are conflicts:
+    // an inactive duplicate does not create the target, so it must not deny
+    // the active sibling's migration.
     for (canonical, legacy_ids) in &canonical_to_legacy {
         if legacy_ids.len() > 1 {
             plan.conflicting_canonical_ids.insert(canonical.clone());
@@ -4214,6 +4227,21 @@ fn plan_legacy_taxonomy_migration(
             if !existing_real_row_ids.contains(canonical) {
                 plan.known_existing_row_ids.remove(canonical);
             }
+        }
+    }
+
+    // Inactive legacy rows only map onto a canonical that exists after this
+    // plan: one created by an active sibling (in any inventory order) or a real
+    // row. Conflicted targets were already pruned above, matching the conflict
+    // arm that would have removed them during the old single-pass planning.
+    for (legacy_id, canonical) in pending_inactive_legacy {
+        if plan.conflicting_legacy_ids.contains(&legacy_id)
+            || plan.conflicting_canonical_ids.contains(&canonical)
+        {
+            continue;
+        }
+        if plan.known_existing_row_ids.contains(&canonical) {
+            plan.canonical_by_legacy.insert(legacy_id, canonical);
         }
     }
 
@@ -4421,7 +4449,8 @@ fn incoming_edge_deltas(
 
 /// Pointer keys used by object-shaped metadata references (`{"memory_id": ...}`,
 /// `{"target": ...}`): their string values are row refs and must be rewritten too.
-const OBJECT_REF_POINTER_KEYS: &[&str] = &["memory_id", "id", "target", "target_id", "anchor"];
+const OBJECT_REF_POINTER_KEYS: &[&str] =
+    &["memory_id", "id", "ref", "target", "target_id", "anchor"];
 
 fn rewrite_ref_value(value: &mut Value, canonical_by_legacy: &BTreeMap<String, String>) -> bool {
     match value {
@@ -4526,19 +4555,15 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         rows.iter().map(|r| (r.id.clone(), r)).collect();
     let incoming_edges: BTreeMap<String, Vec<(String, String)>> = {
         let mut map: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        match store.list_edges(namespace).await {
-            Ok(edges) => {
-                for (source, relation, target, _) in edges {
-                    map.entry(target).or_default().push((source, relation));
-                }
-            }
-            Err(e) => {
-                // P2-9/F4: do not silently drop incoming edges.
-                report.conflicts += 1;
-                report.details.push(format!(
-                    "conflict: list_edges failed, skipping incoming-edge grafting: {e}"
-                ));
-            }
+        // Fail closed: retiring legacy rows without moving their incoming edges
+        // silently orphans every graft the migration promised. A store read
+        // failure aborts before anything is written.
+        let edges = store
+            .list_edges(namespace)
+            .await
+            .map_err(|e| format!("list_edges failed: {e}"))?;
+        for (source, relation, target, _) in edges {
+            map.entry(target).or_default().push((source, relation));
         }
         map
     };
@@ -4797,6 +4822,9 @@ pub async fn migrate_legacy_taxonomy_row_ids(
             || is_foreign_or_restricted_row(&legacy_payload_now)
         {
             report.skipped += 1;
+            if is_foreign_or_restricted_row(&legacy_payload_now) {
+                report.sovereign_skipped += 1;
+            }
             report.details.push(format!(
                 "skip {id}: row became inactive/restricted before migration"
             ));
@@ -5022,7 +5050,9 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         }
     }
 
-    // #624: remaining legacy IDs after run (best effort).
+    // Legacy IDs still present after the run (best effort): presence, not
+    // activity. Migrated rows are retired, never deleted, and this count is
+    // how an operator sees what the census still holds.
     if let Ok(rows_after) = store.list(namespace, None, None).await {
         report.legacy_ids_remaining = rows_after
             .iter()
@@ -5031,7 +5061,6 @@ pub async fn migrate_legacy_taxonomy_row_ids(
                     && (is_legacy_taxonomy_row_id(&r.id)
                         || (r.payload.memory_type == "thesis"
                             && is_pre_namespace_thesis_row_id(&r.id)))
-                    && is_active_payload(&r.payload, now_ts)
             })
             .count();
     }
@@ -9154,11 +9183,13 @@ mod tests {
                 "governs": [
                     {"memory_id": legacy},
                     {"id": legacy},
+                    {"ref": legacy},
                     {"target": legacy},
                     {"target_id": legacy},
                     {"anchor": legacy},
                     {"other_pointer": legacy}
                 ],
+                "depends_on": {"memory_id": legacy},
                 "valid_from": 0
             }),
         )
@@ -9176,7 +9207,7 @@ mod tests {
             .unwrap()
             .expect("fact row");
         let governs = fact.metadata["governs"].as_array().expect("governs array");
-        for key in ["memory_id", "id", "target", "target_id", "anchor"] {
+        for key in ["memory_id", "id", "ref", "target", "target_id", "anchor"] {
             assert!(
                 governs
                     .iter()
@@ -9184,11 +9215,178 @@ mod tests {
                 "object ref key {key} must be rewritten to {canonical}: {governs:?}"
             );
         }
+        assert_eq!(
+            fact.metadata["depends_on"]["memory_id"], canonical,
+            "a bare object-shaped ref field must be rewritten too"
+        );
         assert!(
             governs
                 .iter()
                 .any(|item| item.get("other_pointer").and_then(|v| v.as_str()) == Some(legacy)),
             "unknown pointer keys must stay untouched: {governs:?}"
+        );
+    }
+
+    /// #691: an inactive legacy row visited before the active sibling that
+    /// creates its canonical must still be mapped, or the sibling's outgoing
+    /// edge to it is silently dropped at `resolve_edge_target`.
+    #[test]
+    fn plan_legacy_taxonomy_migration_is_order_independent_for_inactive_siblings() {
+        let ns = "team.proj";
+        let now = chrono::Utc::now().timestamp();
+        let inactive = |id: &str, ty: &str, meta: Value| {
+            let mut meta = meta;
+            meta["valid_to"] = json!(1);
+            taxonomy_search_row(id, ty, meta)
+        };
+        let concept_meta = json!({
+            "concept": {"slug": "core-concept", "pref_label": "Core", "definition": "d"},
+            "concept_version": 1,
+            "valid_from": 0
+        });
+        let inactive_thesis = inactive(
+            "thesis-team~2eproj--v1",
+            "thesis",
+            json!({"thesis_version": 1, "valid_from": 0}),
+        );
+        let active_thesis = taxonomy_search_row(
+            "thesis-v1",
+            "thesis",
+            json!({"thesis_version": 1, "valid_from": 0}),
+        );
+        let inactive_concept = inactive(
+            "concept-team~2eproj--core-concept-v1",
+            "concept",
+            concept_meta.clone(),
+        );
+        let active_concept = taxonomy_search_row(
+            "concept-team~2eproj2--core-concept-v1",
+            "concept",
+            concept_meta,
+        );
+
+        let forward = vec![
+            inactive_thesis.clone(),
+            active_thesis.clone(),
+            inactive_concept.clone(),
+            active_concept.clone(),
+        ];
+        let reverse = vec![
+            active_concept,
+            inactive_concept,
+            active_thesis,
+            inactive_thesis,
+        ];
+        let a = plan_legacy_taxonomy_migration(&forward, ns, now);
+        let b = plan_legacy_taxonomy_migration(&reverse, ns, now);
+
+        assert_eq!(a.canonical_by_legacy, b.canonical_by_legacy);
+        assert_eq!(a.thesis_target, b.thesis_target);
+        assert_eq!(a.concept_target, b.concept_target);
+        let thesis_canonical = thesis_row_id(ns, 1);
+        let concept_canonical = concept_row_id(ns, "core-concept", 1);
+        assert_eq!(
+            a.canonical_by_legacy.get("thesis-team~2eproj--v1"),
+            Some(&thesis_canonical)
+        );
+        assert_eq!(
+            a.canonical_by_legacy
+                .get("concept-team~2eproj--core-concept-v1"),
+            Some(&concept_canonical)
+        );
+        assert_eq!(
+            a.resolve_edge_target("thesis-team~2eproj--v1", "unrelated"),
+            Some(thesis_canonical)
+        );
+    }
+
+    /// #672 Q1: the duplicate-legacy-ID conflict path must be pinned
+    /// end-to-end (migration + rerun), not only at the planner.
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_reports_duplicate_canonical_conflict_end_to_end() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        seed_raw_taxonomy_row(&store, ns, "thesis-team~2eproj--v1", "thesis", None).await;
+        seed_raw_taxonomy_row(&store, ns, "thesis-v1", "thesis", None).await;
+
+        let canonical = thesis_row_id(ns, 1);
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migration");
+        assert_eq!(report.migrated, 0, "{:?}", report.details);
+        assert!(report.conflicts >= 2, "{:?}", report.details);
+        assert!(
+            store.get(ns, &canonical).await.unwrap().is_none(),
+            "a contested canonical must never be created"
+        );
+        for id in ["thesis-team~2eproj--v1", "thesis-v1"] {
+            let (_, payload) = store.get(ns, id).await.unwrap().expect("legacy row kept");
+            assert!(
+                payload.metadata.get("superseded_by").is_none(),
+                "conflicted legacy row {id} must not be retired"
+            );
+        }
+        assert_eq!(
+            report.legacy_ids_remaining, 2,
+            "presence, not activity: both legacy rows remain in the store"
+        );
+
+        let rerun = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("rerun");
+        assert_eq!(rerun.migrated, 0, "{:?}", rerun.details);
+        assert!(rerun.conflicts >= 2, "{:?}", rerun.details);
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_aborts_when_list_edges_table_scan_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy = "thesis-team~2eproj--v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "thesis", None).await;
+
+        // Force one relation-table scan to fail. list_edges must propagate the
+        // error (not return a partial Ok) so migration cannot retire legacy rows
+        // while leaving their incoming edges unmoved.
+        store
+            .with_conn(|conn| {
+                conn.query("DROP TABLE RELATES_TO")?;
+                Ok(())
+            })
+            .await
+            .expect("drop relation table");
+
+        let err = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect_err("migration must abort on partial edge scan");
+        assert!(
+            err.contains("list_edges"),
+            "error should identify list_edges failure: {err}"
+        );
+
+        let canonical = thesis_row_id(ns, 1);
+        assert!(
+            store.get(ns, &canonical).await.unwrap().is_none(),
+            "canonical must not be created when edge scan failed"
+        );
+        let (_, payload) = store
+            .get(ns, legacy)
+            .await
+            .unwrap()
+            .expect("legacy row kept");
+        assert!(
+            payload.metadata.get("superseded_by").is_none(),
+            "legacy row must remain intact when migration aborted: {payload:?}"
+        );
+        assert!(
+            is_active_payload(&payload, chrono::Utc::now().timestamp()),
+            "legacy row must remain active when migration aborted"
         );
     }
 }

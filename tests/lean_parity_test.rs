@@ -153,12 +153,16 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Generates the canonical truth table in `proofs/Main.lean` order:
-/// 1,681 existing rows followed by 2,560 working-set GC rows, 8 cache-tier
-/// rows, 128 quantized stride-fold rows, 20 OWL-RL rule rows, 2 new CERT_FULL
-/// rows, and 16 HANDOVER rows.
+/// The canonical truth table's line count: the same total the live parity test
+/// asserts, so the pre-allocation and the assertion cannot drift apart.
+/// 1,681 existing rows + 2,560 working-set GC rows + 8 cache-tier rows + 128
+/// quantized stride-fold rows + 20 OWL-RL rule rows + 2 CERT_FULL rows + 16
+/// HANDOVER rows.
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4415;
+
+/// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
-    let mut lines: Vec<String> = Vec::with_capacity(4383);
+    let mut lines: Vec<String> = Vec::with_capacity(CANONICAL_TRUTH_TABLE_LINES);
 
     for &from in TASK_STATUSES.iter() {
         for &to in TASK_STATUSES.iter() {
@@ -1608,14 +1612,13 @@ fn ci_kani_wrapper_dispatches_standalone_file_to_driver() {
 #[cfg_attr(windows, ignore = "needs Lean (lake); Linux CI runs it")]
 fn rust_formal_kernel_truth_table_matches_lean_cli() {
     let rust_lines = generate_rust_truth_table();
-    // Single source of truth for total: the generated truth table itself.
-    // Section-count assertions below pin the authoritative breakdown; this total
-    // is the derived sum (kept as a named constant to avoid drift in messages).
-    const EXPECTED_CANONICAL_LINES: usize = 4415;
+    // Single source of truth for total: top-level CANONICAL_TRUTH_TABLE_LINES
+    // (also used for Vec capacity). Section-count assertions below pin the
+    // authoritative breakdown.
     assert_eq!(
         rust_lines.len(),
-        EXPECTED_CANONICAL_LINES,
-        "canonical truth-table line count drifted (section asserts below are authoritative)"
+        CANONICAL_TRUTH_TABLE_LINES,
+        "expected {CANONICAL_TRUTH_TABLE_LINES} canonical lines (1681 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 16 HANDOVER); section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
