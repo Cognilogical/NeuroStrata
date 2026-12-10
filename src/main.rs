@@ -3644,9 +3644,10 @@ impl ReadSource {
     ) -> anyhow::Result<(Vec<SearchResult>, std::collections::HashSet<u64>)> {
         match self {
             ReadSource::Direct(s) => {
-                let rows = s.list(namespace, None, None).await?;
-                let active = s.active_generations(namespace).await?;
-                Ok((rows, active))
+                // Bracket the row read with the generation set (bounded
+                // retries, then fail closed) so a concurrent publication
+                // cannot make doctor print a transient view (F1).
+                crate::diagnostic::classify::read_pinned_snapshot(s.as_ref(), namespace).await
             }
             ReadSource::Daemon => {
                 let reply = daemon_list_reply(namespace).await?;

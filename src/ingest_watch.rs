@@ -51,10 +51,21 @@ fn enqueue_coalesced(
     tx: &tokio::sync::mpsc::Sender<WatchEvent>,
     queued: &Mutex<HashSet<PathBuf>>,
     dropped_roots: &Mutex<HashSet<PathBuf>>,
+    watched_roots: &Mutex<HashSet<PathBuf>>,
     event: WatchEvent,
 ) {
     let key = event_queue_key(&event);
     let root = event.root.clone();
+    // A rename touches both sides and they may live in different (nested)
+    // watched roots. Resolve both roots before the event is moved so an
+    // overflow drop re-arms the source and the destination, whichever side
+    // `event.root` happens to name (A-N1).
+    let rename_roots = event.new_path.as_ref().map(|new_path| {
+        (
+            containing_watched_root(&event.path, watched_roots),
+            containing_watched_root(new_path, watched_roots),
+        )
+    });
     let mut queued = match queued.lock() {
         Ok(queued) => queued,
         Err(_) => return,
@@ -68,6 +79,10 @@ fn enqueue_coalesced(
         // a single dropped edit cannot leave its root stale indefinitely.
         if let Ok(mut roots) = dropped_roots.lock() {
             roots.insert(root);
+            if let Some((source_root, destination_root)) = rename_roots {
+                roots.insert(source_root);
+                roots.insert(destination_root);
+            }
         }
     }
 }
@@ -118,6 +133,14 @@ fn containing_watched_root(path: &Path, watched_roots: &Mutex<HashSet<PathBuf>>)
     best.unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// True when two watched roots share a path hierarchy (one contains the
+/// other). A rename that crosses an outer/nested boundary reports each side in
+/// its own containing root, so the exact `(root, cookie)` key misses; pairing
+/// is allowed only across overlapping roots, never between unrelated ones.
+fn roots_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
 /// `None` for read-side notifications: ingesting a root reads its files, and
 /// re-enqueuing those reads would make a watched root re-ingest itself forever.
 fn translate_native_event(
@@ -166,9 +189,22 @@ fn translate_native_event(
         EventKind::Modify(ModifyKind::Name(RenameMode::To)) => {
             let resolved_new = path.clone();
             let paired = match pending_renames.lock() {
-                Ok(mut pending) => event
-                    .tracker()
-                    .and_then(|cookie| pending.remove(&(watch_root.clone(), cookie))),
+                Ok(mut pending) => event.tracker().and_then(|cookie| {
+                    if let Some(pair) = pending.remove(&(watch_root.clone(), cookie)) {
+                        return Some(pair);
+                    }
+                    // A move across a watched-root boundary (outer <-> nested)
+                    // is one rename whose two sides land in different
+                    // containing roots. Pair a reused tracker id only when the
+                    // roots overlap; unrelated roots must never exchange one.
+                    let related = pending
+                        .keys()
+                        .find(|(root, pending_cookie)| {
+                            *pending_cookie == cookie && roots_overlap(root, &watch_root)
+                        })
+                        .cloned();
+                    related.and_then(|key| pending.remove(&key))
+                }),
                 Err(_) => None,
             };
             if let Some((old, _)) = paired {
@@ -457,6 +493,7 @@ impl NotifyEventSource {
                         &tx_clone,
                         &queued_paths_clone,
                         &dropped_roots_clone,
+                        &watched_roots_clone,
                         watch_event,
                     );
                 }
@@ -1666,6 +1703,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let queued = Mutex::new(HashSet::new());
         let dropped = Mutex::new(HashSet::new());
+        let watched = Mutex::new(HashSet::new());
         let root_a = PathBuf::from("/tmp/root-a");
         let root_b = PathBuf::from("/tmp/root-b");
 
@@ -1674,6 +1712,7 @@ mod tests {
             &tx,
             &queued,
             &dropped,
+            &watched,
             WatchEvent {
                 root: root_a.clone(),
                 path: root_a.join("one.rs"),
@@ -1687,6 +1726,7 @@ mod tests {
             &tx,
             &queued,
             &dropped,
+            &watched,
             WatchEvent {
                 root: root_b.clone(),
                 path: root_b.join("two.rs"),
@@ -1705,6 +1745,66 @@ mod tests {
             !marked.contains(&root_a),
             "enqueued root must not be marked"
         );
+    }
+
+    /// A-N1: a rename spanning an outer and a nested watched root has two
+    /// sides. When it is dropped on overflow both roots must be re-armed; the
+    /// event carries one root, so both sides are resolved from their paths.
+    #[test]
+    fn overflow_drop_of_cross_root_rename_rearms_both_roots() {
+        let outer = PathBuf::from("/tmp/rename-outer");
+        let inner = outer.join("nested");
+        let watched = Mutex::new(HashSet::from([outer.clone(), inner.clone()]));
+
+        // `event.root` names the destination for a paired From/To rename and
+        // the source for RenameMode::Both; both directions must mark both
+        // roots.
+        for (path, new_path) in [
+            (inner.join("moved.rs"), outer.join("moved.rs")),
+            (outer.join("moved.rs"), inner.join("moved.rs")),
+        ] {
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            let queued = Mutex::new(HashSet::new());
+            let dropped = Mutex::new(HashSet::new());
+
+            // Fill the single slot.
+            enqueue_coalesced(
+                &tx,
+                &queued,
+                &dropped,
+                &watched,
+                WatchEvent {
+                    root: outer.clone(),
+                    path: outer.join("filler.rs"),
+                    kind: WatchEventKind::Modify,
+                    new_path: None,
+                    removed_file: false,
+                },
+            );
+            enqueue_coalesced(
+                &tx,
+                &queued,
+                &dropped,
+                &watched,
+                WatchEvent {
+                    root: outer.clone(),
+                    path: path.clone(),
+                    kind: WatchEventKind::Rename,
+                    new_path: Some(new_path.clone()),
+                    removed_file: false,
+                },
+            );
+
+            let marked = dropped.lock().unwrap();
+            assert!(
+                marked.contains(&outer),
+                "outer root must be marked for {path:?} -> {new_path:?}"
+            );
+            assert!(
+                marked.contains(&inner),
+                "nested root must be marked for {path:?} -> {new_path:?}"
+            );
+        }
     }
 
     /// Regression for #384: folding a dropped root back into the core marks it
@@ -1867,6 +1967,76 @@ mod tests {
         assert_eq!(paired_a.path, root_a.join("src/a_old.rs"));
         assert_eq!(paired_a.new_path, Some(root_a.join("src/a_new.rs")));
         assert_eq!(paired_a.root, root_a);
+    }
+
+    /// F3: one rename may cross an outer/nested root boundary. Each side is then
+    /// reported in its own containing root, so pairing must look across
+    /// overlapping roots in both directions (while the sibling-root guard above
+    /// still refuses unrelated ones).
+    #[test]
+    fn translate_native_rename_pairs_across_nested_watched_roots() {
+        let outer = PathBuf::from("/tmp/watch-outer");
+        let inner = outer.join("nested");
+        let roots = Mutex::new(HashSet::from([outer.clone(), inner.clone()]));
+
+        for (old, new) in [
+            (inner.join("src/moved.rs"), outer.join("src/moved.rs")),
+            (outer.join("src/moved.rs"), inner.join("src/moved.rs")),
+        ] {
+            let pending = Mutex::new(HashMap::new());
+            let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                .add_path(old.clone())
+                .set_tracker(11);
+            let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                .add_path(new.clone())
+                .set_tracker(11);
+            assert!(translate_native_event(&from, &pending, &roots).is_some());
+            let paired = translate_native_event(&to, &pending, &roots).unwrap();
+            assert_eq!(paired.kind, WatchEventKind::Rename, "{old:?} -> {new:?}");
+            assert_eq!(paired.path, old);
+            assert_eq!(paired.new_path, Some(new));
+        }
+    }
+
+    /// F4: a translated cross-root rename must reach the core with both roots
+    /// armed, not just the destination's.
+    #[test]
+    fn translated_cross_root_rename_arms_both_registered_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dunce::canonicalize(dir.path()).unwrap();
+        let inner = outer.join("nested");
+        std::fs::create_dir_all(&inner).unwrap();
+        let service = service_for(&dir, outer.clone());
+        service.register("NeuroStrata", &outer).unwrap();
+        service.register("NeuroStrata", &inner).unwrap();
+
+        let roots = Mutex::new(HashSet::from([outer.clone(), inner.clone()]));
+        let pending = Mutex::new(HashMap::new());
+        let old = inner.join("old.rs");
+        let new = outer.join("new.rs");
+        let from = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(old.clone())
+            .set_tracker(5);
+        let to = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+            .add_path(new.clone())
+            .set_tracker(5);
+        assert!(translate_native_event(&from, &pending, &roots).is_some());
+        let translated = translate_native_event(&to, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Rename);
+        assert_eq!(translated.root, outer);
+
+        let now = tokio::time::Instant::now();
+        service.ingest_event(translated, now).unwrap();
+        let due = service.due_keys(now + QUIET_PERIOD);
+        let armed: HashSet<PathBuf> = due.into_iter().map(|(_, path)| path).collect();
+        assert!(
+            armed.contains(&outer),
+            "destination root must be armed: {armed:?}"
+        );
+        assert!(
+            armed.contains(&inner),
+            "source root must be armed: {armed:?}"
+        );
     }
 
     /// The root an event is attributed to is the longest watched root that
@@ -2929,6 +3099,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let queued = Mutex::new(HashSet::new());
         let dropped = Mutex::new(HashSet::new());
+        let watched = Mutex::new(HashSet::new());
         let ev = |path: &str| WatchEvent {
             root: PathBuf::from("/tmp/fresh-root"),
             path: PathBuf::from(path),
@@ -2936,14 +3107,27 @@ mod tests {
             new_path: None,
             removed_file: false,
         };
-        enqueue_coalesced(&tx, &queued, &dropped, ev("/tmp/fresh-root/src/a.rs"));
-        enqueue_coalesced(&tx, &queued, &dropped, ev("/tmp/fresh-root/src/a.rs"));
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            ev("/tmp/fresh-root/src/a.rs"),
+        );
+        enqueue_coalesced(
+            &tx,
+            &queued,
+            &dropped,
+            &watched,
+            ev("/tmp/fresh-root/src/a.rs"),
+        );
         assert_eq!(rx.len(), 1, "duplicate path coalesced");
         for i in 0..32 {
             enqueue_coalesced(
                 &tx,
                 &queued,
                 &dropped,
+                &watched,
                 ev(&format!("/tmp/fresh-root/src/{i}.rs")),
             );
         }
