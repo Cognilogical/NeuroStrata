@@ -2558,7 +2558,9 @@ pub fn verify_record_signature(
     let is_v2 = record.signature_scheme
         == Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2);
     if let Some(scheme) = record.signature_scheme {
-        if scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2 {
+        if scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2
+            && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1
+        {
             return SignatureDisposition::Invalid(format!("unknown signature_scheme {scheme}"));
         }
     }

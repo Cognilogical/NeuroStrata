@@ -23,6 +23,8 @@ pub const MESH_RECORD_SCHEMA_VERSION: &str = "synaptic-mesh-record/v1";
 /// authenticate the ordering metadata (`bus_generation`, `applied_origins`).
 /// Legacy records carry `None` (or an explicit `1`).
 pub const SIGNATURE_SCHEME_WHOLE_RECORD_V2: u8 = 2;
+/// Explicit legacy v1 stamp: known like None, never an unknown scheme.
+pub const SIGNATURE_SCHEME_LEGACY_V1: u8 = 1;
 
 /// Optional RDF projection block for a mesh record (canonical N-Quads).
 ///

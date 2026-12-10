@@ -862,7 +862,9 @@ pub(crate) fn signing_value(record: &MeshRecord) -> Result<serde_json::Value, St
 pub(crate) fn legacy_signing_value(record: &MeshRecord) -> Result<serde_json::Value, String> {
     // J4: an unknown scheme must never be offered the legacy payload.
     if let Some(scheme) = record.signature_scheme {
-        if scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2 {
+        if scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_WHOLE_RECORD_V2
+            && scheme != crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1
+        {
             return Err(format!("unknown signature_scheme {scheme}"));
         }
     }
@@ -3485,7 +3487,7 @@ mod tests {
         );
 
         // J4: an unknown signature scheme is Invalid, never legacy.
-        record.rdf.as_mut().unwrap().quads = good_quads;
+        record.rdf.as_mut().unwrap().quads = good_quads.clone();
         record.signature_scheme = Some(99);
         assert!(
             matches!(
@@ -3493,6 +3495,22 @@ mod tests {
                 SignatureDisposition::Invalid(_)
             ),
             "unknown signature_scheme must be rejected, not offered the legacy payload (J4)"
+        );
+
+        // Explicit legacy scheme 1 is KNOWN: it must still verify, not be
+        // rejected as unknown (Codex P2 on #729).
+        let legacy1_payload = crate::did::signing_payload(
+            &good_quads,
+            &record.update_id.to_string(),
+            record.origin_mesh_epoch,
+        );
+        let legacy1_sig = crate::did::sign(&legacy1_payload, &pkey).unwrap();
+        record.signature = Some(crate::did::encode_base64(&legacy1_sig));
+        record.signature_scheme = Some(crate::synaptic_mesh::record::SIGNATURE_SCHEME_LEGACY_V1);
+        assert_eq!(
+            verify_record_signature(&record, &[]),
+            SignatureDisposition::VerifiedRdfOnly,
+            "explicit signature_scheme 1 must keep verifying via legacy/RDF paths"
         );
         record.signature_scheme = None;
     }
