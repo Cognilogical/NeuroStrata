@@ -250,9 +250,11 @@ pub fn normalize_ontobug_field(raw_field: &str) -> String {
 /// Merge W3C SHACL findings into the hand-rolled violation list.
 ///
 /// The Rust checks mirror the shipped shapes, so a W3C finding is only
-/// appended when it is not already reported as the same (field, why) pair.
-/// Field OR why dedup would drop distinct violations that share only one axis;
-/// ontology custom-shape merges use the same AND rule.
+/// appended when the same normalized field+message is not already reported.
+/// Field OR message matching would suppress a distinct violation that merely
+/// shares one axis (see #672 P2-3 / #687 N2-A); field OR why dedup would drop
+/// distinct violations that share only one axis, and ontology custom-shape
+/// merges use the same AND rule.
 fn merge_w3c_violations(out: &mut Vec<ShaclViolation>, violations: Vec<ShaclViolation>) {
     for v in violations {
         let field = normalize_ontobug_field(&v.field);
@@ -377,10 +379,14 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         if let Some(s) = meta.get("enforcement").and_then(|v| v.as_str()) {
             emit_str(&mut triples, "enforcement", s);
         }
+        // Presence, not usability: a present-but-unusable source must fail the
+        // non-blank check, never the required check. Projecting a placeholder
+        // keeps RuleShape's sh:minCount from misreading null, blank, or
+        // non-string sources as absent. Emit when the key is present (even if
+        // unusable) so W3C minCount distinguishes present-but-invalid from
+        // missing; the legacy check owns the non-blank/non-empty-object
+        // semantic.
         if let Some(src_val) = meta.get("source") {
-            // Emit when key is present (even if unusable) so W3C minCount
-            // distinguishes present-but-invalid from missing. Legacy owns the
-            // non-blank/non-empty-object semantic.
             let src = src_val
                 .as_str()
                 .filter(|s| !s.trim().is_empty())

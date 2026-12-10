@@ -10368,7 +10368,10 @@ impl<'a> KnownIds<'a> {
     /// are per source, so a higher number alone proves nothing (#632).
     ///
     /// Non-scoped ids (rules, tasks, UUIDs, legacy qualified ids) are indexed
-    /// exactly as [`KnownIds::new`] indexes them.
+    /// exactly as [`KnownIds::new`] indexes them. When `active_generations` is
+    /// empty, no generation-scoped id can match it; this method then behaves
+    /// like [`KnownIds::new`] (no generation filter) to avoid misclassifying
+    /// live rows when the caller has no pinned set.
     pub fn pinned(
         ids: impl IntoIterator<Item = &'a str>,
         active_generations: &'a std::collections::HashSet<u64>,
@@ -10381,6 +10384,10 @@ impl<'a> KnownIds<'a> {
         active_gen: Option<u64>,
         pinned_generations: Option<&'a std::collections::HashSet<u64>>,
     ) -> Self {
+        debug_assert!(
+            !(active_gen.is_some() && pinned_generations.is_some()),
+            "KnownIds::build: active_gen and pinned_generations are mutually exclusive"
+        );
         let mut id_set: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
         let mut by_path: std::collections::HashMap<&'a str, Option<&'a str>> =
             std::collections::HashMap::new();
@@ -10388,8 +10395,8 @@ impl<'a> KnownIds<'a> {
             std::collections::HashMap::new();
 
         for id in ids.into_iter().filter(|id| !id.is_empty()) {
-            if let Some(active) = active_gen {
-                match crate::parser::ingest::split_scoped_id(id) {
+            match (active_gen, pinned_generations) {
+                (Some(active), None) => match crate::parser::ingest::split_scoped_id(id) {
                     Some((_, gen, _)) => {
                         if gen != active {
                             continue; // a stale generation is not reachable
@@ -10397,14 +10404,22 @@ impl<'a> KnownIds<'a> {
                     }
                     // Not generation-scoped: not part of any active generation.
                     None => continue,
-                }
-            } else if let Some(pinned) = pinned_generations {
-                if !pinned.is_empty() {
-                    if let Some((_, gen, _)) = crate::parser::ingest::split_scoped_id(id) {
-                        if !pinned.contains(&gen) {
-                            continue; // history, not a live target
+                },
+                (None, Some(pinned)) => {
+                    if !pinned.is_empty() {
+                        if let Some((_, gen, _)) = crate::parser::ingest::split_scoped_id(id) {
+                            if !pinned.contains(&gen) {
+                                continue; // history, not a live target
+                            }
                         }
                     }
+                }
+                (None, None) => {}
+                (Some(_), Some(_)) => {
+                    debug_assert!(
+                        false,
+                        "KnownIds::build: active_gen and pinned_generations are mutually exclusive"
+                    );
                 }
             }
 

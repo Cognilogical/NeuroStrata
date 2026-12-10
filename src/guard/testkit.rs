@@ -96,6 +96,16 @@ impl MockStore {
             .expect("mock store lock") = sequence.into();
     }
 
+    /// Compatibility alias for the #700 precheck tests: consume `seq` in order
+    /// and pin its last value, so an exhausted script repeats it as the old
+    /// FIFO helper did.
+    pub fn set_active_generations_seq(&self, seq: Vec<HashSet<u64>>) {
+        if let Some(last) = seq.last().cloned() {
+            self.set_active_generations(last);
+        }
+        self.set_active_generations_sequence(seq);
+    }
+
     /// The number of `list_namespaces` calls this store has served.
     pub fn list_namespaces_calls(&self) -> usize {
         self.list_namespaces_calls.load(Ordering::SeqCst)

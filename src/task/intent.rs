@@ -148,6 +148,31 @@ const RULING_MARKERS: &[&str] = &[
 /// ("no need to rerun", not "no need to worry").
 const RULING_MARKERS_NEEDING_ACTION: &[&str] = &["no need to"];
 
+/// Markers that attribute a ruling to an owner or an explicit decision, as
+/// opposed to markers that only record the absence of work ("skip the",
+/// "don't bother"). The ruling nudge cites an owner only when one is named.
+const RULING_OWNER_MARKERS: &[&str] = &[
+    "decided",
+    "out of scope",
+    "reply only",
+    "won't fix",
+    "filed #",
+    "owner ok",
+    "owner:",
+    "deferred until",
+    "owner said",
+    "owner ruled",
+    "owner wants",
+];
+
+/// Whether the text attributes its ruling to an owner (or an explicit decision).
+pub fn names_an_owner(text: &str) -> bool {
+    let text = plain_apostrophes(text);
+    RULING_OWNER_MARKERS
+        .iter()
+        .any(|marker| find_ascii_ci(&text, marker).is_some())
+}
+
 /// The verbs that make a [`RULING_MARKERS_NEEDING_ACTION`] marker a ruling.
 const RULING_ACTION_VERBS: &[&str] = &[
     "wait", "rerun", "run", "re-run", "fix", "update", "check", "build", "test", "push",
@@ -272,6 +297,24 @@ pub fn detect_ruling_signals(text: &str) -> Vec<TaskIntentSignal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_gated_marker_is_in_the_full_list() {
+        for marker in RULING_MARKERS_NEEDING_ACTION {
+            assert!(
+                RULING_MARKERS.contains(marker),
+                "gated marker {marker:?} missing from RULING_MARKERS"
+            );
+        }
+    }
+
+    #[test]
+    fn owner_markers_are_attributed_but_skip_markers_are_not() {
+        assert!(names_an_owner("Owner: skip the rerun"));
+        assert!(names_an_owner("we decided to drop it"));
+        assert!(!names_an_owner("skip the rerun"));
+        assert!(!names_an_owner("don't bother"));
+    }
 
     #[test]
     fn detects_later_we_need_to() {

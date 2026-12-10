@@ -142,21 +142,23 @@ function createMockDaemonServer(port = 0) {
                       type: 'text',
                       text: JSON.stringify({
                         files: (params.arguments?.files ?? []).map((path) => ({
-                        path,
-                        memories: [
-                          {
-                            id: 'mem-rule-1',
-                            valid_from: '2026-01-01T00:00:00Z',
-                            memory_type: 'rule',
-                            content: 'Always claim a task before editing files.'
-                          },
-                          {
-                            id: 'mem-fact-2',
-                            valid_from: '2026-01-02T00:00:00Z',
-                            memory_type: 'fact',
-                            content: 'The daemon serves MCP on 127.0.0.1:34343.'
-                          }
-                        ]
+                          path,
+                          memories: [
+                            {
+                              id: 'mem-rule-1',
+                              valid_from: '2026-01-01T00:00:00Z',
+                              memory_type: 'rule',
+                              content:
+                                'Always claim a task before editing files.'
+                            },
+                            {
+                              id: 'mem-fact-2',
+                              valid_from: '2026-01-02T00:00:00Z',
+                              memory_type: 'fact',
+                              content:
+                                'The daemon serves MCP on 127.0.0.1:34343.'
+                            }
+                          ]
                         }))
                       })
                     }
@@ -902,6 +904,49 @@ test("a task tool's caller-supplied session id never scopes the working set", as
     )
     mod.resetState()
   } finally {
+    removeTree(root, { recursive: true, force: true })
+  }
+})
+
+test('a with-session file touch is still sent stateless', async () => {
+  const root = markerTempDir('ns-hermes-stateless-ses-')
+  const { server, url, counters } = await createMockDaemonServer()
+  try {
+    writeHermesWorkingSetParent(root)
+    const mod = await import('./dist/index.js')
+    mod.resetState()
+    const hooks = {}
+    await mod.default.setup({
+      projectDir: root,
+      config: {
+        namespace: 'gc-hermes',
+        endpoint: url,
+        bearerToken: 'mock-token',
+        requestTimeoutMs: 500,
+        strictMode: false,
+        intentDetection: { enabled: false, injectReminder: false }
+      },
+      hooks: {
+        beforeToolCall: (fn) => {
+          hooks.beforeToolCall = fn
+        }
+      },
+      logger: { info() {}, warn() {}, error() {} }
+    })
+    counters.memoriesForFile = 0
+    await hooks.beforeToolCall({
+      tool: 'read',
+      input: { path: 'src/a.ts' },
+      session_id: 'ses-hermes-gc'
+    })
+    assert.equal(counters.memoriesForFile, 1)
+    // Hermes reports no compaction, so the touch stays stateless even though
+    // the host session is named and credited.
+    assert.equal(counters.fileTouchArgs.stateless, true)
+    assert.equal(counters.fileTouchArgs.session_id, 'ses-hermes-gc')
+    mod.resetState()
+  } finally {
+    server.close()
     removeTree(root, { recursive: true, force: true })
   }
 })

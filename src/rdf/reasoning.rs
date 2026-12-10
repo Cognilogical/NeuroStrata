@@ -2560,6 +2560,10 @@ fn same_as_post_pass(
     inferred_len: usize,
 ) -> (Vec<oxrdf::Triple>, bool) {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+    // Time-axis bound: avoid quadratic pair generation on pathological graphs.
+    // The remaining inferred budget still bounds output; this bounds work.
+    let max_group_values: usize = 4096;
+    let max_pairs_per_property: usize = 65_536;
 
     // prp-fp: a functional property maps one subject to at most one value.
     for ax in g.triples_with_pred(RDF_TYPE) {
@@ -2570,31 +2574,51 @@ fn same_as_post_pass(
         if p.is_empty() {
             continue;
         }
-        let values: Vec<&oxrdf::Triple> = g.triples_with_pred(p).collect();
-        for (i, m1) in values.iter().enumerate() {
-            let Some(y1) = term_to_nb(&m1.object) else {
+        let mut by_subject: BTreeMap<
+            String,
+            (oxrdf::NamedOrBlankNode, Vec<oxrdf::NamedOrBlankNode>),
+        > = BTreeMap::new();
+        for t in g.triples_with_pred(p) {
+            let Some(y) = term_to_nb(&t.object) else {
                 continue;
             };
-            for m2 in &values[i + 1..] {
-                if m1.subject != m2.subject {
-                    continue;
-                }
-                let Some(y2) = term_to_nb(&m2.object) else {
-                    continue;
-                };
-                if y1 == y2 {
-                    continue;
-                }
-                for (s, o) in [(&y1, &y2), (&y2, &y1)] {
-                    if !push_bounded_candidate(
-                        &mut out,
-                        existing,
-                        oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
-                        remaining_budget,
-                        max_inferred_triples,
-                        inferred_len,
-                    ) {
+            let key = nt_subject(&t.subject);
+            let entry = by_subject
+                .entry(key)
+                .or_insert_with(|| (t.subject.clone(), Vec::new()));
+            if !entry.1.iter().any(|v| v == &y) {
+                entry.1.push(y);
+            }
+        }
+        for (_k, (_subject, values)) in &by_subject {
+            if values.len() <= 1 {
+                continue;
+            }
+            if values.len() > max_group_values {
+                // Work cap, not a caller budget: stop with the certified prefix
+                // instead of erroring, matching the #686 truncate-not-error
+                // contract for every bound in this pass.
+                return (out.into_values().collect(), true);
+            }
+            let mut pairs: usize = 0;
+            for (i, y1) in values.iter().enumerate() {
+                for y2 in &values[i + 1..] {
+                    pairs += 1;
+                    if pairs > max_pairs_per_property {
+                        // Work cap, not a caller budget: truncate, never error.
                         return (out.into_values().collect(), true);
+                    }
+                    for (s, o) in [(y1, y2), (y2, y1)] {
+                        if !push_bounded_candidate(
+                            &mut out,
+                            existing,
+                            oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
+                            remaining_budget,
+                            max_inferred_triples,
+                            inferred_len,
+                        ) {
+                            return (out.into_values().collect(), true);
+                        }
                     }
                 }
             }
@@ -2610,22 +2634,44 @@ fn same_as_post_pass(
         if p.is_empty() {
             continue;
         }
-        let values: Vec<&oxrdf::Triple> = g.triples_with_pred(p).collect();
-        for (i, m1) in values.iter().enumerate() {
-            for m2 in &values[i + 1..] {
-                if m1.object != m2.object || m1.subject == m2.subject {
-                    continue;
-                }
-                for (s, o) in [(&m1.subject, &m2.subject), (&m2.subject, &m1.subject)] {
-                    if !push_bounded_candidate(
-                        &mut out,
-                        existing,
-                        oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
-                        remaining_budget,
-                        max_inferred_triples,
-                        inferred_len,
-                    ) {
+        let mut by_object: BTreeMap<String, (oxrdf::Term, Vec<oxrdf::NamedOrBlankNode>)> =
+            BTreeMap::new();
+        for t in g.triples_with_pred(p) {
+            let key = nt_term(&t.object);
+            let entry = by_object
+                .entry(key)
+                .or_insert_with(|| (t.object.clone(), Vec::new()));
+            if !entry.1.iter().any(|v| v == &t.subject) {
+                entry.1.push(t.subject.clone());
+            }
+        }
+        for (_k, (_object, subjects)) in &by_object {
+            if subjects.len() <= 1 {
+                continue;
+            }
+            if subjects.len() > max_group_values {
+                // Work cap, not a caller budget: truncate, never error.
+                return (out.into_values().collect(), true);
+            }
+            let mut pairs: usize = 0;
+            for (i, s1) in subjects.iter().enumerate() {
+                for s2 in &subjects[i + 1..] {
+                    pairs += 1;
+                    if pairs > max_pairs_per_property {
+                        // Work cap, not a caller budget: truncate, never error.
                         return (out.into_values().collect(), true);
+                    }
+                    for (s, o) in [(s1, s2), (s2, s1)] {
+                        if !push_bounded_candidate(
+                            &mut out,
+                            existing,
+                            oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
+                            remaining_budget,
+                            max_inferred_triples,
+                            inferred_len,
+                        ) {
+                            return (out.into_values().collect(), true);
+                        }
                     }
                 }
             }
@@ -2676,6 +2722,9 @@ fn equality_closure_post_pass(
     inferred_len: usize,
 ) -> (Vec<oxrdf::Triple>, bool) {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
+    // Time-axis bound: sameAs classes can explode quadratically (P1-2).
+    let max_class_size: usize = 256;
+    let max_pairs_per_class: usize = 16_384;
 
     // Index every owl:sameAs participant deterministically and union the edges.
     let mut key_index: BTreeMap<String, usize> = BTreeMap::new();
@@ -2731,6 +2780,13 @@ fn equality_closure_post_pass(
         }
         let mut members = members.clone();
         members.sort_by_key(|&i| terms[i].to_string());
+        if members.len() > max_class_size {
+            // Work cap, not a caller budget: stop with the certified prefix
+            // instead of erroring, matching the #686 truncate-not-error
+            // contract for every bound in this pass.
+            return (out.into_values().collect(), true);
+        }
+        let mut class_pairs: usize = 0;
 
         // Equality closure: one canonical direction per unordered pair.
         for i in 0..members.len() {
@@ -2739,10 +2795,23 @@ fn equality_closure_post_pass(
                     continue;
                 };
                 let o = terms[members[j]].clone();
+                let triple = oxrdf::Triple::new(s, iri(OWL_SAME_AS), o);
+                // Only genuinely new pairs count against the per-class cap:
+                // an already-closed class joined by one member must not be
+                // rejected for pairs that are already present.
+                let nt = nt_triple(&triple);
+                if existing.contains(&nt) || out.contains_key(&nt) {
+                    continue;
+                }
+                class_pairs += 1;
+                if class_pairs > max_pairs_per_class {
+                    // Work cap, not a caller budget: truncate, never error.
+                    return (out.into_values().collect(), true);
+                }
                 if !push_bounded_candidate(
                     &mut out,
                     existing,
-                    oxrdf::Triple::new(s, iri(OWL_SAME_AS), o),
+                    triple,
                     remaining_budget,
                     max_inferred_triples,
                     inferred_len,
@@ -2755,6 +2824,7 @@ fn equality_closure_post_pass(
         // Replacement consequences for every unordered pair, applied in both
         // directions: the audit accepts either orientation of the equality
         // premise, so one stored direction certifies both substitutions.
+        let mut rep_pairs: usize = 0;
         for i in 0..members.len() {
             for j in i + 1..members.len() {
                 let ti = terms[members[i]].clone();
@@ -2762,6 +2832,7 @@ fn equality_closure_post_pass(
                 let (Some(ni), Some(nj)) = (term_to_nb(&ti), term_to_nb(&tj)) else {
                     continue;
                 };
+                let emitted_before = out.len();
                 for (from, to) in [(&ni, &nj), (&nj, &ni)] {
                     let from_term = nb_to_term(from);
                     let mut emit = |triple: oxrdf::Triple,
@@ -2825,6 +2896,16 @@ fn equality_closure_post_pass(
                                 return (out.into_values().collect(), true);
                             }
                         }
+                    }
+                }
+                // Only pairs that produced new consequences count against
+                // the per-class cap; a pair whose substitutions are all
+                // already present is not new work.
+                if out.len() > emitted_before {
+                    rep_pairs += 1;
+                    if rep_pairs > max_pairs_per_class {
+                        // Work cap, not a caller budget: truncate, never error.
+                        return (out.into_values().collect(), true);
                     }
                 }
             }
@@ -4428,6 +4509,54 @@ mod tests {
                 nt_triple(t)
             );
         }
+    }
+
+    #[test]
+    fn equality_closure_does_not_count_already_closed_pairs_against_class_cap() {
+        // A 181-member class is already fully closed, then one generated
+        // equality edge joins a 182nd member. C(182, 2) = 16_471 exceeds the
+        // 16_384 per-class pair cap, but only the 181 pairs to the new member
+        // are new work, so the closure must stay within the cap.
+        let closed = 181usize;
+        let iri = |i: usize| format!("http://ex.org/m{i:03}");
+
+        let mut triples = Vec::new();
+        // Base chain unions the already-closed members.
+        for i in 0..closed {
+            triples.push(ex_tb(&iri(i), OWL_SAME_AS, &iri(i + 1)));
+        }
+        // Generated (non-base) edge joins the new member.
+        triples.push(ex_tb(&iri(0), OWL_SAME_AS, &iri(closed)));
+        let base = triples[..closed].to_vec();
+        let graph = AuditGraph::new_with_base(triples, base);
+
+        // Every pair among the closed members is already present, in both
+        // directions, exactly as a completed reasoner fixpoint would leave it.
+        let mut existing: HashSet<String> = HashSet::new();
+        for i in 0..closed {
+            for j in i + 1..closed {
+                existing.insert(nt_triple(&ex_tb(&iri(i), OWL_SAME_AS, &iri(j))));
+                existing.insert(nt_triple(&ex_tb(&iri(j), OWL_SAME_AS, &iri(i))));
+            }
+        }
+
+        let (closed_out, truncated) =
+            equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0);
+        assert!(
+            !truncated,
+            "only the new member's pairs are new work; the cap must not trip"
+        );
+        for i in 0..closed {
+            assert!(
+                closed_out.contains(&ex_tb(&iri(i), OWL_SAME_AS, &iri(closed))),
+                "the new member must be joined to member {i}"
+            );
+        }
+        assert!(
+            closed_out.len() < 1_000,
+            "only a small number of new facts are needed, got {}",
+            closed_out.len()
+        );
     }
 
     #[test]
