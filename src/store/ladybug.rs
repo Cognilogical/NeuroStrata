@@ -54360,37 +54360,40 @@ impl LadybugStore {
                     "MATCH (a:Memory)-[r:{}]->(b:Memory) WHERE a.namespace = '{}' AND b.namespace = '{}' RETURN a.id, b.id, r.source, r.valid_from, r.valid_to, r.generation, r.extractor",
                     table, safe_ns, safe_ns
                 );
-                if let Ok(mut rows) = conn.query(&query) {
-                    while let Some(row) = rows.next() {
-                        // A failed row is a failed scan: a truncated edge list
-                        // would project an incomplete graph.
-                        let row = row.row_result()?;
-                        let from = format!("{}", row[0]);
-                        let to = format!("{}", row[1]);
-                        let source = match format!("{}", row[2]).as_str() {
-                            "" | "null" => None,
-                            s => Some(s.to_string()),
-                        };
-                        let valid_from = format!("{}", row[3]).parse::<i64>().ok();
-                        let valid_to = format!("{}", row[4]).parse::<i64>().ok();
-                        let gen = format!("{}", row[5]).parse::<i64>().ok();
-                        let extractor = match format!("{}", row[6]).as_str() {
-                            "" | "null" => None,
-                            s => Some(s.to_string()),
-                        };
-                        out.push((
-                            from,
-                            table.to_string(),
-                            to,
-                            Some(crate::rdf::EdgeProvenance {
-                                source,
-                                valid_from,
-                                valid_to,
-                                generation: gen,
-                                extractor,
-                            }),
-                        ));
-                    }
+                let mut rows = conn.query(&query).map_err(|e| {
+                    anyhow::anyhow!(
+                        "list_edges query failed for table {table} in namespace '{namespace_owned}': {e}"
+                    )
+                })?;
+                while let Some(row) = rows.next() {
+                    // A failed row is a failed scan: a truncated edge list
+                    // would project an incomplete graph.
+                    let row = row.row_result()?;
+                    let from = format!("{}", row[0]);
+                    let to = format!("{}", row[1]);
+                    let source = match format!("{}", row[2]).as_str() {
+                        "" | "null" => None,
+                        s => Some(s.to_string()),
+                    };
+                    let valid_from = format!("{}", row[3]).parse::<i64>().ok();
+                    let valid_to = format!("{}", row[4]).parse::<i64>().ok();
+                    let gen = format!("{}", row[5]).parse::<i64>().ok();
+                    let extractor = match format!("{}", row[6]).as_str() {
+                        "" | "null" => None,
+                        s => Some(s.to_string()),
+                    };
+                    out.push((
+                        from,
+                        table.to_string(),
+                        to,
+                        Some(crate::rdf::EdgeProvenance {
+                            source,
+                            valid_from,
+                            valid_to,
+                            generation: gen,
+                            extractor,
+                        }),
+                    ));
                 }
             }
             Ok(out)
