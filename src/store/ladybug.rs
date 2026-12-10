@@ -109,35 +109,71 @@ fn is_unit_vector(v: &[f32]) -> bool {
     (norm - 1.0).abs() <= 1e-3
 }
 
+/// Dot product of two equal-width vectors; `None` on width mismatch or a
+/// non-finite result. The 4-lane unroll keeps the hot loop SIMD-friendly
+/// without pulling in a numeric crate.
+fn dot_product(query: &[f32], emb: &[f32]) -> Option<f32> {
+    if emb.len() != query.len() {
+        return None;
+    }
+    let mut acc = [0.0f32; 4];
+    let mut q_chunks = query.chunks_exact(4);
+    let mut e_chunks = emb.chunks_exact(4);
+    for (q, e) in q_chunks.by_ref().zip(e_chunks.by_ref()) {
+        acc[0] += q[0] * e[0];
+        acc[1] += q[1] * e[1];
+        acc[2] += q[2] * e[2];
+        acc[3] += q[3] * e[3];
+    }
+    let mut sum = acc[0] + acc[1] + acc[2] + acc[3];
+    for (q, e) in q_chunks.remainder().iter().zip(e_chunks.remainder()) {
+        sum += *q * *e;
+    }
+    sum.is_finite().then_some(sum)
+}
+
 /// Exact dot-product scores for unit-length query/row vectors, sorted by
-/// descending score then id. The 4-lane unroll keeps the hot loop
-/// SIMD-friendly without pulling in a numeric crate. Rows whose width does
-/// not match the query are skipped (they cannot be scored honestly).
+/// descending score then id. Rows whose width does not match the query are
+/// skipped (they cannot be scored honestly).
 pub fn exact_dot_scores(query: &[f32], rows: &[(String, Vec<f32>)]) -> Vec<(String, f32)> {
     let mut scored: Vec<(String, f32)> = Vec::with_capacity(rows.len());
     for (id, emb) in rows {
-        if emb.len() != query.len() {
-            continue;
-        }
-        let mut acc = [0.0f32; 4];
-        let mut q_chunks = query.chunks_exact(4);
-        let mut e_chunks = emb.chunks_exact(4);
-        for (q, e) in q_chunks.by_ref().zip(e_chunks.by_ref()) {
-            acc[0] += q[0] * e[0];
-            acc[1] += q[1] * e[1];
-            acc[2] += q[2] * e[2];
-            acc[3] += q[3] * e[3];
-        }
-        let mut sum = acc[0] + acc[1] + acc[2] + acc[3];
-        for (q, e) in q_chunks.remainder().iter().zip(e_chunks.remainder()) {
-            sum += *q * *e;
-        }
-        if sum.is_finite() {
+        if let Some(sum) = dot_product(query, emb) {
             scored.push((id.clone(), sum));
         }
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     scored
+}
+
+/// Insert one score into a bounded best-first buffer. Pruning to `k` whenever
+/// the buffer exceeds `4*k` keeps memory bounded while preserving the exact
+/// final top-k: a pruned row has at least `k` better rows ahead of it and can
+/// never re-enter.
+fn push_bounded_score(best: &mut Vec<(String, f32)>, item: (String, f32), k: usize) {
+    let k = k.max(1);
+    best.push(item);
+    if best.len() > k.saturating_mul(4) {
+        best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        best.truncate(k);
+    }
+}
+
+/// Final prefilter selection. `None` means "do not filter": no row was
+/// scorable (empty namespace or every row zero-norm), so the caller must run
+/// the unfiltered scan instead of an `IN []` query that can only return
+/// nothing.
+fn finalize_prefilter(
+    mut scored: Vec<(String, f32)>,
+    unit_contract: bool,
+    k: usize,
+) -> Option<HashMap<String, f32>> {
+    if !unit_contract || scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    scored.truncate(k.max(1));
+    Some(scored.into_iter().collect())
 }
 
 /// Internal search routine shared by `search`, `search_with_domain`, and `search_hybrid_with_domain`.
@@ -483,7 +519,12 @@ async fn search_inner(
                     "MATCH (m:Memory) WHERE m.namespace = '{}' AND NOT m.memory_type IN [{}] RETURN m.id, m.embedding",
                     safe_ns, excluded_types_str
                 );
-                let mut candidates: Vec<(String, Vec<f32>)> = Vec::new();
+                // The query reads every embedding in the namespace on purpose:
+                // any SQL LIMIT would make the prefilter approximate, and it
+                // must never change which rows the exact scan can return. The
+                // cost is bounded where it matters -- memory -- by pruning to
+                // the best few-k rows while streaming (push_bounded_score).
+                let mut scored: Vec<(String, f32)> = Vec::new();
                 let mut unit_contract = is_unit_vector(&vector);
                 if unit_contract {
                     match conn.query(&prefilter_query) {
@@ -519,17 +560,15 @@ async fn search_inner(
                                     unit_contract = false;
                                     break;
                                 }
-                                candidates.push((id, emb));
+                                if let Some(score) = dot_product(&vector, &emb) {
+                                    push_bounded_score(&mut scored, (id, score), fetch_limit);
+                                }
                             }
                         }
                         Err(_) => unit_contract = false,
                     }
                 }
-                if unit_contract {
-                    let mut scored = exact_dot_scores(&vector, &candidates);
-                    scored.truncate(fetch_limit);
-                    prefilter_scores = Some(scored.into_iter().collect());
-                }
+                prefilter_scores = finalize_prefilter(scored, unit_contract, fetch_limit);
             }
             let vector_path = if prefilter_scores.is_some() {
                 "exact_dot_prefilter"
@@ -27555,6 +27594,68 @@ mod tests {
         assert!(exact_dot_scores(&q, &short).is_empty());
     }
 
+    /// The 4-lane unroll leaves a remainder at widths that are not multiples
+    /// of four; cover it against a dot product computed independently.
+    #[test]
+    fn exact_dot_scores_remainder_lanes_match_independent_dot() {
+        for width in [5usize, 6, 7] {
+            let q: Vec<f32> = (0..width).map(|i| (i as f32 + 1.0) * 0.1).collect();
+            let rows = vec![
+                (
+                    "a".to_string(),
+                    (0..width).map(|i| i as f32 - 1.5).collect::<Vec<f32>>(),
+                ),
+                ("b".to_string(), vec![0.25; width]),
+            ];
+            let scored = exact_dot_scores(&q, &rows);
+            let mut expected: Vec<(String, f32)> = rows
+                .iter()
+                .map(|(id, emb)| {
+                    (
+                        id.clone(),
+                        q.iter().zip(emb).map(|(x, y)| x * y).sum::<f32>(),
+                    )
+                })
+                .collect();
+            expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            assert_eq!(scored.len(), expected.len(), "width {width}");
+            for ((id, got), (want_id, want)) in scored.iter().zip(expected.iter()) {
+                assert_eq!(id, want_id, "width {width}");
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "width {width}: {got} vs independent {want}"
+                );
+            }
+        }
+    }
+
+    /// Bounded pruning must not change the final top-k, and a namespace with
+    /// nothing scorable must fall back to the unfiltered scan.
+    #[test]
+    fn bounded_prefilter_preserves_top_k_and_falls_back_when_empty() {
+        let k = 2;
+        let mut best = Vec::new();
+        for i in 0..100 {
+            push_bounded_score(&mut best, (format!("id{i}"), i as f32), k);
+            assert!(best.len() <= k * 4, "buffer must stay bounded");
+        }
+        let mut expected: Vec<(String, f32)> =
+            (0..100).map(|i| (format!("id{i}"), i as f32)).collect();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        expected.truncate(k);
+        let selected = finalize_prefilter(best, true, k).expect("non-empty selection");
+        assert_eq!(selected.len(), k);
+        for (id, score) in expected {
+            assert_eq!(selected.get(&id), Some(&score));
+        }
+
+        // All-zero namespace: nothing scorable must mean "no filter", never
+        // an empty IN [] clause.
+        assert!(finalize_prefilter(Vec::new(), true, k).is_none());
+        // A broken unit contract also falls back.
+        assert!(finalize_prefilter(vec![("a".into(), 1.0)], false, k).is_none());
+    }
+
     #[tokio::test]
     async fn legacy_row_presence_is_rechecked_inside_the_write_turn() {
         let store = retired_test_store().await;
@@ -54360,37 +54461,40 @@ impl LadybugStore {
                     "MATCH (a:Memory)-[r:{}]->(b:Memory) WHERE a.namespace = '{}' AND b.namespace = '{}' RETURN a.id, b.id, r.source, r.valid_from, r.valid_to, r.generation, r.extractor",
                     table, safe_ns, safe_ns
                 );
-                if let Ok(mut rows) = conn.query(&query) {
-                    while let Some(row) = rows.next() {
-                        // A failed row is a failed scan: a truncated edge list
-                        // would project an incomplete graph.
-                        let row = row.row_result()?;
-                        let from = format!("{}", row[0]);
-                        let to = format!("{}", row[1]);
-                        let source = match format!("{}", row[2]).as_str() {
-                            "" | "null" => None,
-                            s => Some(s.to_string()),
-                        };
-                        let valid_from = format!("{}", row[3]).parse::<i64>().ok();
-                        let valid_to = format!("{}", row[4]).parse::<i64>().ok();
-                        let gen = format!("{}", row[5]).parse::<i64>().ok();
-                        let extractor = match format!("{}", row[6]).as_str() {
-                            "" | "null" => None,
-                            s => Some(s.to_string()),
-                        };
-                        out.push((
-                            from,
-                            table.to_string(),
-                            to,
-                            Some(crate::rdf::EdgeProvenance {
-                                source,
-                                valid_from,
-                                valid_to,
-                                generation: gen,
-                                extractor,
-                            }),
-                        ));
-                    }
+                let mut rows = conn.query(&query).map_err(|e| {
+                    anyhow::anyhow!(
+                        "list_edges query failed for table {table} in namespace '{namespace_owned}': {e}"
+                    )
+                })?;
+                while let Some(row) = rows.next() {
+                    // A failed row is a failed scan: a truncated edge list
+                    // would project an incomplete graph.
+                    let row = row.row_result()?;
+                    let from = format!("{}", row[0]);
+                    let to = format!("{}", row[1]);
+                    let source = match format!("{}", row[2]).as_str() {
+                        "" | "null" => None,
+                        s => Some(s.to_string()),
+                    };
+                    let valid_from = format!("{}", row[3]).parse::<i64>().ok();
+                    let valid_to = format!("{}", row[4]).parse::<i64>().ok();
+                    let gen = format!("{}", row[5]).parse::<i64>().ok();
+                    let extractor = match format!("{}", row[6]).as_str() {
+                        "" | "null" => None,
+                        s => Some(s.to_string()),
+                    };
+                    out.push((
+                        from,
+                        table.to_string(),
+                        to,
+                        Some(crate::rdf::EdgeProvenance {
+                            source,
+                            valid_from,
+                            valid_to,
+                            generation: gen,
+                            extractor,
+                        }),
+                    ));
                 }
             }
             Ok(out)

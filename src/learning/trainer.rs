@@ -10,22 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::judgment::laya_onnx::{LocalTrainingRuntime, ModelVersion};
 
 /// Legacy compact stub graph (128 bytes, `builtin-graph` marker) kept only for
-/// tests that explicitly exercise stub detection. Production training must
-/// never write these bytes: `build_calibrated_linear_onnx` emits the real
-/// calibrated linear graph.
-pub fn builtin_onnx_model_bytes() -> Vec<u8> {
-    vec![
-        0x08, 0x07, 0x3a, 0x7b, 0x0a, 0x1a, 0x0a, 0x05, 0x69, 0x6e, 0x70, 0x75, 0x74, 0x0a, 0x01,
-        0x57, 0x12, 0x06, 0x6f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x22, 0x06, 0x4d, 0x61, 0x74, 0x4d,
-        0x75, 0x6c, 0x12, 0x0d, 0x62, 0x75, 0x69, 0x6c, 0x74, 0x69, 0x6e, 0x2d, 0x67, 0x72, 0x61,
-        0x70, 0x68, 0x2a, 0x1b, 0x08, 0x02, 0x08, 0x02, 0x10, 0x01, 0x22, 0x10, 0x00, 0x00, 0x00,
-        0xc0, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0xc0, 0x42, 0x01,
-        0x57, 0x5a, 0x17, 0x0a, 0x05, 0x69, 0x6e, 0x70, 0x75, 0x74, 0x12, 0x0e, 0x0a, 0x0c, 0x08,
-        0x01, 0x12, 0x08, 0x0a, 0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x02, 0x62, 0x18, 0x0a, 0x06,
-        0x6f, 0x75, 0x74, 0x70, 0x75, 0x74, 0x12, 0x0e, 0x0a, 0x0c, 0x08, 0x01, 0x12, 0x08, 0x0a,
-        0x02, 0x08, 0x01, 0x0a, 0x02, 0x08, 0x02, 0x42, 0x04, 0x0a, 0x00, 0x10, 0x0d,
-    ]
-}
+/// tests that explicitly exercise stub detection. Defined in
+/// `judgment::laya_onnx` so the production dependency stays one-way
+/// (`learning` -> `judgment`); re-exported here for training fixtures.
+pub use crate::judgment::laya_onnx::builtin_onnx_model_bytes;
 
 /// Canonical name of the 6-feature pairwise schema shared with
 /// `judgment::laya_onnx`. A calibration file that declares any other schema is
@@ -75,6 +63,14 @@ pub fn legacy_score_to_features(score: f32) -> [f32; 6] {
         0.0
     };
     [s, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+/// Probability handed to the temperature fitter for one logit. The sigmoid is
+/// clamped away from 0/1: at saturation the fitter would receive exact
+/// endpoints and cannot recover a finite temperature from them.
+fn temperature_fit_probability(logit: f32) -> f32 {
+    let p = 1.0 / (1.0 + (-logit).exp());
+    p.clamp(1e-6, 1.0 - 1e-6)
 }
 
 /// The 6 features a training example contributes; legacy rows are mapped.
@@ -678,7 +674,7 @@ impl Trainer {
                             .zip(model.weights.iter())
                             .map(|(x, w)| x * w)
                             .sum::<f32>();
-                    (1.0 / (1.0 + (-z).exp()), *label)
+                    (temperature_fit_probability(z), *label)
                 })
                 .collect();
             let fitted_temp =
@@ -944,6 +940,14 @@ pub fn read_calibration_pairs(path: &std::path::Path) -> Vec<(f32, bool)> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn temperature_fit_probability_clamps_saturated_logits() {
+        // A saturated logit would hand the fitter an exact 0/1 target.
+        assert!(temperature_fit_probability(1000.0) < 1.0);
+        assert!(temperature_fit_probability(-1000.0) > 0.0);
+        assert_eq!(temperature_fit_probability(0.0), 0.5);
+    }
 
     #[test]
     fn state_machine_transitions_are_valid() {

@@ -44,6 +44,13 @@ pub trait JudgmentProvider: Send + Sync {
 
     /// Provider name for logging/metrics.
     fn name(&self) -> &str;
+
+    /// Tokenizer this provider uses to compute pair features, when it has
+    /// one. The recording path calls the same accessor as scoring so the two
+    /// cannot drift; providers without a tokenizer keep the default.
+    fn pair_feature_tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>> {
+        None
+    }
 }
 
 use crate::config::{DedupProviderMode, DeduplicationConfig};
@@ -351,6 +358,22 @@ impl DeduplicationChecker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The tokenizer the active (or, failing that, shadow) provider uses for
+    /// pair features. Recording calls this so its features are computed the
+    /// same way the scorer computed them.
+    pub fn pair_feature_tokenizer(&self) -> Option<Arc<tokenizers::Tokenizer>> {
+        self.provider_set
+            .active
+            .as_ref()
+            .and_then(|p| p.pair_feature_tokenizer())
+            .or_else(|| {
+                self.provider_set
+                    .shadow
+                    .as_ref()
+                    .and_then(|p| p.pair_feature_tokenizer())
+            })
     }
 
     /// Test-only constructor injecting both an active and a shadow provider.
