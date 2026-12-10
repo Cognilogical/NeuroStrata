@@ -267,6 +267,8 @@ async fn ruling_search_round(
             .await?
             .results)
     } else {
+        // This backend has no hybrid search: the fallback is vector-only,
+        // unlike the Ladybug path above.
         store.search(namespace, vector, fetch, false, false).await
     }
 }
@@ -399,7 +401,7 @@ async fn ruling_candidates_still_nameable(
 /// reply asks for it as a memory. It also names the stored rules or facts the
 /// ruling may change (`related`, from [`ruling_candidates`]). Null when the
 /// note is not a ruling (`related` is `None`).
-fn ruling_nudge(task_id: &str, related: Option<&[RulingRelated]>) -> Value {
+fn ruling_nudge(task_id: &str, note: Option<&str>, related: Option<&[RulingRelated]>) -> Value {
     let Some(related) = related else {
         return Value::Null;
     };
@@ -412,16 +414,30 @@ fn ruling_nudge(task_id: &str, related: Option<&[RulingRelated]>) -> Value {
         let named: Vec<String> = related
             .iter()
             .map(|r| {
-                let flat = r.content.replace(['\n', '\r'], " ");
-                let mut preview: String = flat.chars().take(RULING_RULE_PREVIEW_CHARS).collect();
-                if flat.chars().count() > RULING_RULE_PREVIEW_CHARS {
+                let mut preview: String = r
+                    .content
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .take(RULING_RULE_PREVIEW_CHARS)
+                    .collect();
+                if r.content.chars().count() > RULING_RULE_PREVIEW_CHARS {
                     preview.push_str("...");
                 }
+                // Stored text sits inside instruction prose: never let it close
+                // the parenthetical or read as an instruction of its own.
+                let preview = preview.replace('(', "[").replace(')', "]");
                 format!("{} {} ({preview})", r.memory_type, r.id)
             })
             .collect();
+        // Cite an owner only when the note names one: an attribution-free
+        // note ("skip the rerun") must not invent an owner to supersede.
+        let reason = if note.is_some_and(crate::task::intent::names_an_owner) {
+            "the owner's reason"
+        } else {
+            "the reason"
+        };
         nudge.push_str(&format!(
-            " This may change {}. If so, supersede that memory with the exception and the owner's reason; \
+            " This may change {}. If so, supersede that memory with the exception and {reason}; \
              otherwise save the ruling as a new rule or fact with the reason.",
             named.join(", or ")
         ));
@@ -7826,7 +7842,7 @@ pub async fn handle_task_update(
         "task": task_summary(&id, &task.payload, false),
         "graph_queries_count": graph_queries_count,
         "graph_lookup_nudge": Value::Null,
-        "ruling_nudge": ruling_nudge(&id, ruling_rows.as_deref()),
+        "ruling_nudge": ruling_nudge(&id, note.as_deref(), ruling_rows.as_deref()),
         "redactions": redactions_json(&redactions),
     }))
 }
@@ -9556,6 +9572,7 @@ pub async fn handle_task_complete(
         rows.push(committed_completion_row(&id, &completed.payload));
         rows
     };
+    let mut refresh_warnings: Vec<String> = Vec::new();
     memories = match list_now().await {
         Ok(fresh) if fresh.iter().any(|m| m.id == id) => fresh,
         Ok(mut fresh) => {
@@ -9573,6 +9590,7 @@ pub async fn handle_task_complete(
                 id,
                 e
             );
+            refresh_warnings.push(format!("post-commit listing failed: {e}"));
             fallback_memories()
         }
     };
@@ -9603,11 +9621,14 @@ pub async fn handle_task_complete(
             // but freshness -- keep the rows already in hand.
             match list_now().await {
                 Ok(fresh) => memories = fresh,
-                Err(e) => tracing::warn!(
-                    "completion of {} delivered but the post-emit listing failed: {}",
-                    id,
-                    e
-                ),
+                Err(e) => {
+                    tracing::warn!(
+                        "completion of {} delivered but the post-emit listing failed: {}",
+                        id,
+                        e
+                    );
+                    refresh_warnings.push(format!("post-emit listing failed: {e}"));
+                }
             }
         }
     }
@@ -9709,6 +9730,11 @@ pub async fn handle_task_complete(
         .unwrap_or_else(|_| json!({ "errors": ["serialize learning hook report"] }));
     if !registry_warnings.is_empty() {
         reply["registry_warning"] = json!(registry_warnings.join("; "));
+    }
+    if !refresh_warnings.is_empty() {
+        // The completion succeeded, but say so honestly when the refresh
+        // listing failed instead of presenting stale rows as the current state.
+        reply["refresh_warning"] = json!(refresh_warnings.join("; "));
     }
 
     serde_json::to_string_pretty(&reply).map_err(|e| format!("Internal serialization error: {}", e))
@@ -16032,7 +16058,7 @@ exit 0
     }
 
     #[tokio::test]
-    async fn ruling_nudge_falls_back_when_the_rule_search_fails() {
+    async fn ruling_nudge_falls_back_when_the_embedder_fails() {
         let store = store_with_namespace("MyProj").await;
         let id = create_task(&store, "MyProj", "the work", 2).await;
 
@@ -16044,13 +16070,103 @@ exit 0
             ruling_deadline(),
         )
         .await;
-        let fallback = ruling_nudge(&id, rows.as_deref());
+        let fallback = ruling_nudge(
+            &id,
+            Some("Owner: no need to wait for fork CI; builds are slow"),
+            rows.as_deref(),
+        );
         let nudge = fallback
             .as_str()
             .expect("the nudge survives a failed search");
         assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
         assert!(nudge.contains("waits_on"), "{nudge}");
         assert!(!nudge.contains("This may change"), "{nudge}");
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_falls_back_when_a_search_round_errors() {
+        let inner = store_with_namespace("MyProj").await;
+        let store: Arc<dyn VectorStore> =
+            Arc::new(HeldTurnSearchStore::new(inner, false, false).failing_search());
+        let note = "Owner: no need to wait for fork CI; builds are slow";
+
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline()).await;
+        // The note is a ruling, but the failed round names no rule.
+        assert_eq!(rows.as_ref().map(|r| r.len()), Some(0));
+        let nudge = ruling_nudge("t-1", Some(note), rows.as_deref());
+        let nudge = nudge
+            .as_str()
+            .expect("the plain nudge survives a failed round");
+        assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
+        assert!(!nudge.contains("This may change"), "{nudge}");
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_preview_flattens_and_truncates_long_content() {
+        let store = store_with_namespace("MyProj").await;
+        let long_rule = format!("First line\nsecond line {}", "x".repeat(140));
+        let rule_id = seed_ruling_row(&store, "MyProj", "rule", &long_rule, json!({})).await;
+        let note = "Owner: no need to wait for fork CI; builds are slow";
+
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
+        let nudge = nudge.as_str().expect("a nudge");
+        let marker = format!("rule {rule_id} (");
+        let start = nudge.find(&marker).unwrap_or_else(|| panic!("{nudge}")) + marker.len();
+        let end = nudge[start..]
+            .find(')')
+            .unwrap_or_else(|| panic!("{nudge}"))
+            + start;
+        let preview = &nudge[start..end];
+        assert!(preview.starts_with("First line second line"), "{preview}");
+        assert!(!preview.contains('\n'), "{preview}");
+        assert!(preview.ends_with("..."), "{preview}");
+        assert_eq!(
+            preview.chars().count(),
+            RULING_RULE_PREVIEW_CHARS + 3,
+            "{preview}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_does_not_cite_an_owner_for_an_unattributed_note() {
+        let store = store_with_namespace("MyProj").await;
+        let rule_id = seed_ruling_row(
+            &store,
+            "MyProj",
+            "rule",
+            "Wait for fork CI to pass before sending a PR upstream",
+            json!({}),
+        )
+        .await;
+        let note = "skip the fork CI rerun";
+
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        assert!(rows.iter().any(|r| r.id == rule_id), "{rows:?}");
+        let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
+        let nudge = nudge.as_str().expect("a nudge");
+        assert!(!nudge.contains("owner's reason"), "{nudge}");
+        assert!(nudge.contains("the reason"), "{nudge}");
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_cannot_be_phrased_by_stored_text() {
+        let store = store_with_namespace("MyProj").await;
+        let content = "Wait for fork CI (builds are slow) before sending a PR upstream";
+        seed_ruling_row(&store, "MyProj", "rule", content, json!({})).await;
+        let note = "Owner: no need to wait for fork CI; builds are slow";
+
+        let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
+            .await
+            .expect("a ruling note");
+        let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
+        let nudge = nudge.as_str().expect("a nudge");
+        assert!(!nudge.contains("CI (builds"), "{nudge}");
+        assert!(nudge.contains("CI [builds are slow]"), "{nudge}");
     }
 
     async fn seed_ruling_row(
@@ -16090,7 +16206,7 @@ exit 0
         let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
             .await
             .expect("a ruling note");
-        let nudge = ruling_nudge("t-1", Some(&rows));
+        let nudge = ruling_nudge("t-1", Some(note), Some(&rows));
         let nudge = nudge.as_str().expect("a nudge");
         assert!(
             nudge.contains(&format!("fact {fact_id} (Fork CI")),
@@ -16166,6 +16282,7 @@ exit 0
         busy: Arc<std::sync::atomic::AtomicBool>,
         hold_search: bool,
         stall_reread: bool,
+        fail_search: bool,
         searched: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -16176,8 +16293,14 @@ exit 0
                 busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 hold_search,
                 stall_reread,
+                fail_search: false,
                 searched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }
+        }
+
+        fn failing_search(mut self) -> Self {
+            self.fail_search = true;
+            self
         }
     }
 
@@ -16213,6 +16336,9 @@ exit 0
             include_tasks: bool,
             include_archived: bool,
         ) -> anyhow::Result<Vec<SearchResult>> {
+            if self.fail_search {
+                anyhow::bail!("injected search failure");
+            }
             self.searched
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             if self.hold_search {
@@ -16404,10 +16530,28 @@ exit 0
             json!({}),
         )
         .await;
+        let registry = seed_ruling_row(
+            &store,
+            "MyProj",
+            "rule",
+            "Wait for fork CI to pass before sending a PR upstream",
+            json!({ "domain_registry": { "domains": [] } }),
+        )
+        .await;
+        let conflicting = seed_ruling_row(
+            &store,
+            "MyProj",
+            "rule",
+            "Wait for fork CI to pass before sending a PR upstream",
+            json!({ "mesh": { "conflict": true } }),
+        )
+        .await;
         let rows = ruling_candidates(&emb(), &store, "MyProj", Some(note), ruling_deadline())
             .await
             .expect("a ruling note");
         assert!(rows.iter().all(|r| r.id != imported), "{rows:?}");
+        assert!(rows.iter().all(|r| r.id != registry), "{rows:?}");
+        assert!(rows.iter().all(|r| r.id != conflicting), "{rows:?}");
         assert!(rows.iter().any(|r| r.id == local), "{rows:?}");
     }
 
@@ -28532,6 +28676,7 @@ exit 0
     struct FaultStore {
         inner: Arc<dyn VectorStore>,
         arm_list_failure_on_upsert: Option<String>,
+        arm_list_failure_after_commit: bool,
         list_armed: std::sync::atomic::AtomicBool,
         fail_list: bool,
         fail_get_id: Option<String>,
@@ -28543,6 +28688,7 @@ exit 0
             FaultStore {
                 inner,
                 arm_list_failure_on_upsert: None,
+                arm_list_failure_after_commit: false,
                 list_armed: std::sync::atomic::AtomicBool::new(false),
                 fail_list: false,
                 fail_get_id: None,
@@ -28601,6 +28747,18 @@ exit 0
                 anyhow::bail!("injected list failure");
             }
             self.inner.list(namespace, user_id, memory_type).await
+        }
+        async fn commit_action_batch(
+            &self,
+            namespace: &str,
+            batch: crate::rdf::action::ActionWriteSet,
+        ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+            self.inner.commit_action_batch(namespace, batch).await?;
+            if self.arm_list_failure_after_commit {
+                self.list_armed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
         }
         async fn get(
             &self,
@@ -28728,6 +28886,46 @@ exit 0
         assert!(
             !edges.iter().any(|v| v.as_str() == Some(id.as_str())),
             "no link edge was written: {edges:?}"
+        );
+    }
+
+    /// #693: the completion commits, but a listing failure afterwards is
+    /// reported in the reply instead of presenting stale rows as current.
+    #[tokio::test]
+    async fn completion_reports_a_post_commit_listing_failure() {
+        let inner = store_with_namespace("MyProj").await;
+        let id = create_task(&inner, "MyProj", "the work", 2).await;
+        claim(&inner, &id).await;
+
+        // The completion commits through the action batch, so the list
+        // failure is armed once that batch lands: the reads before the write
+        // still succeed and only the refresh after it fails.
+        let mut fault = FaultStore::new(inner.clone());
+        fault.arm_list_failure_after_commit = true;
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let completion = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "memory": { "content": "a lesson worth keeping" },
+            }),
+            emb(),
+            store,
+            None,
+            quiet_bus(),
+        );
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(30), completion)
+            .await
+            .expect("the completion deadlocked")
+            .expect("the completion itself succeeds");
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["task"]["status"], json!("done"), "{parsed}");
+        assert!(
+            parsed["refresh_warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("post-commit listing failed")),
+            "{parsed}"
         );
     }
 
