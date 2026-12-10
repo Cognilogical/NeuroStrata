@@ -98,11 +98,12 @@ Write two files in the task workspace:
 - `panel/<target>-report.md`: verdict, findings by severity, epistemic labels, action items, dissent notes, and the two gate results.
 - `panel/<target>-process.md`: which seats ran, which checks were applied in each gate, which findings were dropped and why.
 
-Then hand the report to the `humanizer` skill before it is posted to a PR.
+Then hand the report to the `humanizer` skill before it is posted to a PR. It lives at `~/.agents/skills/humanizer/SKILL.md`, outside this repository; when it cannot be reached, say so in the report and post the unedited text rather than skipping the step silently.
 
 ## Boundaries
 
 - No implementation. The panel writes findings, not patches.
 - No second verdict. One judge, one gate result, one verdict.
 - No publishing before Gate 2 passes.
+- No publication step that can stall the panel. `humanizer` is optional and external; when it is unreachable the report is posted unedited and says so.
 - No unanimous-panel claim of certainty. Shared-model bias means every seat can be wrong in the same direction, and the report says so.

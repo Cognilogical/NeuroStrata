@@ -178,10 +178,10 @@ M0–M5 from the 2026-12-06 plan stay intact. This plan adds P-series milestones
 ## Decision gates
 
 1. **D1:** approve P0 (skill plus this plan as a docs PR).
-2. **D2:** reviewer model for the seats. Pinned to SubQ Savant 1.4 Free
-   (`opencode-go/subq-savant-1.4-free`), which replaces the lapsed Sonnet 5.5
-   substitution. One provider for every seat; the shared-bias limit in the skill's
-   boundaries applies.
+2. **D2:** reviewer model for the seats. Pinned by the operator to one open-weight
+   model, `SubQ Savant 1.4 Free` (`opencode-go/subq-savant-1.4-free`), for every seat,
+   verifier, and judge. One provider throughout, so the shared-bias limit in the
+   skill's boundaries applies.
 3. **D3:** P1 and P2 reports are posted to their PR. Settled.
 
 **Immediate next action on approval:** run P0's eval commands, capture RED, commit to
