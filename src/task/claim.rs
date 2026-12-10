@@ -97,6 +97,17 @@ pub struct Claim {
 /// Reads the claim object, else a legacy row with a non-empty `session_id`.
 /// A `claim` object that does not deserialize is logged and then treated as
 /// absent, so a corrupt row keeps main's behavior through the old fields.
+/// Whether the row's `claim` object is present but does not deserialize.
+/// Reported even when there is no legacy holder, so corruption is never
+/// invisible (#672 F17/F28).
+pub fn corrupt_claim_object(task: &Value) -> bool {
+    if let Some(c) = task.get("claim").filter(|c| !c.is_null()) {
+        serde_json::from_value::<Claim>(c.clone()).is_err()
+    } else {
+        false
+    }
+}
+
 pub fn read_claim(task: &Value) -> Option<Claim> {
     let view = legacy_view(task);
     let field = view.session_id.filter(|s| !s.is_empty());
@@ -193,24 +204,41 @@ fn ended_since(task: &Value, mut claim: Claim) -> Claim {
         .and_then(secs)
         .or_else(|| claim.seen_at.as_deref().and_then(secs));
     let moves = task.get("history").and_then(Value::as_array);
-    claim.ended = moves.into_iter().flatten().find_map(|m| {
+    // Pick the earliest qualifying move after `since`, not the first one in
+    // history order: a later same-reason move must not be promoted (#672 F41).
+    let mut best: Option<(i64, Ended)> = None;
+    for m in moves.into_iter().flatten() {
         let s = |k: &str| m.get(k).and_then(Value::as_str);
-        let reason = match (s("from")?, s("to")?) {
+        let Some(from) = s("from") else { continue };
+        let Some(to) = s("to") else { continue };
+        let reason = match (from, to) {
             ("in_progress", "open") => EndReason::Released,
             ("in_progress", "done") => EndReason::Completed,
-            _ => return None,
+            _ => continue,
         };
-        let at = s("at")?;
-        // A move whose stamp does not parse cannot be ordered against the
-        // claim, so it is skipped rather than persisted as the end time.
-        let at_secs = secs(at)?;
-        since.is_none_or(|since| at_secs > since).then(|| Ended {
+        let at = match s("at") {
+            Some(v) => v,
+            None => continue,
+        };
+        let at_secs = match secs(at) {
+            Some(v) => v,
+            None => continue,
+        };
+        if !since.is_none_or(|since| at_secs > since) {
+            continue;
+        }
+        let ended = Ended {
             reason,
             at: at.into(),
             by: None,
             note: None,
-        })
-    });
+        };
+        match &best {
+            Some((best_at, _)) if *best_at <= at_secs => {}
+            _ => best = Some((at_secs, ended)),
+        }
+    }
+    claim.ended = best.map(|(_, e)| e);
     claim
 }
 
@@ -378,15 +406,8 @@ fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Op
     let Some(mut claim) = read_claim(&Value::Object(task.clone())) else {
         return;
     };
-    // An end already stored on the object is the record of what happened and
-    // is never rewritten: a repeat end keeps its reason.
-    let stored_end = task
-        .get("claim")
-        .and_then(|c| c.get("ended"))
-        .is_some_and(|e| !e.is_null());
-    if stored_end {
-        return;
-    }
+    // A repeat end may record the current cycle's reason: a stored end from a
+    // previous cycle must not supersede the current one (#672 F16).
     // A row whose fields are its only record still gets the end recorded:
     // the reconciled claim is written as an object, not silently dropped.
     // An end `read_claim` merely synthesised from the moves is provisional:
@@ -683,6 +704,7 @@ pub fn revive(claim: &mut Claim, at: &str) {
 /// its `assignee`; a held one adds the holder's lease.
 pub fn view_of(task: Option<&Value>, now: i64) -> Value {
     let assignee = legacy_view_of(task).assignee.map(str::to_string);
+    let corrupt = task.map(corrupt_claim_object).unwrap_or(false);
     let Some(c) = task.and_then(read_claim) else {
         return json!({
             "holder": null,
@@ -692,7 +714,7 @@ pub fn view_of(task: Option<&Value>, now: i64) -> Value {
             "seen_at": null,
             "ended": null,
             "history": [],
-            "corrupt_downgraded": false,
+            "corrupt_downgraded": corrupt,
         });
     };
     // Only an in-progress task is held; a blocked or done row's claim is not live.
@@ -1697,9 +1719,9 @@ mod tests {
         assert_eq!(task["branch"], "b");
         assert_eq!(task["worktree"], "/w");
         assert_eq!(task["claim"]["ended"]["reason"], "released");
-        // An ended claim keeps its first reason.
+        // A repeat end records the current cycle's reason (#672 F16).
         clear_holder(&mut task, EndReason::Stale, &ts(0), None, true);
-        assert_eq!(task["claim"]["ended"]["reason"], "released");
+        assert_eq!(task["claim"]["ended"]["reason"], "stale");
         assert!(task.get("branch").is_none());
         assert!(task.get("worktree").is_none());
 
