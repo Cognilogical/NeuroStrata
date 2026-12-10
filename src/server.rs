@@ -32996,14 +32996,25 @@ mod context_plan_tests {
         SessionScope::new("ns", session, None)
     }
 
+    /// A store with rule:a governing src/one.rs, and an empty ledger.
+    async fn touch_fixture() -> (
+        tempfile::TempDir,
+        Arc<dyn VectorStore>,
+        crate::context::delivered::DeliveredLedger,
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = test_store(&tmp).await;
+        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        (tmp, store, Default::default())
+    }
+
     async fn touch(
         store: &Arc<dyn VectorStore>,
         ledger: &crate::context::delivered::DeliveredLedger,
         files: &[&str],
-        extra: serde_json::Value,
-    ) -> serde_json::Value {
-        let mut args =
-            serde_json::json!({"namespace": "ns", "trigger": "file_touch", "files": files});
+        extra: Value,
+    ) -> Value {
+        let mut args = json!({"namespace": "ns", "trigger": "file_touch", "files": files});
         if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
             args.extend(extra.clone());
         }
@@ -33011,9 +33022,14 @@ mod context_plan_tests {
         serde_json::from_str(&reply).expect("file touch json")
     }
 
+    /// Asserts that file 0 of `reply` holds exactly `ids` under `key`.
+    fn assert_ids(reply: &Value, key: &str, ids: &[&str]) {
+        assert_eq!(touched_ids(reply, 0, key), ids, "{reply}");
+    }
+
     /// The ids of what `reply` holds for its file `n`, under `key`
     /// (`memories` or `not_shown`).
-    fn touched_ids(reply: &serde_json::Value, n: usize, key: &str) -> Vec<String> {
+    fn touched_ids(reply: &Value, n: usize, key: &str) -> Vec<String> {
         reply["files"][n][key]
             .as_array()
             .unwrap_or_else(|| panic!("files[{n}].{key}: {reply}"))
@@ -33027,9 +33043,7 @@ mod context_plan_tests {
     /// as pointers, with no AST neighborhood.
     #[tokio::test]
     async fn file_touch_serves_one_file_as_memories_for_file_does() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = test_store(&tmp).await;
-        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let (_tmp, store, ledger) = touch_fixture().await;
         for tag in ["b", "c", "d"] {
             let long = format!("rule {tag} {}", "x".repeat(3000));
             seed_rule(
@@ -33041,17 +33055,17 @@ mod context_plan_tests {
             )
             .await;
         }
-        let governs = serde_json::json!({"governs": ["src/one.rs"]});
+        let governs = json!({"governs": ["src/one.rs"]});
         seed_typed(&store, "fact:e", vec![0.1f32; 4], "fact", governs, "fact e").await;
-        let direct: serde_json::Value = serde_json::from_str(
+        let direct: Value = serde_json::from_str(
             &handle_memories_for_file(
-                serde_json::json!({"namespace": "ns", "path": "src/one.rs", "limit": 5, "max_chars": 6500}),
+                json!({"namespace": "ns", "path": "src/one.rs", "limit": 5, "max_chars": 6500}),
                 store.clone(),
             )
             .await,
         )
         .expect("memories_for_file json");
-        let ids = |rows: &serde_json::Value| -> Vec<String> {
+        let ids = |rows: &Value| -> Vec<String> {
             rows.as_array()
                 .expect("array")
                 .iter()
@@ -33062,8 +33076,7 @@ mod context_plan_tests {
             !ids(&direct["not_shown"]).is_empty(),
             "needs a pointer: {direct}"
         );
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        let reply = touch(&store, &ledger, &["src/one.rs"], serde_json::json!({})).await;
+        let reply = touch(&store, &ledger, &["src/one.rs"], json!({})).await;
         assert_eq!(
             touched_ids(&reply, 0, "memories"),
             ids(&direct["memories"]),
@@ -33087,21 +33100,14 @@ mod context_plan_tests {
     /// text the agent reads, so the next touch in the epoch sends it again.
     #[tokio::test]
     async fn file_touch_resends_a_memory_whose_banner_changed() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = test_store(&tmp).await;
-        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        let s1 = serde_json::json!({"session_id": "s1"});
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let s1 = json!({"session_id": "s1"});
         let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
-        assert_eq!(
-            touched_ids(&first, 0, "memories"),
-            vec!["rule:a"],
-            "{first}"
-        );
+        assert_ids(&first, "memories", &["rule:a"]);
         let again = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
         assert!(touched_ids(&again, 0, "memories").is_empty(), "{again}");
         let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
-        row.metadata["deprecation"] = serde_json::json!({
+        row.metadata["deprecation"] = json!({
             "status": "deprecated", "superseded_by": "rule:b", "reason": "retired"
         });
         store
@@ -33109,11 +33115,7 @@ mod context_plan_tests {
             .await
             .expect("mark deprecated");
         let banner = touch(&store, &ledger, &["src/one.rs"], s1).await;
-        assert_eq!(
-            touched_ids(&banner, 0, "memories"),
-            vec!["rule:a"],
-            "{banner}"
-        );
+        assert_ids(&banner, "memories", &["rule:a"]);
         let content = banner["files"][0]["memories"][0]["content"]
             .as_str()
             .expect("content");
@@ -33126,40 +33128,21 @@ mod context_plan_tests {
     /// own sets; a pointer is never recorded.
     #[tokio::test]
     async fn file_touch_sends_each_memory_once_per_session_epoch() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = test_store(&tmp).await;
-        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let (_tmp, store, ledger) = touch_fixture().await;
         let long = format!("rule big {}", "x".repeat(7000));
         seed_rule(&store, "rule:big", vec![0.1f32; 4], "src/one.rs", &long).await;
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        let s1 = serde_json::json!({"session_id": "s1"});
+        let s1 = json!({"session_id": "s1"});
         let first = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
-        assert_eq!(
-            touched_ids(&first, 0, "memories"),
-            vec!["rule:a"],
-            "{first}"
-        );
-        assert_eq!(
-            touched_ids(&first, 0, "not_shown"),
-            vec!["rule:big"],
-            "{first}"
-        );
+        assert_ids(&first, "memories", &["rule:a"]);
+        assert_ids(&first, "not_shown", &["rule:big"]);
         let key = first["files"][0]["memories"][0]["delivery_key"]
             .as_str()
             .expect("key");
         assert!(key.starts_with("rule:a#"), "{first}");
         let second = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
         assert!(touched_ids(&second, 0, "memories").is_empty(), "{second}");
-        assert_eq!(
-            touched_ids(&second, 0, "not_shown"),
-            vec!["rule:big"],
-            "{second}"
-        );
-        assert_eq!(
-            second["already_delivered"],
-            serde_json::json!(["rule:a"]),
-            "{second}"
-        );
+        assert_ids(&second, "not_shown", &["rule:big"]);
+        assert_eq!(second["already_delivered"], json!(["rule:a"]), "{second}");
         ledger.begin_epoch(&touch_scope("s1"), EpochStart::Resume);
         let resumed = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
         assert!(touched_ids(&resumed, 0, "memories").is_empty(), "{resumed}");
@@ -33174,44 +33157,34 @@ mod context_plan_tests {
             );
         }
         for other in [
-            serde_json::json!({"session_id": "s2"}),
-            serde_json::json!({"session_id": "s1", "agent_id": "a1"}),
+            json!({"session_id": "s2"}),
+            json!({"session_id": "s1", "agent_id": "a1"}),
         ] {
             let fresh = touch(&store, &ledger, &["src/one.rs"], other).await;
-            assert_eq!(
-                touched_ids(&fresh, 0, "memories"),
-                vec!["rule:a"],
-                "{fresh}"
-            );
+            assert_ids(&fresh, "memories", &["rule:a"]);
         }
         let held = touch(&store, &ledger, &["src/one.rs"], s1).await;
-        assert_eq!(
-            held["already_delivered"],
-            serde_json::json!(["rule:a"]),
-            "{held}"
-        );
+        assert_eq!(held["already_delivered"], json!(["rule:a"]), "{held}");
     }
 
     /// A pending call (the guard may deny it) does not keep a read from
     /// getting the rule; once settled, its rule counts as delivered.
     #[tokio::test]
     async fn file_touch_holds_a_pending_call_until_settled() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = test_store(&tmp).await;
-        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        let edit = |s: &str| serde_json::json!({"session_id": s, "request_id": format!("e-{s}"), "pending": true});
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let edit =
+            |s: &str| json!({"session_id": s, "request_id": format!("e-{s}"), "pending": true});
         touch(&store, &ledger, &["src/one.rs"], edit("s1")).await;
         let read = touch(
             &store,
             &ledger,
             &["src/one.rs"],
-            serde_json::json!({"session_id": "s1"}),
+            json!({"session_id": "s1"}),
         )
         .await;
         assert_eq!(touched_ids(&read, 0, "memories"), vec!["rule:a"], "{read}");
         touch(&store, &ledger, &["src/one.rs"], edit("s2")).await;
-        let settled = serde_json::json!({"session_id": "s2", "settled": ["e-s2"]});
+        let settled = json!({"session_id": "s2", "settled": ["e-s2"]});
         let after = touch(&store, &ledger, &["src/one.rs"], settled).await;
         assert!(touched_ids(&after, 0, "memories").is_empty(), "{after}");
     }
@@ -33220,29 +33193,21 @@ mod context_plan_tests {
     /// leaves nothing out and records nothing.
     #[tokio::test]
     async fn file_touch_stateless_records_nothing() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = test_store(&tmp).await;
-        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let (_tmp, store, ledger) = touch_fixture().await;
         // Another session's task with a lower id: the one a lookup naming
         // no session would credit.
         for (id, session) in [("task-0", "s2"), ("task-1", "s1")] {
-            let claimed =
-                serde_json::json!({"task": {"status": "in_progress", "session_id": session}});
+            let claimed = json!({"task": {"status": "in_progress", "session_id": session}});
             seed_typed(&store, id, vec![0.1f32; 4], "task", claimed, "task").await;
         }
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        let call = serde_json::json!({"session_id": "s1", "stateless": true});
+        let call = json!({"session_id": "s1", "stateless": true});
         for _ in 0..2 {
             let reply = touch(&store, &ledger, &["src/one.rs"], call.clone()).await;
-            assert_eq!(
-                touched_ids(&reply, 0, "memories"),
-                vec!["rule:a"],
-                "{reply}"
-            );
+            assert_ids(&reply, "memories", &["rule:a"]);
             assert!(reply.get("already_delivered").is_none(), "{reply}");
         }
         assert_eq!(ledger.epoch(&touch_scope("s1")), 0);
-        for (id, count) in [("task-0", serde_json::Value::Null), ("task-1", 2.into())] {
+        for (id, count) in [("task-0", Value::Null), ("task-1", 2.into())] {
             let (_, task) = store.get("ns", id).await.unwrap().unwrap();
             assert_eq!(
                 task.metadata["task"]["graph_queries_count"], count,
@@ -33257,42 +33222,35 @@ mod context_plan_tests {
     /// after the daemon finished it.
     #[tokio::test]
     async fn file_touch_gives_back_what_the_agent_never_got() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = test_store(&tmp).await;
-        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        let s1 = serde_json::json!({"session_id": "s1"});
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let s1 = json!({"session_id": "s1"});
         // Given up after it finished: what it recorded is forgotten.
-        let give_up = serde_json::json!({"session_id": "s1", "forget_request": "r1"});
+        let give_up = json!({"session_id": "s1", "forget_request": "r1"});
         touch(
             &store,
             &ledger,
             &["src/one.rs"],
-            serde_json::json!({"session_id": "s1", "request_id": "r1"}),
+            json!({"session_id": "s1", "request_id": "r1"}),
         )
         .await;
         let released = touch(&store, &ledger, &[], give_up).await;
-        assert_eq!(released["files"], serde_json::json!([]), "{released}");
+        assert_eq!(released["files"], json!([]), "{released}");
         let after = touch(&store, &ledger, &["src/one.rs"], s1.clone()).await;
-        assert_eq!(
-            touched_ids(&after, 0, "memories"),
-            vec!["rule:a"],
-            "{after}"
-        );
+        assert_ids(&after, "memories", &["rule:a"]);
         // Given up before it finished: it records nothing.
         ledger.begin_epoch(&touch_scope("s1"), EpochStart::Clear);
         touch(
             &store,
             &ledger,
             &[],
-            serde_json::json!({"session_id": "s1", "forget_request": "r2"}),
+            json!({"session_id": "s1", "forget_request": "r2"}),
         )
         .await;
         touch(
             &store,
             &ledger,
             &["src/one.rs"],
-            serde_json::json!({"session_id": "s1", "request_id": "r2"}),
+            json!({"session_id": "s1", "request_id": "r2"}),
         )
         .await;
         let last = touch(&store, &ledger, &["src/one.rs"], s1).await;
@@ -33303,7 +33261,7 @@ mod context_plan_tests {
             &store,
             &ledger,
             &[],
-            serde_json::json!({"session_id": "s3", "forget_request": "r3"}),
+            json!({"session_id": "s3", "forget_request": "r3"}),
         )
         .await;
         ledger.begin_epoch(&touch_scope("s3"), EpochStart::Clear);
@@ -33311,21 +33269,17 @@ mod context_plan_tests {
             &store,
             &ledger,
             &["src/one.rs"],
-            serde_json::json!({"session_id": "s3", "request_id": "r3"}),
+            json!({"session_id": "s3", "request_id": "r3"}),
         )
         .await;
         let fresh = touch(
             &store,
             &ledger,
             &["src/one.rs"],
-            serde_json::json!({"session_id": "s3"}),
+            json!({"session_id": "s3"}),
         )
         .await;
-        assert_eq!(
-            touched_ids(&fresh, 0, "memories"),
-            vec!["rule:a"],
-            "{fresh}"
-        );
+        assert_ids(&fresh, "memories", &["rule:a"]);
     }
 
     /// A patch that touches several files gets every file's memories, dealt
@@ -33350,7 +33304,7 @@ mod context_plan_tests {
                 .await;
             }
         }
-        let both = serde_json::json!({"governs": ["src/f0.rs", "src/f1.rs"]});
+        let both = json!({"governs": ["src/f0.rs", "src/f1.rs"]});
         seed_typed(
             &store,
             "fact:both",
@@ -33361,7 +33315,7 @@ mod context_plan_tests {
         )
         .await;
         let ledger = crate::context::delivered::DeliveredLedger::default();
-        let reply = touch(&store, &ledger, &files, serde_json::json!({})).await;
+        let reply = touch(&store, &ledger, &files, json!({})).await;
         let all: Vec<String> = (0..3)
             .flat_map(|n| {
                 touched_ids(&reply, n, "memories")
@@ -33405,13 +33359,7 @@ mod context_plan_tests {
         let refs: Vec<&str> = files.iter().map(String::as_str).collect();
         for max in [FILE_TOUCH_MAX_CHARS, 300] {
             let ledger = crate::context::delivered::DeliveredLedger::default();
-            let reply = touch(
-                &store,
-                &ledger,
-                &refs,
-                serde_json::json!({"max_bytes": max}),
-            )
-            .await;
+            let reply = touch(&store, &ledger, &refs, json!({"max_bytes": max})).await;
             let units = |s: &str| s.encode_utf16().count();
             let mut shown = 0;
             for entry in reply["files"].as_array().unwrap() {
@@ -33463,24 +33411,11 @@ mod context_plan_tests {
     /// A file whose lookup fails is named with its error, not left out.
     #[tokio::test]
     async fn file_touch_names_a_file_whose_lookup_failed() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = test_store(&tmp).await;
-        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let (tmp, store, ledger) = touch_fixture().await;
         let outside = tmp.path().join("nowhere").join("a.rs");
         let outside = outside.to_string_lossy();
-        let ledger = crate::context::delivered::DeliveredLedger::default();
-        let reply = touch(
-            &store,
-            &ledger,
-            &["src/one.rs", &outside],
-            serde_json::json!({}),
-        )
-        .await;
-        assert_eq!(
-            touched_ids(&reply, 0, "memories"),
-            vec!["rule:a"],
-            "{reply}"
-        );
+        let reply = touch(&store, &ledger, &["src/one.rs", &outside], json!({})).await;
+        assert_ids(&reply, "memories", &["rule:a"]);
         assert_eq!(reply["files"][1]["path"], outside.as_ref(), "{reply}");
         assert!(reply["files"][1]["error"].is_string(), "{reply}");
     }
@@ -33490,9 +33425,7 @@ mod context_plan_tests {
     /// with no files writes none.
     #[tokio::test]
     async fn file_touch_writes_the_memories_for_file_receipt() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let store = test_store(&tmp).await;
-        seed_rule(&store, "rule:a", vec![0.1f32; 4], "src/one.rs", "rule a").await;
+        let (tmp, store, _) = touch_fixture().await;
         let task = crate::traits::MemoryPayload {
             content: "task".to_string(),
             user_id: "test".to_string(),
@@ -33500,7 +33433,7 @@ mod context_plan_tests {
             agent_name: None,
             location: String::new(),
             location_lines: String::new(),
-            metadata: serde_json::json!({"task": {"status": "in_progress", "title": "t"}}),
+            metadata: json!({"task": {"status": "in_progress", "title": "t"}}),
         };
         store
             .upsert("ns", "task-1", vec![0.1f32; 4], task)
@@ -33510,9 +33443,9 @@ mod context_plan_tests {
         for files in [vec!["src/one.rs"], vec![]] {
             let request = JsonRpcRequest {
                 jsonrpc: "2.0".to_string(),
-                id: Some(serde_json::json!(1)),
+                id: Some(json!(1)),
                 method: "tools/call".to_string(),
-                params: Some(serde_json::json!({
+                params: Some(json!({
                     "name": "neurostrata_context_plan",
                     "arguments": {
                         "namespace": "ns", "trigger": "file_touch", "files": files,
@@ -33538,7 +33471,7 @@ mod context_plan_tests {
         assert_eq!(events[0]["tool"], "neurostrata_memories_for_file", "{doc}");
         assert_eq!(events[0]["status"], "success", "{doc}");
         assert_eq!(events[0]["task_id"], "task-1", "{doc}");
-        assert_eq!(events[0]["returned_ids"], serde_json::json!(["rule:a"]));
+        assert_eq!(events[0]["returned_ids"], json!(["rule:a"]));
         let rows = store.list("ns", None, None).await.unwrap();
         let targets = crate::learning::hooks::collect_reflection_targets(
             &rows,
