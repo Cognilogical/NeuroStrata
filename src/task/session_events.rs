@@ -1639,8 +1639,7 @@ mod tests {
         assert!(c.ended.is_none(), "no manufactured end record");
         assert!(
             !notes(&task).iter().any(|n| n.contains("replaced by ses-c")),
-            "no handover note: {notes:?}",
-            notes = notes(&task)
+            "no handover note"
         );
     }
 

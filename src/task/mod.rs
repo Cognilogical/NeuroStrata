@@ -18126,7 +18126,10 @@ exit 0
             store.clone(),
         )
         .await;
-        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        assert!(
+            !blocked.starts_with("ERROR"),
+            "blocked transition must not be an error"
+        );
 
         // A different session cannot steal a live-held blocked task.
         let stolen = handle_task_update(
@@ -18158,7 +18161,10 @@ exit 0
             store.clone(),
         )
         .await;
-        assert!(refused.contains("requires a non-empty reason"), "{refused}");
+        assert!(
+            refused.contains("requires a non-empty reason"),
+            "unblock without a reason must be refused"
+        );
 
         let reply = handle_task_update(
             json!({
@@ -18169,12 +18175,19 @@ exit 0
             store.clone(),
         )
         .await;
-        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert!(!reply.starts_with("ERROR"), "unblock must not be an error");
         let (task, _) = load_task(&store, "MyProj", &id).await.unwrap();
         assert_eq!(task.status(), Status::InProgress);
-        assert_eq!(task.claim_fields().session_id, Some("ses_old"), "{task:?}");
+        assert_eq!(
+            task.claim_fields().session_id,
+            Some("ses_old"),
+            "the holder keeps the claim"
+        );
         let claim = task.payload.metadata["task"]["claim"].clone();
-        assert_eq!(claim["holder"]["session_id"], "ses_old", "{claim}");
+        assert_eq!(
+            claim["holder"]["session_id"], "ses_old",
+            "the claim holder is the session that unblocked"
+        );
     }
 
     #[test]
@@ -18867,7 +18880,7 @@ exit 0
         assert_eq!(
             ruling_notes(&read_parent),
             ["Owner: decided to keep the old wire format"],
-            "parent should see child ruling: {read_parent}"
+            "parent should see child ruling"
         );
     }
 
@@ -18927,7 +18940,11 @@ exit 0
             .await,
         )
         .unwrap();
-        assert_eq!(ruling_notes(&read), Vec::<String>::new(), "{read}");
+        assert_eq!(
+            ruling_notes(&read),
+            Vec::<String>::new(),
+            "a reader with no related ruling sees none"
+        );
     }
 
     /// A refused claim must not carry related_rulings (#697).
@@ -18945,16 +18962,19 @@ exit 0
             .await,
         )
         .unwrap();
-        assert_eq!(claimed.get("error"), None, "{claimed}");
+        assert_eq!(claimed.get("error"), None, "the first claim must succeed");
         let refused = handle_task_claim(
             json!({"id": b, "namespace":"MyProj","session_id":"ses-b","assignee":"b"}),
             store.clone(),
         )
         .await;
-        assert!(refused.starts_with("ERROR:"), "expected refusal: {refused}");
+        assert!(
+            refused.starts_with("ERROR:"),
+            "the second claim must be refused"
+        );
         assert!(
             !refused.contains("related_rulings"),
-            "refused claim must not carry related_rulings: {refused}"
+            "refused claim must not carry related_rulings"
         );
     }
 
@@ -20040,7 +20060,10 @@ exit 0
         )
         .await;
         let task = stored_task(&store, &without).await;
-        assert_eq!(task["status"], "in_progress", "{reply} {task}");
+        assert_eq!(
+            task["status"], "in_progress",
+            "status must be in_progress after a sessionless update"
+        );
         assert_eq!(task["assignee"], "agent-v");
         let read = read_task(&store, &without).await;
         assert!(read["claim"]["holder"].is_null(), "{read}");
