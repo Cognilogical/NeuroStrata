@@ -4046,6 +4046,38 @@ fn is_foreign_or_restricted_row(payload: &MemoryPayload) -> bool {
         || crate::rebac::is_restricted(&payload.metadata)
 }
 
+/// Record canonical-id mapping for one legacy taxonomy row and report whether
+/// the row is an active migration candidate. Shared by thesis/concept planner
+/// arms so mapping/advertise rules stay identical (PR #695 N5).
+fn record_legacy_taxonomy_mapping(
+    plan: &mut LegacyTaxonomyMigrationPlan,
+    canonical_to_legacy: &mut BTreeMap<String, BTreeSet<String>>,
+    row_id: &str,
+    canonical: String,
+    active: bool,
+) -> bool {
+    if canonical != row_id {
+        canonical_to_legacy
+            .entry(canonical.clone())
+            .or_default()
+            .insert(row_id.to_string());
+    }
+    // #624/P2-4: only map/advertise rows that will actually migrate
+    // (active legacy) or whose canonical already exists.
+    if active {
+        plan.canonical_by_legacy
+            .insert(row_id.to_string(), canonical.clone());
+        plan.known_existing_row_ids.insert(canonical);
+        true
+    } else if plan.known_existing_row_ids.contains(&canonical) {
+        plan.canonical_by_legacy
+            .insert(row_id.to_string(), canonical);
+        false
+    } else {
+        false
+    }
+}
+
 fn plan_legacy_taxonomy_migration(
     rows: &[SearchResult],
     namespace: &str,
@@ -4092,22 +4124,14 @@ fn plan_legacy_taxonomy_migration(
                         continue;
                     };
                     let canonical = thesis_row_id(namespace, version);
-                    if canonical != row.id {
-                        canonical_to_legacy
-                            .entry(canonical.clone())
-                            .or_default()
-                            .insert(row.id.clone());
-                    }
-                    // #624/P2-4: only map/advertise rows that will actually migrate
-                    // (active legacy) or whose canonical already exists.
-                    if active {
-                        plan.canonical_by_legacy
-                            .insert(row.id.clone(), canonical.clone());
-                        plan.known_existing_row_ids.insert(canonical.clone());
+                    if record_legacy_taxonomy_mapping(
+                        &mut plan,
+                        &mut canonical_to_legacy,
+                        &row.id,
+                        canonical.clone(),
+                        active,
+                    ) {
                         thesis_candidates.push((version, canonical));
-                    } else if plan.known_existing_row_ids.contains(&canonical) {
-                        // inactive legacy may point to existing canonical only
-                        plan.canonical_by_legacy.insert(row.id.clone(), canonical);
                     }
                 } else if active {
                     let version = row
@@ -4131,22 +4155,17 @@ fn plan_legacy_taxonomy_migration(
                         continue;
                     };
                     let canonical = concept_row_id(namespace, &slug, version);
-                    if canonical != row.id {
-                        canonical_to_legacy
-                            .entry(canonical.clone())
-                            .or_default()
-                            .insert(row.id.clone());
-                    }
-                    if active {
-                        plan.canonical_by_legacy
-                            .insert(row.id.clone(), canonical.clone());
-                        plan.known_existing_row_ids.insert(canonical.clone());
+                    if record_legacy_taxonomy_mapping(
+                        &mut plan,
+                        &mut canonical_to_legacy,
+                        &row.id,
+                        canonical.clone(),
+                        active,
+                    ) {
                         concept_candidates
                             .entry(slug)
                             .or_default()
                             .push((version, canonical));
-                    } else if plan.known_existing_row_ids.contains(&canonical) {
-                        plan.canonical_by_legacy.insert(row.id.clone(), canonical);
                     }
                 } else if active {
                     if let Some(spec) = ConceptSpec::from_payload(&row.payload) {

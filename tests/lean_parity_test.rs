@@ -1608,18 +1608,18 @@ fn ci_kani_wrapper_dispatches_standalone_file_to_driver() {
 #[cfg_attr(windows, ignore = "needs Lean (lake); Linux CI runs it")]
 fn rust_formal_kernel_truth_table_matches_lean_cli() {
     let rust_lines = generate_rust_truth_table();
+    // Single source of truth for total: the generated truth table itself.
+    // Section-count assertions below pin the authoritative breakdown; this total
+    // is the derived sum (kept as a named constant to avoid drift in messages).
+    const EXPECTED_CANONICAL_LINES: usize = 4415;
     assert_eq!(
         rust_lines.len(),
-        4415,
-        "expected 4415 canonical lines (1681 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 16 HANDOVER)"
+        EXPECTED_CANONICAL_LINES,
+        "canonical truth-table line count drifted (section asserts below are authoritative)"
     );
 
-    // Section-count verification: 64 TASK_FSM + 16 LIFECYCLE + 128 MESH_MERGE
-    // + 3 EPOCH_GATE + 384 TASK_CLAIM + 48 HOLDER_STATUS + 16 HANDOVER + 32 SOVEREIGNTY_GATE + 8 IMPORT_PRECHECK
-    // + 60 PROCEDURE_FIRE + 16 TWIN_CRDT_STATUS + 6 TWIN_CRDT_SEQ + 32 RETENTION_GATE
-    // + 32 CLAIM_SCOPE_GATE + 32 ACTION_GATE + 32 ACTION_REVERT + 16 ACTION_TASK_EFFECT
-    // + 4 ACTION_SHAREABLE + 72 HYBRID_SLOTS + ...,
-    // matching the exact generation order in `proofs/Main.lean`.
+    // Section-count verification (authoritative breakdown; matches generation
+    // order in `proofs/Main.lean` and generator in this test).
     let section_counts = rust_lines.iter().fold(HashMap::new(), |mut acc, line| {
         *acc.entry(line.split('|').next().unwrap_or("")).or_insert(0) += 1;
         acc

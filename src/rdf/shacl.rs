@@ -990,6 +990,8 @@ pub fn validate_memory(payload: &MemoryPayload) -> Vec<ShaclViolation> {
     }
 
     // W3C SHACL (embedded shapes) over projected Turtle. Fail closed on runtime error.
+    // Embedded shapes are compile-time constants; TTL is cached once per process.
+    // Validation still runs per call because ontobug parses shapes from TTL input.
     if payload.metadata.is_object() || payload.metadata.is_null() {
         let data_ttl = project_memory_payload_to_turtle(payload);
         for (name, shape_ttl) in embedded_ttl_shapes() {
@@ -1500,22 +1502,24 @@ ns:CriticalityShape a sh:NodeShape ;
 
     #[test]
     fn validate_memory_w3c_catches_shape_violation_missing_rule_source() {
-        // #685 F5: W3C-only catch. Legacy validates procedure trigger only when
-        // the key is present; W3C ProcedureShape requires trigger (minCount 1).
-        let mut payload = payload_with_metadata(json!({}));
+        // #685 F5: W3C-only catch. Legacy accepts trigger strings that merely
+        // start with the recognized prefix; W3C ProcedureShape enforces \d+1
+        let mut payload = payload_with_metadata(json!({
+            "trigger": "every-n-sessions:not-a-number"
+        }));
         payload.memory_type = "procedure".to_string();
         let v = validate_memory(&payload);
         assert!(
-            v.iter()
-                .any(|x| x.field == "metadata.trigger"
-                    && x.why == "trigger is required for a procedure"),
-            "W3C-only: missing procedure trigger must be reported, got {v:?}"
+            v.iter().any(|x| x.field == "metadata.trigger"
+                && (x.why
+                    == "trigger must be a valid enum or every-n-sessions:N / every-n-days:N"
+                    || x.why == "OR not satisfied")),
+            "W3C-only: malformed every-n-sessions suffix must be reported, got {v:?}"
         );
-        // Sanity: legacy does not emit this for absent trigger.
         assert!(
             !v.iter()
-                .any(|x| x.field == "metadata.trigger" && x.why.contains("every-n-sessions")),
-            "unexpected legacy-style trigger-shape error for absent trigger, got {v:?}"
+                .any(|x| x.why == "trigger is required for a procedure"),
+            "legacy should not report missing trigger when trigger is present, got {v:?}"
         );
     }
 

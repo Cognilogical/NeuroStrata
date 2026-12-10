@@ -1326,7 +1326,6 @@ fn audit_prp_spo2(g: &AuditGraph, t: &oxrdf::Triple) -> Option<DerivationStep> {
         // property list [p1, ..., pk] (supports >2-step chains). Backtrack so a
         // dead-end lexicographically-first branch at an intermediate hop does not
         // mask a valid later branch (#602).
-        const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
         fn dfs_prp_spo2(
             g: &AuditGraph,
             chain: &[oxrdf::NamedNode],
@@ -3265,6 +3264,9 @@ pub fn verify_persisted_certificate(
 /// Checked before any allocation or reasoning so an oversized input fails
 /// closed immediately instead of driving an unbounded reasoner load.
 pub const MAX_BASE_TRIPLES: usize = 50_000;
+/// Max property-chain hop depth for prp-spo2 (#694). Shared by production
+/// audit/materialization and boundary tests (single source of truth).
+pub const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
 
 impl ReasoningAdapter {
     /// Materialize the DataFrog OWL 2 RL closure over `base_triples` and return
@@ -4594,6 +4596,97 @@ mod tests {
     }
 
     #[test]
+    fn verify_step_schema_shared_arms_accept_cross_rule_shapes() {
+        // #694: shared arms intentionally accept cross-family shapes; this contract
+        // pins that behavior so a refactor doesn't silently split them incorrectly.
+        let mk = |rule, premises: Vec<String>, conclusion: String| DerivationStep {
+            rule,
+            premises,
+            conclusion,
+        };
+        let eqp = nt_triple(&ex_tb(
+            "http://ex.org/p1",
+            OWL_EQUIV_PROP,
+            "http://ex.org/p2",
+        ));
+        let sco = nt_triple(&ex_tb(
+            "http://ex.org/a",
+            RDFS_SUBCLASS_OF,
+            "http://ex.org/b",
+        ));
+        let eqc = nt_triple(&ex_tb(
+            "http://ex.org/a",
+            OWL_EQUIV_CLASS,
+            "http://ex.org/b",
+        ));
+        let same = nt_triple(&ex_tb("http://ex.org/a", OWL_SAME_AS, "http://ex.org/b"));
+        let type_c = nt_triple(&ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/c"));
+        let spo = nt_triple(&ex_tb(
+            "http://ex.org/p1",
+            RDFS_SUBPROP_OF,
+            "http://ex.org/p2",
+        ));
+
+        // PrpEqp/CaxSco/CaxEqc share one arm (cross-family premise accepted).
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::PrpEqp,
+            vec![sco.clone(), sco.clone()],
+            sco.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::CaxSco,
+            vec![eqp.clone(), eqp.clone()],
+            eqp.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::CaxEqc,
+            vec![sco.clone(), sco.clone()],
+            sco.clone()
+        )));
+
+        // RdfsScoTrans/ScmSpo share one arm.
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::RdfsScoTrans,
+            vec![spo.clone(), spo.clone()],
+            spo.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::ScmSpo,
+            vec![sco.clone(), sco.clone()],
+            sco.clone()
+        )));
+
+        // EqSym/EqTrans share predicate arm.
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::EqSym,
+            vec![same.clone()],
+            same.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::EqTrans,
+            vec![same.clone(), same.clone()],
+            same.clone()
+        )));
+
+        // EqRepS/P/O share has_pred(OWL_SAME_AS).
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::EqRepS,
+            vec![same.clone(), type_c.clone()],
+            type_c.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::EqRepP,
+            vec![same.clone(), type_c.clone()],
+            type_c.clone()
+        )));
+        assert!(verify_step_schema(&mk(
+            Owl2RlRuleId::EqRepO,
+            vec![same.clone(), type_c.clone()],
+            type_c
+        )));
+    }
+
+    #[test]
     fn verify_step_schema_rejects_mismatched_rule_shapes() {
         // #692: neutering verify_step_schema must turn this red.
         let nt = |s: &str, p: &str, o: &str| nt_triple(&ex_tb(s, p, o));
@@ -5314,6 +5407,86 @@ mod tests {
             let k = crate::formal_kernel::kernel_rule_from_tag(tag as u8).expect("kernel tag");
             assert_eq!(k.as_str(), rule.as_str(), "kernel/rust name drift");
         }
+    }
+
+    #[test]
+    fn prp_spo2_chain_depth_boundary_256_ok_257_capped() {
+        // #694: boundary at MAX_PRP_SPO2_CHAIN_DEPTH (256).
+        fn build_chain(n: usize) -> (Vec<oxrdf::Triple>, oxrdf::Triple) {
+            let props: Vec<String> = (0..n).map(|i| format!("http://ex.org/p{i}")).collect();
+            let prop_refs: Vec<&str> = props.iter().map(|s| s.as_str()).collect();
+            let mut base = list_triples("http://ex.org/L", &prop_refs);
+            base.push(ex_tb(
+                "http://ex.org/super",
+                OWL_CHAIN_AXIOM,
+                "http://ex.org/L_c0",
+            ));
+            // chain instance: x -p0-> n0 -p1-> n1 ... -p{n-1}-> y
+            let mut cur = "http://ex.org/x".to_string();
+            for i in 0..n {
+                let next = if i + 1 == n {
+                    "http://ex.org/y".to_string()
+                } else {
+                    format!("http://ex.org/n{i}")
+                };
+                base.push(ex_tb(&cur, &props[i], &next));
+                cur = next;
+            }
+            let conclusion = ex_tb("http://ex.org/x", "http://ex.org/super", "http://ex.org/y");
+            (base, conclusion)
+        }
+
+        let (base256, concl256) = build_chain(MAX_PRP_SPO2_CHAIN_DEPTH);
+        let out256 = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base256, "test/ns", 200_000, ReasoningProfile::OwlRl)
+            .expect("256-hop chain should materialize");
+        let nt256 = nt_triple(&concl256);
+        assert!(
+            out256
+                .inferred_triples
+                .iter()
+                .any(|t| nt_triple(t) == nt256),
+            "256-hop prp-spo2 conclusion must be inferred"
+        );
+
+        let (base257, concl257) = build_chain(MAX_PRP_SPO2_CHAIN_DEPTH + 1);
+        let err257 = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base257, "test/ns", 200_000, ReasoningProfile::OwlRl)
+            .expect_err("257-hop chain exceeds audit depth cap and must fail closed");
+        let nt257 = nt_triple(&concl257);
+        match err257 {
+            ReasoningMaterializeError::ProofUnavailable { triple, .. } => {
+                assert_eq!(
+                    triple, nt257,
+                    "capped proof gap must name the 257-hop conclusion"
+                );
+            }
+            other => panic!("expected ProofUnavailable for 257-hop cap, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn topo_order_steps_cycle_fallback_is_deterministic() {
+        // #694: cycle fallback appends unreachable remainder deterministically.
+        let base_nt: HashSet<String> = HashSet::new();
+        let mk = |conclusion: &str, premises: &[&str]| DerivationStep {
+            rule: Owl2RlRuleId::EqTrans,
+            premises: premises.iter().map(|s| s.to_string()).collect(),
+            conclusion: conclusion.to_string(),
+        };
+        // 2-cycle plus a dependent step: no step is ready, so fallback ordering applies.
+        let steps = vec![
+            mk("http://ex.org/c", &["http://ex.org/a"]),
+            mk("http://ex.org/a", &["http://ex.org/b"]),
+            mk("http://ex.org/b", &["http://ex.org/a"]),
+        ];
+        let ordered = topo_order_steps(steps, &base_nt).expect("cycle fallback must not error");
+        let conclusions: Vec<&str> = ordered.iter().map(|s| s.conclusion.as_str()).collect();
+        // grounded=0 for all; deterministic fallback: grounded desc, conclusion, premises.
+        assert_eq!(
+            conclusions,
+            vec!["http://ex.org/a", "http://ex.org/b", "http://ex.org/c"]
+        );
     }
 
     #[test]

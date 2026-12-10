@@ -32,3 +32,5 @@ Snapshot and task views derive taxonomy visibility from the existing ReBAC polic
 Source of truth: `src/rdf/taxonomy.rs`.
 
 Follow-up: review-record comment tags replaced with rationale prose in `src/rdf/taxonomy.rs`; no behavior change.
+
+Follow-up: legacy taxonomy migration planner deduped shared thesis/concept mapping step (`record_legacy_taxonomy_mapping`) in `src/rdf/taxonomy.rs`; no behavior change.
