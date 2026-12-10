@@ -54955,12 +54955,12 @@ impl LadybugStore {
         let mut mentions =
             crate::mention::detect_mentions(&payload.content, &payload.location, &known);
         // Exclude every spelling the row may be known by: the caller's raw
-        // address, the namespace-canonical address, and the id itself. A
-        // self-mention under any of them must not create an edge to itself.
+        // address and the namespace-canonical address. A self-mention under
+        // either must not create an edge to itself.
         let raw_id = id.to_string();
         let canonical_id = crate::domain::canonicalize_id_for_namespace(id, namespace)
             .unwrap_or_else(|_| raw_id.clone());
-        mentions.retain(|m| m != &raw_id && m != &canonical_id && m.as_str() != id);
+        mentions.retain(|m| m != &raw_id && m != &canonical_id);
         if let Some(arr) = payload
             .metadata
             .get("related_to")

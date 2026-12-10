@@ -181,6 +181,53 @@ fn utc(now: i64) -> String {
         .unwrap_or_else(super::machine::timestamp)
 }
 
+/// The reporting folder names this session in its own session file. This is
+/// the only proof a lifecycle report carries that the session actually ran
+/// here: the folder-authorization gate proves the folder belongs to the
+/// namespace, not that the caller may act on an arbitrary session id.
+fn session_evidenced_in_root(root: &Path, session: &str) -> bool {
+    let Some(obj) = std::fs::read_to_string(root.join(".NeuroStrata").join("active_session.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+    else {
+        return false;
+    };
+    if obj.get("session_id").and_then(Value::as_str) == Some(session) {
+        return true;
+    }
+    obj.get("sessions")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(session))
+}
+
+/// A session may end/compact only when the reporting folder evidences it or
+/// the session actually holds an in-progress claim in this namespace. The
+/// folder-authorization gate already proved the caller owns a namespace
+/// folder; requiring a real held claim prevents ending an arbitrary unrelated
+/// session id with no claims (#672 P1-2) while preserving cross-worktree
+/// ends where the reporting folder is not the claim's folder.
+async fn session_authorized_for_mutation(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    root: &Path,
+    session: &str,
+) -> Result<bool, String> {
+    if session_evidenced_in_root(root, session) {
+        return Ok(true);
+    }
+    // Propagate scan failures so the caller returns a retryable store error
+    // (503) instead of a skipped 200 that would discard the report.
+    let rows = in_progress_tasks(store, namespace).await?;
+    // The folder is already authorized for the namespace. Require that the
+    // named session actually holds an in-progress claim in this namespace so
+    // a random session id cannot be ended; cross-worktree claims are still
+    // allowed because end is namespace-wide by design.
+    Ok(rows
+        .into_iter()
+        .any(|row| held_claim(&row_task(&row), session).is_some()))
+}
+
 /// Applies one lifecycle report. Replies
 /// `{"ok": true, "did": [..], "skipped": null | "<reason>"}`.
 pub async fn handle_session_event(ev: SessionEvent, store: Arc<dyn VectorStore>) -> Value {
@@ -218,12 +265,8 @@ pub(crate) async fn handle_session_event_at(
     // before any task is read or written.
     let root = super::resolve_session_root_dir(Path::new(folder));
     let registry_root = super::registry_project_root(&store, &namespace).await;
-    let denied = super::session_root_denied(
-        &root,
-        &namespace,
-        registry_root.as_deref(),
-        &super::session_home_dirs(),
-    );
+    let homes = super::session_home_dirs();
+    let denied = super::session_root_denied(&root, &namespace, registry_root.as_deref(), &homes);
     if denied.is_some()
         || !super::session_root_authorized(&root, &namespace, registry_root.as_deref(), true)
     {
@@ -235,6 +278,18 @@ pub(crate) async fn handle_session_event_at(
     );
     let excerpt = ev.excerpt.as_deref().map(|e| cut(e, EXCERPT_MAX_CHARS));
     let mut did = Outcome::default();
+    if matches!(kind, SessionEventKind::End | SessionEventKind::Compact) {
+        match session_authorized_for_mutation(&store, &namespace, &root, session).await {
+            Ok(true) => {}
+            Ok(false) => return reply(vec![], Some("session not evidenced in reporting folder")),
+            Err(e) => {
+                let mut out = reply(vec![], None);
+                out["ok"] = json!(false);
+                out["error"] = json!(e);
+                return out;
+            }
+        }
+    }
     match kind {
         SessionEventKind::Start => {
             if let Some(old) = ev
@@ -281,9 +336,11 @@ pub(crate) async fn handle_session_event_at(
     did.into_reply()
 }
 
-/// Start replacing `old`: with `replaced_ended` the old session's end runs
-/// first (its handoff, no excerpt), then the claims that end closed move to
-/// `new`, and the folder's session file follows.
+/// Start replacing `old`: only claims the daemon already recorded as ended
+/// by `old`'s own session (within the grace) move to `new`. A successor's
+/// `replaced_ended` assertion is not proof of that end — manufacturing an end
+/// here would let any start steal a live claim (#672 P1-1). The real end
+/// event is the only authority that closes claims.
 #[allow(clippy::too_many_arguments)]
 async fn replace_session(
     store: &Arc<dyn VectorStore>,
@@ -292,19 +349,10 @@ async fn replace_session(
     old: &str,
     new: &str,
     reason: &str,
-    ev: &SessionEvent,
+    _ev: &SessionEvent,
     now: i64,
     did: &mut Outcome,
 ) {
-    if ev.replaced_ended {
-        let paths = looked_up_paths(root, old);
-        let handoff = Handoff {
-            reason,
-            excerpt: None,
-            paths: &paths,
-        };
-        end_session(store, namespace, old, &handoff, now, did).await;
-    }
     let (moved, elsewhere) =
         hand_over_session(store, namespace, root, old, new, reason, now, did).await;
     if moved.is_empty() && elsewhere.is_empty() {
@@ -314,7 +362,9 @@ async fn replace_session(
     // Another folder's session file may still map `old` to a claim that
     // moved: a refresh there drops that stale entry. It adds none for `new`,
     // whose session file is the start folder's. A folder with no session
-    // file gets none.
+    // file gets none. Only refresh folders the namespace owns (#680).
+    let registry_root = super::registry_project_root(store, namespace).await;
+    let homes = super::session_home_dirs();
     for folder in &elsewhere {
         let other = Path::new(folder);
         if !other
@@ -322,6 +372,17 @@ async fn replace_session(
             .join("active_session.json")
             .is_file()
         {
+            continue;
+        }
+        let denied = super::session_root_denied(other, namespace, registry_root.as_deref(), &homes);
+        if denied.is_some()
+            || !super::session_root_authorized(other, namespace, registry_root.as_deref(), true)
+        {
+            tracing::warn!(
+                folder = %folder,
+                namespace = %namespace,
+                "handover sweep skipped session file in folder not authorized for namespace"
+            );
             continue;
         }
         super::refresh_active_session_file(store, other, namespace, &golden, None, None).await;
@@ -1388,15 +1449,15 @@ mod tests {
     }
 
     /// The handover sweep is claim-wide: a claim recorded in a folder outside
-    /// the configured set still moves, and that folder's session file is
-    /// refreshed. Pins today's unbounded behavior; validating the folder
-    /// before writing is the separate P2 issue on this sweep.
+    /// the configured set still moves. The folder's session file is refreshed
+    /// only when the folder is authorized for the namespace (#680); an
+    /// unconfigured folder is left untouched.
     #[tokio::test]
     async fn the_handover_sweep_is_unbounded_across_recorded_folders() {
         let f = fixture().await;
         let unconfigured = tempfile::tempdir().unwrap();
         let folder = unconfigured.path().to_string_lossy().into_owned();
-        // No root marker and no git checkout: nothing configures this folder.
+        // No root marker and no git checkout: nothing authorizes this folder.
         let ns_dir = unconfigured.path().join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
         std::fs::write(
@@ -1421,8 +1482,8 @@ mod tests {
             "the claim moves whatever folder it recorded"
         );
         assert!(
-            session_entry(unconfigured.path(), "ses-a").is_none(),
-            "the recorded folder's session file is refreshed, unbounded"
+            session_entry(unconfigured.path(), "ses-a").is_some(),
+            "an unauthorized folder's session file is not refreshed"
         );
     }
 
@@ -1558,8 +1619,10 @@ mod tests {
         assert_eq!(resolved("ses-b"), None, "another window holds nothing");
     }
 
+    /// Regression (#672 P1-1): a successor's `replaced_ended` assertion is not
+    /// proof the holder session ended. A live, never-ended claim must not move.
     #[tokio::test]
-    async fn a_start_with_replaced_ended_writes_the_old_handoff_first() {
+    async fn replaced_ended_does_not_manufacture_an_end_or_move_a_live_claim() {
         let f = fixture().await;
         seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
         let mut ev = event("start", "ses-c", &f.root());
@@ -1568,15 +1631,16 @@ mod tests {
         ev["reason"] = json!("clear");
         send(&f, ev, NOW + 5).await;
         let task = task_of(&f.store, "t-1").await;
-        let notes = notes(&task);
-        let handoff = notes.iter().position(|n| n.starts_with("handoff (clear, "));
-        let replaced = notes
-            .iter()
-            .position(|n| n == "session ses-a replaced by ses-c (clear)");
-        assert!(handoff.is_some() && handoff < replaced, "{notes:?}");
         let c = claim::read_claim(&task).unwrap();
-        assert_eq!(c.holder.session_id, "ses-c");
-        assert!(c.ended.is_none());
+        assert_eq!(
+            c.holder.session_id, "ses-a",
+            "live claim must not move on successor assertion alone"
+        );
+        assert!(c.ended.is_none(), "no manufactured end record");
+        assert!(
+            !notes(&task).iter().any(|n| n.contains("replaced by ses-c")),
+            "no handover note"
+        );
     }
 
     #[tokio::test]

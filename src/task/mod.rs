@@ -7564,6 +7564,18 @@ pub async fn handle_task_update(
                 // retained claim from the session that blocked the task so the
                 // resuming caller can take ownership immediately.
                 if from_blocked {
+                    // Defense in depth (#672 F4 / #678): never clear a live claim
+                    // held by another session, even if the earlier gate was bypassed.
+                    let now_ts = chrono::Utc::now().timestamp();
+                    let task_val = task
+                        .payload
+                        .metadata
+                        .get("task")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    if let Some(msg) = claim::refuse_non_holder(&task_val, Some(&session), now_ts) {
+                        return format!("ERROR: {msg}");
+                    }
                     task = match apply(&task, Status::Open, &ctx) {
                         Ok(moved) => moved,
                         Err(e) => return format!("ERROR: {}", e),
@@ -18096,8 +18108,9 @@ exit 0
         );
     }
 
-    /// A blocked row is unblocked and then claimed: the move to in_progress
-    /// never re-activates it under the claim of whoever blocked it.
+    /// Blocked -> in_progress requires the resolution note. A live claim held
+    /// by another session is not cleared (#672 F4 / #678); the holder can still
+    /// unblock their own task and reclaim it.
     #[tokio::test]
     async fn task_update_blocked_to_in_progress_claims_for_the_caller() {
         let store = store_with_namespace("MyProj").await;
@@ -18113,22 +18126,13 @@ exit 0
             store.clone(),
         )
         .await;
-        assert!(!blocked.starts_with("ERROR"), "{blocked}");
+        assert!(
+            !blocked.starts_with("ERROR"),
+            "blocked transition must not be an error"
+        );
 
-        // Without the resolution note the unblock is refused: it is the
-        // reason the machine records for leaving blocked.
-        let refused = handle_task_update(
-            json!({
-                "namespace": "MyProj", "id": id, "status": "in_progress",
-                "session_id": "ses_new"
-            }),
-            emb(),
-            store.clone(),
-        )
-        .await;
-        assert!(refused.contains("requires a non-empty reason"), "{refused}");
-
-        let reply = handle_task_update(
+        // A different session cannot steal a live-held blocked task.
+        let stolen = handle_task_update(
             json!({
                 "namespace": "MyProj", "id": id, "status": "in_progress",
                 "note": "dependency resolved", "session_id": "ses_new"
@@ -18137,12 +18141,53 @@ exit 0
             store.clone(),
         )
         .await;
-        assert!(!reply.starts_with("ERROR"), "{reply}");
+        assert!(
+            stolen.contains("is held by"),
+            "refusal must name the holder"
+        );
+        assert!(
+            stolen.contains("ses_old"),
+            "refusal must name the holding session id"
+        );
+
+        // Without the resolution note the unblock is refused: it is the
+        // reason the machine records for leaving blocked.
+        let refused = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "session_id": "ses_old"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            refused.contains("requires a non-empty reason"),
+            "unblock without a reason must be refused"
+        );
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj", "id": id, "status": "in_progress",
+                "note": "dependency resolved", "session_id": "ses_old"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "unblock must not be an error");
         let (task, _) = load_task(&store, "MyProj", &id).await.unwrap();
         assert_eq!(task.status(), Status::InProgress);
-        assert_eq!(task.claim_fields().session_id, Some("ses_new"), "{task:?}");
+        assert_eq!(
+            task.claim_fields().session_id,
+            Some("ses_old"),
+            "the holder keeps the claim"
+        );
         let claim = task.payload.metadata["task"]["claim"].clone();
-        assert_eq!(claim["holder"]["session_id"], "ses_new", "{claim}");
+        assert_eq!(
+            claim["holder"]["session_id"], "ses_old",
+            "the claim holder is the session that unblocked"
+        );
     }
 
     #[test]
@@ -18821,6 +18866,22 @@ exit 0
             ["Owner: decided to keep the old wire format", SLOW_CI_RULING],
             "{read}"
         );
+
+        // Child-direction disjunct (#697 C-N1): reading from the parent
+        // surfaces a child's ruling.
+        let read_parent: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": parent, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            ruling_notes(&read_parent),
+            ["Owner: decided to keep the old wire format"],
+            "parent should see child ruling"
+        );
     }
 
     /// Only the last 14 days count, a note stamped in the future does not,
@@ -18838,7 +18899,8 @@ exit 0
         .unwrap();
         assert_eq!(ruling_notes(&empty), Vec::<String>::new(), "{empty}");
 
-        for day in 1..=6 {
+        // Out of timestamp order so truncate-before-sort would diverge (#697).
+        for day in [6, 1, 4, 2, 5, 3] {
             add_dated_note(
                 &store,
                 &a,
@@ -18855,6 +18917,65 @@ exit 0
             .map(|day| format!("Owner: decided rule {day}; {SLOW_CI_RULING}"))
             .collect();
         assert_eq!(ruling_notes(&read), expected, "{read}");
+    }
+
+    /// Retired related task rows are excluded from related_rulings (#697).
+    #[tokio::test]
+    async fn related_rulings_skip_retired_tasks() {
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let retired = create_related_task(&store, "retired", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &retired, "Owner: decided stale thing", 1).await;
+        let (vector, mut payload) = store.get("MyProj", &retired).await.unwrap().unwrap();
+        payload.metadata["valid_to"] = json!(1);
+        store
+            .upsert("MyProj", &retired, vector, payload)
+            .await
+            .unwrap();
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            ruling_notes(&read),
+            Vec::<String>::new(),
+            "a reader with no related ruling sees none"
+        );
+    }
+
+    /// A refused claim must not carry related_rulings (#697).
+    #[tokio::test]
+    async fn refused_claim_has_no_related_rulings() {
+        let store = store_with_namespace("MyProj").await;
+        let a = create_related_task(&store, "a", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&store, "b", json!({ "labels": ["y"] })).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let claimed: Value = serde_json::from_str(
+            &handle_task_claim(
+                json!({"id": b, "namespace":"MyProj","session_id":"ses-a","assignee":"a"}),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(claimed.get("error"), None, "the first claim must succeed");
+        let refused = handle_task_claim(
+            json!({"id": b, "namespace":"MyProj","session_id":"ses-b","assignee":"b"}),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            refused.starts_with("ERROR:"),
+            "the second claim must be refused"
+        );
+        assert!(
+            !refused.contains("related_rulings"),
+            "refused claim must not carry related_rulings"
+        );
     }
 
     /// Archived task rows are skipped and a blank label relates nothing; a
@@ -19939,7 +20060,10 @@ exit 0
         )
         .await;
         let task = stored_task(&store, &without).await;
-        assert_eq!(task["status"], "in_progress", "{reply} {task}");
+        assert_eq!(
+            task["status"], "in_progress",
+            "status must be in_progress after a sessionless update"
+        );
         assert_eq!(task["assignee"], "agent-v");
         let read = read_task(&store, &without).await;
         assert!(read["claim"]["holder"].is_null(), "{read}");
