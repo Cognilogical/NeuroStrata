@@ -84,6 +84,8 @@ fn ends_with_punct(raw: &str) -> bool {
 }
 
 /// Byte spans `(start, end, raw)` of whitespace-delimited tokens, in order.
+/// These are byte coordinates into `text` exactly as passed: nothing here
+/// normalizes the input or remaps offsets.
 fn token_spans(text: &str) -> Vec<(usize, usize, &str)> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
@@ -150,6 +152,9 @@ fn char_index_by_byte(text: &str) -> Vec<usize> {
 ///   - end of input
 /// All candidates are review-only (`review_only = true`) and carry exact
 /// character offsets into the original text plus extractor provenance.
+/// Contract: offsets index `text` exactly as passed (Unicode scalar indices).
+/// A caller whose model pipeline normalizes text before extraction owns the
+/// mapping back; this function never sees or undoes that normalization.
 pub fn extract_candidates(text: &str) -> Vec<GlinerCandidate> {
     let mut candidates = Vec::new();
     let tokens = token_spans(text);
@@ -358,8 +363,14 @@ fn decode_gliner_outputs(
             }
             Some(spans)
         }
-        // [1, num_spans, num_labels] span classification
-        [1, s, l] if *l == num_labels && num_labels > 0 => {
+        // [1, num_spans, num_labels] span classification. The span dimension
+        // is the number of token windows for THIS input, so a tensor from a
+        // different input (or a truncated export) is rejected rather than
+        // decoded against the wrong windows and stamped with trusted
+        // provenance.
+        [1, s, l]
+            if *l == num_labels && num_labels > 0 && *s == num_tokens * (num_tokens + 1) / 2 =>
+        {
             let spans_count = *s;
             // Infer span enumeration over token windows in row-major (start, width) order.
             let mut spans = Vec::new();
@@ -1222,6 +1233,55 @@ mod tests {
         assert!(cands[0].review_only);
         assert!(cands[0].score > 0.7 && cands[0].score < 0.75);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The span arm's row count must equal the triangular window count of the
+    /// tokenized input. A shorter tensor used to decode partially because the
+    /// enumeration stopped as soon as it hit the supplied row count.
+    #[test]
+    fn span_arm_requires_triangular_window_count() {
+        let num_tokens = 3usize;
+        let num_labels = 2usize;
+        let expected = num_tokens * (num_tokens + 1) / 2; // 6
+
+        let data = vec![0.0f32; expected * num_labels];
+        assert!(
+            decode_gliner_outputs(
+                &[1, expected, num_labels],
+                &data,
+                num_tokens,
+                num_labels,
+                0.5
+            )
+            .is_some(),
+            "a tensor with one row per token window must decode"
+        );
+
+        let short = vec![0.0f32; (expected - 1) * num_labels];
+        assert!(
+            decode_gliner_outputs(
+                &[1, expected - 1, num_labels],
+                &short,
+                num_tokens,
+                num_labels,
+                0.5
+            )
+            .is_none(),
+            "a truncated span dimension must not decode"
+        );
+
+        let long = vec![0.0f32; (expected + 1) * num_labels];
+        assert!(
+            decode_gliner_outputs(
+                &[1, expected + 1, num_labels],
+                &long,
+                num_tokens,
+                num_labels,
+                0.5
+            )
+            .is_none(),
+            "an oversized span dimension must not decode"
+        );
     }
 
     #[test]
