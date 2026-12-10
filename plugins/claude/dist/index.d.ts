@@ -256,11 +256,6 @@ export interface SessionEventBody {
     /** Only the daemon's recall epoch starts over; nothing else is applied. */
     recall_only?: boolean;
 }
-/** A report that starts the session's recall epoch over on the daemon. */
-export declare function sessionEventResetsRecall(body: {
-    kind?: string;
-    reason?: string;
-}): boolean;
 /** A hook must finish within the harness budget even when the daemon hangs. */
 export declare const SESSION_EVENT_TIMEOUT_MS = 1500;
 /** Reports kept for a retry, oldest dropped first. */
@@ -302,7 +297,7 @@ export declare class NeuroStrataMCPClient {
      *  call; set once a report could not be delivered. */
     private pendingRoot;
     /** Lifecycle reports that empty the context, sent but not answered yet. */
-    private resetReportsInFlight;
+    private reportsInFlight;
     /** Daemon memory advisory captured on the last errored tool call, drained by
      *  the plugin's execute.after handler so the agent sees it as a suffix line
      *  rather than an opaque throw. Cleared on every callTool. */
@@ -323,9 +318,9 @@ export declare class NeuroStrataMCPClient {
     postSessionEvent(body: SessionEventBody): Promise<SessionEventResult>;
     /**
      * Whether the daemon may not know yet that the context was emptied: a
-     * report is still queued after a retry, or one that empties the context
-     * is in flight. A file touch is then sent stateless, so nothing is held
-     * back on the strength of the old epoch.
+     * report is still queued after a retry, or one is in flight. A file
+     * touch is then sent stateless, so nothing is held back on the strength
+     * of the old epoch.
      */
     recallEpochUnsure(): Promise<boolean>;
     private postSessionEventOnce;
@@ -830,18 +825,21 @@ export declare function prefetchMemoriesForFile(namespace: string, filePath: str
 }): Promise<string[]>;
 /** The recall block of a file touch: one section per file with snippets. */
 export declare function formatFileTouchRecallBlocks(recalls: FileRecall[]): string;
+type RecallRef = Pick<FileRecall, 'path' | 'request'>;
 /**
- * Mark a prefetch as delivered: its memories were handed to the caller, so the
- * dedup state stays and a later touch of the same file does not re-inject
- * them.
+ * Mark recalls as delivered: their memories were handed to the caller, so
+ * the dedup state stays and a later touch of the same file does not
+ * re-inject them. A pending touch the guard allowed is settled with the
+ * session's next touch.
  */
-export declare function confirmPrefetchDelivery(namespace: string, filePath: string, request?: string): void;
+export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): void;
 /**
- * Give back the memories a prefetch recorded as sent when its recall was
- * never delivered (the guard denied the edit), so the allowed retry still
- * sees the governing rules.
+ * Give back what recalls recorded as sent when they were never delivered
+ * (the guard denied the edit), so the allowed retry still sees the
+ * governing rules. By request: another call's record of the same rule
+ * stays.
  */
-export declare function restorePrefetchDelivery(namespace: string, filePath: string, request?: string): Promise<void>;
+export declare function restorePrefetchDelivery(namespace: string, recalls: RecallRef[]): Promise<void>;
 export declare function formatFileTouchRecallBlock(filePath: string, snippets: string[]): string;
 export declare const SUBAGENT_CONTEXT_MARKER = "### NeuroStrata Task & Graph Context";
 export declare function isReadOnlySubagentAgent(agentId?: string | null): boolean;
