@@ -204,6 +204,16 @@ theorem no_session_may_change_status :
   intro hasClaimObject relation state
   cases hasClaimObject <;> cases relation <;> cases state <;> rfl
 
+/-- For a live claim held by another session, the only ways a caller still
+passes are having no session or no claim object: the session-less clause is a
+recorded trust assumption, not a holder check. -/
+theorem live_holder_other_session_needs_no_session_or_object :
+    ∀ (callerHasSession hasClaimObject : Bool),
+      mayChangeStatus callerHasSession hasClaimObject .other .live = true ↔
+        (!callerHasSession || !hasClaimObject) := by
+  intro callerHasSession hasClaimObject
+  cases callerHasSession <;> cases hasClaimObject <;> simp
+
 /-- On a live claim object, a caller with a session changes the status only
 when it is the holder's session (or the row has no holder). -/
 theorem only_holder_session_changes_a_live_claimed_status :

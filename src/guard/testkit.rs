@@ -12,7 +12,7 @@ use crate::traits::{
     UpsertReport, VectorStore,
 };
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -57,6 +57,11 @@ pub struct MockStore {
     /// The namespaced graph body `export_graph` returns. Handler tests seed a
     /// global/other fixture and assert the route's own namespace filter.
     export_graph: Mutex<serde_json::Value>,
+    /// The pinned generation set `active_generations` reports by default.
+    active_generations: Mutex<HashSet<u64>>,
+    /// Optional scripted answers consumed one per `active_generations` call,
+    /// so tests can model an ingest publication racing a pinned read.
+    active_generations_sequence: Mutex<std::collections::VecDeque<HashSet<u64>>>,
 }
 
 impl MockStore {
@@ -72,7 +77,23 @@ impl MockStore {
             list_calls: AtomicUsize::new(0),
             delete_calls: AtomicUsize::new(0),
             export_graph: Mutex::new(serde_json::json!({"nodes": [], "links": []})),
+            active_generations: Mutex::new(HashSet::new()),
+            active_generations_sequence: Mutex::new(std::collections::VecDeque::new()),
         }
+    }
+
+    /// Pin the generation set `active_generations` reports.
+    pub fn set_active_generations(&self, active: HashSet<u64>) {
+        *self.active_generations.lock().expect("mock store lock") = active;
+    }
+
+    /// Script successive `active_generations` answers; the pinned set answers
+    /// once the script is exhausted.
+    pub fn set_active_generations_sequence(&self, sequence: Vec<HashSet<u64>>) {
+        *self
+            .active_generations_sequence
+            .lock()
+            .expect("mock store lock") = sequence.into();
     }
 
     /// The number of `list_namespaces` calls this store has served.
@@ -418,6 +439,22 @@ impl VectorStore for MockStore {
 
     async fn relocate(&self, _id: &str, _from: &str, _to: &str) -> Result<RelocateOutcome> {
         Ok(RelocateOutcome::SameNamespace)
+    }
+
+    async fn active_generations(&self, _namespace: &str) -> Result<HashSet<u64>> {
+        if let Some(scripted) = self
+            .active_generations_sequence
+            .lock()
+            .expect("mock store lock")
+            .pop_front()
+        {
+            return Ok(scripted);
+        }
+        Ok(self
+            .active_generations
+            .lock()
+            .expect("mock store lock")
+            .clone())
     }
 
     async fn list_namespaces(&self) -> Result<Vec<String>> {

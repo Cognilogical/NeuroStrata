@@ -92,7 +92,7 @@ struct ScopeState {
 }
 
 impl ScopeState {
-    fn remember(&mut self, request: &str, what: Request) {
+    fn remember(&mut self, request: &str, what: Request, settle: Duration) {
         self.requests
             .insert(request.to_string(), (what, Instant::now()));
         while self.requests.len() > MAX_REQUESTS {
@@ -104,22 +104,40 @@ impl ScopeState {
             else {
                 break;
             };
-            self.drop_request(&oldest);
+            self.drop_request(&oldest, settle);
         }
     }
 
-    /// Drops a request past retention: what it recorded stays, settled.
-    fn drop_request(&mut self, request: &str) {
-        let Some((Request::Recorded(keys, _), _)) = self.requests.remove(request) else {
+    /// Drops a request past retention or eviction: a settled request's record
+    /// stays delivered, while a still-pending one is taken back rather than
+    /// turned into a settled `None` holder it can never give back (#702):
+    /// the key is sent again, as every other bound in this design fails. A
+    /// pending request past the settle window already counts as delivered
+    /// (#716): taking its keys back would resend them.
+    fn drop_request(&mut self, request: &str, settle: Duration) {
+        let Some((Request::Recorded(keys, pending), at)) = self.requests.remove(request) else {
             return;
         };
+        let unsettled = pending && at.elapsed() < settle;
         let held = Some(request.to_string());
+        let mut emptied = Vec::new();
         for k in keys {
-            if let Some(holders) = self.delivered.get_mut(&k) {
-                if holders.remove(&held) {
-                    holders.insert(None);
-                }
+            let Some(holders) = self.delivered.get_mut(&k) else {
+                continue;
+            };
+            if !holders.remove(&held) {
+                continue;
             }
+            if unsettled {
+                if holders.is_empty() {
+                    emptied.push(k);
+                }
+            } else {
+                holders.insert(None);
+            }
+        }
+        for k in emptied {
+            self.delivered.remove(&k);
         }
     }
 
@@ -137,7 +155,7 @@ impl ScopeState {
         }
     }
 
-    fn prune_requests(&mut self, retention: Duration) {
+    fn prune_requests(&mut self, retention: Duration, settle: Duration) {
         let old: Vec<String> = self
             .requests
             .iter()
@@ -145,7 +163,7 @@ impl ScopeState {
             .map(|(r, _)| r.clone())
             .collect();
         for r in old {
-            self.drop_request(&r);
+            self.drop_request(&r, settle);
         }
     }
 
@@ -204,10 +222,10 @@ impl Inner {
             }
         }
         self.order.push_back(scope.clone());
-        let retention = self.retention;
+        let (retention, settle) = (self.retention, self.settle);
         let state = self.scopes.entry(scope.clone()).or_default();
         state.last_used = Some(Instant::now());
-        state.prune_requests(retention);
+        state.prune_requests(retention, settle);
         state
     }
 
@@ -368,6 +386,7 @@ impl DeliveredLedger {
         keys: &[String],
     ) {
         let mut inner = self.lock();
+        let settle = inner.settle;
         let state = inner.touch(scope);
         if epoch.is_some_and(|e| e != state.epoch) {
             return;
@@ -386,7 +405,7 @@ impl DeliveredLedger {
                 }
                 None => {}
             }
-            state.remember(request, Request::Recorded(keys.to_vec(), pending));
+            state.remember(request, Request::Recorded(keys.to_vec(), pending), settle);
         }
         let holder = request.map(String::from);
         for k in keys {
@@ -403,15 +422,16 @@ impl DeliveredLedger {
     /// it has not finished yet, make it record nothing.
     pub fn forget_request(&self, scope: &SessionScope, request: &str) {
         let mut inner = self.lock();
+        let settle = inner.settle;
         let state = inner.touch(scope);
         match state.requests.get(request) {
             Some((Request::Recorded(keys, _), _)) => {
                 let keys = keys.clone();
                 state.give_back(request, &keys);
-                state.remember(request, Request::GivenUp);
+                state.remember(request, Request::GivenUp, settle);
             }
             Some((Request::GivenUp, _)) => {}
-            None => state.remember(request, Request::GivenUp),
+            None => state.remember(request, Request::GivenUp, settle),
         }
     }
 }
@@ -602,6 +622,88 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         l.record(&s, Some(e), Some("new"), false, &keys("x#b"));
         assert!(l.is_delivered(&s, "r#a"));
+    }
+
+    /// Eviction past the request cap keeps a settled request's keys, but a
+    /// still-pending evicted request's keys are sent again instead of
+    /// silently reading as settled (#702 A-N1).
+    #[test]
+    fn evicting_a_request_keeps_settled_keys_and_reopens_pending_ones() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        l.record(&s, Some(e), Some("settled"), false, &keys("s#done"));
+        l.record(&s, Some(e), Some("pending"), true, &keys("p#held"));
+        for n in 0..MAX_REQUESTS {
+            l.record(
+                &s,
+                Some(e),
+                Some(&format!("r{n}")),
+                false,
+                &keys(&format!("x#{n}")),
+            );
+        }
+        assert!(
+            l.is_delivered(&s, "s#done"),
+            "a settled record stays delivered"
+        );
+        assert!(
+            !l.is_delivered(&s, "p#held"),
+            "an evicted pending request must not read as settled"
+        );
+    }
+
+    /// The settle window is a non-zero duration: a pending request is held
+    /// back inside it and counted once it expires. Pins SETTLE_AFTER itself
+    /// so a mutation of the constant is caught too (#705 C-N2).
+    #[test]
+    fn a_pending_request_counts_once_the_settle_window_expires() {
+        assert_eq!(SETTLE_AFTER, Duration::from_secs(60));
+        let window = Duration::from_millis(20);
+        let l = DeliveredLedger::with_timing(8, SESSION_IDLE_EXPIRY, window, REQUEST_RETENTION);
+        let s = scope("s1", None);
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+        l.record(&s, Some(e), Some("edit"), true, &keys("r#a"));
+        assert!(!l.is_delivered(&s, "r#a"), "held back inside the window");
+        std::thread::sleep(window + Duration::from_millis(20));
+        assert!(l.is_delivered(&s, "r#a"), "counted once the window expired");
+    }
+
+    /// A pending request dropped after its settle window keeps its keys:
+    /// they already count as delivered, so reopening them would resend. One
+    /// dropped inside the window is reopened: the guard may still deny it
+    /// (#716, #702).
+    #[test]
+    fn a_dropped_pending_request_keeps_settled_keys_and_reopens_unexpired_ones() {
+        let window = Duration::from_millis(20);
+        let l =
+            DeliveredLedger::with_timing(8, SESSION_IDLE_EXPIRY, window, Duration::from_millis(1));
+        let s = scope("s1", None);
+        let e = l.begin_epoch(&s, EpochStart::Startup);
+
+        // Inside the settle window: the key is held back, then reopened when
+        // the request is dropped past retention.
+        l.record(&s, Some(e), Some("edit"), true, &keys("p#held"));
+        assert!(!l.is_delivered(&s, "p#held"), "held back inside the window");
+        std::thread::sleep(Duration::from_millis(5));
+        l.record(&s, Some(e), Some("next"), false, &keys("x#b"));
+        assert!(
+            !l.is_delivered(&s, "p#held"),
+            "an unexpired pending request is reopened, not read as settled"
+        );
+
+        // Past the settle window: the key already counts, so dropping the
+        // request must not take it back.
+        l.record(&s, Some(e), Some("edit2"), true, &keys("p#settled"));
+        std::thread::sleep(window + Duration::from_millis(20));
+        assert!(
+            l.is_delivered(&s, "p#settled"),
+            "counted once the window expired"
+        );
+        l.record(&s, Some(e), Some("next2"), false, &keys("y#c"));
+        assert!(
+            l.is_delivered(&s, "p#settled"),
+            "a dropped settled request keeps its key"
+        );
     }
 
     /// A scope evicted and opened again gets an epoch never used before, so
