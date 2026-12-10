@@ -136,6 +136,12 @@ impl GuardEventLog {
                 // unrelated row that happens to share the id).
                 match ctx.store.get(namespace, &quarantine_id).await {
                     Ok(Some((_id, found_row))) => {
+                        // The quarantine id is deterministic, so a row there
+                        // may be an earlier retry's -- or a collision. Ack only
+                        // when every field, including the found call's own
+                        // details, is the same quarantine; a stale or partial
+                        // row with these routing fields must not be acked as
+                        // the prior one (#714).
                         let same = found_row.memory_type == GUARD_EVENT_QUARANTINE_TYPE
                             && found_row.metadata.get("conflicted_id")
                                 == payload.metadata.get("conflicted_id")
@@ -143,7 +149,17 @@ impl GuardEventLog {
                                 == payload.metadata.get("generation")
                             && found_row.metadata.get("seq") == payload.metadata.get("seq")
                             && found_row.metadata.get("namespace")
-                                == payload.metadata.get("namespace");
+                                == payload.metadata.get("namespace")
+                            && found_row.metadata.get("found_trace_id")
+                                == payload.metadata.get("found_trace_id")
+                            && found_row.metadata.get("found_action_type")
+                                == payload.metadata.get("found_action_type")
+                            && found_row.metadata.get("found_payload_hash")
+                                == payload.metadata.get("found_payload_hash")
+                            && found_row.metadata.get("found_verdict")
+                                == payload.metadata.get("found_verdict")
+                            && found_row.metadata.get("found_rule_ids_triggered")
+                                == payload.metadata.get("found_rule_ids_triggered");
                         if same {
                             Ok(())
                         } else {
@@ -1294,5 +1310,137 @@ mod tests {
             .await;
         assert!(result.is_err(), "a mismatched namespace is refused");
         assert_eq!(store.upsert_calls(), 0, "and nothing is written");
+    }
+
+    /// The quarantine id is deterministic, so the retry's read-back can land
+    /// on a stale or partial row. When its routing fields agree but the found
+    /// call's details do not, it is a collision, not the prior quarantine:
+    /// acking it would leave operators holding the wrong record (#714).
+    #[tokio::test]
+    async fn a_quarantine_id_held_by_a_row_with_other_found_details_is_not_acked() {
+        let (_dir, store) = scratch("quarantine-collision");
+        store
+            .init("collide")
+            .await
+            .expect("the namespace's table exists");
+        let delivery = audit_delivery(77, 21);
+        let durable_id = audit_id("collide", Some(delivery));
+        // The durable id holds a different call, so the delivery is poisoned
+        // and its quarantine append will collide with the planted row below.
+        store
+            .append_record(
+                "collide",
+                &durable_id,
+                vec![0.0; TEST_DIMENSIONS],
+                audit_payload(
+                    "collide",
+                    "the-wrong-call",
+                    "shell",
+                    1,
+                    "deny",
+                    &["rule.x".to_string()],
+                    1,
+                ),
+            )
+            .await
+            .expect("plant the colliding audit row");
+        let quarantine_id = "collide::guard_event_quarantine::77::21".to_string();
+        // Routing fields agree; found_trace_id names some other call, so this
+        // row is not the quarantine the retry is about to write.
+        let planted = MemoryPayload {
+            content: "a stale quarantine".to_string(),
+            user_id: SYSTEM_USER_ID.to_string(),
+            memory_type: GUARD_EVENT_QUARANTINE_TYPE.to_string(),
+            agent_name: Some("thalamic_bus".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "conflicted_id": durable_id,
+                "generation": 77,
+                "seq": 21,
+                "found_trace_id": "some-other-trace",
+                "found_action_type": "shell",
+                "found_payload_hash": 1,
+                "found_verdict": "deny",
+                "found_rule_ids_triggered": ["rule.x"],
+                "namespace": "collide",
+                "source": "thalamic_bus:guard_event_log",
+            }),
+        };
+        store
+            .append_record(
+                "collide",
+                &quarantine_id,
+                vec![0.0; TEST_DIMENSIONS],
+                planted.clone(),
+            )
+            .await
+            .expect("plant the stale quarantine row");
+
+        let refused = deliver(
+            &store,
+            "collide",
+            delivery,
+            &guarded("collide", "retry-trace"),
+            4242,
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "a quarantine-id collision is never acked as the prior quarantine"
+        );
+        let (_, row) = store
+            .get("collide", &quarantine_id)
+            .await
+            .expect("read the quarantine row")
+            .expect("the planted row survives");
+        assert_eq!(
+            row.content, planted.content,
+            "the stale row is never overwritten"
+        );
+        assert_eq!(
+            row.metadata["found_trace_id"],
+            json!("some-other-trace"),
+            "and its found-call details are untouched"
+        );
+    }
+
+    /// The other half of the comparison: a retry that finds the exact
+    /// quarantine it would write is the prior one and is acked, or a poisoned
+    /// durable entry would stay pending forever.
+    #[tokio::test]
+    async fn a_repeated_quarantine_of_the_same_mismatch_is_acked() {
+        let (_dir, store) = scratch("quarantine-repeat");
+        store
+            .init("repeated")
+            .await
+            .expect("the namespace's table exists");
+        let delivery = audit_delivery(77, 22);
+        let durable_id = audit_id("repeated", Some(delivery));
+        store
+            .append_record(
+                "repeated",
+                &durable_id,
+                vec![0.0; TEST_DIMENSIONS],
+                audit_payload(
+                    "repeated",
+                    "the-wrong-call",
+                    "shell",
+                    1,
+                    "deny",
+                    &["rule.x".to_string()],
+                    1,
+                ),
+            )
+            .await
+            .expect("plant the colliding audit row");
+        let pulse = guarded("repeated", "retry-trace");
+
+        deliver(&store, "repeated", delivery, &pulse, 4242)
+            .await
+            .expect("the mismatch is quarantined and acked");
+        deliver(&store, "repeated", delivery, &pulse, 4243)
+            .await
+            .expect("the identical quarantine is the prior one and is acked");
     }
 }

@@ -7759,21 +7759,32 @@ async fn get_snapshot_reading(
             }
         }
     }
-    if let (Some(all_memories), Some(active_generations)) = (
-        doctor_rows_vec.as_deref(),
-        doctor_active_generations.as_ref(),
-    ) {
-        let targets = crate::diagnostic::classify::classify_namespace_targets(
-            namespace,
-            all_memories,
-            active_generations,
-        );
+    // Only the target section needs the generation-bracketed rows. The rest
+    // of the doctor (hygiene upgrade, ontology/enrichment warnings, lifecycle
+    // delta) does not depend on generation classification, so an unstable
+    // bracket must skip its own section rather than the whole report (#714).
+    if trigger {
+        let all_memories = doctor_rows_vec.as_deref();
+        let targets = match (all_memories, doctor_active_generations.as_ref()) {
+            (Some(rows), Some(active_generations)) => {
+                crate::diagnostic::classify::classify_namespace_targets(
+                    namespace,
+                    rows,
+                    active_generations,
+                )
+            }
+            // No consistent row snapshot: skip the target section, keep the
+            // rest, and leave the doctor state unadvanced.
+            _ => Default::default(),
+        };
         let mut unqualified_ingested = 0usize;
-        for m in all_memories.iter() {
-            if m.payload.user_id == "auto-ingestor"
-                && !crate::parser::ingest::is_qualified(namespace, &m.id)
-            {
-                unqualified_ingested += 1;
+        if let Some(all_memories) = all_memories {
+            for m in all_memories.iter() {
+                if m.payload.user_id == "auto-ingestor"
+                    && !crate::parser::ingest::is_qualified(namespace, &m.id)
+                {
+                    unqualified_ingested += 1;
+                }
             }
         }
         let mut missing_samples = targets.orphaned_targets.clone();
@@ -7887,24 +7898,28 @@ async fn get_snapshot_reading(
             }
         }
         // Check if ingested symbol nodes predate the AST call-graph schema.
-        let symbol_count = all_memories
-            .iter()
-            .filter(|m| m.payload.user_id == "auto-ingestor" && m.payload.memory_type == "symbol")
-            .count();
-        let symbols_with_calls = all_memories
-            .iter()
-            .filter(|m| {
-                m.payload.user_id == "auto-ingestor"
-                    && m.payload.memory_type == "symbol"
-                    && m.payload.metadata.get("calls").is_some()
-            })
-            .count();
-        if symbol_count > 5 && symbols_with_calls == 0 {
-            let root_hint = inferred_root.as_deref().unwrap_or("<project_root>");
-            findings.push(format!(
-                "  UPGRADE ACTION (Code Graph): {} ingested symbols lack v{} AST call/import edges -> call neurostrata_ingest_directory (namespace: '{}', dir_path: '{}') followed by neurostrata_rebuild_communities and neurostrata_kge_train",
-                symbol_count, current_version, namespace, root_hint
-            ));
+        if let Some(all_memories) = all_memories {
+            let symbol_count = all_memories
+                .iter()
+                .filter(|m| {
+                    m.payload.user_id == "auto-ingestor" && m.payload.memory_type == "symbol"
+                })
+                .count();
+            let symbols_with_calls = all_memories
+                .iter()
+                .filter(|m| {
+                    m.payload.user_id == "auto-ingestor"
+                        && m.payload.memory_type == "symbol"
+                        && m.payload.metadata.get("calls").is_some()
+                })
+                .count();
+            if symbol_count > 5 && symbols_with_calls == 0 {
+                let root_hint = inferred_root.as_deref().unwrap_or("<project_root>");
+                findings.push(format!(
+                    "  UPGRADE ACTION (Code Graph): {} ingested symbols lack v{} AST call/import edges -> call neurostrata_ingest_directory (namespace: '{}', dir_path: '{}') followed by neurostrata_rebuild_communities and neurostrata_kge_train",
+                    symbol_count, current_version, namespace, root_hint
+                ));
+            }
         }
         if !findings.is_empty() {
             let mut report = String::from("DOCTOR REPORT:");
@@ -34058,6 +34073,10 @@ mod snapshot_narrow_read_tests {
         full_lists: AtomicUsize,
         fail_full_lists: std::sync::atomic::AtomicBool,
         fail_unqualified: std::sync::atomic::AtomicBool,
+        /// When set, every `active_generations` read alternates between two
+        /// sets, so the doctor's generation bracket never settles.
+        flip_generations: std::sync::atomic::AtomicBool,
+        generation_reads: AtomicUsize,
     }
     impl crate::traits::AsAny for CountingStore {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -34128,6 +34147,16 @@ mod snapshot_narrow_read_tests {
             }
             self.inner.list_unqualified_ingested(ns).await
         }
+        async fn active_generations(
+            &self,
+            ns: &str,
+        ) -> anyhow::Result<std::collections::HashSet<u64>> {
+            if self.flip_generations.load(Ordering::SeqCst) {
+                let read = self.generation_reads.fetch_add(1, Ordering::SeqCst);
+                return Ok(std::iter::once((read % 2) as u64).collect());
+            }
+            self.inner.active_generations(ns).await
+        }
         async fn get(
             &self,
             ns: &str,
@@ -34183,6 +34212,8 @@ mod snapshot_narrow_read_tests {
             full_lists: AtomicUsize::new(0),
             fail_full_lists: std::sync::atomic::AtomicBool::new(false),
             fail_unqualified: std::sync::atomic::AtomicBool::new(false),
+            flip_generations: std::sync::atomic::AtomicBool::new(false),
+            generation_reads: AtomicUsize::new(0),
         })
     }
 
@@ -34261,6 +34292,75 @@ mod snapshot_narrow_read_tests {
         let state = &registry.metadata["doctor_state"];
         assert_eq!(state["session_counter"], json!(20));
         assert_ne!(state["last_run_ts"], json!(last_run_ts), "the doctor ran");
+    }
+
+    /// When the generation bracket never settles, only the target section is
+    /// skipped: the rest of the doctor still runs and reports (here the
+    /// lifecycle delta and a failed enrichment state), and the doctor state is
+    /// left unadvanced so the next snapshot retries (#714).
+    #[tokio::test]
+    async fn an_unstable_generation_bracket_skips_only_the_target_section() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        // The 20th session triggers the doctor.
+        put_registry(&inner, 19, last_run_ts).await;
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        // An empty configured-wire list makes the lifecycle delta non-empty.
+        registry.metadata["doctor_state"]["configured_wires"] = json!([]);
+        registry.metadata["doctor_state"]["configured_fires_on"] = json!([]);
+        registry.metadata["enrichment_state"] = json!({ "state": "failed" });
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        store.flip_generations.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers although the generation bracket never settled");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("LIFECYCLE & HOOK DELTA"),
+            "a diagnostic that does not depend on generations still reports: {reply}"
+        );
+        assert!(
+            reply.contains("enrichment state: failed"),
+            "and so does the enrichment warning: {reply}"
+        );
+        assert!(
+            !reply.contains("declared targets matching nothing"),
+            "only the generation-dependent target section is skipped: {reply}"
+        );
+        assert_eq!(
+            store.generation_reads.load(Ordering::SeqCst),
+            16,
+            "eight bracketed attempts, two generation reads each"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(
+            state["session_counter"],
+            json!(19),
+            "the state is unadvanced"
+        );
+        assert_eq!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "not recorded as run"
+        );
+        assert_eq!(
+            state["last_run_version"],
+            json!("0.0.1"),
+            "the version is not advanced either"
+        );
     }
 
     /// Two worktrees keep one active generation each and share a bare id; the
