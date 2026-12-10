@@ -6420,7 +6420,13 @@ export default { handleHookEvent };
       [{ named: 'PreCompact', flags: ['HANDLERS', 'THROW'] }, {}, 0],
       [{ named: 'PostToolUse' }, {}, 0],
       [{ named: 'SubagentStop', flags: ['THROW'] }, {}, 0],
-      [{ named: 'Stop' }, ran, 0],
+      // The Claude runner enforces Stop's reply shape even on the stand-in
+      // path; the other runners pass the handler reply through.
+      [
+        { named: 'Stop' },
+        (harness) => (harness === 'claude' ? { continue: true } : ran),
+        0
+      ],
       [{ named: 'Stop', flags: ['THROW'] }, {}, 2],
       [{ copilot: 'preToolUse', flags: ['THROW'] }, 'top-level deny', 0],
       [{ named: 'PreToolUse', flags: ['THROW'] }, 'deny', 0],

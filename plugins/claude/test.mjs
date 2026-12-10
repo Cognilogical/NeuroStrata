@@ -1103,9 +1103,11 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
   }
 })
 
-test('Stop drops additionalContext from the handler reply and keeps its other fields', () => {
+test('Stop replies are normalized to the documented shape (no wake-up fields)', () => {
   // The shipped handler answers Stop with { continue: true }; a stub bundle
-  // that re-exports the real one stands in for a handler that returns a frame.
+  // that re-exports the real one stands in for a handler that returns a frame
+  // plus other fields a future handler might add. Only the user-facing
+  // systemMessage may pass; everything else, top-level or nested, is dropped.
   const root = canonicalTempDir('ns-claude-ws-stop-strip-')
   try {
     writeClaudeWorkingSetParent(root)
@@ -1123,31 +1125,76 @@ test('Stop drops additionalContext from the handler reply and keeps its other fi
         '  handleHookEvent: async () => ({',
         '    continue: true,',
         "    systemMessage: 'kept',",
+        '    suppressOutput: true,',
+        "    stopReason: 'handler stop',",
+        "    hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'WAKE', systemMessage: 'nested wake' }",
+        '  })',
+        '}'
+      ].join('\n')
+    )
+    const run = spawnSync(process.execPath, [join(runnerDir, 'cli-hook.mjs')], {
+      input: JSON.stringify({
+        hook_event_name: 'Stop',
+        session_id: 'ses-claude-gc',
+        cwd: root
+      }),
+      cwd: root,
+      env: { ...process.env, CLAUDE_PROJECT_DIR: root },
+      encoding: 'utf8',
+      timeout: 30000
+    })
+    assert.equal(run.status, 0, run.stderr)
+    assert.deepEqual(JSON.parse(run.stdout), {
+      continue: true,
+      systemMessage: 'kept'
+    })
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Stop replies are normalized in the stand-in bundle path too', () => {
+  // A bundle without working-set helpers takes the runner's stand-in path.
+  // Stop's reply shape is still the runner's contract, not the bundle's.
+  const root = canonicalTempDir('ns-claude-ws-stop-standin-')
+  try {
+    const runnerDir = join(root, 'runner')
+    mkdirSync(join(runnerDir, 'dist'), { recursive: true })
+    copyFileSync(RUNNER, join(runnerDir, 'cli-hook.mjs'))
+    writeFileSync(
+      join(runnerDir, 'dist', 'index.js'),
+      [
+        'export const initialize = async () => {}',
+        'export const readHarnessConfig = () => ({})',
+        'export const resolveHookProjectDir = () => process.env.CLAUDE_PROJECT_DIR',
+        'export const usableNamespace = (value) => value',
+        'export default {',
+        '  handleHookEvent: async () => ({',
+        '    continue: true,',
+        "    systemMessage: 'kept',",
+        "    decision: 'block',",
+        "    reason: 'WAKE',",
         "    hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'WAKE' }",
         '  })',
         '}'
       ].join('\n')
     )
-    const run = spawnSync(
-      process.execPath,
-      [join(runnerDir, 'cli-hook.mjs')],
-      {
-        input: JSON.stringify({
-          hook_event_name: 'Stop',
-          session_id: 'ses-claude-gc',
-          cwd: root
-        }),
-        cwd: root,
-        env: { ...process.env, CLAUDE_PROJECT_DIR: root },
-        encoding: 'utf8',
-        timeout: 30000
-      }
-    )
+    const run = spawnSync(process.execPath, [join(runnerDir, 'cli-hook.mjs')], {
+      input: JSON.stringify({
+        hook_event_name: 'Stop',
+        session_id: 'ses-claude-gc',
+        cwd: root
+      }),
+      cwd: root,
+      env: { ...process.env, CLAUDE_PROJECT_DIR: root },
+      encoding: 'utf8',
+      timeout: 30000
+    })
     assert.equal(run.status, 0, run.stderr)
     assert.deepEqual(JSON.parse(run.stdout), {
       continue: true,
-      systemMessage: 'kept',
-      hookSpecificOutput: { hookEventName: 'Stop' }
+      systemMessage: 'kept'
     })
   } finally {
     resetModuleState()

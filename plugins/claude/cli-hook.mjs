@@ -128,6 +128,22 @@ function noOpReply(name) {
   return {}
 }
 
+// Claude Code turns a Stop reply's context into a new model turn, so a Stop
+// reply must never carry a wake-up field. The shape is enforced here, not by
+// each handler: only the user-facing systemMessage survives a handler reply.
+// Everything else, top-level or nested (hookSpecificOutput, decision/reason,
+// stopReason), is dropped, in both the working-set and stand-in bundle paths.
+const STOP_REPLY_KEPT_FIELDS = ['systemMessage']
+function stopReply(reply) {
+  const out = { continue: true }
+  if (reply && typeof reply === 'object') {
+    for (const field of STOP_REPLY_KEPT_FIELDS) {
+      if (reply[field] !== undefined) out[field] = reply[field]
+    }
+  }
+  return out
+}
+
 async function contextReply(scope, name, nativeId) {
   const output = { hookSpecificOutput: { hookEventName: name } }
   if (!scope) return output
@@ -244,14 +260,17 @@ async function main() {
   })
   const handler =
     plugin.handleHookEvent ?? plugin.handleClaudeHookEvent ?? plugin
+  const name = eventName(event)
   // A bundle without working-set helpers keeps the plugin's own handling of
-  // the session events and PostToolUse.
+  // the session events and PostToolUse, but Stop's reply shape is the runner's
+  // contract, not the bundle's.
   if (!hasWorkingSet && typeof handler === 'function') {
-    const out = await handler(event)
-    await writeStdout(JSON.stringify(out))
+    const reply = await handler(event)
+    await writeStdout(
+      JSON.stringify(name === 'Stop' ? stopReply(reply) : reply)
+    )
     return
   }
-  const name = eventName(event)
   let out
   const lifecycleText =
     typeof mod.lifecycleHookStep === 'function'
@@ -300,22 +319,9 @@ async function main() {
         true
       )
     }
-    // Claude Code feeds Stop additionalContext back to the model as a new
-    // turn, so a frame sent here wakes the agent with no user message. The
-    // frame is not marked as sent, so the next tool call's reply carries it.
-    if (reply && typeof reply === 'object') {
-      out = { continue: true, ...reply }
-      if (out.hookSpecificOutput && typeof out.hookSpecificOutput === 'object') {
-        const { additionalContext: _ignored, ...rest } = out.hookSpecificOutput
-        if (Object.keys(rest).length > 0) {
-          out.hookSpecificOutput = rest
-        } else {
-          delete out.hookSpecificOutput
-        }
-      }
-    } else {
-      out = { continue: true }
-    }
+    // The frame is not marked as sent, so the next tool call's reply carries
+    // it; stopReply keeps this reply from waking the agent meanwhile.
+    out = stopReply(reply)
   } else if (name === 'SubagentStop') {
     out = await handler(event)
   } else {
