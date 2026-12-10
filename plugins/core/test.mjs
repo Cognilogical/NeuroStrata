@@ -178,6 +178,7 @@ import {
   extractToolName,
   currentSessionEpoch,
   incrementSessionEpoch,
+  resetSessionEpoch,
   extractTurnCandidates,
   postTurnCandidates,
   extractConceptualBridges,
@@ -343,8 +344,8 @@ function createMockDaemonServer({
                       : oldPlanner
                         ? { items: [] }
                         : ledger
-                        ? mockLedgerReply(ledger, args, bodyFor)
-                        : fileTouchReply(args, bodyFor)
+                          ? mockLedgerReply(ledger, args, bodyFor)
+                          : fileTouchReply(args, bodyFor)
                   )
                 }
               ]
@@ -1785,6 +1786,61 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('drops an unconfirmed pending delivery when the session epoch resets', async () => {
+    const { server } = await touchDaemon({ ledger: new Map() })
+    try {
+      await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1'
+      })
+      assert.equal(pendingPrefetchCountForTesting(), 1)
+      // Nothing confirms it: the entry must not outlive its epoch.
+      incrementSessionEpoch('s1')
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('drops only the resetting session', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [a] = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      const [b] = await prefetchMemoriesForFiles('pref-ns', ['src/b.ts'], {
+        sessionId: 's2'
+      })
+      assert.equal(pendingPrefetchCountForTesting(), 2)
+      incrementSessionEpoch('s1')
+      assert.equal(pendingPrefetchCountForTesting(), 1, 's2 kept')
+      // s1's entry is gone: a denied edit of it has nothing to give back.
+      const calls = counters.contextPlanArgs.length
+      await restorePrefetchDelivery('pref-ns', [a])
+      assert.equal(counters.contextPlanArgs.length, calls)
+      // s2's entry survives: its denied edit still gives the request back.
+      await restorePrefetchDelivery('pref-ns', [b])
+      const back = counters.contextPlanArgs.at(-1)
+      assert.equal(back.session_id, 's2')
+      assert.deepEqual(back.forget_request, [b.request])
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+      // The same scoping holds for an explicit session reset.
+      await prefetchMemoriesForFiles('pref-ns', ['src/c.ts'], {
+        sessionId: 's3'
+      })
+      await prefetchMemoriesForFiles('pref-ns', ['src/d.ts'], {
+        sessionId: 's4'
+      })
+      resetSessionEpoch('s3')
+      assert.equal(pendingPrefetchCountForTesting(), 1)
+      resetSessionEpoch('s4')
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('sends every touched file in one file_touch call, in the session', async () => {
     const { server, counters } = await touchDaemon()
     try {
@@ -1814,13 +1870,16 @@ describe('file touch through context_plan', () => {
       assert.equal(counters.contextPlanArgs[1].session_id, undefined)
       assert.equal(counters.contextPlanArgs[1].stateless, undefined)
       assert.deepEqual(await prefetchMemoriesForFile('pref-ns', '   '), [])
-      assert.equal(counters.contextPlanArgs.length, 2, 'a blank path sends nothing')
+      assert.equal(
+        counters.contextPlanArgs.length,
+        2,
+        'a blank path sends nothing'
+      )
     } finally {
       server.close()
       resetModuleState()
     }
   })
-
 
   it('an older daemon looks up the first file with the whole budget', async () => {
     const budgets = []
@@ -1883,7 +1942,6 @@ describe('file touch through context_plan', () => {
     }
   })
 
-
   it('keeps nothing for touches that return nothing', async () => {
     const { server } = await touchDaemon({ ledger: new Map() })
     try {
@@ -1903,7 +1961,6 @@ describe('file touch through context_plan', () => {
       resetModuleState()
     }
   })
-
 
   it('gives the request back when the reply never arrives', async () => {
     const calls = []
@@ -2032,11 +2089,10 @@ describe('file touch through context_plan', () => {
       )
       assert.deepEqual(again.snippets, [], 'a read then an edit: sent once')
       // Another session: a pending edit, and a read before its verdict.
-      const [edit] = await prefetchMemoriesForFiles(
-        'pref-ns',
-        ['src/foo.ts'],
-        { sessionId: 's2', pending: true }
-      )
+      const [edit] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's2',
+        pending: true
+      })
       assert.equal(counters.contextPlanArgs.at(-1).pending, true)
       assert.ok(edit.snippets.length > 0)
       const [concurrent] = await prefetchMemoriesForFiles(
@@ -2048,11 +2104,9 @@ describe('file touch through context_plan', () => {
       confirmPrefetchDelivery('pref-ns', [concurrent])
       // The edit is allowed: settled with the next touch, then held.
       confirmPrefetchDelivery('pref-ns', [edit])
-      const [next] = await prefetchMemoriesForFiles(
-        'pref-ns',
-        ['src/foo.ts'],
-        { sessionId: 's2' }
-      )
+      const [next] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's2'
+      })
       assert.deepEqual(counters.contextPlanArgs.at(-1).settled, [edit.request])
       assert.deepEqual(next.snippets, [])
     } finally {
@@ -2078,7 +2132,10 @@ describe('file touch through context_plan', () => {
       })
       const next = calls.at(-1)
       assert.deepEqual(next.files, ['src/b.ts'])
-      assert.ok([next.forget_request].flat().includes(lost), JSON.stringify(next))
+      assert.ok(
+        [next.forget_request].flat().includes(lost),
+        JSON.stringify(next)
+      )
       // Taken: not sent again.
       await prefetchMemoriesForFiles('pref-ns', ['src/c.ts'], {
         sessionId: 's1'
@@ -2142,7 +2199,6 @@ describe('file touch through context_plan', () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
-
 
   it('a reply that arrives after the plugin gave up does not hide the rule', async () => {
     const ledger = new Map()
@@ -2251,7 +2307,9 @@ describe('prefetchMemoriesForFile whole-or-pointer recall', () => {
               sent in bodies
                 ? sent
                 : Object.keys(bodies).find((k) => sent.endsWith(`/${k}`))
-            return key ? { resolved_path: key, ...bodies[key] } : { memories: [] }
+            return key
+              ? { resolved_path: key, ...bodies[key] }
+              : { memories: [] }
           }
           const body = fileTouchReply(params.arguments, bodyFor)
           res.end(
@@ -2427,19 +2485,37 @@ describe('extractFilePaths', () => {
       '*** Update File: src/from.rs\n*** Move to: src/to.rs',
       '*** Update File: src/a.rs'
     ])
-    const want = ['src/a.rs', 'src/b.rs', 'src/c.rs', 'src/from.rs', 'src/to.rs']
+    const want = [
+      'src/a.rs',
+      'src/b.rs',
+      'src/c.rs',
+      'src/from.rs',
+      'src/to.rs'
+    ]
     assert.deepEqual(extractFilePaths({ command: text }), want)
     assert.deepEqual(extractFilePaths({ input: text }), want)
-    assert.deepEqual(extractFilePaths({ patch: text.replace(/\n/g, '\r\n') }), want)
+    assert.deepEqual(
+      extractFilePaths({ patch: text.replace(/\n/g, '\r\n') }),
+      want
+    )
     assert.deepEqual(extractFilePaths({}, undefined, text), want)
   })
   it('reads a unified diff by its file headers', () => {
-    const diff = ['--- a/src/a.rs', '+++ b/src/a.rs', '@@ -1 +1 @@', '-a', '+b'].join('\n')
+    const diff = [
+      '--- a/src/a.rs',
+      '+++ b/src/a.rs',
+      '@@ -1 +1 @@',
+      '-a',
+      '+b'
+    ].join('\n')
     assert.deepEqual(extractFilePaths({ diff }), ['src/a.rs'])
   })
   it('prefers a named path over patch text, and finds nothing in a shell command', () => {
     assert.deepEqual(
-      extractFilePaths({ file_path: 'src/a.rs', input: patch(['*** Update File: src/b.rs']) }),
+      extractFilePaths({
+        file_path: 'src/a.rs',
+        input: patch(['*** Update File: src/b.rs'])
+      }),
       ['src/a.rs']
     )
     assert.deepEqual(extractFilePaths({ command: 'ls -la' }), [])
@@ -4891,7 +4967,9 @@ describe('native task tool tracking + hook registration + pre-commit awk fallbac
         tool_input: { code: lookup }
       })
       assert.ok(
-        !counters.memoriesForFilePaths.slice(lookupsBefore).includes('src/cm.ts'),
+        !counters.memoriesForFilePaths
+          .slice(lookupsBefore)
+          .includes('src/cm.ts'),
         'Code Mode lookup must not be pre-recorded as delivered'
       )
 
@@ -6500,9 +6578,15 @@ export default { handleHookEvent };
       mkdirSync(join(dir, 'dist'), { recursive: true })
       writeFileSync(
         join(dir, 'cli-hook.mjs'),
-        readFileSync(new URL('../opencode/cli-hook.mjs', import.meta.url), 'utf8')
+        readFileSync(
+          new URL('../opencode/cli-hook.mjs', import.meta.url),
+          'utf8'
+        )
       )
-      writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }))
+      writeFileSync(
+        join(dir, 'package.json'),
+        JSON.stringify({ type: 'module' })
+      )
       writeFileSync(
         join(dir, 'dist', 'index.js'),
         `import { appendFileSync } from 'node:fs'
@@ -6555,7 +6639,10 @@ export default {}
           .map((line) => JSON.parse(line))
 
       // J-17: oversized tool output is bounded before it reaches the working set.
-      await runPost({ tool_response: 'z'.repeat(20000), tool_use_id: 'toolu_1' })
+      await runPost({
+        tool_response: 'z'.repeat(20000),
+        tool_use_id: 'toolu_1'
+      })
       let [call] = calls()
       assert.equal(call.eventId, 'opencode:PostToolUse:toolu_1')
       assert.equal(call.outputIsText, true)
@@ -11812,7 +11899,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
   })
 
   it('golden: session start with an unchanged cycle uses the cycle frame', async () => {
-    const { root, scope } = setup('ns-gr-cycleframe-')
+    const { root, scope, path } = setup('ns-gr-cycleframe-')
     try {
       const mod = await import('./dist/index.js')
       const text = await mod.workingSetInjection(
@@ -11826,6 +11913,11 @@ describe('golden rules once per epoch: workingSetInjection', () => {
         { sessionStart: true }
       )
       assert.match(text, /CYCLE-FRAME/)
+      // Session start persists both marks: the rules mark of the cycle and
+      // the frame mark as `last_injected_fingerprint`.
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(saved.golden_injected_fingerprint, 'e'.repeat(64))
+      assert.equal(saved.last_injected_fingerprint, 'f'.repeat(64))
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -11878,7 +11970,38 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     }
   })
 
-  it('golden: an oversize fallback frame does not count as rules sent', async () => {
+  it('golden: an edit beyond the shortened budget still changes the mark', async () => {
+    const root = canonicalTempDir('ns-gr-tail-')
+    try {
+      const core = await import('./dist/index.js')
+      const scope = wsScope(root)
+      const parent = { namespace: scope.namespace }
+      // Four ~900-byte ids force the shortened branch, where each summary is
+      // cut well below its 512-byte stored length.
+      const rule = (i, tail) =>
+        wsNode(`rule:tail-${i}-${'x'.repeat(900)}`, 'golden_rule', {
+          summary: 'a'.repeat(508) + tail
+        })
+      const roots = (tail) => Array.from({ length: 4 }, (_, i) => rule(i, tail))
+      const before = core.renderWorkingSetFrame(
+        wsState(scope, { roots: roots('OLD!') }),
+        parent
+      )
+      const after = core.renderWorkingSetFrame(
+        wsState(scope, { roots: roots('NEW!') }),
+        parent
+      )
+      assert.ok(!before.text.includes('Manifest'), before.text)
+      // The rendered frame is byte-identical: the edit is in the cut tail...
+      assert.equal(after.text, before.text)
+      // ...but the sent-mark fingerprint covers the full rule text.
+      assert.notEqual(after.goldenFingerprint, before.goldenFingerprint)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: an oversize fallback frame reports no rules sent (renderer)', async () => {
     const core = await import('./dist/index.js')
     const scope = wsScope(mkdtempSync(join(tmpdir(), 'ns-gr-over-')))
     try {
@@ -12482,7 +12605,10 @@ describe("task claims carry the harness's own session id", () => {
 describe('opencode plugin package hygiene (#627)', () => {
   it('has zero runtime dependencies and >= security override floors', () => {
     const pkg = JSON.parse(
-      readFileSync(join(REPO_ROOT, 'plugins', 'opencode', 'package.json'), 'utf8')
+      readFileSync(
+        join(REPO_ROOT, 'plugins', 'opencode', 'package.json'),
+        'utf8'
+      )
     )
     assert.deepEqual(
       pkg.dependencies ?? {},

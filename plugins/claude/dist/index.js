@@ -2119,7 +2119,9 @@ export function queuePendingSessionEvent(projectRoot, body, now = Date.now(), tr
         return {
             ...state,
             pending_events: livePendingEvents([
-                ...(Array.isArray(state.pending_events) ? state.pending_events : []),
+                ...(Array.isArray(state.pending_events)
+                    ? state.pending_events
+                    : []),
                 entry
             ], now)
         };
@@ -4342,14 +4344,19 @@ export function renderWorkingSetFrame(state, activeSession, options) {
     ];
     const baseBytes = Buffer.byteLength(header + handoff + goldenHeading + workingHeading + close);
     const goldenLines = [];
+    // What the sent-mark fingerprint is taken over: the stable id plus the
+    // untruncated summary of each rule this call renders. A frame may shorten
+    // or rotate the text it shows, but an edit anywhere in a rule must still
+    // change the mark, or a changed tail is never resent (#703).
+    const goldenMarkLines = [];
     const workingLines = [];
     if (immortal.every(({ line }) => Buffer.byteLength(line) <= WORKING_SET_MAX_FRAME_BYTES) &&
         baseBytes +
             immortal.reduce((sum, entry) => sum + Buffer.byteLength(entry.line), 0) <=
             WORKING_SET_MAX_FRAME_BYTES) {
-        goldenLines.push(...immortal
-            .filter((entry) => entry.node.kind === 'golden_rule')
-            .map((entry) => entry.line));
+        const shownGolden = immortal.filter((entry) => entry.node.kind === 'golden_rule');
+        goldenLines.push(...shownGolden.map((entry) => entry.line));
+        goldenMarkLines.push(...shownGolden.map((entry) => wsGoldenProjection(entry.node, entry.node.summary)));
         workingLines.push(...immortal
             .filter((entry) => entry.node.kind === 'task_header')
             .map((entry) => entry.line));
@@ -4417,6 +4424,9 @@ export function renderWorkingSetFrame(state, activeSession, options) {
         }
         if (shortenedGolden !== null) {
             goldenLines.push(...shortenedGolden);
+            // The mark keeps each rule's full text: the frame shortened it, the
+            // change detection must not.
+            goldenMarkLines.push(...golden.map((node) => wsGoldenProjection(node, node.summary)));
             workingLines.push(...taskHeaders.map((entry) => entry.line));
         }
         else {
@@ -4426,6 +4436,7 @@ export function renderWorkingSetFrame(state, activeSession, options) {
                 .join('\n'));
             const manifest = `[NeuroStrata Golden Rule Manifest] count=${golden.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
             goldenLines.push(manifest);
+            goldenMarkLines.push(manifest);
             // Rules the frame could not hold still arrive: each call renders the
             // window after the last one. rule_window_seq advances once per tool
             // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
@@ -4451,6 +4462,10 @@ export function renderWorkingSetFrame(state, activeSession, options) {
                 if (deferredUsed + Buffer.byteLength(line) > availableBytes)
                     continue;
                 goldenLines.push(line);
+                // The full projection of a shown rule: a tail edit changes the mark
+                // even when the rendered window is byte-identical, and the rotating
+                // window still changes it because the shown set changes.
+                goldenMarkLines.push(wsGoldenProjection(node, node.summary));
                 deferredUsed += Buffer.byteLength(line);
             }
         }
@@ -4458,7 +4473,7 @@ export function renderWorkingSetFrame(state, activeSession, options) {
     const assemble = (golden) => header + handoff + golden + workingHeading + workingLines.join('') + close;
     const fullGolden = goldenHeading + goldenLines.join('');
     let fullText = assemble(fullGolden);
-    let goldenFingerprint = wsSha(goldenLines.join(''));
+    let goldenFingerprint = wsSha(goldenMarkLines.join(''));
     let text = options?.omitGoldenRules ? assemble('') : fullText;
     if (Buffer.byteLength(fullText) > WORKING_SET_MAX_FRAME_BYTES) {
         // Oversize fallback: the frame carries no rules at all.
@@ -4905,7 +4920,9 @@ export function sessionOwnParent(parent, sessionId) {
 /** Whether the file carries the daemon's per-session `sessions` map. */
 function hasSessionsMap(parent) {
     const sessions = parent?.sessions;
-    return (typeof sessions === 'object' && sessions !== null && !Array.isArray(sessions));
+    return (typeof sessions === 'object' &&
+        sessions !== null &&
+        !Array.isArray(sessions));
 }
 /** This session's own entry in the session file's `sessions` map, if any. */
 function sessionOwnClaim(parent, sessionId) {
@@ -5439,8 +5456,11 @@ async function persistInjectionMarks(scope, golden, last, fallback) {
     const active = wsScope(scope);
     if (active === null || isHomeWithoutGit(active.projectRoot))
         return;
-    // Synchronous: the write is done before this returns.
-    mutateSessionFileLocked(active.projectRoot, join(active.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
+    // Synchronous: the write is done before this returns. A false result
+    // (lock not acquired, state dir refused, or an invalid state) leaves a
+    // sent frame unmarked, so it is named instead of silently retried: the
+    // failure mode is a duplicate resend, never a lost rule (#706 F2).
+    const persisted = mutateSessionFileLocked(active.projectRoot, join(active.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
         const parent = current ?? {};
         const base = (parent.working_set ?? fallback);
         const next = wsValidateState({
@@ -5453,6 +5473,8 @@ async function persistInjectionMarks(scope, golden, last, fallback) {
         parent.working_set = next;
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
+    if (!persisted)
+        warnSessionFile(`persistInjectionMarks:${active.projectRoot}`, 'Golden Rule injection marks were not persisted; the rules may be sent again.');
 }
 // Tool output (stdout / file contents) is not user or assistant speech: intent
 // markers such as TODO:/defer found there are code or log noise, not a task
@@ -5831,6 +5853,28 @@ let openCodeSessionStream = false;
  * retry gets the rules.
  */
 const pendingPrefetchDeliveries = new Map();
+/** Bound like its neighbours: a dropped confirm must not grow it forever. */
+const PENDING_PREFETCH_MAX = 64;
+/** Drops the pending touches recorded by one session; another session's
+ *  entries belong to its own context and must survive this reset. */
+function clearPendingPrefetchForSession(sessionId) {
+    const sid = sessionId ?? '__default__';
+    for (const [key, entry] of pendingPrefetchDeliveries) {
+        if ((entry.session.session_id ?? '__default__') === sid)
+            pendingPrefetchDeliveries.delete(key);
+    }
+}
+function setPendingPrefetch(key, entry) {
+    // Re-insert so the entry is the newest, then evict the oldest insertions.
+    pendingPrefetchDeliveries.delete(key);
+    pendingPrefetchDeliveries.set(key, entry);
+    while (pendingPrefetchDeliveries.size > PENDING_PREFETCH_MAX) {
+        const oldest = pendingPrefetchDeliveries.keys().next().value;
+        if (oldest === undefined)
+            break;
+        pendingPrefetchDeliveries.delete(oldest);
+    }
+}
 /**
  * Pending touches (a mutating call the guard may deny) the guard allowed,
  * by giveBackKey: sent as `settled` with the session's next file touch, so
@@ -6098,9 +6142,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
     // While the daemon may not have the context reset yet, or without a
     // session no lifecycle report can reset, the call is stateless:
     // everything is sent, nothing is recorded.
-    const unsure = await mcpClient
-        .recallEpochUnsure?.()
-        .catch(() => true);
+    const unsure = await mcpClient.recallEpochUnsure?.().catch(() => true);
     const sessionId = unsure || opts?.stateless ? undefined : opts?.sessionId || undefined;
     const session = sessionId
         ? {
@@ -6197,7 +6239,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
         }
         // A stateless call recorded nothing: there is nothing to give back.
         if (sessionId && memories.some((m) => asString(asRecord(m).delivery_key)))
-            pendingPrefetchDeliveries.set(`${namespace}:${requestId}:${path}`, {
+            setPendingPrefetch(`${namespace}:${requestId}:${path}`, {
                 session,
                 ...(pending ? { pending: true } : {})
             });
@@ -6701,6 +6743,8 @@ function trackNativeTaskToolCall(toolName, payloadArgs, outerInput, worktreeHint
     }
     if (MEMORY_MUTATION_TOOLS.has(toolName)) {
         cachedTaskInjection.clear();
+        // The memories a pending touch would re-deliver may be gone: start over.
+        pendingPrefetchDeliveries.clear();
         return;
     }
     if (toolName === 'neurostrata_task_complete') {
@@ -7016,6 +7060,9 @@ export function incrementSessionEpoch(sessionId) {
     st.seenFiles.clear();
     st.baselineInjectedEpoch = -1;
     forgetWorkingSetInjections(sessionId);
+    // A new epoch is a new context: nothing pending from the old one can be
+    // delivered or given back usefully.
+    clearPendingPrefetchForSession(sessionId);
 }
 export function sessionSeenFiles(sessionId) {
     return sessionEpochState(sessionId).seenFiles;
@@ -7023,6 +7070,7 @@ export function sessionSeenFiles(sessionId) {
 export function resetSessionEpoch(sessionId) {
     sessionEpochs.delete(sessionId ?? '__default__');
     forgetWorkingSetInjections(sessionId);
+    clearPendingPrefetchForSession(sessionId);
 }
 export function resetAllSessionEpochs() {
     sessionEpochs.clear();
