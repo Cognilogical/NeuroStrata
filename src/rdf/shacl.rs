@@ -367,10 +367,13 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         if let Some(s) = meta.get("enforcement").and_then(|v| v.as_str()) {
             emit_str(&mut triples, "enforcement", s);
         }
-        if crate::traits::has_source(&payload.metadata) {
-            let src = meta
-                .get("source")
-                .and_then(|v| v.as_str())
+        // Presence, not usability: a present-but-unusable source must fail the
+        // non-blank check, never the required check. Projecting a placeholder
+        // keeps RuleShape's sh:minCount from misreading null, blank, or
+        // non-string sources as absent.
+        if let Some(source) = meta.get("source") {
+            let src = source
+                .as_str()
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "structured-source".to_string());
