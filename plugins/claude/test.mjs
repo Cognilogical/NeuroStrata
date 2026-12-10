@@ -1107,7 +1107,8 @@ test('Stop replies are normalized to the documented shape (no wake-up fields)', 
   // The shipped handler answers Stop with { continue: true }; a stub bundle
   // that re-exports the real one stands in for a handler that returns a frame
   // plus other fields a future handler might add. Only the user-facing
-  // systemMessage may pass; everything else, top-level or nested, is dropped.
+  // systemMessage and a documented block decision may pass; everything else,
+  // top-level or nested, is dropped.
   const root = canonicalTempDir('ns-claude-ws-stop-strip-')
   try {
     writeClaudeWorkingSetParent(root)
@@ -1127,6 +1128,8 @@ test('Stop replies are normalized to the documented shape (no wake-up fields)', 
         "    systemMessage: 'kept',",
         '    suppressOutput: true,',
         "    stopReason: 'handler stop',",
+        "    decision: 'block',",
+        "    reason: 'keep working',",
         "    hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'WAKE', systemMessage: 'nested wake' }",
         '  })',
         '}'
@@ -1146,7 +1149,9 @@ test('Stop replies are normalized to the documented shape (no wake-up fields)', 
     assert.equal(run.status, 0, run.stderr)
     assert.deepEqual(JSON.parse(run.stdout), {
       continue: true,
-      systemMessage: 'kept'
+      systemMessage: 'kept',
+      decision: 'block',
+      reason: 'keep working'
     })
   } finally {
     resetModuleState()
@@ -1174,7 +1179,7 @@ test('Stop replies are normalized in the stand-in bundle path too', () => {
         '    continue: true,',
         "    systemMessage: 'kept',",
         "    decision: 'block',",
-        "    reason: 'WAKE',",
+        "    reason: 'keep working',",
         "    hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'WAKE' }",
         '  })',
         '}'
@@ -1194,7 +1199,9 @@ test('Stop replies are normalized in the stand-in bundle path too', () => {
     assert.equal(run.status, 0, run.stderr)
     assert.deepEqual(JSON.parse(run.stdout), {
       continue: true,
-      systemMessage: 'kept'
+      systemMessage: 'kept',
+      decision: 'block',
+      reason: 'keep working'
     })
   } finally {
     resetModuleState()

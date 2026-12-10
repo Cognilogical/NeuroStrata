@@ -79,12 +79,16 @@ function noOpReply(name) {
 }
 // Claude Code turns a Stop reply's context into a new model turn, so a Claude
 // Stop reply must never carry a wake-up field. The shape is enforced here, not
-// by each handler: only the user-facing systemMessage survives a handler
-// reply, in both the working-set and stand-in bundle paths.
+// by each handler: only the user-facing systemMessage and the documented block
+// decision (decision: "block" with its reason) survive a handler reply, in both
+// the working-set and stand-in bundle paths.
 function stopReply(reply) {
   const out = { continue: true };
-  if (reply && typeof reply === "object" && reply.systemMessage !== undefined) {
-    out.systemMessage = reply.systemMessage;
+  if (!reply || typeof reply !== "object") return out;
+  if (reply.systemMessage !== undefined) out.systemMessage = reply.systemMessage;
+  if (reply.decision === "block") {
+    out.decision = "block";
+    if (reply.reason !== undefined) out.reason = reply.reason;
   }
   return out;
 }
