@@ -1000,21 +1000,92 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
     assert.equal(typeof start.hookSpecificOutput.additionalContext, 'string')
     assert.ok(start.hookSpecificOutput.additionalContext.length > 0)
 
-    writeClaudeWorkingSetParent(root, 'changed claude rule')
+    // Claude Code turns Stop additionalContext into a new model turn, so a
+    // changed frame must wait for the next tool call instead of waking the
+    // agent with no user message. Only the rule changes: the working set
+    // written by SessionStart stays, as in a real session.
+    const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
+    const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
+    const injectedAtStart = session.working_set.last_injected_fingerprint
+    session.golden_rules = ['changed claude rule']
+    writeFileSync(sessionFile, JSON.stringify(session))
     const stop = runClaudeReply(
       { hook_event_name: 'Stop', session_id: 'ses-claude-gc', cwd: root },
       root
     )
-    assert.deepEqual(Object.keys(stop).sort(), [
-      'continue',
-      'hookSpecificOutput'
-    ])
-    assert.equal(stop.continue, true)
-    assert.equal(stop.hookSpecificOutput.hookEventName, 'Stop')
-    assert.equal(typeof stop.hookSpecificOutput.additionalContext, 'string')
+    assert.deepEqual(stop, { continue: true })
+    // Claude's Stop input has no turn or event id, so the boundary leaves the
+    // stored frame alone and nothing is marked as sent.
+    const afterStop = JSON.parse(readFileSync(sessionFile, 'utf8')).working_set
+    assert.equal(
+      afterStop.frame_fingerprint,
+      session.working_set.frame_fingerprint
+    )
+    assert.equal(afterStop.last_injected_fingerprint, injectedAtStart)
+    // A Bash call touches no file; its reply must still carry the changed
+    // frame the agent has not seen.
+    const next = runClaudeReply(
+      {
+        hook_event_name: 'PostToolUse',
+        session_id: 'ses-claude-gc',
+        tool_name: 'Bash',
+        tool_use_id: 'tool-after-stop',
+        tool_input: { command: 'true' },
+        tool_response: 'ok',
+        cwd: root
+      },
+      root
+    )
     assert.match(
-      stop.hookSpecificOutput.additionalContext,
+      next.hookSpecificOutput.additionalContext ?? '',
       /changed claude rule/
+    )
+
+    // Even when Stop carries a turn/event id that advances the turn boundary
+    // while a rule changed, both fingerprints stay unchanged and the next tool
+    // call still delivers the changed frame (#668 acceptance criteria).
+    const session2 = JSON.parse(readFileSync(sessionFile, 'utf8'))
+    const injectedBeforeTurnStop =
+      session2.working_set.last_injected_fingerprint
+    session2.golden_rules = ['second changed claude rule']
+    writeFileSync(sessionFile, JSON.stringify(session2))
+    const stopWithTurn = runClaudeReply(
+      {
+        hook_event_name: 'Stop',
+        session_id: 'ses-claude-gc',
+        turn_id: 'turn-with-stop',
+        event_id: 'stop-evt-1',
+        cwd: root
+      },
+      root
+    )
+    assert.deepEqual(stopWithTurn, { continue: true })
+    const afterTurnStop = JSON.parse(
+      readFileSync(sessionFile, 'utf8')
+    ).working_set
+    assert.equal(
+      afterTurnStop.last_injected_fingerprint,
+      injectedBeforeTurnStop
+    )
+    assert.equal(
+      afterTurnStop.frame_fingerprint,
+      session2.working_set.frame_fingerprint
+    )
+    const nextAfterTurnStop = runClaudeReply(
+      {
+        hook_event_name: 'PostToolUse',
+        session_id: 'ses-claude-gc',
+        tool_name: 'Bash',
+        tool_use_id: 'tool-after-turn-stop',
+        tool_input: { command: 'true' },
+        tool_response: 'ok',
+        cwd: root
+      },
+      root
+    )
+    assert.match(
+      nextAfterTurnStop.hookSpecificOutput.additionalContext ?? '',
+      /second changed claude rule/
     )
 
     const subagent = runClaudeReply(
@@ -1026,6 +1097,95 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
       root
     )
     assert.deepEqual(subagent, { continue: true })
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Stop drops additionalContext from the handler reply and keeps its other fields', () => {
+  // The shipped handler answers Stop with { continue: true }; a stub bundle
+  // that re-exports the real one stands in for a handler that returns a frame.
+  const root = canonicalTempDir('ns-claude-ws-stop-strip-')
+  try {
+    writeClaudeWorkingSetParent(root)
+    const runnerDir = join(root, 'runner')
+    mkdirSync(join(runnerDir, 'dist'), { recursive: true })
+    copyFileSync(RUNNER, join(runnerDir, 'cli-hook.mjs'))
+    const real = new URL('./dist/index.js', import.meta.url).href
+    writeFileSync(
+      join(runnerDir, 'dist', 'index.js'),
+      [
+        `export * from '${real}'`,
+        `import real from '${real}'`,
+        'export default {',
+        '  ...real,',
+        '  handleHookEvent: async () => ({',
+        '    continue: true,',
+        "    systemMessage: 'kept',",
+        "    hookSpecificOutput: { hookEventName: 'Stop', additionalContext: 'WAKE' }",
+        '  })',
+        '}'
+      ].join('\n')
+    )
+    const run = spawnSync(
+      process.execPath,
+      [join(runnerDir, 'cli-hook.mjs')],
+      {
+        input: JSON.stringify({
+          hook_event_name: 'Stop',
+          session_id: 'ses-claude-gc',
+          cwd: root
+        }),
+        cwd: root,
+        env: { ...process.env, CLAUDE_PROJECT_DIR: root },
+        encoding: 'utf8',
+        timeout: 30000
+      }
+    )
+    assert.equal(run.status, 0, run.stderr)
+    assert.deepEqual(JSON.parse(run.stdout), {
+      continue: true,
+      systemMessage: 'kept',
+      hookSpecificOutput: { hookEventName: 'Stop' }
+    })
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Stop strips hookSpecificOutput.additionalContext when a frame is pending (C-N2)', () => {
+  const root = canonicalTempDir('ns-claude-stop-strip-')
+  try {
+    writeClaudeWorkingSetParent(root)
+    runClaudeReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-claude-strip',
+        cwd: root
+      },
+      root
+    )
+    // Make a pending frame change so the boundary has something it could emit.
+    const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
+    const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
+    session.golden_rules = ['strip-me rule']
+    writeFileSync(sessionFile, JSON.stringify(session))
+
+    const stop = runClaudeReply(
+      {
+        hook_event_name: 'Stop',
+        session_id: 'ses-claude-strip',
+        turn_id: 'turn-strip',
+        event_id: 'stop-strip-1',
+        cwd: root
+      },
+      root
+    )
+    // Stop must not feed additionalContext back to Claude (would wake model).
+    assert.deepEqual(stop, { continue: true })
+    assert.equal(Object.prototype.hasOwnProperty.call(stop, 'hookSpecificOutput'), false)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
