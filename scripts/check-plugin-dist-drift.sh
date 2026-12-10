@@ -7,9 +7,18 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# The adapter set is discovered, never listed: a new plugins/<name>/package.json
+# joins the drift guard automatically instead of being silently unchecked.
+adapters=()
+for d in plugins/*/; do
+  d="${d%/}"
+  [ "$d" = "plugins/core" ] && continue
+  [ -f "$d/package.json" ] && adapters+=("$d")
+done
+
 # Install build deps where declared. Use npm ci when a lockfile exists so the
 # build is deterministic; fall back to npm install for packages without one.
-for d in plugins/core plugins/claude plugins/codex plugins/github-cli plugins/hermes plugins/openclaw plugins/opencode; do
+for d in plugins/core "${adapters[@]}"; do
   if [ -f "$d/package-lock.json" ]; then
     npm --prefix "$d" ci --ignore-scripts --no-audit --no-fund
   elif [ -f "$d/package.json" ]; then
@@ -20,7 +29,7 @@ done
 
 # Build core first (adapters reference core tsconfig/bundler), then adapters.
 npm --prefix plugins/core run build
-for d in plugins/claude plugins/codex plugins/github-cli plugins/hermes plugins/openclaw plugins/opencode; do
+for d in "${adapters[@]}"; do
   if [ -f "$d/package.json" ] && grep -q '"build"' "$d/package.json"; then
     echo "building $d"
     npm --prefix "$d" run build
@@ -42,7 +51,7 @@ case "${OS:-}:$(uname -s 2>/dev/null || echo unknown)" in
   # #646: Windows shells report MINGW*/MSYS*/CYGWIN* via uname; OS=Windows_NT is an env var.
   Windows_NT:*|*:MINGW*|*:MSYS*|*:CYGWIN*)
     # Exclude adapter sourcemaps only; core map stays checked when present.
-    map_exclude=(':!plugins/claude/dist/*.map' ':!plugins/codex/dist/*.map' ':!plugins/github-cli/dist/*.map' ':!plugins/hermes/dist/*.map' ':!plugins/openclaw/dist/*.map' ':!plugins/opencode/dist/*.map')
+    for d in "${adapters[@]}"; do map_exclude+=(":!$d/dist/*.map"); done
     mode="windows-adapter-maps-excluded"
     ;;
 esac

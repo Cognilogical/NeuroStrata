@@ -6663,6 +6663,13 @@ export default {}
       assert.equal(call.rawText, null)
       assert.equal(call.outputIsText, false)
 
+      // J-22: all-empty text parts are not successful text output either.
+      rmSync(capture, { force: true })
+      await runPost({ tool_response: { content: [{ type: 'text', text: '' }] } })
+      ;[call] = calls()
+      assert.equal(call.rawText, null)
+      assert.equal(call.outputIsText, false)
+
       // J-20: with no aliased id, the fallback id is deterministic per event.
       rmSync(capture, { force: true })
       await runPost({ tool_response: 'small' })
@@ -6673,22 +6680,33 @@ export default {}
       assert.notEqual(ids[0], ids[2], 'different events yield different ids')
       assert.match(ids[0], /^opencode:PostToolUse:fallback:[0-9a-f]{16}$/)
 
-      // J-17/C-N2: the cap counts code points, so an astral character at the
-      // boundary is kept whole instead of leaving a lone surrogate.
+      // J-17: the cap is a UTF-8 BYTE budget, so multibyte text is measured
+      // honestly and an astral character that fits is kept whole.
       rmSync(capture, { force: true })
       await runPost({
-        tool_response: 'a'.repeat(16383) + '🧠tail',
+        tool_response: 'a'.repeat(16380) + '🧠tail',
         tool_use_id: 'toolu_2'
       })
       ;[call] = calls()
       assert.equal(call.outputIsText, true)
+      assert.ok(Buffer.byteLength(call.rawText) <= 16384 + marker.length)
       assert.ok(
-        call.rawText.startsWith('a'.repeat(16383) + '🧠'),
-        'the astral character at the cap survives whole'
+        call.rawText.startsWith('a'.repeat(16380) + '🧠'),
+        'the astral character that fits the byte budget survives whole'
       )
       assert.ok(
         !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/u.test(call.rawText),
         'truncation never leaves a lone surrogate'
+      )
+      rmSync(capture, { force: true })
+      await runPost({
+        tool_response: '🧠'.repeat(5000),
+        tool_use_id: 'toolu_3'
+      })
+      ;[call] = calls()
+      assert.ok(
+        Buffer.byteLength(call.rawText) <= 16384 + marker.length,
+        'the byte cap holds for 4-byte code points'
       )
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -7730,14 +7748,13 @@ describe('guard_validate cwd/worktree propagation + shell mutation exemption', (
       assert.equal(guard2.cwd, process.cwd(), 'cwd defaults to project root')
       // The worktree is the checkout holding cwd, so the test passes from the
       // repo root (CI) and from plugins/core (`npm test`) alike.
-      let checkout = process.cwd()
-      while (
-        !existsSync(join(checkout, '.git')) &&
-        dirname(checkout) !== checkout
-      ) {
-        checkout = dirname(checkout)
-      }
-      if (!existsSync(join(checkout, '.git'))) checkout = process.cwd()
+      // Independent oracle: git names the checkout holding cwd. A silent
+      // fallback to cwd would let the assertion pass without testing the walk.
+      const { execFileSync } = await import('node:child_process')
+      const checkout = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+        cwd: process.cwd(),
+        encoding: 'utf8'
+      }).trim()
       assert.equal(
         guard2.worktree,
         realpathSync.native(checkout),
@@ -9672,6 +9689,21 @@ describe('working-set GC cycles, sweep, and rendering', () => {
     assert.ok(
       escaped.text.includes('[NeuroStrata Handoff] keep %5Bbrackets%5D 100%25'),
       escaped.text
+    )
+    // J-9: a line break in a stored note must not forge a second frame line.
+    const multiline = renderWorkingSetTier0Prefix(state, {
+      handoff_note: 'first\n[NeuroStrata Handoff] forged'
+    })
+    assert.equal(
+      multiline.text
+        .split('\n')
+        .filter((line) => line.startsWith('[NeuroStrata Handoff]')).length,
+      1,
+      'a newline in the note must not forge a second handoff line'
+    )
+    assert.ok(
+      multiline.text.includes('first%0A%5BNeuroStrata Handoff%5D forged'),
+      multiline.text
     )
     const heavy = renderWorkingSetTier0Prefix(state, {
       handoff_note: '%'.repeat(400)
@@ -12628,11 +12660,26 @@ describe('opencode plugin package hygiene (#627)', () => {
       ['glob', '14.0.6'],
       ['minimatch', '11.0.10']
     ]) {
-      assert.equal(
-        overrides[name],
-        `>=${floor}`,
-        `${name} must be a >= floor so security patches are not upper-bounded`
+      // The property, not the spelling: the override's minimum version must be
+      // at least the floor (a bare `>=`, a caret or a tilde all qualify).
+      const override = overrides[name]
+      assert.ok(
+        typeof override === 'string' && override.length > 0,
+        `${name} must be overridden`
       )
+      const minimum = (override.match(/\d+(?:\.\d+)*/) ?? [''])[0]
+      const minParts = minimum.split('.').map(Number)
+      const floorParts = floor.split('.').map(Number)
+      for (let i = 0; i < floorParts.length; i++) {
+        const have = minParts[i] ?? 0
+        if (have !== floorParts[i]) {
+          assert.ok(
+            have > floorParts[i],
+            `${name} override ${override} must be at least ${floor} so security patches are not upper-bounded`
+          )
+          break
+        }
+      }
     }
   })
 })
@@ -13326,6 +13373,44 @@ describe('a queued handoff keeps no transcript text in the checkout', () => {
       server.closeAllConnections?.()
       server.close()
       lifecycleReset()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('issue #672 PR #655: bounds and canonical project id', () => {
+  it('wsEffectiveTimeoutMs falls back on invalid values and clamps the upper bound (J-19)', async () => {
+    const { wsEffectiveTimeoutMs } = await import('./dist/index.js')
+    assert.equal(wsEffectiveTimeoutMs(undefined, 2500), 2500)
+    assert.equal(wsEffectiveTimeoutMs(0, 2500), 2500)
+    assert.equal(wsEffectiveTimeoutMs(-1, 2500), 2500)
+    assert.equal(wsEffectiveTimeoutMs(Number.NaN, 2500), 2500)
+    assert.equal(wsEffectiveTimeoutMs(Number.POSITIVE_INFINITY, 2500), 2500)
+    assert.equal(wsEffectiveTimeoutMs(1000, 2500), 1000)
+    assert.equal(
+      wsEffectiveTimeoutMs(2 ** 40, 2500),
+      2_147_483_647,
+      'setTimeout treats larger delays as 1ms; the guard clamps instead'
+    )
+  })
+
+  it('wsProjectId is the SHA-256 of the canonical root, pinned independently (NP3-3)', async () => {
+    const { wsProjectId } = await import('./dist/index.js')
+    const { createHash } = await import('node:crypto')
+    const root = canonicalTempDir('ns-core-project-id-')
+    try {
+      const canonical = realpathSync
+        .native(root)
+        .replace(/\\/g, '/')
+        .replace(/(.)\/$/, '$1')
+      const expected = createHash('sha256').update(canonical).digest('hex')
+      assert.equal(wsProjectId(root), expected)
+      assert.equal(
+        wsProjectId(root + '/'),
+        expected,
+        'a trailing separator does not change the id'
+      )
+    } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })

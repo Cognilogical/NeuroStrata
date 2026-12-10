@@ -800,7 +800,25 @@ function safeProjectStateDir(
  * without an external runtime or native addon, so both sides use a file and
  * recover it by age or a provably dead PID.
  */
+// setTimeout clamps delays above 2^31-1 ms to 1 ms; never pass more.
+const MAX_TIMER_DELAY_MS = 2_147_483_647
 const SESSION_LOCK_TIMEOUT_MS = 2500
+
+/** J-19: one normalized wait for every timer. Invalid overrides fall back;
+ *  valid ones are clamped to what setTimeout can represent (above 2^31-1 ms
+ *  Node fires almost immediately, which is the opposite of a long wait). */
+export function wsEffectiveTimeoutMs(
+  requested: number | undefined,
+  fallback: number
+): number {
+  const value =
+    typeof requested === 'number' &&
+    Number.isFinite(requested) &&
+    requested > 0
+      ? requested
+      : fallback
+  return Math.min(value, MAX_TIMER_DELAY_MS)
+}
 /** A lock older than this is stale even when its holder cannot be checked. */
 const SESSION_LOCK_STALE_AGE_MS = 10_000
 /** A fresh lock may be broken only once a provably dead PID is this old. */
@@ -2741,13 +2759,7 @@ export class NeuroStrataMCPClient {
     body: JsonRpcRequest,
     timeoutMs = this.timeoutMs
   ): Promise<JsonRpcResponse> {
-    // J-19: guard invalid timeout overrides (0/negative/NaN/Infinity).
-    const effectiveTimeoutMs =
-      typeof timeoutMs === 'number' &&
-      Number.isFinite(timeoutMs) &&
-      timeoutMs > 0
-        ? timeoutMs
-        : this.timeoutMs
+    const effectiveTimeoutMs = wsEffectiveTimeoutMs(timeoutMs, this.timeoutMs)
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs)
     try {
@@ -3525,8 +3537,10 @@ function wsEscapePointerToken(value: string): string {
   )
 }
 function wsEscapeFrameToken(value: string): string {
+  // J-9: line breaks are escaped too. A frame line is one line: a stored note
+  // carrying "\n[NeuroStrata ...]" must not be able to forge a new frame line.
   return value.replace(
-    /[%\[\]]/gu,
+    /[%\[\]\r\n]/gu,
     (char) => `%${Buffer.from(char).toString('hex').toUpperCase()}`
   )
 }
@@ -5470,11 +5484,10 @@ export function renderWorkingSetFrame(
       // window after the last one. rule_window_seq advances once per tool
       // cycle in runWorkingSetToolCycle (tool cycles are not turns, so
       // turn_seq alone would stall), keeping the renderer pure.
+      // workingLines is provably empty in this branch: only the two arms
+      // above push to it, and neither ran. Do not charge it here.
       const availableBytes =
-        WORKING_SET_MAX_FRAME_BYTES -
-        baseBytes -
-        Buffer.byteLength(manifest) -
-        workingLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0)
+        WORKING_SET_MAX_FRAME_BYTES - baseBytes - Buffer.byteLength(manifest)
       const start =
         golden.length > 0
           ? (state.turn_seq + (state.rule_window_seq ?? 0)) % golden.length
@@ -6208,7 +6221,13 @@ export async function runWorkingSetTurnBoundary(
   const before = await loadWorkingSet(scope)
   const parent = wsActiveParent(scope)
   const state = before
-  if (!wsRememberEvent(state, eventId)) {
+  // A synthetic fallback id is deliberately not recorded by wsRememberEvent
+  // (it is not a stable event identity), so it must not open a turn either:
+  // a repeated fallback id would otherwise advance the turn on every call.
+  const boundaryEventId = isSyntheticFallbackEventId(eventId)
+    ? undefined
+    : eventId
+  if (!wsRememberEvent(state, boundaryEventId)) {
     const rendered = renderWorkingSetFrame(state, parent)
     return {
       frame: rendered.text,
@@ -6220,8 +6239,8 @@ export async function runWorkingSetTurnBoundary(
   }
   const hasTurnId = !!turnId && wsText(turnId, 128)
   const newTurn = hasTurnId && turnId !== state.active_turn_id
-  if (hasTurnId ? !newTurn : !eventId) {
-    if (eventId) {
+  if (hasTurnId ? !newTurn : !boundaryEventId) {
+    if (boundaryEventId) {
       await persistWorkingSet(scope, state)
     }
     const rendered = renderWorkingSetFrame(state, parent)

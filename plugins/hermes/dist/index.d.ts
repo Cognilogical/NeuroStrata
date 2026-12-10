@@ -101,6 +101,10 @@ export declare function findProjectRoot(startDir?: string, home?: string): strin
 export declare function readHarnessConfig(harness: string, projectDir: string, runnerDir?: string): {
     namespace?: string;
 };
+/** J-19: one normalized wait for every timer. Invalid overrides fall back;
+ *  valid ones are clamped to what setTimeout can represent (above 2^31-1 ms
+ *  Node fires almost immediately, which is the opposite of a long wait). */
+export declare function wsEffectiveTimeoutMs(requested: number | undefined, fallback: number): number;
 interface SessionLockTestHooks {
     afterLockCreated?: (info: {
         lockPath: string;
