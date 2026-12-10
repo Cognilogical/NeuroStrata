@@ -1706,6 +1706,8 @@ async fn _with_watch(
                         .get("arguments")
                         .cloned()
                         .unwrap_or(serde_json::json!({}));
+                    let is_file_touch = name == "neurostrata_context_plan"
+                        && arguments.get("trigger").and_then(Value::as_str) == Some("file_touch");
 
                     crate::synaptic_mesh::attention::global_attention_filter()
                         .record_mcp_tool_call(name, &arguments);
@@ -2117,9 +2119,7 @@ async fn _with_watch(
                                 handle_export_wasm_snapshot(&arguments, store.clone()).await;
                         }
                         "neurostrata_context_plan" => {
-                            result_text = if arguments.get("trigger").and_then(|v| v.as_str())
-                                == Some("file_touch")
-                            {
+                            result_text = if is_file_touch {
                                 file_touch_plan(&arguments, &store, &delivered).await
                             } else {
                                 handle_context_plan(&arguments, emb.clone(), store.clone()).await
@@ -2238,11 +2238,9 @@ async fn _with_watch(
                     // so all eight tools get identical coverage. A file touch
                     // records the memories_for_file receipt it replaces, so
                     // what it sent whole still earns reflection credit.
-                    let file_touch_text = (name == "neurostrata_context_plan"
-                        && params.pointer("/arguments/trigger").and_then(Value::as_str)
-                            == Some("file_touch"))
-                    .then(|| crate::task::tool_receipts::file_touch_receipt_text(&result_text))
-                    .flatten();
+                    let file_touch_text = is_file_touch
+                        .then(|| crate::task::tool_receipts::file_touch_receipt_text(&result_text))
+                        .flatten();
                     let (name, receipt_text) = match &file_touch_text {
                         Some(text) => ("neurostrata_memories_for_file", text.as_str()),
                         None => (name, result_text.as_str()),
@@ -2356,8 +2354,7 @@ async fn _with_watch(
                             | "neurostrata_chat_ask"
                             | "neurostrata_context_plan"
                             | "neurostrata_provenance_for"
-                    ) && params.pointer("/arguments/trigger").and_then(Value::as_str)
-                        != Some("file_touch")
+                    ) && !is_file_touch
                     {
                         // A file touch records each file it looks up, as
                         // memories_for_file does; its control calls record
