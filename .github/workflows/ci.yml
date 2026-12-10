@@ -330,9 +330,12 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          # The plugin tree declares engines >= 22; pin the Node 22 LTS line
-          # the suite is supported on.
-          node-version: '22'
+          # .nvmrc pins one exact Node release so the dist drift check always
+          # runs on the same toolchain; every plugin package declares
+          # engines >=22.0.0.
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+          cache-dependency-path: plugins/*/package-lock.json
 
       - name: Node version
         shell: bash
@@ -363,9 +366,9 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          # eslint 10 accepts ^20.19 || ^22.13 || >=24; 22 is the LTS line the
-          # lockfile was resolved on.
-          node-version: '22'
+          # eslint 10 accepts ^20.19 || ^22.13 || >=24; .nvmrc pins the exact
+          # 22 LTS release the lockfile was resolved on.
+          node-version-file: '.nvmrc'
           cache: 'npm'
           cache-dependency-path: web-ui/package-lock.json
 
@@ -448,6 +451,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # The clippy filter tests run under Node; pin the same release as
+          # the plugins job so this job cannot drift to the runner default.
+          node-version-file: '.nvmrc'
 
       - name: Install tools
         shell: bash

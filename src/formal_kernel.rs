@@ -383,6 +383,12 @@ pub enum KernelClaimState {
 /// so the claim history always records who took it and why, and only when it
 /// names the session holding the claim now (`names_holder`): a late or
 /// retried takeover must not evict a session that took the claim since.
+///
+/// `names_holder` is an input the kernel trusts: it must be derived from the
+/// stored claim (the holder the row records now), never from the caller's
+/// requested `holder_session_id`, or a caller could name itself and evict a
+/// live holder. `task::claim::names_holder` does that comparison against the
+/// stored claim; this kernel does not re-check it.
 pub const fn evaluate_claim_decision(
     status: KernelTaskStatus,
     relation: KernelHolderRelation,
@@ -436,6 +442,20 @@ pub const fn handover_allowed(
 /// holder's session may while its claim object is live; a caller without a
 /// session, a legacy claim (no claim object), an unheld row and a claim that
 /// is not live keep main's behavior.
+///
+/// The session-less allowance is a trust assumption, not a proof: the only
+/// callers are `task::claim::refuse_non_holder` from `handle_task_update` and
+/// `handle_task_complete`, and the harness plugins stamp a session onto every
+/// call they make (SESSION_STAMPED_TOOLS). A session-less call is therefore
+/// in-process or one that deliberately bypassed the plugin; it is trusted with
+/// the status change, and a new untrusted entry point must pass a session
+/// instead of relying on this clause.
+///
+/// The status→state forcing (`in_progress` uses the claim's liveness; every
+/// other status forces `Stale`) lives in `task::claim::refuse_non_holder`,
+/// not here: this function takes the state as an input, so the Lean parity
+/// surface verifies the holder rule but not that mapping. The split is
+/// deliberate; the mapping has its own review in the separate P2 issue.
 pub const fn may_change_status(
     caller_has_session: bool,
     has_claim_object: bool,

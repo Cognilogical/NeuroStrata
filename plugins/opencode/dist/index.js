@@ -4285,13 +4285,23 @@ function wsFitNodeLine(node, collection, available) {
 function wsGoldenProjection(node, summary) {
     return `  - ${wsEscapeFrameToken(node.id)} | ${wsEscapeFrameToken(summary)}\n`;
 }
+/** Truncate escaped text without cutting a `%XX` escape or a UTF-8 char. */
+function wsTruncateEscapedToken(text, maxBytes) {
+    let out = wsTruncateUtf8(text, maxBytes);
+    const lastPercent = out.lastIndexOf('%');
+    if (lastPercent !== -1 && out.length - lastPercent < 3)
+        out = out.slice(0, lastPercent);
+    return out;
+}
 /** The handoff note the session file carries, as the first context line. */
 function wsHandoffLine(activeSession) {
     const note = wsNormalizedText(asString(activeSession.handoff_note) ?? '').trim();
     if (note === '')
         return '';
-    // J-9: escape frame tokens like other frame lines.
-    return `[NeuroStrata Handoff] ${wsEscapeFrameToken(wsTruncateUtf8(note, WORKING_SET_SUMMARY_MAX_BYTES))}\n`;
+    // J-9: escape frame tokens like other frame lines, and cap the escaped
+    // form: escaping expands a token up to 3x, so truncating first would not
+    // bound the emitted line.
+    return `[NeuroStrata Handoff] ${wsTruncateEscapedToken(wsEscapeFrameToken(note), WORKING_SET_SUMMARY_MAX_BYTES)}\n`;
 }
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export function renderWorkingSetFrame(state, activeSession, options) {
@@ -4517,8 +4527,12 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
             handoffLine = wsTruncateUtf8(handoffLine, Math.max(0, Buffer.byteLength(handoffLine) - 1));
             body = manifest + handoffLine;
         }
-        if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES)
-            body = manifest;
+        if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
+            // J-19: the manifest is the last resort, not an exemption -- an
+            // over-cap prefix is worse than a truncated manifest line.
+            const available = Math.max(0, WORKING_SET_TIER0_MAX_BYTES - Buffer.byteLength(open + close));
+            body = wsTruncateUtf8(manifest, available);
+        }
     }
     const text = open + body + close;
     return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) };
@@ -4922,7 +4936,13 @@ function sessionOwnClaim(parent, sessionId) {
     return taskId ? { taskId, status: asString(entry.status) } : undefined;
 }
 function isSyntheticFallbackEventId(eventId) {
-    return typeof eventId === 'string' && eventId.includes(':fallback:');
+    // The producer template is `<harness>:<event>:fallback:<hash>`. Anchor the
+    // marker to that segment so a host id that merely contains `:fallback:`
+    // elsewhere is not misclassified as synthetic.
+    if (typeof eventId !== 'string')
+        return false;
+    const parts = eventId.split(':');
+    return parts.length === 4 && parts[2] === 'fallback';
 }
 function wsRememberEvent(state, eventId) {
     if (!eventId || !wsText(eventId, 256) || isSyntheticFallbackEventId(eventId))
