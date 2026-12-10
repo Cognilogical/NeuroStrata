@@ -2812,21 +2812,29 @@ fn equality_closure_post_pass(
         // Equality closure: one canonical direction per unordered pair.
         for i in 0..members.len() {
             for j in i + 1..members.len() {
+                let Some(s) = term_to_nb(&terms[members[i]]) else {
+                    continue;
+                };
+                let o = terms[members[j]].clone();
+                let triple = oxrdf::Triple::new(s, iri(OWL_SAME_AS), o);
+                // Only genuinely new pairs count against the per-class cap:
+                // an already-closed class joined by one member must not be
+                // rejected for pairs that are already present.
+                let nt = nt_triple(&triple);
+                if existing.contains(&nt) || out.contains_key(&nt) {
+                    continue;
+                }
                 class_pairs += 1;
-                if class_pairs > max_pairs_per_class || out.len() >= remaining_budget {
+                if class_pairs > max_pairs_per_class {
                     return Err(ReasoningMaterializeError::InferredLimitExceeded {
                         max: max_inferred_triples,
                         actual: inferred_len.saturating_add(out.len()).saturating_add(1),
                     });
                 }
-                let Some(s) = term_to_nb(&terms[members[i]]) else {
-                    continue;
-                };
-                let o = terms[members[j]].clone();
                 push_bounded_candidate(
                     &mut out,
                     existing,
-                    oxrdf::Triple::new(s, iri(OWL_SAME_AS), o),
+                    triple,
                     remaining_budget,
                     max_inferred_triples,
                     inferred_len,
@@ -2840,18 +2848,12 @@ fn equality_closure_post_pass(
         let mut rep_pairs: usize = 0;
         for i in 0..members.len() {
             for j in i + 1..members.len() {
-                rep_pairs += 1;
-                if rep_pairs > max_pairs_per_class || out.len() >= remaining_budget {
-                    return Err(ReasoningMaterializeError::InferredLimitExceeded {
-                        max: max_inferred_triples,
-                        actual: inferred_len.saturating_add(out.len()).saturating_add(1),
-                    });
-                }
                 let ti = terms[members[i]].clone();
                 let tj = terms[members[j]].clone();
                 let (Some(ni), Some(nj)) = (term_to_nb(&ti), term_to_nb(&tj)) else {
                     continue;
                 };
+                let emitted_before = out.len();
                 for (from, to) in [(&ni, &nj), (&nj, &ni)] {
                     let from_term = nb_to_term(from);
                     let emit = |triple: oxrdf::Triple,
@@ -2909,6 +2911,18 @@ fn equality_closure_post_pass(
                                 &mut out,
                             )?;
                         }
+                    }
+                }
+                // Only pairs that produced new consequences count against
+                // the per-class cap; a pair whose substitutions are all
+                // already present is not new work.
+                if out.len() > emitted_before {
+                    rep_pairs += 1;
+                    if rep_pairs > max_pairs_per_class {
+                        return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                            max: max_inferred_triples,
+                            actual: inferred_len.saturating_add(out.len()).saturating_add(1),
+                        });
                     }
                 }
             }
@@ -4413,6 +4427,50 @@ mod tests {
                 nt_triple(t)
             );
         }
+    }
+
+    #[test]
+    fn equality_closure_does_not_count_already_closed_pairs_against_class_cap() {
+        // A 181-member class is already fully closed, then one generated
+        // equality edge joins a 182nd member. C(182, 2) = 16_471 exceeds the
+        // 16_384 per-class pair cap, but only the 181 pairs to the new member
+        // are new work, so the closure must stay within the cap.
+        let closed = 181usize;
+        let iri = |i: usize| format!("http://ex.org/m{i:03}");
+
+        let mut triples = Vec::new();
+        // Base chain unions the already-closed members.
+        for i in 0..closed {
+            triples.push(ex_tb(&iri(i), OWL_SAME_AS, &iri(i + 1)));
+        }
+        // Generated (non-base) edge joins the new member.
+        triples.push(ex_tb(&iri(0), OWL_SAME_AS, &iri(closed)));
+        let base = triples[..closed].to_vec();
+        let graph = AuditGraph::new_with_base(triples, base);
+
+        // Every pair among the closed members is already present, in both
+        // directions, exactly as a completed reasoner fixpoint would leave it.
+        let mut existing: HashSet<String> = HashSet::new();
+        for i in 0..closed {
+            for j in i + 1..closed {
+                existing.insert(nt_triple(&ex_tb(&iri(i), OWL_SAME_AS, &iri(j))));
+                existing.insert(nt_triple(&ex_tb(&iri(j), OWL_SAME_AS, &iri(i))));
+            }
+        }
+
+        let closed_out = equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0)
+            .expect("only the new member's pairs are new work; the cap must not trip");
+        for i in 0..closed {
+            assert!(
+                closed_out.contains(&ex_tb(&iri(i), OWL_SAME_AS, &iri(closed))),
+                "the new member must be joined to member {i}"
+            );
+        }
+        assert!(
+            closed_out.len() < 1_000,
+            "only a small number of new facts are needed, got {}",
+            closed_out.len()
+        );
     }
 
     #[test]
