@@ -41,6 +41,13 @@ const GUARD_EVENT_TYPE: &str = "guard_event";
 /// is its outbox identity instead (see `audit_id`).
 const GUARD_EVENT_ID_PREFIX: &str = "guard_event";
 
+/// The `memory_type` and id segment of the row that records a poisoned durable
+/// audit entry: a fixed audit id holding a row that is not the delivered call.
+/// Its own type keeps it out of the audit trail proper while making it trivial
+/// to find.
+const GUARD_EVENT_QUARANTINE_TYPE: &str = "guard_event_quarantine";
+const GUARD_EVENT_QUARANTINE_PREFIX: &str = "guard_event_quarantine";
+
 /// The `user_id` a machine-written row carries. `system` is the same value the
 /// rest of the codebase writes for rows no user authored.
 const SYSTEM_USER_ID: &str = "system";
@@ -61,6 +68,77 @@ impl GuardEventLog {
     /// audit row's zero vector is the width the engine will accept.
     pub fn new(dimensions: usize) -> Self {
         Self { dimensions }
+    }
+
+    /// Record that a durable audit id holds a row that is not the delivered
+    /// call, then ack the entry.
+    ///
+    /// A genuine mismatch is poison: the id is fixed per outbox entry, so an
+    /// error return would retry the identical comparison forever with no
+    /// operator-visible difference from a transient store failure. The
+    /// quarantine row is the operator signal -- its id names the entry and its
+    /// metadata carries the found identity -- and the loud log line is the
+    /// second half of it (#632 P2 #6).
+    async fn quarantine(
+        &self,
+        ctx: &SubscriberContext<'_>,
+        namespace: &str,
+        conflicted_id: &str,
+        generation: u64,
+        seq: u64,
+        found: &MemoryPayload,
+    ) -> Result<(), SubscriberError> {
+        let quarantine_id =
+            format!("{namespace}::{GUARD_EVENT_QUARANTINE_PREFIX}::{generation}::{seq}");
+        tracing::error!(
+            namespace = namespace,
+            conflicted_id = conflicted_id,
+            quarantine_id = %quarantine_id,
+            found_trace_id = %found.metadata.get("trace_id").map(|v| v.to_string()).unwrap_or_else(|| "none".to_string()),
+            "guard_event_log: a durable audit id holds a different call; quarantining the entry (operator attention required)"
+        );
+        let payload = MemoryPayload {
+            content: format!(
+                "guard_event quarantine: durable id {conflicted_id} (generation {generation}, seq {seq}) holds a row that does not record the delivered call"
+            ),
+            user_id: SYSTEM_USER_ID.to_string(),
+            memory_type: GUARD_EVENT_QUARANTINE_TYPE.to_string(),
+            agent_name: Some("thalamic_bus".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "conflicted_id": conflicted_id,
+                "generation": generation,
+                "seq": seq,
+                "found_trace_id": found.metadata.get("trace_id"),
+                "found_action_type": found.metadata.get("action_type"),
+                "found_payload_hash": found.metadata.get("payload_hash"),
+                "found_verdict": found.metadata.get("verdict"),
+                "found_rule_ids_triggered": found.metadata.get("rule_ids_triggered"),
+                "namespace": namespace,
+                "source": "thalamic_bus:guard_event_log",
+            }),
+        };
+        match ctx
+            .store
+            .append_record(
+                namespace,
+                &quarantine_id,
+                vec![0.0; self.dimensions],
+                payload,
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // An earlier retry already quarantined this entry: the ack
+                // stands and the conflict is on record.
+                match ctx.store.get(namespace, &quarantine_id).await {
+                    Ok(Some(_)) => Ok(()),
+                    _ => Err(error),
+                }
+            }
+        }
     }
 }
 
@@ -85,11 +163,23 @@ impl MemorySubscriber for GuardEventLog {
             payload_hash,
             verdict,
             rule_ids_triggered,
-            namespace: _,
+            namespace,
         } = event
         else {
             return Ok(());
         };
+
+        // The dispatcher derives the context namespace from this same pulse, so
+        // a divergence means the subscriber was handed a store for a namespace
+        // the call never named. Writing anyway would file the audit row (and
+        // key the replay ack) under the wrong owner (#632 P3 #18).
+        if namespace.as_str() != ctx.namespace {
+            return Err(anyhow::anyhow!(
+                "guard_event_log: pulse namespace '{namespace}' does not match the subscriber context's '{}'",
+                ctx.namespace
+            )
+            .into());
+        }
 
         // The namespace comes off the context, which the dispatcher derived
         // from this same pulse -- so the row lands where the call was made, not
@@ -121,56 +211,180 @@ impl MemorySubscriber for GuardEventLog {
         let Err(error) = written else {
             return Ok(());
         };
-        // A durable retry can find its own row: the bus abandoned an earlier
-        // attempt at 250 ms, but that write still committed. The fixed id
-        // names one outbox entry, so a row there recording this call means
-        // the delivery already happened. Failing it would keep the entry
-        // pending and the dispatcher retrying it forever.
-        if is_durable_audit(delivery) {
-            if let Ok(Some((_, row))) = ctx.store.get(namespace, &id).await {
+        // Never silent: the replay path below may forgive this error, and an
+        // acked failure that left no record is an audit trail with a hole in
+        // it (#632 P3 #9).
+        tracing::warn!(
+            namespace = namespace,
+            id = %id,
+            "guard_event_log: the audit append failed: {error:#}"
+        );
+        // Only a durable audit delivery has a fixed id to find its own row
+        // under. A lossy delivery minted a fresh id, so there is nothing a
+        // retry could legitimately ack.
+        let Some((generation, seq)) = durable_audit_identity(delivery) else {
+            return Err(error);
+        };
+        match ctx.store.get(namespace, &id).await {
+            // A durable retry can find its own row: the bus abandoned an
+            // earlier attempt at 250 ms, but that write still committed. The
+            // fixed id names one outbox entry, so a row there recording this
+            // call means the delivery already happened -- including the entry
+            // #605 left stuck. Failing it would keep the entry pending and the
+            // dispatcher retrying it forever (#632 P2 #5).
+            Ok(Some((stored_vector, row)))
                 if records_this_call(
                     &row,
+                    &stored_vector,
+                    self.dimensions,
+                    namespace,
                     trace_id,
                     action_type,
                     *payload_hash,
                     verdict,
                     rule_ids_triggered,
-                ) {
-                    return Ok(());
-                }
+                ) =>
+            {
+                tracing::info!(
+                    namespace,
+                    id = %id,
+                    "guard_event_log: acking a durable replay whose row is already committed"
+                );
+                Ok(())
+            }
+            // Poison: the fixed id holds a row that is not this call, so every
+            // retry would fail the same way forever. Quarantine it -- a loud
+            // operator signal plus a row to find -- and ack the entry, rather
+            // than loop indistinguishably (#632 P2 #6).
+            Ok(Some((_, row))) => {
+                self.quarantine(ctx, namespace, &id, generation, seq, &row)
+                    .await
+            }
+            // The append failed and left nothing behind: a retry may yet
+            // succeed, so the entry stays pending.
+            Ok(None) => Err(error),
+            Err(read_error) => {
+                tracing::error!(
+                    namespace,
+                    id = %id,
+                    "guard_event_log: the row could not be read back after a failed append: {read_error:#}"
+                );
+                Err(error)
             }
         }
-        Err(error)
     }
 }
 
-fn is_durable_audit(delivery: Option<DurableDelivery>) -> bool {
-    matches!(
-        delivery,
+/// The outbox identity of a durable audit delivery, if this is one.
+///
+/// Both the deterministic id shape and the replay ack key off this single
+/// match, so the two can never disagree about what counts as a durable audit
+/// delivery (#632 P3 #12).
+fn durable_audit_identity(delivery: Option<DurableDelivery>) -> Option<(u64, u64)> {
+    match delivery {
         Some(DurableDelivery {
             class: EventClass::Audit,
+            generation,
+            seq,
             ..
-        })
-    )
+        }) => Some((generation, seq)),
+        _ => None,
+    }
 }
 
-/// Whether a committed audit row records the same call as this pulse. The
-/// timestamp is left out on purpose: the bus stamps each attempt afresh, and
-/// the committed row keeps the first attempt's.
+/// Whether a committed row under a durable id records exactly the call this
+/// delivery carries.
+///
+/// It compares the whole written row, not a few identifying fields: a planted
+/// or half-written row under the predictable id must not be acked just because
+/// its trace and verdict agree. `ts` is compared against itself -- the bus
+/// stamps it afresh on every attempt while the committed row keeps the first
+/// attempt's -- and the facet fields are compared through the store's own
+/// normalizer, which materializes them on every write.
+///
+/// `payload_hash` is 32 bits, so two different payloads collide with
+/// probability 2^-32 -- but the digest is not the binding here and a collision
+/// alone acks nothing. The row is reached only through the id derived from
+/// this delivery's outbox identity, and every field below (trace, action,
+/// verdict, rule multiset, content, namespace, source, owner, the metadata
+/// object and the zero vector) must agree as well (#632 P2 #3).
 fn records_this_call(
     row: &MemoryPayload,
+    stored_vector: &[f32],
+    dimensions: usize,
+    namespace: &str,
     trace_id: &str,
     action_type: &str,
     payload_hash: u32,
     verdict: &str,
     rule_ids_triggered: &[String],
 ) -> bool {
+    // A rule list that is not entirely strings is not this subscriber's row.
+    let Some(stored_rules) = row
+        .metadata
+        .get("rule_ids_triggered")
+        .and_then(|rules| rules.as_array())
+        .and_then(|rules| {
+            rules
+                .iter()
+                .map(|rule| rule.as_str())
+                .collect::<Option<Vec<_>>>()
+        })
+    else {
+        return false;
+    };
+    let mut stored_sorted = stored_rules.clone();
+    stored_sorted.sort_unstable();
+    let mut expected_sorted: Vec<&str> = rule_ids_triggered.iter().map(String::as_str).collect();
+    expected_sorted.sort_unstable();
+
+    let stored_rules_owned: Vec<String> =
+        stored_rules.iter().map(|rule| rule.to_string()).collect();
+
+    // The store materializes the facet fields into every written metadata
+    // object, so the expected row is built through the same normalizer instead
+    // of hand-listing keys: an extra, missing or altered key is a mismatch.
+    // `ts` is taken from the committed row because the bus stamps it afresh on
+    // every attempt while the row keeps the first attempt's.
+    let Some(stored_ts) = row.metadata.get("ts").and_then(|ts| ts.as_i64()) else {
+        return false;
+    };
+    let mut expected_metadata = json!({
+        "trace_id": trace_id,
+        "action_type": action_type,
+        "payload_hash": payload_hash,
+        "verdict": verdict,
+        "rule_ids_triggered": stored_rules,
+        "ts": stored_ts,
+        "namespace": namespace,
+        "source": "thalamic_bus:guard_event_log",
+    });
+    crate::domain::materialize_facets_bitemporal(
+        GUARD_EVENT_TYPE,
+        &mut expected_metadata,
+        stored_ts,
+    );
+    // Compare through the same normalization instead of requiring the facet
+    // fields literally: a store with its own write path materializes them, the
+    // trait default (plain `upsert`) does not, and both must recognize the same
+    // committed call. Any other extra, missing or altered key still mismatches.
+    let mut stored_metadata = row.metadata.clone();
+    crate::domain::materialize_facets_bitemporal(GUARD_EVENT_TYPE, &mut stored_metadata, stored_ts);
+
     row.memory_type == GUARD_EVENT_TYPE
-        && row.metadata["trace_id"] == json!(trace_id)
-        && row.metadata["action_type"] == json!(action_type)
-        && row.metadata["payload_hash"] == json!(payload_hash)
-        && row.metadata["verdict"] == json!(verdict)
-        && row.metadata["rule_ids_triggered"] == json!(rule_ids_triggered)
+        && row.user_id == SYSTEM_USER_ID
+        && row.agent_name.as_deref() == Some("thalamic_bus")
+        && row.location.is_empty()
+        && row.location_lines.is_empty()
+        && stored_vector.len() == dimensions
+        && stored_vector.iter().all(|value| *value == 0.0)
+        && stored_metadata == expected_metadata
+        && stored_sorted == expected_sorted
+        // The rule ids are compared as a multiset, so content is checked
+        // against the row's own (original) order: a replay with a reordered
+        // list is the same call, and its committed line is still canonical
+        // (#632 P3 #8).
+        && row.content == audit_line(action_type, verdict, trace_id, &stored_rules_owned, payload_hash)
 }
 
 /// One row's id, owned by the namespace the call was made in.
@@ -188,14 +402,11 @@ fn records_this_call(
 /// `trace_id` are still two rows, because the id is the only thing standing
 /// between a retry and a silently overwritten audit trail.
 fn audit_id(namespace: &str, delivery: Option<DurableDelivery>) -> String {
-    match delivery {
-        Some(DurableDelivery {
-            class: EventClass::Audit,
-            generation,
-            seq,
-            ..
-        }) => format!("{namespace}::{GUARD_EVENT_ID_PREFIX}::{generation}::{seq}"),
-        _ => format!(
+    match durable_audit_identity(delivery) {
+        Some((generation, seq)) => {
+            format!("{namespace}::{GUARD_EVENT_ID_PREFIX}::{generation}::{seq}")
+        }
+        None => format!(
             "{namespace}::{GUARD_EVENT_ID_PREFIX}::{}",
             uuid::Uuid::new_v4()
         ),
@@ -377,6 +588,29 @@ mod tests {
             verdict: "deny".to_string(),
             rule_ids_triggered: vec!["rule.no-rm-rf".to_string()],
             namespace: namespace.to_string(),
+        }
+    }
+
+    fn guarded_with_rules(namespace: &str, trace_id: &str, rules: &[&str]) -> ThalamicPulse {
+        ThalamicPulse::GuardedActionFired {
+            trace_id: trace_id.to_string(),
+            action_type: "shell".to_string(),
+            payload_hash: 0xDEAD_BEEF,
+            verdict: "deny".to_string(),
+            rule_ids_triggered: rules.iter().map(|rule| rule.to_string()).collect(),
+            namespace: namespace.to_string(),
+        }
+    }
+
+    fn payload_of(user_id: &str) -> MemoryPayload {
+        MemoryPayload {
+            content: "a row".to_string(),
+            user_id: user_id.to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({}),
         }
     }
 
@@ -683,10 +917,12 @@ mod tests {
     }
 
     /// The ack above rests on "same id, same event". A row under the id that
-    /// records a different call must not be acked over: the delivery fails,
-    /// and the row that was there stays untouched.
+    /// records a different call must not be acked as a replay: the entry is
+    /// quarantined -- a loud signal and a findable row -- and only then acked,
+    /// because retrying the same comparison forever helps nobody. The row that
+    /// was there stays untouched.
     #[tokio::test]
-    async fn a_durable_id_holding_a_different_call_is_not_acked() {
+    async fn a_durable_id_holding_a_different_call_is_quarantined_not_acked_as_a_replay() {
         let (_dir, store) = scratch("mismatch");
         store
             .init("clashing")
@@ -703,19 +939,16 @@ mod tests {
         )
         .await
         .expect("the first delivery writes the row");
-        let refused = deliver(
+        deliver(
             &store,
             "clashing",
             delivery,
             &guarded("clashing", "guard-validate-8-8"),
             chrono::Utc::now().timestamp(),
         )
-        .await;
+        .await
+        .expect("a poisoned entry is quarantined and acked, not retried forever");
 
-        assert!(
-            refused.is_err(),
-            "a different call under the id is not acked"
-        );
         let rows = audit_rows(&store, "clashing").await;
         assert_eq!(rows.len(), 1);
         assert_eq!(
@@ -723,12 +956,24 @@ mod tests {
             serde_json::json!("guard-validate-6-6"),
             "the committed row is never overwritten"
         );
+        let quarantine = store
+            .get(
+                "clashing",
+                &format!("clashing::guard_event_quarantine::77::13"),
+            )
+            .await
+            .expect("read the quarantine row")
+            .expect("the mismatch leaves an operator-findable row");
+        assert_eq!(
+            quarantine.1.metadata["found_trace_id"],
+            serde_json::json!("guard-validate-6-6")
+        );
     }
 
     /// The rule list is part of the call: a row with the same trace, action,
     /// hash and verdict but other rules is a different record, not a replay.
     #[tokio::test]
-    async fn a_durable_id_holding_other_rules_is_not_acked() {
+    async fn a_durable_id_holding_other_rules_is_quarantined_not_acked_as_a_replay() {
         let (_dir, store) = scratch("rules");
         store
             .init("ruled")
@@ -765,16 +1010,16 @@ mod tests {
         )
         .await
         .expect("the first delivery writes the row");
-        let refused = deliver(
+        deliver(
             &store,
             "ruled",
             delivery,
             &other_rules,
             chrono::Utc::now().timestamp(),
         )
-        .await;
+        .await
+        .expect("a different rule list is quarantined and acked");
 
-        assert!(refused.is_err(), "other rules under the id are not acked");
         let rows = audit_rows(&store, "ruled").await;
         assert_eq!(rows.len(), 1);
         assert_eq!(
@@ -782,5 +1027,257 @@ mod tests {
             serde_json::json!(["rule.no-rm-rf"]),
             "the committed row is never overwritten"
         );
+        assert!(
+            store
+                .get("ruled", &format!("ruled::guard_event_quarantine::77::14"))
+                .await
+                .expect("read the quarantine row")
+                .is_some(),
+            "the mismatch is on record"
+        );
+    }
+
+    /// The rule list is compared as a multiset: a durable replay that carries
+    /// the same rules in another order (and a later stamp) is the same call and
+    /// must ack, or a re-serialised outbox entry would poison itself.
+    #[tokio::test]
+    async fn a_reordered_rule_list_is_acked_as_a_replay() {
+        let (_dir, store) = scratch("reordered");
+        store
+            .init("ordered")
+            .await
+            .expect("the namespace's table exists");
+        let delivery = audit_delivery(77, 16);
+        let first = guarded_with_rules("ordered", "guard-validate-4-4", &["rule.one", "rule.two"]);
+        let reordered =
+            guarded_with_rules("ordered", "guard-validate-4-4", &["rule.two", "rule.one"]);
+
+        let first_ts = chrono::Utc::now().timestamp();
+        deliver(&store, "ordered", delivery, &first, first_ts)
+            .await
+            .expect("the first delivery writes the row");
+        deliver(&store, "ordered", delivery, &reordered, first_ts + 60)
+            .await
+            .expect("a reordered replay is acked");
+
+        let rows = audit_rows(&store, "ordered").await;
+        assert_eq!(rows.len(), 1, "the replay adds no second row");
+        assert_eq!(rows[0].metadata["ts"], serde_json::json!(first_ts));
+        assert!(
+            store
+                .get(
+                    "ordered",
+                    &format!("ordered::guard_event_quarantine::77::16")
+                )
+                .await
+                .expect("read")
+                .is_none(),
+            "an honest replay is not quarantined"
+        );
+    }
+
+    /// A row under the durable id that differs in any one compared field is not
+    /// this call. Each case plants its own row under its own delivery id, so
+    /// dropping any single comparison fails exactly one case.
+    #[tokio::test]
+    async fn a_durable_row_differing_in_one_compared_field_is_quarantined() {
+        let (_dir, store) = scratch("whole-row");
+        store
+            .init("whole")
+            .await
+            .expect("the namespace's table exists");
+        let base = ThalamicPulse::GuardedActionFired {
+            trace_id: "trace-whole".to_string(),
+            action_type: "shell".to_string(),
+            payload_hash: 0xABCD_1234,
+            verdict: "deny".to_string(),
+            rule_ids_triggered: vec!["rule.a".to_string(), "rule.b".to_string()],
+            namespace: "whole".to_string(),
+        };
+
+        // (what differs, how to mutate the planted payload, vector mutation)
+        type Mutation = fn(&mut MemoryPayload, &mut Vec<f32>);
+        let cases: Vec<(&str, Mutation)> = vec![
+            ("content", |row, _| row.content = "a different line".into()),
+            ("user_id", |row, _| row.user_id = "someone".into()),
+            ("memory_type", |row, _| row.memory_type = "fact".into()),
+            ("agent_name", |row, _| {
+                row.agent_name = Some("elsewhere".into())
+            }),
+            ("namespace", |row, _| {
+                row.metadata["namespace"] = serde_json::json!("other")
+            }),
+            ("source", |row, _| {
+                row.metadata["source"] = serde_json::json!("somewhere:else")
+            }),
+            ("extra metadata", |row, _| {
+                row.metadata["extra"] = serde_json::json!(true)
+            }),
+            ("payload_hash", |row, _| {
+                row.metadata["payload_hash"] = serde_json::json!(1)
+            }),
+            ("non-integer ts", |row, _| {
+                row.metadata["ts"] = serde_json::json!("later")
+            }),
+            ("nonzero vector", |_, vector| vector[0] = 1.0),
+        ];
+
+        for (index, (field, mutate)) in cases.iter().enumerate() {
+            let seq = 100 + index as u64;
+            let delivery = audit_delivery(77, seq);
+            let id = audit_id("whole", Some(delivery));
+            let mut planted = audit_payload(
+                "whole",
+                "trace-whole",
+                "shell",
+                0xABCD_1234,
+                "deny",
+                &["rule.b".to_string(), "rule.a".to_string()],
+                999,
+            );
+            let mut planted_vector = vec![0.0; TEST_DIMENSIONS];
+            mutate(&mut planted, &mut planted_vector);
+            store
+                .append_record("whole", &id, planted_vector, planted.clone())
+                .await
+                .expect("plant the row");
+
+            deliver(&store, "whole", delivery, &base, 4242)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("case '{field}' must be quarantined, not refused: {e:#}")
+                });
+
+            let (_, row) = store
+                .get("whole", &id)
+                .await
+                .expect("read the planted row")
+                .expect("the planted row survives");
+            assert_eq!(
+                row.content, planted.content,
+                "case '{field}': the row is never overwritten"
+            );
+            assert!(
+                store
+                    .get(
+                        "whole",
+                        &format!("whole::guard_event_quarantine::77::{seq}")
+                    )
+                    .await
+                    .expect("read the quarantine row")
+                    .is_some(),
+                "case '{field}': the mismatch is on record"
+            );
+        }
+    }
+
+    /// A refused append that leaves no row behind is not poison: a retry may
+    /// succeed, so the entry stays pending. The row is planted in another
+    /// namespace so the id is owned but unreadable from this one.
+    #[tokio::test]
+    async fn a_refused_append_with_no_row_to_read_is_not_acked() {
+        let (_dir, store) = scratch("no-row");
+        store.init("mine").await.expect("init mine");
+        store.init("other").await.expect("init other");
+        let delivery = audit_delivery(77, 17);
+        let id = audit_id("mine", Some(delivery));
+        store
+            .with_conn({
+                let id = id.clone();
+                move |conn| {
+                    conn.query(&format!(
+                        "CREATE (m:Memory {{id: '{id}', namespace: 'other', content: 'planted', user_id: 'system', memory_type: 'guard_event', agent_name: 'thalamic_bus', location: '', location_lines: '', metadata: '{{}}', embedding: [0.0, 0.0, 0.0, 0.0]}})"
+                    ))?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("plant the foreign row");
+
+        let refused = deliver(
+            &store,
+            "mine",
+            delivery,
+            &guarded("mine", "trace-foreign"),
+            1,
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "an unreadable row under the id is never acked"
+        );
+        assert!(
+            store
+                .get("mine", &format!("mine::guard_event_quarantine::77::17"))
+                .await
+                .expect("read")
+                .is_none(),
+            "nothing is quarantined when no row could be read"
+        );
+    }
+
+    /// A get error after the failed append is not an ack either: the retry
+    /// stays pending until the store can answer.
+    #[tokio::test]
+    async fn a_get_error_after_a_failed_append_is_not_acked() {
+        let store = crate::guard::testkit::MockStore::new();
+        store.set_get_fails(true);
+        let delivery = audit_delivery(77, 18);
+
+        let refused = deliver(
+            &store,
+            "unreadable",
+            delivery,
+            &guarded("unreadable", "t"),
+            1,
+        )
+        .await;
+        assert!(refused.is_err(), "a broken existence check is not an ack");
+        assert_eq!(
+            store.upsert_calls(),
+            0,
+            "and the default append never risks an overwrite"
+        );
+    }
+
+    /// The trait-default `append_record` cannot prove a broken `get` free either:
+    /// it fails closed and writes nothing (see its docs).
+    #[tokio::test]
+    async fn the_default_append_fails_closed_when_existence_cannot_be_checked() {
+        let store = crate::guard::testkit::MockStore::new();
+        store.set_get_fails(true);
+
+        let error = store
+            .append_record(
+                "ns",
+                "ns::id",
+                vec![0.0; TEST_DIMENSIONS],
+                payload_of("owner"),
+            )
+            .await
+            .expect_err("an unreadable store cannot be proven free");
+        assert!(
+            format!("{error:#}").contains("no write was attempted"),
+            "the refusal says nothing was written: {error:#}"
+        );
+        assert_eq!(store.upsert_calls(), 0);
+    }
+
+    /// The pulse's namespace is what the dispatcher puts on the context; a
+    /// divergence means the subscriber was wired to the wrong store, and the
+    /// row must not be filed under a namespace the call never named.
+    #[tokio::test]
+    async fn a_pulse_namespace_that_differs_from_the_context_is_refused() {
+        let store = crate::guard::testkit::MockStore::new();
+        let ctx = SubscriberContext::new(&store, "context-ns", 1);
+        let result = GuardEventLog::new(TEST_DIMENSIONS)
+            .handle(
+                &guarded("pulse-ns", "trace-ns"),
+                &RecursionToken::root(),
+                &ctx,
+            )
+            .await;
+        assert!(result.is_err(), "a mismatched namespace is refused");
+        assert_eq!(store.upsert_calls(), 0, "and nothing is written");
     }
 }

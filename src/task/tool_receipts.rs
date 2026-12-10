@@ -715,6 +715,26 @@ pub fn build_dispatch_receipt(
     )
 }
 
+/// A file-touch `context_plan` reply as the `memories_for_file` reply its
+/// receipt reads: the memories sent whole, across the files. `None` when no
+/// file was looked up (a control call, a refusal, every lookup failed), so
+/// such a call records nothing.
+pub fn file_touch_receipt_text(reply: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(reply).ok()?;
+    let files = v.get("files")?.as_array()?;
+    if !files.iter().any(|f| f.get("error").is_none()) {
+        return None;
+    }
+    let memories: Vec<Value> = files
+        .iter()
+        .filter_map(|f| f.get("memories").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|m| m.get("id").cloned())
+        .map(|id| json!({ "id": id }))
+        .collect();
+    Some(json!({ "memories": memories }).to_string())
+}
+
 /// For `neurostrata_taxonomy` dispatch only: recover the requested operation
 /// from call args when the handler response carried no top-level `operation`
 /// (e.g. an error path). Never stores raw args — only the bounded op string.

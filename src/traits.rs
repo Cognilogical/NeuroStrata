@@ -506,7 +506,15 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// reads to resolve, so a store may write it in one statement, without
     /// mention detection on its text. An existing id is refused, never
     /// overwritten: a replayed delivery under a fixed id must find the
-    /// committed row as it was. The default checks with `get`, then `upsert`s.
+    /// committed row as it was.
+    ///
+    /// The default is a `get`, then an `upsert`. That refusal is best-effort,
+    /// not atomic: two concurrent appends under one id can both pass the
+    /// existence check and the second silently overwrites the first. A store
+    /// that must uphold the refusal under concurrency overrides it with a
+    /// single `CREATE` turn (as `LadybugStore` does). If the existence check
+    /// itself fails, the default fails closed -- it cannot prove the id free,
+    /// so it writes nothing rather than risk overwriting a row.
     async fn append_record(
         &self,
         namespace: &str,
@@ -514,7 +522,12 @@ pub trait VectorStore: Send + Sync + AsAny {
         vector: Vec<f32>,
         payload: MemoryPayload,
     ) -> Result<()> {
-        if self.get(namespace, id).await?.is_some() {
+        let existing = self.get(namespace, id).await.map_err(|error| {
+            anyhow::anyhow!(
+                "append_record: cannot prove id '{id}' is free -- the existence check failed ({error:#}); no write was attempted"
+            )
+        })?;
+        if existing.is_some() {
             anyhow::bail!("append_record: a row with id {id} already exists");
         }
         self.upsert(namespace, id, vector, payload)
@@ -795,6 +808,18 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// (`0` = none published).
     async fn active_generation(&self, _namespace: &str, _source_key: &str) -> Result<u64> {
         Ok(0)
+    }
+
+    /// Every generation currently active in `namespace`, across all sources.
+    ///
+    /// Target classification (AC4 pre-check, doctor) pins to this set: a row
+    /// of any other generation is history and must not count as a live target,
+    /// and a declaration whose generation is still active must never be
+    /// rebound onto a newer row of another source. Stores without staged
+    /// ingestion answer empty and write no generation-scoped ids, so there is
+    /// nothing to pin.
+    async fn active_generations(&self, _namespace: &str) -> Result<std::collections::HashSet<u64>> {
+        Ok(std::collections::HashSet::new())
     }
 
     /// The ids of every node in `generation`. A storage-level primitive for

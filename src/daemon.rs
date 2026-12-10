@@ -437,6 +437,8 @@ struct AppState {
     operator_token: String,
     /// The watch service for daemon watch composition and HTTP parity shims.
     watch: Arc<crate::ingest_watch::IngestWatchService>,
+    /// What a file touch has already sent each session, per epoch.
+    delivered: crate::context::delivered::DeliveredLedger,
 }
 
 #[derive(Deserialize)]
@@ -1443,6 +1445,7 @@ pub(crate) async fn start_daemon_on(
         daemon_token: daemon_token.clone(),
         operator_token: operator_token.clone(),
         watch: watch_service.clone(),
+        delivered: crate::context::delivered::DeliveredLedger::default(),
     };
 
     // Start the watch service (load registry, canonicalize roots, activate notify watchers)
@@ -2467,6 +2470,7 @@ async fn handle_mcp(
             state.deduplication_checker.clone(),
             state.bus.clone(),
             Some(state.watch.clone()),
+            state.delivered.clone(),
             principal,
         )
         .await;
@@ -3071,6 +3075,23 @@ async fn handle_http_session_event(
     Json(req): Json<serde_json::Value>,
 ) -> impl axum::response::IntoResponse {
     let event = crate::task::session_events::SessionEvent::from_json(&req);
+    // The ledger folds the namespace's case, so the raw name reaches the
+    // scope a file touch wrote under its resolved name.
+    if let Some(namespace) = event
+        .namespace
+        .as_deref()
+        .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
+    {
+        crate::task::session_events::begin_recall_epoch(&event, namespace, &state.delivered);
+    }
+    // A session the plugin does not report on (a child, another folder):
+    // its recall epoch starts over and nothing else is applied.
+    if req.get("recall_only").and_then(serde_json::Value::as_bool) == Some(true) {
+        return (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({"ok": true, "recall_only": true})),
+        );
+    }
     let reply =
         crate::task::session_events::handle_session_event(event, state.vector_store.clone()).await;
     let status = axum::http::StatusCode::from_u16(crate::task::session_events::http_status(&reply))
@@ -5401,7 +5422,55 @@ mod tests {
             daemon_token: "test-daemon-token".to_string(),
             operator_token: "test-operator-token".to_string(),
             watch: watch_service,
+            delivered: crate::context::delivered::DeliveredLedger::default(),
         }
+    }
+
+    /// A lifecycle report through the daemon's route empties the very ledger
+    /// the /mcp file touch reads, for the session and its subagents, and
+    /// leaves another session alone; a case variant of the stored namespace
+    /// reaches the same scope.
+    #[tokio::test]
+    async fn a_session_event_resets_the_ledger_file_touch_reads() {
+        use crate::context::delivered::{EpochStart, SessionScope};
+        use axum::response::IntoResponse;
+        let root = scratch_root("session-event-ledger");
+        std::fs::create_dir_all(&root).unwrap();
+        let state = caller_path_state(&root, vec![]).await;
+        // As file_touch_plan builds it for memories stored under "NS".
+        let scope = |session: &str, agent: Option<&str>| SessionScope::new("NS", session, agent);
+        let key = vec!["m1#abc".to_string()];
+        for s in [
+            scope("s1", None),
+            scope("s1", Some("a1")),
+            scope("s2", None),
+        ] {
+            state.delivered.begin_epoch(&s, EpochStart::Resume);
+            state.delivered.mark_delivered(&s, &key);
+        }
+        let body = serde_json::json!({
+            "namespace": "ns", "session_id": "s1", "folder": root.to_string_lossy(),
+            "kind": "compact", "reason": "auto"
+        });
+        let _ = handle_http_session_event(State(state.clone()), Json(body))
+            .await
+            .into_response();
+        assert!(!state.delivered.is_delivered(&scope("s1", None), "m1#abc"));
+        assert!(!state
+            .delivered
+            .is_delivered(&scope("s1", Some("a1")), "m1#abc"));
+        assert!(state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+        // A recall-only report resets the epoch and applies nothing else.
+        state.delivered.mark_delivered(&scope("s2", None), &key);
+        let only = serde_json::json!({
+            "namespace": "ns", "session_id": "s2", "folder": "/elsewhere",
+            "kind": "compact", "recall_only": true
+        });
+        let reply = handle_http_session_event(State(state.clone()), Json(only))
+            .await
+            .into_response();
+        assert_eq!(reply.status(), axum::http::StatusCode::OK);
+        assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
     }
 
     /// F-10 wiring pin: `auth_middleware` creates the memory guard for
