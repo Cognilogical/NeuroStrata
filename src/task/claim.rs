@@ -537,6 +537,12 @@ pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a st
 /// the refusal text when `caller_session` may not change `task`'s status,
 /// else `None`. The message names the holder, when it was last seen, and both
 /// ways forward. Only an in-progress task is held, as the claim view shows it.
+///
+/// The status→state forcing below (`in_progress` uses the claim's liveness;
+/// every other status forces `Stale`) is deliberately outside the kernel
+/// `may_change_status`, which takes the state as an input: the Lean parity
+/// surface covers the holder rule, not this mapping. The same note sits at the
+/// kernel function.
 pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -> Option<String> {
     let read = read_claim(task);
     let state = if task.get("status").and_then(Value::as_str) == Some("in_progress") {
