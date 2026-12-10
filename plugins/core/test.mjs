@@ -1769,15 +1769,15 @@ describe('file touch through context_plan', () => {
           sessionId: 's1'
         }
       )
-      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', first.request)
+      await restorePrefetchDelivery('pref-ns', [first])
       const back = counters.contextPlanArgs[2]
       assert.deepEqual(back.files, [])
       assert.equal(back.session_id, 's1')
       // By request: only what the denied call recorded is taken back.
       assert.deepEqual(back.forget_request, [first.request])
       // Already given back: nothing more is sent.
-      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', first.request)
-      await restorePrefetchDelivery('pref-ns', 'src/foo.ts', second?.request)
+      await restorePrefetchDelivery('pref-ns', [first])
+      await restorePrefetchDelivery('pref-ns', [second].filter(Boolean))
       assert.equal(counters.contextPlanArgs.length, 3)
     } finally {
       server.close()
@@ -1890,7 +1890,7 @@ describe('file touch through context_plan', () => {
       const touch = () =>
         prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], { sessionId: 's1' })
       const [first] = await touch()
-      confirmPrefetchDelivery('pref-ns', first.path, first.request)
+      confirmPrefetchDelivery('pref-ns', [first])
       for (let i = 0; i < 20; i++) await touch()
       // The one-file wrapper (Hermes, OpenClaw) confirms what it returns.
       const shown = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts', {
@@ -2024,7 +2024,7 @@ describe('file touch through context_plan', () => {
         sessionId: 's1'
       })
       assert.equal(counters.contextPlanArgs[0].pending, undefined)
-      confirmPrefetchDelivery('pref-ns', read.path, read.request)
+      confirmPrefetchDelivery('pref-ns', [read])
       const [again] = await prefetchMemoriesForFiles(
         'pref-ns',
         ['src/foo.ts'],
@@ -2045,9 +2045,9 @@ describe('file touch through context_plan', () => {
         { sessionId: 's2' }
       )
       assert.ok(concurrent.snippets.length > 0, 'the read still gets the rule')
-      confirmPrefetchDelivery('pref-ns', concurrent.path, concurrent.request)
+      confirmPrefetchDelivery('pref-ns', [concurrent])
       // The edit is allowed: settled with the next touch, then held.
-      confirmPrefetchDelivery('pref-ns', edit.path, edit.request)
+      confirmPrefetchDelivery('pref-ns', [edit])
       const [next] = await prefetchMemoriesForFiles(
         'pref-ns',
         ['src/foo.ts'],

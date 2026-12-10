@@ -7328,7 +7328,7 @@ export async function prefetchMemoriesForFile(
   }
 ): Promise<string[]> {
   const [recall] = await prefetchMemoriesForFiles(namespace, [filePath], opts)
-  if (recall) confirmPrefetchDelivery(namespace, recall.path, recall.request)
+  if (recall) confirmPrefetchDelivery(namespace, [recall])
   if (recall && opts?.resolved && recall.label !== recall.path)
     opts.resolved.path = recall.label
   return recall?.snippets ?? []
@@ -7346,49 +7346,61 @@ export function formatFileTouchRecallBlocks(recalls: FileRecall[]): string {
     .join('\n')
 }
 
-/**
- * Mark a prefetch as delivered: its memories were handed to the caller, so the
- * dedup state stays and a later touch of the same file does not re-inject
- * them.
- */
-export function confirmPrefetchDelivery(
-  namespace: string,
-  filePath: string,
-  request?: string
-): void {
-  const normalized = filePath.trim()
-  if (!normalized) return
-  const key = `${namespace}:${request}:${normalized}`
-  const entry = pendingPrefetchDeliveries.get(key)
-  pendingPrefetchDeliveries.delete(key)
-  // A pending touch the guard allowed is settled with the next touch.
-  if (entry?.pending && request) {
-    const k = giveBackKey(namespace, entry.session)
-    const kept = [...(settledPending.get(k) ?? []), request]
-    settledPending.set(k, [...new Set(kept)].slice(-FAILED_GIVE_BACKS_MAX))
+type RecallRef = Pick<FileRecall, 'path' | 'request'>
+
+/** Takes the still-pending touches of `recalls` out of the pending map. */
+function takePending(namespace: string, recalls: RecallRef[]) {
+  const taken: { session: TouchSession; pending?: boolean; request: string }[] =
+    []
+  for (const { path, request } of recalls) {
+    const key = `${namespace}:${request}:${path.trim()}`
+    const entry = pendingPrefetchDeliveries.get(key)
+    if (entry === undefined || request === undefined) continue
+    pendingPrefetchDeliveries.delete(key)
+    taken.push({ ...entry, request })
   }
+  return taken
 }
 
 /**
- * Give back the memories a prefetch recorded as sent when its recall was
- * never delivered (the guard denied the edit), so the allowed retry still
- * sees the governing rules.
+ * Mark recalls as delivered: their memories were handed to the caller, so
+ * the dedup state stays and a later touch of the same file does not
+ * re-inject them. A pending touch the guard allowed is settled with the
+ * session's next touch.
+ */
+export function confirmPrefetchDelivery(
+  namespace: string,
+  recalls: RecallRef[]
+): void {
+  for (const t of takePending(namespace, recalls))
+    if (t.pending)
+      appendBounded(settledPending, giveBackKey(namespace, t.session), [
+        t.request
+      ])
+}
+
+/**
+ * Give back what recalls recorded as sent when they were never delivered
+ * (the guard denied the edit), so the allowed retry still sees the
+ * governing rules. By request: another call's record of the same rule
+ * stays.
  */
 export async function restorePrefetchDelivery(
   namespace: string,
-  filePath: string,
-  request?: string
+  recalls: RecallRef[]
 ): Promise<void> {
-  const key = `${namespace}:${request}:${filePath.trim()}`
-  const pending = pendingPrefetchDeliveries.get(key)
-  // Only a prefetch that is still pending was consumed but not delivered;
-  // every one is named by its request.
-  if (pending === undefined || request === undefined) return
-  pendingPrefetchDeliveries.delete(key)
-  if (!mcpClient || !pending.session.session_id) return
-  // By request: only what that call recorded is taken back; another
-  // call's record of the same rule stays.
-  await giveBackRequests(namespace, pending.session, [request])
+  const bySession = new Map<string, [TouchSession, string[]]>()
+  for (const t of takePending(namespace, recalls)) {
+    const k = giveBackKey(namespace, t.session)
+    const entry = bySession.get(k) ?? [t.session, []]
+    entry[1].push(t.request)
+    bySession.set(k, entry)
+  }
+  await Promise.all(
+    [...bySession.values()].map(([session, requests]) =>
+      giveBackRequests(namespace, session, [...new Set(requests)])
+    )
+  )
 }
 
 async function recallMemoriesForSubagentFile(
@@ -9048,10 +9060,9 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // look these files up again.
   const delivered = () => {
     if (beforeHandledTouches.size > 256) beforeHandledTouches.clear()
-    for (const r of recalls) {
-      confirmPrefetchDelivery(config.namespace, r.path, r.request)
+    confirmPrefetchDelivery(config.namespace, recalls)
+    for (const r of recalls)
       if (r.path) beforeHandledTouches.add(`${config.namespace}:${r.path}`)
-    }
   }
   if (block) {
     input.additionalContext = block
@@ -9139,11 +9150,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
         // The recall block never reaches the caller on a rejection, so the
         // prefetch dedup state is rolled back: an allowed retry must still
         // see the governing rules.
-        await Promise.all(
-          recalls.map((r) =>
-            restorePrefetchDelivery(config.namespace, r.path, r.request)
-          )
-        )
+        await restorePrefetchDelivery(config.namespace, recalls)
         if (
           message.includes('Zero-Action Start violation:') ||
           message.includes('Guard rejected')
@@ -9457,11 +9464,7 @@ export async function handleHookEvent(
     // rules. The block is attached to the denial as well, so the agent reads
     // the rules that blocked it.
     const denyWithRecall = async (reason: string) => {
-      await Promise.all(
-        recalls.map((r) =>
-          restorePrefetchDelivery(config.namespace, r.path, r.request)
-        )
-      )
+      await restorePrefetchDelivery(config.namespace, recalls)
       return {
         ...(recallBlock ? { systemMessage: recallBlock } : {}),
         hookSpecificOutput: {
@@ -9567,8 +9570,7 @@ export async function handleHookEvent(
       if (!shellExempt)
         bumpMutationsSinceNote(session_id, active_task_id, worktree)
     }
-    for (const r of recalls)
-      confirmPrefetchDelivery(config.namespace, r.path, r.request)
+    confirmPrefetchDelivery(config.namespace, recalls)
     return {
       ...(recallBlock ? { systemMessage: recallBlock } : {}),
       hookSpecificOutput: {
