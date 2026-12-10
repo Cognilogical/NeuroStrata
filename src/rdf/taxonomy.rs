@@ -9337,4 +9337,53 @@ mod tests {
         assert_eq!(rerun.migrated, 0, "{:?}", rerun.details);
         assert!(rerun.conflicts >= 2, "{:?}", rerun.details);
     }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_row_ids_aborts_when_list_edges_table_scan_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+
+        let legacy = "thesis-team~2eproj--v1";
+        seed_raw_taxonomy_row(&store, ns, legacy, "thesis", None).await;
+
+        // Force one relation-table scan to fail. list_edges must propagate the
+        // error (not return a partial Ok) so migration cannot retire legacy rows
+        // while leaving their incoming edges unmoved.
+        store
+            .with_conn(|conn| {
+                conn.query("DROP TABLE RELATES_TO")?;
+                Ok(())
+            })
+            .await
+            .expect("drop relation table");
+
+        let err = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect_err("migration must abort on partial edge scan");
+        assert!(
+            err.contains("list_edges"),
+            "error should identify list_edges failure: {err}"
+        );
+
+        let canonical = thesis_row_id(ns, 1);
+        assert!(
+            store.get(ns, &canonical).await.unwrap().is_none(),
+            "canonical must not be created when edge scan failed"
+        );
+        let (_, payload) = store
+            .get(ns, legacy)
+            .await
+            .unwrap()
+            .expect("legacy row kept");
+        assert!(
+            payload.metadata.get("superseded_by").is_none(),
+            "legacy row must remain intact when migration aborted: {payload:?}"
+        );
+        assert!(
+            is_active_payload(&payload, chrono::Utc::now().timestamp()),
+            "legacy row must remain active when migration aborted"
+        );
+    }
 }
