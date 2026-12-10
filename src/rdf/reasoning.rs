@@ -3802,6 +3802,56 @@ mod tests {
         all_inferred_are_certified(&out);
     }
 
+    /// Drive both bounded post-passes over their limit. The upstream reasoner
+    /// already emits the complete sameAs/equality closure, so an end-to-end
+    /// budget window that truncates a post-pass does not exist; this is the
+    /// reachable place to assert the truncation signal and in-budget prefix.
+    fn assert_post_pass_limit_truncates() {
+        let p = "http://ex.org/p";
+        let x = "http://ex.org/x";
+        let y = "http://ex.org/y";
+        let z = "http://ex.org/z";
+        let sa_base = vec![
+            ex_tb(p, RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb(x, p, y),
+            ex_tb(x, p, z),
+        ];
+        let sa_graph = AuditGraph::new_with_base(sa_base.clone(), sa_base.clone());
+        let sa_existing: HashSet<String> = sa_base.iter().map(nt_triple).collect();
+        let (same_as, same_as_truncated) = same_as_post_pass(&sa_graph, &sa_existing, 1, 1, 0);
+        assert!(
+            same_as_truncated,
+            "sameAs post-pass must signal a budget hit, not silently overrun"
+        );
+        assert_eq!(
+            same_as.len(),
+            1,
+            "sameAs post-pass must return the in-budget prefix"
+        );
+
+        let (a, b, c) = ("http://ex.org/a", "http://ex.org/b", "http://ex.org/c");
+        let eq_triples = vec![
+            ex_tb(a, OWL_SAME_AS, b),
+            ex_tb(b, OWL_SAME_AS, c),
+            ex_tb(a, "http://ex.org/label", "http://ex.org/v"),
+        ];
+        // Empty base set: every sameAs edge is a generated (non-base) edge, so
+        // the equivalence class is active for the closure.
+        let eq_graph = AuditGraph::new_with_base(eq_triples.clone(), vec![]);
+        let eq_existing: HashSet<String> = eq_triples.iter().map(nt_triple).collect();
+        let (equality, equality_truncated) =
+            equality_closure_post_pass(&eq_graph, &eq_existing, 1, 1, 0);
+        assert!(
+            equality_truncated,
+            "equality post-pass must signal a budget hit, not silently overrun"
+        );
+        assert_eq!(
+            equality.len(),
+            1,
+            "equality post-pass must return the in-budget prefix"
+        );
+    }
+
     #[test]
     fn materialize_owl2_rl_truncated_post_pass_is_explicit() {
         // prp-fp: functional property forces a owl:sameAs b; both directions emitted.
@@ -3828,33 +3878,11 @@ mod tests {
         );
         all_inferred_are_certified(&full);
 
-        // If any budget produces a post-pass-truncated prefix, it must be
-        // explicit, certified, and within budget (never silent).
-        for budget in (1..=full.inferred_triples.len()).rev() {
-            match adapter.materialize_owl2_rl_with_proofs(
-                &base,
-                "test/ns",
-                budget,
-                ReasoningProfile::OwlRl,
-            ) {
-                Ok(out) => {
-                    if out.truncated {
-                        assert!(
-                            !out.inferred_triples.is_empty(),
-                            "in-budget triples must be preserved"
-                        );
-                        assert!(out.inferred_triples.len() <= budget);
-                        all_inferred_are_certified(&out);
-                        return;
-                    }
-                }
-                Err(_) => {
-                    // Main-phase budget exhaustion is the existing fail-closed path.
-                }
-            }
-        }
-        // If no post-pass truncation window exists for this reasoner version,
-        // the untruncated case above still proves the field is wired.
+        // No end-to-end budget window truncates a post-pass: the upstream
+        // reasoner already emits the whole sameAs/equality closure, so any
+        // smaller budget fails closed in the main phase. Assert the truncation
+        // signal where it is reachable instead of silently passing.
+        assert_post_pass_limit_truncates();
     }
 
     #[test]
@@ -4688,67 +4716,382 @@ mod tests {
 
     #[test]
     fn verify_step_schema_rejects_mismatched_rule_shapes() {
-        // #692: neutering verify_step_schema must turn this red.
-        let nt = |s: &str, p: &str, o: &str| nt_triple(&ex_tb(s, p, o));
-        let bad = nt("http://ex.org/x", "http://ex.org/p", "http://ex.org/y");
-        // For arms that accept has_pred(pred), use a conclusion predicate absent from premises.
-        let concl_other_pred = nt("http://ex.org/x", "http://ex.org/other", "http://ex.org/y");
+        // #692/#718: every fixture must clear the minimum-premise gate, so the
+        // rejection comes from the rule-arm shape check and not from arity.
+        // Each case names the exact arm condition it violates.
+        #[derive(Debug)]
+        enum ArmBreak {
+            /// Arm requires a premise with this predicate; none is present.
+            MissingPremisePred(&'static str),
+            /// Arm requires a premise with this object; none is present.
+            MissingPremiseObject(&'static str),
+            /// Arm requires the conclusion predicate; it differs.
+            ConclusionPredNot(&'static str),
+            /// Arm requires one of these conclusion predicates; none matches.
+            ConclusionPredNotAny(&'static [&'static str]),
+            /// Arm requires the conclusion object; it differs.
+            ConclusionObjectNot(&'static str),
+            /// Arm requires one of these conclusion objects; none matches.
+            ConclusionObjectNotAny(&'static [&'static str]),
+        }
 
-        let cases: Vec<(Owl2RlRuleId, Vec<String>, String)> = vec![
-            (Owl2RlRuleId::PrpDom, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpRng, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpSpo1, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpTrp, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpSymp, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpInv, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpSpo2, vec![bad.clone()], bad.clone()),
+        fn arm_break_holds(
+            br: &ArmBreak,
+            premises: &[oxrdf::Triple],
+            conclusion: &oxrdf::Triple,
+        ) -> bool {
+            match br {
+                ArmBreak::MissingPremisePred(p) => {
+                    premises.iter().all(|t| t.predicate.as_str() != *p)
+                }
+                ArmBreak::MissingPremiseObject(o) => {
+                    premises.iter().all(|t| t.object != named_term(o))
+                }
+                ArmBreak::ConclusionPredNot(p) => conclusion.predicate.as_str() != *p,
+                ArmBreak::ConclusionPredNotAny(ps) => {
+                    ps.iter().all(|p| conclusion.predicate.as_str() != *p)
+                }
+                ArmBreak::ConclusionObjectNot(o) => conclusion.object != named_term(o),
+                ArmBreak::ConclusionObjectNotAny(os) => {
+                    os.iter().all(|o| conclusion.object != named_term(o))
+                }
+            }
+        }
+
+        let nt = |s: &str, p: &str, o: &str| nt_triple(&ex_tb(s, p, o));
+        // Neutral premise: no rdf:type and no OWL/RDFS vocabulary predicate, so
+        // it never satisfies an arm by accident.
+        let fill = || {
+            nt(
+                "http://ex.org/fill",
+                "http://ex.org/fillp",
+                "http://ex.org/fill",
+            )
+        };
+        let other = "http://ex.org/other";
+        let concl = |p: &str| nt("http://ex.org/x", p, "http://ex.org/C");
+
+        let cases: Vec<(Owl2RlRuleId, Vec<String>, String, ArmBreak)> = vec![
+            // prp-dom / prp-rng: rdf:type conclusion, axiom premise absent.
+            (
+                Owl2RlRuleId::PrpDom,
+                vec![fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(RDFS_DOMAIN),
+            ),
+            (
+                Owl2RlRuleId::PrpRng,
+                vec![fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(RDFS_RANGE),
+            ),
+            // prp-spo1: requires a subPropertyOf premise.
+            (
+                Owl2RlRuleId::PrpSpo1,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(RDFS_SUBPROP_OF),
+            ),
+            // prp-trp: rdf:type premise present but the wrong property class.
+            (
+                Owl2RlRuleId::PrpTrp,
+                vec![
+                    nt("http://ex.org/p", RDF_TYPE, OWL_SYMMETRIC),
+                    fill(),
+                    fill(),
+                ],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremiseObject(OWL_TRANSITIVE),
+            ),
+            // prp-symp: requires an rdf:type premise.
+            (
+                Owl2RlRuleId::PrpSymp,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(RDF_TYPE),
+            ),
+            // prp-inv: requires an inverseOf premise.
+            (
+                Owl2RlRuleId::PrpInv,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(OWL_INVERSE_OF),
+            ),
+            // prp-spo2: requires a propertyChainAxiom premise.
+            (
+                Owl2RlRuleId::PrpSpo2,
+                vec![fill(), fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(OWL_CHAIN_AXIOM),
+            ),
+            // prp-eqp / cax-sco / cax-eqc share one arm: the conclusion
+            // predicate is absent and no equivalence/subclass premise helps.
             (
                 Owl2RlRuleId::PrpEqp,
-                vec![bad.clone()],
-                concl_other_pred.clone(),
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::MissingPremisePred(other),
             ),
             (
                 Owl2RlRuleId::CaxSco,
-                vec![bad.clone()],
-                concl_other_pred.clone(),
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::MissingPremisePred(other),
             ),
             (
                 Owl2RlRuleId::CaxEqc,
-                vec![bad.clone()],
-                concl_other_pred.clone(),
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::MissingPremisePred(other),
             ),
-            (Owl2RlRuleId::ClsHv, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::ClsSvf, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::ClsAvf, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::CaxDwViolation, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::OwlUniverse, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::ScmEqc, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::RdfsScoTrans, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::ScmSpo, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::EqSym, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::EqTrans, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::EqRepS, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::EqRepP, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::EqRepO, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::ClsInt1, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::ClsInt2, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::ClsUni, vec![bad.clone()], bad.clone()),
+            // cls-hv / cls-svf / cls-avf: onProperty present, the restriction
+            // predicate the arm also requires is absent.
+            (
+                Owl2RlRuleId::ClsHv,
+                vec![
+                    nt("http://ex.org/r", OWL_ON_PROPERTY, "http://ex.org/p"),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_HAS_VALUE),
+            ),
+            (
+                Owl2RlRuleId::ClsSvf,
+                vec![
+                    nt("http://ex.org/r", OWL_ON_PROPERTY, "http://ex.org/p"),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_SOME_VALUES),
+            ),
+            (
+                Owl2RlRuleId::ClsAvf,
+                vec![
+                    nt("http://ex.org/r", OWL_ON_PROPERTY, "http://ex.org/p"),
+                    fill(),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_ALL_VALUES),
+            ),
+            // cax-dw: disjointWith present but the conclusion is not owl:Nothing.
+            (
+                Owl2RlRuleId::CaxDwViolation,
+                vec![
+                    nt("http://ex.org/A", OWL_DISJOINT_WITH, "http://ex.org/B"),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::ConclusionObjectNot(OWL_NOTHING),
+            ),
+            // owl-universe: rdf:type conclusion whose object is neither
+            // owl:Thing nor owl:Class.
+            (
+                Owl2RlRuleId::OwlUniverse,
+                vec![],
+                concl(RDF_TYPE),
+                ArmBreak::ConclusionObjectNotAny(&[OWL_THING, OWL_CLASS]),
+            ),
+            // scm-eqc: subClassOf conclusion, no equivalentClass premise.
+            (
+                Owl2RlRuleId::ScmEqc,
+                vec![fill()],
+                nt("http://ex.org/a", RDFS_SUBCLASS_OF, "http://ex.org/b"),
+                ArmBreak::MissingPremisePred(OWL_EQUIV_CLASS),
+            ),
+            // rdfs11 / scm-spo share one arm: conclusion predicate is neither
+            // subPropertyOf nor subClassOf.
+            (
+                Owl2RlRuleId::RdfsScoTrans,
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::ConclusionPredNotAny(&[RDFS_SUBPROP_OF, RDFS_SUBCLASS_OF]),
+            ),
+            (
+                Owl2RlRuleId::ScmSpo,
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::ConclusionPredNotAny(&[RDFS_SUBPROP_OF, RDFS_SUBCLASS_OF]),
+            ),
+            // eq-sym / eq-trans: conclusion predicate is not owl:sameAs.
+            (
+                Owl2RlRuleId::EqSym,
+                vec![fill()],
+                concl(other),
+                ArmBreak::ConclusionPredNot(OWL_SAME_AS),
+            ),
+            (
+                Owl2RlRuleId::EqTrans,
+                vec![fill(), fill()],
+                concl(other),
+                ArmBreak::ConclusionPredNot(OWL_SAME_AS),
+            ),
+            // eq-rep-s/p/o: no owl:sameAs premise.
+            (
+                Owl2RlRuleId::EqRepS,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(OWL_SAME_AS),
+            ),
+            (
+                Owl2RlRuleId::EqRepP,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(OWL_SAME_AS),
+            ),
+            (
+                Owl2RlRuleId::EqRepO,
+                vec![fill(), fill()],
+                nt("http://ex.org/x", other, "http://ex.org/y"),
+                ArmBreak::MissingPremisePred(OWL_SAME_AS),
+            ),
+            // cls-int1 / cls-int2 / cls-uni: rdf:type conclusion, the list
+            // predicate is absent.
+            (
+                Owl2RlRuleId::ClsInt1,
+                vec![fill(), fill(), fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_INTERSECTION_OF),
+            ),
+            (
+                Owl2RlRuleId::ClsInt2,
+                vec![fill(), fill(), fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_INTERSECTION_OF),
+            ),
+            (
+                Owl2RlRuleId::ClsUni,
+                vec![fill(), fill(), fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_UNION_OF),
+            ),
+            // rdfs-container-membership: conclusion predicate is not a premise
+            // predicate and no premise is a container membership property.
             (
                 Owl2RlRuleId::RdfsContainer,
-                vec![bad.clone()],
-                concl_other_pred.clone(),
+                vec![fill()],
+                concl(other),
+                ArmBreak::MissingPremisePred(other),
             ),
-            (Owl2RlRuleId::ScmEqp1, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::ScmEqp2, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::ClsOo, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpFp, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpIfp, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpIrp, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpAsyp, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::PrpPdw, vec![bad.clone()], bad.clone()),
-            (Owl2RlRuleId::ClsCom, vec![bad.clone()], bad.clone()),
+            // scm-eqp1/2: subPropertyOf conclusion, no equivalentProperty.
+            (
+                Owl2RlRuleId::ScmEqp1,
+                vec![fill()],
+                nt("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+                ArmBreak::MissingPremisePred(OWL_EQUIV_PROP),
+            ),
+            (
+                Owl2RlRuleId::ScmEqp2,
+                vec![fill()],
+                nt("http://ex.org/p1", RDFS_SUBPROP_OF, "http://ex.org/p2"),
+                ArmBreak::MissingPremisePred(OWL_EQUIV_PROP),
+            ),
+            // cls-oo: rdf:type conclusion, no oneOf premise.
+            (
+                Owl2RlRuleId::ClsOo,
+                vec![fill(), fill(), fill()],
+                concl(RDF_TYPE),
+                ArmBreak::MissingPremisePred(OWL_ONE_OF),
+            ),
+            // prp-fp / prp-ifp: functional axiom present, conclusion is not
+            // owl:sameAs.
+            (
+                Owl2RlRuleId::PrpFp,
+                vec![
+                    nt("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+                    fill(),
+                    fill(),
+                ],
+                concl(other),
+                ArmBreak::ConclusionPredNot(OWL_SAME_AS),
+            ),
+            (
+                Owl2RlRuleId::PrpIfp,
+                vec![
+                    nt("http://ex.org/p", RDF_TYPE, OWL_INVERSE_FUNCTIONAL_PROPERTY),
+                    fill(),
+                    fill(),
+                ],
+                concl(other),
+                ArmBreak::ConclusionPredNot(OWL_SAME_AS),
+            ),
+            // prp-irp / prp-asyp: rdf:type + owl:Nothing conclusion present, the
+            // axiom names the wrong property class.
+            (
+                Owl2RlRuleId::PrpIrp,
+                vec![
+                    nt("http://ex.org/p", RDF_TYPE, OWL_ASYMMETRIC_PROPERTY),
+                    fill(),
+                ],
+                nt("http://ex.org/x", RDF_TYPE, OWL_NOTHING),
+                ArmBreak::MissingPremiseObject(OWL_IRREFLEXIVE_PROPERTY),
+            ),
+            (
+                Owl2RlRuleId::PrpAsyp,
+                vec![
+                    nt("http://ex.org/p", RDF_TYPE, OWL_IRREFLEXIVE_PROPERTY),
+                    fill(),
+                    fill(),
+                ],
+                nt("http://ex.org/x", RDF_TYPE, OWL_NOTHING),
+                ArmBreak::MissingPremiseObject(OWL_ASYMMETRIC_PROPERTY),
+            ),
+            // prp-pdw / cls-com: axiom premise present but the conclusion is not
+            // owl:Nothing.
+            (
+                Owl2RlRuleId::PrpPdw,
+                vec![
+                    nt(
+                        "http://ex.org/p",
+                        OWL_PROPERTY_DISJOINT_WITH,
+                        "http://ex.org/q",
+                    ),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::ConclusionObjectNot(OWL_NOTHING),
+            ),
+            (
+                Owl2RlRuleId::ClsCom,
+                vec![
+                    nt("http://ex.org/A", OWL_COMPLEMENT_OF, "http://ex.org/B"),
+                    fill(),
+                    fill(),
+                ],
+                concl(RDF_TYPE),
+                ArmBreak::ConclusionObjectNot(OWL_NOTHING),
+            ),
         ];
-        for (rule, premises, conclusion) in cases {
+
+        let mut covered: std::collections::BTreeSet<&'static str> = Default::default();
+        for (rule, premises, conclusion, arm_break) in cases {
+            assert!(
+                covered.insert(rule.as_str()),
+                "duplicate fixture for {}",
+                rule.as_str()
+            );
+            let parsed: Vec<oxrdf::Triple> = premises
+                .iter()
+                .map(|p| parse_nt_triple(p).expect("fixture premise must parse"))
+                .collect();
+            let parsed_concl = parse_nt_triple(&conclusion).expect("fixture conclusion must parse");
+            assert!(
+                parsed.len() >= rule.min_premise_count(),
+                "{}: fixture has {} premises but the gate needs {}; the arm would never run",
+                rule.as_str(),
+                parsed.len(),
+                rule.min_premise_count()
+            );
+            assert!(
+                arm_break_holds(&arm_break, &parsed, &parsed_concl),
+                "{}: fixture does not violate the intended arm condition {arm_break:?}",
+                rule.as_str()
+            );
             let step = DerivationStep {
                 rule,
                 premises,
@@ -4758,6 +5101,14 @@ mod tests {
                 !verify_step_schema(&step),
                 "schema gate must reject mismatched shape for {}",
                 step.rule.as_str()
+            );
+        }
+        // No rule arm is left uncovered.
+        for rule in Owl2RlRuleId::ALL {
+            assert!(
+                covered.contains(rule.as_str()),
+                "missing fixture for {}",
+                rule.as_str()
             );
         }
     }
@@ -4787,7 +5138,9 @@ mod tests {
 
     #[test]
     fn post_pass_limit_truncates_instead_of_error() {
-        // #686: post-pass limit hit must truncate, not fail the whole materialization.
+        // #686/#718: a post-pass limit hit must truncate to the in-budget
+        // certified prefix, not fail the whole materialization and not silently
+        // return a partial closure as complete.
         let p = "http://ex.org/p";
         let base = vec![
             ex_tb(
@@ -4798,15 +5151,54 @@ mod tests {
             ex_tb("http://ex.org/x", p, "http://ex.org/y"),
             ex_tb("http://ex.org/x", p, "http://ex.org/z"),
         ];
-        let full = ReasoningAdapter::new()
+        let adapter = ReasoningAdapter::new();
+        let full = adapter
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
             .expect("full materialization must succeed");
-        // Cap at full count: main pass fits; any post-pass budget exhaustion must truncate.
-        let cap = full.inferred_triples.len();
-        let capped = ReasoningAdapter::new()
-            .materialize_owl2_rl_with_proofs(&base, "test/ns", cap, ReasoningProfile::OwlRl)
-            .expect("post-pass limit must truncate, not error");
-        assert!(capped.inferred_triples.len() <= cap);
+        assert!(
+            !full.truncated,
+            "unbounded materialization must not be truncated"
+        );
+        let full_len = full.inferred_triples.len();
+        assert!(
+            full_len >= 2,
+            "fixture must generate post-pass sameAs inferences"
+        );
+
+        // Cap at the full closure: everything fits and nothing is truncated.
+        let exact = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", full_len, ReasoningProfile::OwlRl)
+            .expect("cap at the full closure must succeed");
+        assert!(!exact.truncated);
+        assert_eq!(exact.inferred_triples.len(), full_len);
+
+        // One below the full closure: the upstream reasoner already emits the
+        // whole closure, so this fails closed in the main phase instead of
+        // returning a partial closure. If a future dependency leaves post-pass
+        // work, the bounded result must instead be an explicit in-budget
+        // truncation.
+        match adapter.materialize_owl2_rl_with_proofs(
+            &base,
+            "test/ns",
+            full_len - 1,
+            ReasoningProfile::OwlRl,
+        ) {
+            Err(ReasoningMaterializeError::InferredLimitExceeded { max, actual }) => {
+                assert_eq!(max, full_len - 1);
+                assert_eq!(actual, full_len);
+            }
+            Ok(out) => {
+                assert!(out.truncated, "a short cap must never look complete");
+                assert!(out.inferred_triples.len() <= full_len - 1);
+                all_inferred_are_certified(&out);
+            }
+            Err(other) => panic!("unexpected error below the full closure: {other:?}"),
+        }
+
+        // The post-pass limit itself is unreachable end-to-end above, so drive
+        // both bounded passes over budget directly and require the in-budget
+        // prefix plus the truncation signal.
+        assert_post_pass_limit_truncates();
     }
 
     #[test]
