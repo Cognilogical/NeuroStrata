@@ -19621,6 +19621,47 @@ exit 0
         assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
     }
 
+    /// #672 P1-B / #723: a request delegated as `alice` must not inherit the
+    /// daemon's `admin` base principal for the takeover gate. The MCP entrypoint
+    /// scopes the delegated identity, and `claim_into` must read that scoped
+    /// principal rather than the process/config one.
+    #[tokio::test]
+    async fn delegated_principal_cannot_take_over_a_live_claim() {
+        let _env = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+
+        let refused = crate::server::with_authenticated_principal_for_test(
+            "alice",
+            claim_with(
+                &store,
+                &id,
+                "ses_b",
+                json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+            ),
+        )
+        .await;
+
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        drop(_env);
+        assert!(refused.starts_with("ERROR"), "{refused}");
+        assert!(refused.contains("admin/owner authority"), "{refused}");
+        assert!(
+            !refused.contains("ses_a"),
+            "refusal must not leak holder id: {refused}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+    }
+
     /// The owner says session A is gone; two takeovers act on that word. The
     /// first replaces A; the second, late or retried, still names A and must
     /// not evict the session that took the claim since.
