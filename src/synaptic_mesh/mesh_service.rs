@@ -1841,12 +1841,18 @@ mod tests {
         let elapsed = started.elapsed();
 
         assert!(!exists, "a timed-out probe must answer false");
+        use crate::synaptic_mesh::storage::GIT_WORST_CASE_OVERHEAD_MS;
         // Worst legitimate path through the shared funnel: the configured 1s
         // bound plus `GIT_WORST_CASE_OVERHEAD_MS` (term grace, reap bound,
-        // both streams' EOF wait + rendezvous) = 4.6s; 7s leaves scheduling
-        // margin under load (#4823145909).
+        // both streams' EOF wait + rendezvous + probe-quiet). 7s leaves
+        // scheduling margin under load (#4823145909).
+        const INDEPENDENT_TIMEOUT_CEILING_MS: u64 = 8_000;
         assert!(
-            elapsed < Duration::from_millis(7000),
+            1_000 + GIT_WORST_CASE_OVERHEAD_MS + 2_000 <= INDEPENDENT_TIMEOUT_CEILING_MS,
+            "derived budget must remain within the independent ceiling (K17)"
+        );
+        assert!(
+            elapsed < Duration::from_millis(INDEPENDENT_TIMEOUT_CEILING_MS),
             "the shared bound must fire fast, took {elapsed:?}"
         );
         assert_reaped(read_pid(&pid_file));

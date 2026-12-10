@@ -1317,33 +1317,33 @@ fn sync_dir(dir: &Path) {
 /// other than the daemon. `create_dir_all`/`OpenOptions` follow symlinks by
 /// default, which would let a local attacker redirect an append or truncate
 /// an unrelated file through a planted outbox path.
+/// Shared outbox path-safety core (J9/K19): the single implementation used
+/// by BOTH the events outbox and the synaptic-mesh outbox. It returns the
+/// original io::Error so ErrorKind/raw OS errors are preserved for callers
+/// whose error type can carry them; adapters at String boundaries stringify
+/// only at their own boundary. Refuse symlinks, wrong file types, and
+/// (on Unix) foreign-owned paths; a non-NotFound metadata error aborts
+/// rather than being skipped, since creation would follow an unverified path.
 #[cfg(unix)]
-fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxError> {
+pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
     use std::os::unix::fs::MetadataExt;
-    // Checking only the leaf is not enough: `create_dir_all` and
-    // `OpenOptions` follow symlinked ANCESTORS too. Refuse an existing
-    // symlink anywhere on the way to the outbox before creation, chmod, or
-    // an append can touch the redirected path.
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(EventOutboxError::Io(std::io::Error::new(
+                return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                )))
+                ))
             }
             Ok(_) => {}
-            // A missing ancestor is created below. Any other error means this
-            // check cannot vouch for the path, and silently skipping it would
-            // let the following create/open follow an unverified redirect.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         }
     }
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
     };
     let kind = meta.file_type();
     let wrong = kind.is_symlink()
@@ -1353,37 +1353,33 @@ fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxEr
             !kind.is_file()
         };
     if wrong || meta.uid() != unsafe { libc::geteuid() } {
-        return Err(EventOutboxError::Io(std::io::Error::new(
+        return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("refusing unsafe outbox path {}", path.display()),
-        )));
+        ));
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxError> {
-    // Best-effort on non-Unix: refuse symlinks/junction-like reparse points.
+pub(crate) fn validate_outbox_path(path: &Path, expect_dir: bool) -> Result<(), std::io::Error> {
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(EventOutboxError::Io(std::io::Error::new(
+                return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     format!("refusing symlinked outbox ancestor {}", ancestor.display()),
-                )))
+                ))
             }
             Ok(_) => {}
-            // A missing ancestor is created below. Any other error means this
-            // check cannot vouch for the path, and silently skipping it would
-            // let the following create/open follow an unverified redirect.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         }
     }
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
     };
     let kind = meta.file_type();
     let wrong = kind.is_symlink()
@@ -1393,11 +1389,16 @@ fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxEr
             !kind.is_file()
         };
     if wrong {
-        return Err(EventOutboxError::Io(std::io::Error::new(
+        return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("refusing unsafe outbox path {}", path.display()),
-        )));
+        ));
     }
+    Ok(())
+}
+
+fn reject_unsafe_path(path: &Path, expect_dir: bool) -> Result<(), EventOutboxError> {
+    validate_outbox_path(path, expect_dir)?;
     Ok(())
 }
 
@@ -1419,11 +1420,11 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 /// handle-relative open for ancestors, so a concurrent swap of an ANCESTOR
 /// remains a documented residual rather than a closed hole.
 #[cfg(windows)]
-fn reject_unsafe_handle(
+pub(crate) fn validate_outbox_handle(
     handle: &File,
     path: &Path,
     expect_dir: bool,
-) -> Result<(), EventOutboxError> {
+) -> Result<(), std::io::Error> {
     use std::os::windows::fs::MetadataExt;
     let meta = handle.metadata()?;
     let reparse = meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
@@ -1433,11 +1434,21 @@ fn reject_unsafe_handle(
         !meta.is_file()
     };
     if reparse || wrong_kind {
-        return Err(EventOutboxError::Io(std::io::Error::new(
+        return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("refusing unsafe outbox path {}", path.display()),
-        )));
+        ));
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn reject_unsafe_handle(
+    handle: &File,
+    path: &Path,
+    expect_dir: bool,
+) -> Result<(), EventOutboxError> {
+    validate_outbox_handle(handle, path, expect_dir)?;
     Ok(())
 }
 
