@@ -218,9 +218,9 @@ async fn session_authorized_for_mutation(
     }
     let rows = match in_progress_tasks(store, namespace).await {
         Ok(rows) => rows,
-        Err(_) => return false,
+        // Fail open on store error so the real operation reports the 503.
+        Err(_) => return true,
     };
-    let _ = root_str;
     // The folder is already authorized for the namespace. Require that the
     // named session actually holds an in-progress claim in this namespace so
     // a random session id cannot be ended; cross-worktree claims are still
