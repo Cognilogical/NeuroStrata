@@ -753,7 +753,7 @@ fn event_outbox_dir() -> Result<PathBuf, String> {
                     ))
                 }
             }
-            return Ok(dir);
+            Ok(dir)
         }
         #[cfg(not(unix))]
         {
@@ -2022,7 +2022,15 @@ async fn handle_cli_read(
                     state.vector_store.list(ns, None, None).await.map_err(|e| {
                         (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
                     })?;
-                serde_json::json!({ "rows": rows })
+                let active_generations = state
+                    .vector_store
+                    .active_generations(ns)
+                    .await
+                    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                serde_json::json!({
+                    "rows": rows,
+                    "active_generations": active_generations
+                })
             }
             // `root show`: the registry's cached project root for a namespace,
             // matched case-insensitively the way tool calls are.

@@ -3627,8 +3627,19 @@ impl ReadSource {
     }
 
     async fn list(&self, namespace: &str) -> anyhow::Result<Vec<SearchResult>> {
+        Ok(self.list_with_active_generations(namespace).await?.0)
+    }
+
+    async fn list_with_active_generations(
+        &self,
+        namespace: &str,
+    ) -> anyhow::Result<(Vec<SearchResult>, std::collections::HashSet<u64>)> {
         match self {
-            ReadSource::Direct(s) => s.list(namespace, None, None).await,
+            ReadSource::Direct(s) => {
+                let rows = s.list(namespace, None, None).await?;
+                let active = s.active_generations(namespace).await?;
+                Ok((rows, active))
+            }
             ReadSource::Daemon => {
                 let res = daemon_http_client()
                     .post("http://127.0.0.1:34343/cli/read")
@@ -3639,7 +3650,12 @@ impl ReadSource {
                     anyhow::bail!("daemon /cli/read returned HTTP {}", res.status());
                 }
                 let v: serde_json::Value = res.json().await?;
-                Ok(serde_json::from_value(v["rows"].clone())?)
+                let rows: Vec<SearchResult> = serde_json::from_value(v["rows"].clone())?;
+                let active: std::collections::HashSet<u64> = v
+                    .get("active_generations")
+                    .and_then(|val| serde_json::from_value(val.clone()).ok())
+                    .unwrap_or_default();
+                Ok((rows, active))
             }
         }
     }
@@ -3967,8 +3983,12 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
     }
 
     for ns in &namespaces {
-        let memories = read.list(ns).await?;
-        let targets = crate::diagnostic::classify::classify_namespace_targets(ns, &memories);
+        let (memories, active_generations) = read.list_with_active_generations(ns).await?;
+        let targets = crate::diagnostic::classify::classify_namespace_targets(
+            ns,
+            &memories,
+            &active_generations,
+        );
         let resolvable = targets.raw_declared_targets;
         let missing = targets.orphaned_targets;
         let mut never_read = 0;
@@ -4100,6 +4120,7 @@ async fn run_list(read: &ReadSource, namespace: &str) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::await_holding_lock)]
 mod tests {
     use super::*;
 
@@ -8909,6 +8930,7 @@ fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -
 /// with it; a mixed pair (`wal_kind: both`) restores both streams. Snapshots
 /// written before #209 carry no `wal_kind`; their WAL was copied from the
 /// active `<db>.wal`, so they restore under that name.
+#[cfg(test)]
 fn copy_snapshot_into_place(
     snapshot_dir: &std::path::Path,
     target: &std::path::Path,
