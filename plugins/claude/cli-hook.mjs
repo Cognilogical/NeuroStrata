@@ -277,24 +277,16 @@ async function main() {
     await handler(event)
     const scope = workingSetScope(projectDir, event)
     if (scope) {
-      const eventId = stopEventId(event)
       await mod.runWorkingSetTurnBoundary(
         scope,
-        eventId,
+        stopEventId(event),
         asString(event.turn_id ?? event.turnId)
       )
-      const cycle = await mod.runWorkingSetContextCycle(scope, eventId)
-      if (cycle.changed && cycle.frame) {
-        out = {
-          continue: true,
-          hookSpecificOutput: {
-            hookEventName: 'Stop',
-            additionalContext: cycle.frame
-          }
-        }
-      }
     }
-    out ??= { continue: true }
+    // Claude Code feeds Stop additionalContext back to the model as a new
+    // turn, so a frame sent here wakes the agent with no user message. The
+    // frame is not marked as sent, so the next tool call's reply carries it.
+    out = { continue: true }
   } else if (name === 'SubagentStop') {
     out = await handler(event)
   } else {

@@ -915,19 +915,31 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
     assert.equal(typeof start.hookSpecificOutput.additionalContext, 'string')
     assert.ok(start.hookSpecificOutput.additionalContext.length > 0)
 
+    // Claude Code turns Stop additionalContext into a new model turn, so a
+    // changed frame must wait for the next tool call instead of waking the
+    // agent with no user message.
     writeClaudeWorkingSetParent(root, 'changed claude rule')
     const stop = runClaudeReply(
       { hook_event_name: 'Stop', session_id: 'ses-claude-gc', cwd: root },
       root
     )
-    assert.deepEqual(Object.keys(stop).sort(), [
-      'continue',
-      'hookSpecificOutput'
-    ])
-    assert.equal(stop.continue, true)
-    assert.equal(stop.hookSpecificOutput.hookEventName, 'Stop')
-    assert.equal(typeof stop.hookSpecificOutput.additionalContext, 'string')
-    assert.match(stop.hookSpecificOutput.additionalContext, /changed claude rule/)
+    assert.deepEqual(stop, { continue: true })
+    const next = runClaudeReply(
+      {
+        hook_event_name: 'PostToolUse',
+        session_id: 'ses-claude-gc',
+        tool_name: 'Bash',
+        tool_use_id: 'tool-after-stop',
+        tool_input: { command: 'true' },
+        tool_response: 'ok',
+        cwd: root
+      },
+      root
+    )
+    assert.match(
+      next.hookSpecificOutput.additionalContext ?? '',
+      /changed claude rule/
+    )
 
     const subagent = runClaudeReply(
       {
