@@ -46,31 +46,46 @@ function isSubagent(event) {
   return !!(asString(event?.agent_id) ?? asString(event?.agentId))
 }
 
+// The whole ancestor walk shares one deadline (#672 PR #631 P3-12/P3-19):
+// the documented SessionStart budget is 1.5 s including the lifecycle
+// report, so the walk gets at most CODEX_PROCESS_WALK_BUDGET_MS across all
+// its child processes — never a fresh per-step timeout that stacks to more.
+const CODEX_PROCESS_WALK_BUDGET_MS = 900
+const CODEX_PROCESS_STEP_TIMEOUT_MS = 300
+const CODEX_PROCESS_MAX_DEPTH = 4
+
 // The Codex process this hook runs under: the first ancestor named codex,
-// at most four levels up (on Windows the hook runs through PowerShell). It
-// is the same across `/clear` and `/compact` and differs per session. One
-// child process walks the whole chain, so the lookup stays well inside the
-// hook's time budget.
+// at most CODEX_PROCESS_MAX_DEPTH levels up (on Windows the hook runs
+// through PowerShell). It is the same across `/clear` and `/compact` and
+// differs per session. One child process walks the whole chain on Windows;
+// on Unix each level is one `ps`, bounded by the shared deadline.
 function codexProcessId() {
+  const deadline = Date.now() + CODEX_PROCESS_WALK_BUDGET_MS
   try {
     if (process.platform === 'win32') {
       const script =
-        `$p = ${process.ppid}; for ($i = 0; $i -lt 4; $i++) { ` +
+        `$p = ${process.ppid}; for ($i = 0; $i -lt ${CODEX_PROCESS_MAX_DEPTH}; $i++) { ` +
         `$x = Get-CimInstance Win32_Process -Filter "ProcessId=$p"; ` +
         `if (-not $x) { break }; if ($x.Name -match 'codex') { $p; break }; ` +
         `$p = $x.ParentProcessId }`
       const out = execFileSync(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', script],
-        { encoding: 'utf8', timeout: 1200, windowsHide: true }
+        {
+          encoding: 'utf8',
+          timeout: CODEX_PROCESS_WALK_BUDGET_MS,
+          windowsHide: true
+        }
       ).trim()
       return /^\d+$/.test(out) ? out : undefined
     }
     let pid = process.ppid
-    for (let level = 0; level < 4 && pid > 1; level++) {
+    for (let level = 0; level < CODEX_PROCESS_MAX_DEPTH && pid > 1; level++) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return undefined
       const out = execFileSync('ps', ['-o', 'ppid=,comm=', '-p', String(pid)], {
         encoding: 'utf8',
-        timeout: 300
+        timeout: Math.min(CODEX_PROCESS_STEP_TIMEOUT_MS, remaining)
       }).trim()
       const [parent, ...name] = out.split(/\s+/)
       if (/codex/i.test(name.join(' '))) return String(pid)

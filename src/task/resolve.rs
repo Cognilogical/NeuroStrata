@@ -71,13 +71,19 @@ fn latest<'a>(rows: impl Iterator<Item = &'a SearchResult>) -> Option<&'a Search
 ///
 /// 1. the caller's own claim in its folder;
 /// 2. the caller's own claim anywhere;
+/// 3. a claim in the caller's folder that its holder's own session ended
+///    (the predecessor that left work here, e.g. a `/clear` whose start
+///    carried no `replaces` proof to hand the claim over).
 ///
 /// within each, a claim held by the caller's own agent (the subagent, or the
 /// session itself) comes first, then the session's own claim (for a subagent
 /// that holds none), then the latest claim. A caller that holds
-/// none gets none: after `/clear` the session handover gives the new session
-/// its predecessor's claims, so the folder's latest task, likely another
-/// window's, is never offered as a guess.
+/// none gets none of another window's *live* claim: after `/clear` the
+/// session handover gives the new session its predecessor's claims, so the
+/// folder's latest live task, likely another window's, is never offered as a
+/// guess — but the ended predecessor's task (tier 3) still gives a session
+/// that could not hand over its context here. Sessionless callers keep
+/// [`super::active_task_for_root`], which has no session to own anything.
 pub fn active_task_for<'a>(
     rows: &'a [SearchResult],
     caller: &Caller<'_>,
@@ -101,7 +107,19 @@ pub fn active_task_for<'a>(
             .or_else(|| latest(active().filter(|r| tier(r) && sessions_own(r))))
             .or_else(|| latest(active().filter(|r| tier(r))))
     };
-    prefer_agent(&|r| own(r, caller) && in_folder(r)).or_else(|| prefer_agent(&|r| own(r, caller)))
+    // Tier 3 (#672 PR #631 P2-2): the folder fallback for a caller whose
+    // session never received a handover — only claims nobody live-holds.
+    let ended_in_folder = |r: &SearchResult| {
+        in_folder(r)
+            && claim_of(r).is_some_and(|c| {
+                c.ended
+                    .as_ref()
+                    .is_some_and(|e| e.reason == claim::EndReason::SessionEnded)
+            })
+    };
+    prefer_agent(&|r| own(r, caller) && in_folder(r))
+        .or_else(|| prefer_agent(&|r| own(r, caller)))
+        .or_else(|| prefer_agent(&ended_in_folder))
 }
 
 /// Whether a call that names `named_id` as its task may work on it: only a
@@ -122,16 +140,19 @@ pub fn accepts_named(
 
 /// Whether a call by `caller` should renew its claim on `row`: the claim is
 /// its session's, and either `seen_at` is due ([`claim::SEEN_AT_REFRESH_SECS`])
-/// or the session's own end closed it. Lets a decider skip the locked write
-/// on almost every call.
-pub fn renewal_due(row: &SearchResult, caller: &Caller<'_>, now: i64) -> bool {
+/// or the session's own end closed it recently enough to revive
+/// ([`claim::revive_due`]). `allow_revive` is false on read paths (#672
+/// PR #631 P2-6): a read must not resurrect a claim a successor start may be
+/// about to take over. Lets a decider skip the locked write on almost every
+/// call.
+pub fn renewal_due(row: &SearchResult, caller: &Caller<'_>, now: i64, allow_revive: bool) -> bool {
     let Some(c) = claim_of(row).filter(|c| !c.legacy && c.holder.session_id == caller.session_id)
     else {
         return false;
     };
     match &c.ended {
         None => claim::seen_at_due(&c, now),
-        Some(e) => e.reason == claim::EndReason::SessionEnded,
+        Some(_) => allow_revive && claim::revive_due(&c, now),
     }
 }
 
@@ -140,12 +161,23 @@ pub fn renewal_due(row: &SearchResult, caller: &Caller<'_>, now: i64) -> bool {
 /// end closed (the kernel's `ReviveOwnEnded`) unless another session has
 /// claimed the task since. Every decider that resolved a task for a caller
 /// with a session calls this. Returns whether the row was written.
+///
+/// `folder` binds the renewal to the claim's recorded folder (#672 PR #631
+/// P2-9): naming another session's id from a different folder must not pin
+/// or revive its claim there; `scope_of`'s worktree is the claim's folder,
+/// and a claim with none recorded (or a call with no folder) is unbound.
+/// `allow_revive` is false on read paths (P2-6): reviving is a working
+/// call's act, and a read must not resurrect a claim a successor start may
+/// be about to take over. Revival is also time-bounded
+/// ([`claim::revive_due`], P3-1).
 pub(crate) async fn renew_seen_at(
     store: &Arc<dyn VectorStore>,
     namespace: &str,
     task_id: &str,
     caller_session: &str,
     now: i64,
+    folder: Option<&str>,
+    allow_revive: bool,
 ) -> bool {
     if !claim::is_session(Some(caller_session)) {
         return false;
@@ -170,11 +202,22 @@ pub(crate) async fn renew_seen_at(
     if c.legacy || c.holder.session_id != caller_session {
         return false;
     }
+    if let Some(folder) = folder.filter(|f| !f.is_empty()) {
+        let (_, recorded) = claim::scope_of(Some(&value));
+        let foreign = recorded
+            .filter(|w| !w.is_empty())
+            .is_some_and(|w| !crate::paths::same_location(&w, folder));
+        if foreign {
+            return false;
+        }
+    }
     let at = chrono::DateTime::from_timestamp(now, 0)
         .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(super::machine::timestamp);
     match claim::state(&c, claim::updated_at_of(Some(&value), now), now) {
-        KernelClaimState::EndedByHolderSession => claim::revive(&mut c, &at),
+        KernelClaimState::EndedByHolderSession if allow_revive && claim::revive_due(&c, now) => {
+            claim::revive(&mut c, &at)
+        }
         KernelClaimState::Live | KernelClaimState::Stale
             if c.ended.is_none() && claim::seen_at_due(&c, now) =>
         {
@@ -510,15 +553,15 @@ mod tests {
     async fn seen_at_renews_at_most_every_five_minutes() {
         let now = 1_800_000_000;
         let (store, ns) = renew_store(&iso(now - 100), false).await;
-        assert!(!renew_seen_at(&store, ns, "task-r", "ses-a", now).await);
+        assert!(!renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await);
         assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(now - 100)));
 
         let (store, ns) = renew_store(&iso(now - claim::SEEN_AT_REFRESH_SECS), false).await;
         assert!(
-            !renew_seen_at(&store, ns, "task-r", "ses-b", now).await,
+            !renew_seen_at(&store, ns, "task-r", "ses-b", now, None, true).await,
             "another session"
         );
-        assert!(renew_seen_at(&store, ns, "task-r", "ses-a", now).await);
+        assert!(renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await);
         assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(now)));
     }
 
@@ -526,12 +569,79 @@ mod tests {
     async fn a_call_from_the_holder_revives_its_ended_claim() {
         let now = 1_800_000_000;
         let (store, ns) = renew_store(&iso(now - 30), true).await;
-        assert!(!renew_seen_at(&store, ns, "task-r", "ses-b", now).await);
+        assert!(!renew_seen_at(&store, ns, "task-r", "ses-b", now, None, true).await);
         assert!(stored_claim(&store, ns).await.ended.is_some());
-        assert!(renew_seen_at(&store, ns, "task-r", "ses-a", now).await);
+        assert!(renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await);
         let c = stored_claim(&store, ns).await;
         assert!(c.ended.is_none(), "revived");
         assert_eq!(c.seen_at, Some(iso(now)));
         assert_eq!(c.claimed_at, Some(iso(now - 30)), "the claim time stays");
+    }
+
+    /// P3-1 + P2-6: revival is bounded in time and refused on read paths,
+    /// even from the holder's own session id.
+    #[tokio::test]
+    async fn revival_is_bounded_and_refused_without_allow_revive() {
+        let now = 1_800_000_000;
+        let (store, ns) = renew_store(&iso(now - 30), true).await;
+        assert!(
+            !renew_seen_at(&store, ns, "task-r", "ses-a", now, None, false).await,
+            "a read path must not revive"
+        );
+        assert!(stored_claim(&store, ns).await.ended.is_some());
+
+        let old_end = iso(now - claim::REVIVE_MAX_AGE_SECS - 1);
+        let (store, ns) = renew_store(&old_end, true).await;
+        assert!(
+            !renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await,
+            "an end older than the bound does not revive"
+        );
+        assert!(stored_claim(&store, ns).await.ended.is_some());
+    }
+
+    /// P2-9: naming the holder's id from another folder neither renews nor
+    /// revives the claim recorded in this folder.
+    #[tokio::test]
+    async fn renewal_is_bound_to_the_claims_folder() {
+        let now = 1_800_000_000;
+        let seen = iso(now - claim::SEEN_AT_REFRESH_SECS);
+        let (store, ns) = renew_store(&seen, false).await;
+        assert!(
+            !renew_seen_at(&store, ns, "task-r", "ses-a", now, Some("/repo/two"), true).await,
+            "a foreign folder does not renew"
+        );
+        assert_eq!(stored_claim(&store, ns).await.seen_at, Some(seen.clone()));
+        assert!(
+            renew_seen_at(&store, ns, "task-r", "ses-a", now, Some(FOLDER), true).await,
+            "the claim's own folder renews"
+        );
+
+        let (store, ns) = renew_store(&iso(now - 30), true).await;
+        assert!(
+            !renew_seen_at(&store, ns, "task-r", "ses-a", now, Some("/repo/two"), true).await,
+            "a foreign folder does not revive"
+        );
+        assert!(stored_claim(&store, ns).await.ended.is_some());
+    }
+
+    /// P2-2: a session that received no handover still resolves its
+    /// folder's ended predecessor task — never another window's live one.
+    #[test]
+    fn an_ended_predecessor_in_the_folder_resolves_but_a_live_one_does_not() {
+        let mut ended = claimed("task-old", "ses-a", None, "2026-01-01T00:00:00Z");
+        let obj = ended.payload.metadata["task"].as_object_mut().unwrap();
+        let mut c = claim::read_claim(&Value::Object(obj.clone())).unwrap();
+        claim::end_claim(
+            &mut c,
+            claim::EndReason::SessionEnded,
+            "2026-01-01T00:01:00Z",
+            None,
+            None,
+        );
+        claim::write_claim(obj, &c, None);
+        let rows = vec![ended];
+        assert_eq!(resolve_as(&rows, "ses-new", None), Some("task-old"));
+        let rows = vec![claimed("task-live", "ses-a", None, "2026-01-01T00:00:00Z")];
+        assert_eq!(resolve_as(&rows, "ses-new", None), None);
     }
 }

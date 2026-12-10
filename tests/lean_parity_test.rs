@@ -156,9 +156,9 @@ fn repo_root() -> PathBuf {
 /// The canonical truth table's line count: the same total the live parity test
 /// asserts, so the pre-allocation and the assertion cannot drift apart.
 /// 1,681 existing rows + 2,560 working-set GC rows + 8 cache-tier rows + 128
-/// quantized stride-fold rows + 20 OWL-RL rule rows + 2 CERT_FULL rows + 16
+/// quantized stride-fold rows + 20 OWL-RL rule rows + 2 CERT_FULL rows + 20
 /// HANDOVER rows.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4415;
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4419;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -302,9 +302,10 @@ fn generate_rust_truth_table() -> Vec<String> {
         }
     }
 
-    // HANDOVER: 16 rows (4 claim states × 4 ages since the end, grace 60 s)
+    // HANDOVER: 20 rows (4 claim states × 5 ages since the end, grace 60 s;
+    // the negative age is #672 PR #631 P3-5)
     for &(state_label, state) in claim_states.iter() {
-        for secs in [None, Some(0i64), Some(60), Some(61)] {
+        for secs in [None, Some(-1i64), Some(0), Some(60), Some(61)] {
             let secs_label = secs.map_or_else(|| "none".to_string(), |s| s.to_string());
             lines.push(format!(
                 "HANDOVER|{}|{}|60|{}",
@@ -1618,7 +1619,7 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     assert_eq!(
         rust_lines.len(),
         CANONICAL_TRUTH_TABLE_LINES,
-        "expected {CANONICAL_TRUTH_TABLE_LINES} canonical lines (1681 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 16 HANDOVER); section asserts below are authoritative"
+        "expected {CANONICAL_TRUTH_TABLE_LINES} canonical lines (1681 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 20 HANDOVER); section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -1659,8 +1660,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     );
     assert_eq!(
         *section_counts.get("HANDOVER").unwrap_or(&0),
-        16,
-        "expected 16 HANDOVER rows"
+        20,
+        "expected 20 HANDOVER rows"
     );
     assert_eq!(
         *section_counts.get("SOVEREIGNTY_GATE").unwrap_or(&0),
@@ -1883,6 +1884,7 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "HANDOVER|ended_by_holder_session|60|60|true",
         "HANDOVER|ended_by_holder_session|61|60|false",
         "HANDOVER|ended_by_holder_session|none|60|false",
+        "HANDOVER|ended_by_holder_session|-1|60|false",
         "HANDOVER|ended_other|0|60|false",
         "HANDOVER|stale|0|60|false",
         "HOLDER_STATUS|true|true|other|live|refuse_not_holder",

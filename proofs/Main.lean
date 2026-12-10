@@ -119,7 +119,7 @@ def main : IO Unit := do
           let tag := if mayChangeStatus hasSession hasObject r cs then "allow" else "refuse_not_holder"
           IO.println s!"HOLDER_STATUS|{boolToStr hasSession}|{boolToStr hasObject}|{r.asStr}|{cs.asStr}|{tag}"
   for cs in claimStates do
-    for secs in ([none, some 0, some 60, some 61] : List (Option Int)) do
+    for secs in ([none, some (-1), some 0, some 60, some 61] : List (Option Int)) do
       let secsStr := match secs with
         | none => "none"
         | some n => toString n

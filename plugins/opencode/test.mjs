@@ -1445,6 +1445,56 @@ test('opencode reports compaction and deletion of a session it did not see start
   }
 })
 
+// P2-15: a location-less compaction/deletion for a session never seen in
+// this folder is not reported under it (compaction still resets its
+// recall epoch); a session seen here keeps reporting location-less ends.
+test('opencode location-less ends for never-seen sessions stay unreported here', async () => {
+  const daemon = await lifecycleDaemon()
+  const root = canonicalTempDir('ns-opencode-lifecycle-unseen-')
+  mkdirSync(join(root, '.git'))
+  mkdirSync(join(root, '.NeuroStrata'))
+  try {
+    const here = { directory: root }
+    await plugin.setup({
+      directory: root,
+      config: {
+        endpoint: daemon.endpoint,
+        namespace: 'LifecycleNs',
+        bearerToken: 't'
+      },
+      event: {
+        subscribe: () =>
+          stream([
+            { type: 'session.deleted', data: { sessionID: 'ses_stranger' } },
+            {
+              type: 'session.compaction.ended',
+              data: { sessionID: 'ses_stranger', reason: 'auto' }
+            },
+            {
+              type: 'session.created',
+              location: here,
+              data: { sessionID: 'ses_ours', location: here }
+            },
+            { type: 'session.deleted', data: { sessionID: 'ses_ours' } }
+          ])
+      }
+    })
+    await settle(daemon.reports, 3)
+    assert.deepEqual(
+      daemon.reports.map((r) => [r.kind, r.session_id, r.recall_only]),
+      [
+        ['compact', 'ses_stranger', true],
+        ['start', 'ses_ours', undefined],
+        ['end', 'ses_ours', undefined]
+      ]
+    )
+  } finally {
+    daemon.close()
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test("an OpenCode subagent's task calls carry its top session as session_id and its own id as agent_id", async () => {
   const calls = []
   const server = http.createServer((req, res) => {

@@ -4570,8 +4570,15 @@ async fn record_graph_query_for_caller_root(
                 agent_id: None,
             };
             let own = crate::task::resolve::active_task_for(&rows, &caller, &is_active);
-            if let Some(row) = own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now)) {
-                crate::task::resolve::renew_seen_at(store, &ns, &row.id, session_id, now).await;
+            // A lookup credited to the holder's task is working on it, so it
+            // may revive (P2-6); the folder binds the renewal (P2-9).
+            if let Some(row) =
+                own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, true))
+            {
+                crate::task::resolve::renew_seen_at(
+                    store, &ns, &row.id, session_id, now, root, true,
+                )
+                .await;
             }
             own
         }
@@ -7522,14 +7529,6 @@ async fn get_snapshot_reading(
                     .and_then(|v| v.as_str())
                     == Some("in_progress")
         };
-        if let Some(session) = session_id.as_deref() {
-            let handoffs =
-                crate::task::session_events::handoffs_for(&all_memories, session, root_str);
-            handoffs_line = format!(
-                "handoffs: {}",
-                serde_json::to_string(&handoffs).unwrap_or_else(|_| "[]".to_string())
-            );
-        }
         let active_task = match session_id.as_deref() {
             Some(session) => {
                 let caller = crate::task::resolve::Caller {
@@ -7547,17 +7546,37 @@ async fn get_snapshot_reading(
                     is_active(m) && crate::task::gate::task_in_worktree(m, root_str)
                 };
                 let own = crate::task::resolve::active_task_for(&all_memories, &caller, here);
+                // A snapshot is a read path: it renews a live lease but never
+                // revives an ended claim (P2-6), and only in its folder (P2-9).
                 if let Some(row) =
-                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now))
+                    own.filter(|r| crate::task::resolve::renewal_due(r, &caller, now, false))
                 {
-                    crate::task::resolve::renew_seen_at(&store, namespace, &row.id, session, now)
-                        .await;
+                    crate::task::resolve::renew_seen_at(
+                        &store,
+                        namespace,
+                        &row.id,
+                        session,
+                        now,
+                        Some(root_str),
+                        false,
+                    )
+                    .await;
                 }
                 own.map(|row| row.id.clone())
             }
             None => crate::task::active_task_for_root(&all_memories, root_str, is_active)
                 .map(|m| m.id.clone()),
         };
+        // Computed after the renewal above (P3-16): one reply must not show
+        // a task as both an ended folder claim and the caller's kept claim.
+        if let Some(session) = session_id.as_deref() {
+            let handoffs =
+                crate::task::session_events::handoffs_for(&all_memories, session, root_str, now);
+            handoffs_line = format!(
+                "handoffs: {}",
+                serde_json::to_string(&handoffs).unwrap_or_else(|_| "[]".to_string())
+            );
+        }
         // Serialized with claims and with the cleanup after a task ends; a
         // task is named only if its row is still in progress at write time.
         crate::task::refresh_active_session_file(
@@ -15072,9 +15091,15 @@ async fn handle_guard_validate(
                     folder: caller_worktree,
                     agent_id: None,
                 };
-                if crate::task::resolve::renewal_due(row, &caller, now) {
+                if crate::task::resolve::renewal_due(row, &caller, now, true) {
                     crate::task::resolve::renew_seen_at(
-                        &store, &namespace, &row.id, session_id, now,
+                        &store,
+                        &namespace,
+                        &row.id,
+                        session_id,
+                        now,
+                        caller_worktree,
+                        true,
                     )
                     .await;
                 }
