@@ -318,12 +318,19 @@ async fn rules_a_ruling_may_change(
     let note = capped_note(note);
     let emb2 = Arc::clone(emb);
     let note_owned = note.to_string();
-    let embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
-    let vector = match tokio::time::timeout_at(deadline, embed_handle).await {
+    let mut embed_handle = tokio::spawn(async move { emb2.embed(&note_owned).await });
+    let vector = match tokio::time::timeout_at(deadline, &mut embed_handle).await {
         Ok(Ok(Ok(v))) => v,
         Ok(Ok(Err(e))) => return Err(e),
         Ok(Err(e)) => return Err(anyhow::anyhow!("embedding the note panicked: {e}")),
-        Err(_) => anyhow::bail!("embedding the note timed out"),
+        Err(_) => {
+            // Dropping the handle would detach the worker, leaving a slow
+            // provider call running past the deadline. Abort it instead;
+            // deliberately not awaited, so a blocking embedder cannot
+            // stretch this reply past the deadline either.
+            embed_handle.abort();
+            anyhow::bail!("embedding the note timed out")
+        }
     };
     let mut fetch = RULING_SEARCH_FETCH;
     let mut previous_hits = 0usize;
@@ -16292,6 +16299,86 @@ exit 0
         assert!(nudge.contains("neurostrata_add_memory"), "{nudge}");
         assert!(nudge.contains("waits_on"), "{nudge}");
         assert!(!nudge.contains("This may change"), "{nudge}");
+    }
+
+    /// Sets its flag when dropped: a live guard inside a pending embed
+    /// future flips it only when that future is dropped (abort), never
+    /// while a detached worker keeps the provider call running.
+    struct EmbedDropGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for EmbedDropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// An embedder that never answers, like a hung remote provider.
+    struct SlowEmbedder {
+        started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for SlowEmbedder {
+        async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _guard = EmbedDropGuard(std::sync::Arc::clone(&self.dropped));
+            std::future::pending::<()>().await;
+            self.completed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![0.0; 4])
+        }
+        fn dimensions(&self) -> usize {
+            4
+        }
+    }
+
+    #[tokio::test]
+    async fn ruling_nudge_aborts_the_embed_worker_on_timeout() {
+        let store = store_with_namespace("MyProj").await;
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow: Arc<dyn Embedder> = Arc::new(SlowEmbedder {
+            started: std::sync::Arc::clone(&started),
+            dropped: std::sync::Arc::clone(&dropped),
+            completed: std::sync::Arc::clone(&completed),
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+
+        let err = rules_a_ruling_may_change(
+            &slow,
+            &store,
+            "MyProj",
+            "Owner: no need to wait for fork CI; builds are slow",
+            deadline,
+        )
+        .await
+        .expect_err("the embed must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.load(std::sync::atomic::Ordering::SeqCst),
+            "the embed worker must have started before the deadline"
+        );
+        // An aborted task's future is dropped at its next poll; give the
+        // runtime bounded chances to reap it. A detached worker (the old
+        // behavior) would keep this flag false forever.
+        for _ in 0..200 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "timed-out embed worker must be aborted, not detached"
+        );
+        assert!(
+            !completed.load(std::sync::atomic::Ordering::SeqCst),
+            "no provider call may complete after the deadline"
+        );
     }
 
     #[tokio::test]
