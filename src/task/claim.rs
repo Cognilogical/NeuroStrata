@@ -5,7 +5,7 @@
 //! module is the single reader and writer of them.
 
 use super::gate::{age_of_timestamp, age_secs, STALE_AFTER_SECS};
-use crate::formal_kernel::{KernelClaimState, KernelHolderRelation};
+use crate::formal_kernel::{may_change_status, KernelClaimState, KernelHolderRelation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -19,6 +19,18 @@ pub struct Holder {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+}
+
+impl Holder {
+    /// The holder a claiming call names: its session, and its subagent when
+    /// the call carries a non-blank `agent_id`. Every claim path builds its
+    /// holder here, so a subagent's claim records it whichever tool made it.
+    pub fn of_caller(session_id: String, agent_id: Option<&str>) -> Self {
+        Self {
+            session_id,
+            agent_id: agent_id.filter(|a| !a.trim().is_empty()).map(String::from),
+        }
+    }
 }
 
 // HandedOver and SessionEnded are written once hand over and session end
@@ -36,7 +48,8 @@ pub enum EndReason {
 }
 
 /// How a claim ended. `by` names who ended it: set for `TakenOver`, `HandedOver`
-/// and a `Stale` takeover; `note` only for `HandedOver`.
+/// and a `Stale` takeover; `note` for `HandedOver` and the reason of an
+/// explicit `TakenOver`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ended {
     pub reason: EndReason,
@@ -479,6 +492,66 @@ pub fn relation_of(claim: Option<&Claim>, caller_session: Option<&str>) -> Kerne
     }
 }
 
+/// Whether a takeover's `named` session still holds the claim: the claim
+/// object's holder, else the row's compatibility copy. A late or retried
+/// takeover names a session that has been replaced since, and must not evict
+/// the session that replaced it.
+pub fn names_holder(claim: Option<&Claim>, row_holder: &str, named: Option<&str>) -> bool {
+    let holder = claim_holder(claim, row_holder);
+    named.is_some_and(|n| !n.trim().is_empty() && n.trim() == holder)
+}
+
+/// The session holding the task: the claim object's holder, else the row's
+/// compatibility copy (a caller without a session reads no claim object).
+pub fn claim_holder<'a>(claim: Option<&'a Claim>, row_holder: &'a str) -> &'a str {
+    claim.map_or(row_holder, |c| c.holder.session_id.as_str())
+}
+
+/// The holder check on a status change (`task_update`) and on `task_complete`:
+/// the refusal text when `caller_session` may not change `task`'s status,
+/// else `None`. The message names the holder, when it was last seen, and both
+/// ways forward. Only an in-progress task is held, as the claim view shows it.
+pub fn refuse_non_holder(task: &Value, caller_session: Option<&str>, now: i64) -> Option<String> {
+    let read = read_claim(task);
+    let state = if task.get("status").and_then(Value::as_str) == Some("in_progress") {
+        liveness(read.as_ref(), updated_at_of(Some(task), now), now)
+    } else {
+        KernelClaimState::Stale
+    };
+    let allowed = may_change_status(
+        is_session(caller_session),
+        read.as_ref().is_some_and(|c| !c.legacy),
+        relation_of(read.as_ref(), caller_session),
+        state,
+    );
+    if allowed {
+        return None;
+    }
+    let c = read?;
+    let agent = c
+        .holder
+        .agent_id
+        .as_deref()
+        .map(|a| format!(", agent '{a}'"))
+        .unwrap_or_default();
+    // Only a claim object is checked, and [`state`] calls one live only by a
+    // readable `seen_at`, so this age is the one liveness used.
+    let seen = c
+        .seen_at
+        .as_deref()
+        .and_then(|t| age_of_timestamp(t, now))
+        .unwrap_or(0);
+    Some(format!(
+        "is held by {} (session '{}'{}), last seen {}s ago: only the holder's session may change its status or complete it. A note without a status is open to every session. To go on, wait until the claim goes stale ({} minutes without a call from its holder) and claim it, or, only if the owner says that session is gone, claim it with takeover: true, a reason and holder_session_id '{}'.",
+        legacy_view(task).assignee.unwrap_or("unknown"),
+        c.holder.session_id,
+        agent,
+        seen,
+        STALE_AFTER_SECS / 60,
+        c.holder.session_id
+    ))
+}
+
 /// Marks the claim ended; the ended holder stays in `holder` until replaced.
 pub fn end_claim(
     claim: &mut Claim,
@@ -862,7 +935,7 @@ mod tests {
         assert_eq!(st, KernelClaimState::Live);
         let rel = relation_of(Some(&read), Some("B"));
         assert_eq!(
-            evaluate_claim_decision(KernelTaskStatus::InProgress, rel, st),
+            evaluate_claim_decision(KernelTaskStatus::InProgress, rel, st, false, false, false),
             KernelClaimDecision::RefuseLiveHolder
         );
 
@@ -916,7 +989,10 @@ mod tests {
             evaluate_claim_decision(
                 KernelTaskStatus::InProgress,
                 relation_of(Some(&read), Some("B")),
-                st
+                st,
+                false,
+                false,
+                false
             ),
             KernelClaimDecision::RefuseLiveHolder
         );
@@ -1026,7 +1102,10 @@ mod tests {
             evaluate_claim_decision(
                 KernelTaskStatus::InProgress,
                 relation_of(Some(&read), Some("B")),
-                st
+                st,
+                false,
+                false,
+                false
             ),
             KernelClaimDecision::TakeoverStaleHolder
         );

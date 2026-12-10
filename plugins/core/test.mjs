@@ -11960,6 +11960,48 @@ describe("task claims carry the harness's own session id", () => {
     }
   })
 
+  it('adds agent_id for a subagent when the harness gives one', async () => {
+    try {
+      const subagent = (tool_name, tool_input, agent_id) =>
+        handleHookEvent({
+          hook_event_name: 'PreToolUse',
+          tool_name,
+          tool_input,
+          session_id: 'claude-ses-1',
+          ...(agent_id ? { agent_id } : {})
+        })
+      for (const tool of [
+        'mcp__neurostrata__neurostrata_task_claim',
+        'mcp__neurostrata__neurostrata_task_complete'
+      ]) {
+        const out = await subagent(tool, claimArgs(), 'agent-x')
+        const input = out.hookSpecificOutput.updatedInput
+        assert.equal(input.session_id, 'claude-ses-1', tool)
+        assert.equal(input.agent_id, 'agent-x', tool)
+        // The session's own call carries no agent id, so one the agent made
+        // up is dropped: it is the parent's call.
+        const own = await subagent(tool, {
+          ...claimArgs(),
+          agent_id: 'made-up'
+        })
+        assert.equal(
+          own.hookSpecificOutput.updatedInput.agent_id,
+          undefined,
+          tool
+        )
+      }
+      // A tool that is not stamped keeps its arguments as they are.
+      const create = await subagent(
+        'mcp__neurostrata__neurostrata_task_create',
+        { namespace: 'NeuroStrata', title: 't' },
+        'agent-x'
+      )
+      assert.equal(create.hookSpecificOutput.updatedInput.agent_id, undefined)
+    } finally {
+      resetClientForTesting()
+    }
+  })
+
   it("OpenCode execute.before sets task_claim's session_id to the event's sessionID", async () => {
     const { server, url } = await createMockDaemonServer()
     try {

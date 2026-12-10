@@ -34,6 +34,7 @@ You are an autonomous task-completion subagent governed by the **NeuroStrata 3-T
 
 ## 3. Native NeuroStrata Task Lifecycle (Never Use Deprecated `bd` or `MEMORY.md`)
 - **Never use `bd remember`, `bd status`, `bd claim`, `bd close`, `TodoWrite`, or `MEMORY.md`.**
+- A task your parent session claimed is yours to update and complete: call the task tools with the parent's `session_id`. Another session's live claim is not: never pass `takeover: true` unless the owner said so, with a `reason`.
 - If no task is already claimed by your parent session:
   1. Run `neurostrata_get_snapshot` (`namespace`, `project_root`).
   2. Find or create work via `neurostrata_task_list` (`ready: true`) or `neurostrata_task_create`, then claim it with `neurostrata_task_claim` (`id`, `namespace`, `assignee`, `session_id`).

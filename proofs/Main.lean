@@ -107,8 +107,17 @@ def main : IO Unit := do
   for s in statuses do
     for r in relations do
       for cs in claimStates do
-        let tag := evaluateClaim s r cs |>.asTag
-        IO.println s!"TASK_CLAIM|{s.asStr}|{r.asStr}|{cs.asStr}|{tag}"
+        for takeover in [false, true] do
+          for hasReason in [false, true] do
+            for namesHolder in [false, true] do
+              let tag := evaluateClaim s r cs takeover hasReason namesHolder |>.asTag
+              IO.println s!"TASK_CLAIM|{s.asStr}|{r.asStr}|{cs.asStr}|{boolToStr takeover}|{boolToStr hasReason}|{boolToStr namesHolder}|{tag}"
+  for hasSession in [false, true] do
+    for hasObject in [false, true] do
+      for r in relations do
+        for cs in claimStates do
+          let tag := if mayChangeStatus hasSession hasObject r cs then "allow" else "refuse_not_holder"
+          IO.println s!"HOLDER_STATUS|{boolToStr hasSession}|{boolToStr hasObject}|{r.asStr}|{cs.asStr}|{tag}"
   for cs in claimStates do
     for secs in ([none, some 0, some 60, some 61] : List (Option Int)) do
       let secsStr := match secs with
