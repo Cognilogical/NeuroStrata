@@ -10336,9 +10336,11 @@ impl<'a> KnownIds<'a> {
                     None => continue,
                 }
             } else if let Some(pinned) = pinned_generations {
-                if let Some((_, gen, _)) = crate::parser::ingest::split_scoped_id(id) {
-                    if !pinned.contains(&gen) {
-                        continue; // history, not a live target
+                if !pinned.is_empty() {
+                    if let Some((_, gen, _)) = crate::parser::ingest::split_scoped_id(id) {
+                        if !pinned.contains(&gen) {
+                            continue; // history, not a live target
+                        }
                     }
                 }
             }
