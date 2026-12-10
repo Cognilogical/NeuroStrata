@@ -3149,12 +3149,13 @@ mod plan_tests {
             r#"
 @prefix sh: <http://www.w3.org/ns/shacl#> .
 @prefix ns: <https://neurostrata.org/vocab#> .
-ns:CustomRuleSourceShape a sh:NodeShape ;
+ns:CustomRuleDomainShape a sh:NodeShape ;
     sh:targetClass ns:Rule ;
-    sh:property [ sh:path ns:source ; sh:minCount 1 ; sh:message "custom source required" ] .
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] .
 "#,
         )
         .expect("shapes load");
+        // Payload passes legacy rule-source check (source present) but violates the custom W3C shape.
         let payload = MemoryPayload {
             content: "rule body".to_string(),
             user_id: "u1".to_string(),
@@ -3162,12 +3163,17 @@ ns:CustomRuleSourceShape a sh:NodeShape ;
             agent_name: None,
             location: "".to_string(),
             location_lines: "".to_string(),
-            metadata: serde_json::json!({"enforcement": "ENFORCED"}),
+            metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
         };
         let v = idx.shacl_validate(&payload);
         assert!(
-            v.iter().any(|x| x.field == "metadata.source"),
-            "custom W3C shape must flag the missing source: {v:?}"
+            v.iter().any(|x| x.why.contains("custom domain required")),
+            "custom W3C shape must flag the missing domain (W3C-only): {v:?}"
+        );
+        assert!(
+            !v.iter()
+                .any(|x| x.why.contains("source is required for a rule")),
+            "legacy source check must not fire for this payload: {v:?}"
         );
     }
 }

@@ -175,3 +175,5 @@ Daemon-side tests that override the process-wide `NEUROSTRATA_MODEL` variable ac
 ## Verification Note — Task Session File Fields
 
 The `src/server.rs` changes carried in from the working-set GC work are test-only. They pin that claiming a task records `task_id`, `status`, and `session_id` in the session file, that ending a task clears those fields together with `subagent_prompt_injection`, and that a stale session file still restores golden rules. No MCP method name, JSON-RPC error code, or HTTP route signature changed in that range; the endpoint table above remains authoritative.
+
+Follow-up: request-principal resolution comments clarified in `src/server.rs`; no MCP method or HTTP route behavior changed.
