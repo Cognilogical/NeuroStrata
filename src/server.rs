@@ -1352,10 +1352,10 @@ async fn _with_watch(
                                 "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only namespace, files, max_bytes and the session fields below are read." },
                                 "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
-                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds." },
+                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id." },
                                 "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
-                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it." },
+                                "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true." },
                                 "forget_request": { "type": ["string", "array"], "items": { "type": "string" }, "description": "file_touch only: a request_id (or several) whose reply never reached the agent: what it recorded is forgotten, and if it has not finished it records nothing." }
                             },
                             "required": ["namespace"]
@@ -3212,6 +3212,17 @@ async fn file_touch_plan(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
+    let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
+    let request = text_arg("request_id");
+    // A pending touch holds its memories back from other touches; without a
+    // request id nothing could ever settle or give it back, so it would
+    // silently become a settled record (#702). Refuse instead.
+    if pending && request.is_none() {
+        return refuse(
+            "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
+                .to_string(),
+        );
+    }
     // A stateless call names its session only to credit the lookup: the
     // ledger is neither read nor written.
     let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
@@ -3434,16 +3445,9 @@ async fn file_touch_plan(
         // A caller that gives up waiting names this request in
         // forget_request, so a reply that never arrived is not recorded.
         // A call the guard may still deny (pending) holds its keys back
-        // from suppressing other calls until it is settled.
-        let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
-        let request = text_arg("request_id");
-        delivered.record(
-            scope,
-            Some(epoch),
-            request,
-            pending && request.is_some(),
-            &sent,
-        );
+        // from suppressing other calls until it is settled; it always has
+        // a request id (checked above).
+        delivered.record(scope, Some(epoch), request, pending, &sent);
         reply["already_delivered"] = serde_json::json!(already_delivered);
     }
     reply.to_string()
@@ -33466,6 +33470,77 @@ mod context_plan_tests {
         )
         .await;
         assert_ids(&fresh, "memories", &["rule:a"]);
+    }
+
+    /// A pending touch without a request id could never be settled or given
+    /// back, so it is refused rather than silently recorded as settled
+    /// (#702 F1).
+    #[tokio::test]
+    async fn file_touch_refuses_pending_without_a_request_id() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "pending": true}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("request_id"),
+            "{refused}"
+        );
+        // Nothing was recorded: the next touch still sends the rule.
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// The array form of forget_request, the form the plugin sends, gives
+    /// back every request it names (#705 C-N1).
+    #[tokio::test]
+    async fn file_touch_gives_back_every_request_named_in_an_array() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        for request in ["r1", "r2"] {
+            touch(
+                &store,
+                &ledger,
+                &["src/one.rs"],
+                json!({"session_id": "s1", "request_id": request}),
+            )
+            .await;
+        }
+        let held = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert!(touched_ids(&held, 0, "memories").is_empty(), "{held}");
+        touch(
+            &store,
+            &ledger,
+            &[],
+            json!({"session_id": "s1", "forget_request": ["r1", "r2"]}),
+        )
+        .await;
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
     }
 
     /// A patch that touches several files gets every file's memories, dealt
