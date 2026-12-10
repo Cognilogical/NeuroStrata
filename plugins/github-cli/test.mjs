@@ -623,6 +623,46 @@ test('working-set GC postToolUse normalizes camelCase and replaces textResultFor
   }
 })
 
+test('Golden Rules go out once per session start, not on every tool call', () => {
+  const root = canonicalTempDir('ns-github-gr-once-')
+  try {
+    writeGithubWorkingSetParent(root)
+    const ctx = (reply) => reply.additionalContext ?? ''
+    const start = () =>
+      runGithubReply({ sessionId: 'ses-github-gc' }, 'sessionStart', root).reply
+    const touch = (id, file) =>
+      runGithubReply(
+        {
+          sessionId: 'ses-github-gc',
+          toolCallId: id,
+          toolName: 'read',
+          toolArgs: { path: file },
+          toolResult: { resultType: 'success', textResultForLlm: 'ok' }
+        },
+        'postToolUse',
+        root
+      ).reply
+    assert.match(ctx(start()), /claim before editing/)
+    assert.ok(!ctx(touch('t1', 'src/a.ts')).includes('claim before editing'))
+    assert.ok(!ctx(touch('t2', 'src/b.ts')).includes('claim before editing'))
+    assert.match(ctx(start()), /claim before editing/)
+    writeFileSync(
+      join(root, '.NeuroStrata', 'active_session.json'),
+      JSON.stringify({
+        namespace: 'gc-github',
+        session_id: 'ses-github-gc',
+        task_id: 'task-github-gc',
+        status: 'in_progress',
+        golden_rules: ['changed github rule']
+      })
+    )
+    assert.match(ctx(touch('t3', 'src/c.ts')), /changed github rule/)
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC sessionStart preToolUse and agentStop preserve native shapes', () => {
   const root = canonicalTempDir('ns-github-ws-native-')
   try {

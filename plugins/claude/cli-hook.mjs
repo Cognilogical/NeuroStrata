@@ -40,6 +40,12 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+// Subagent hooks share the parent's session id; core keeps them from taking
+// the only copy of a changed Golden Rule.
+function isSubagent(event) {
+  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+}
+
 function eventName(event) {
   return (
     asString(event?.hook_event_name) ??
@@ -129,8 +135,12 @@ async function contextReply(scope, name, nativeId) {
     scope,
     canonicalEventId(name, nativeId)
   )
-  if (cycle.changed && cycle.frame) {
-    output.hookSpecificOutput.additionalContext = cycle.frame
+  const text = await mod.workingSetInjection(scope, cycle, {
+    sessionStart: name === 'SessionStart',
+    subagent: isSubagent(currentEvent)
+  })
+  if (text) {
+    output.hookSpecificOutput.additionalContext = text
   }
   return output
 }
@@ -160,8 +170,11 @@ async function postToolUseReply(projectDir, event) {
   if (cycle.replacementText !== null) {
     output.hookSpecificOutput.updatedToolOutput = cycle.replacementText
   }
-  if (cycle.changed && cycle.frame) {
-    output.hookSpecificOutput.additionalContext = cycle.frame
+  const text = await mod.workingSetInjection(scope, cycle, {
+    subagent: isSubagent(event)
+  })
+  if (text) {
+    output.hookSpecificOutput.additionalContext = text
   }
   return output
 }
@@ -266,8 +279,11 @@ async function main() {
           event.event_id ?? event.eventId ?? event.id
         )
       })
-      if (cycle.changed && cycle.frame) {
-        output.hookSpecificOutput.additionalContext = cycle.frame
+      const text = await mod.workingSetInjection(scope, cycle, {
+        subagent: isSubagent(event)
+      })
+      if (text) {
+        output.hookSpecificOutput.additionalContext = text
       }
     }
     out = output

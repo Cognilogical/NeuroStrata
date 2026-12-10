@@ -637,6 +637,100 @@ test('working-set GC PostToolUse records context without unsupported fields', ()
   }
 })
 
+test('Golden Rules go out once per session start, not on every tool call', () => {
+  const root = canonicalTempDir('ns-codex-gr-once-')
+  try {
+    writeCodexWorkingSetParent(root, 'claim before editing')
+    const session = () =>
+      runCodexReply(
+        {
+          hook_event_name: 'SessionStart',
+          session_id: 'ses-codex-gc',
+          cwd: root
+        },
+        root
+      ).reply
+    const touch = (id, file) =>
+      runCodexReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-codex-gc',
+          tool_name: 'Read',
+          tool_use_id: id,
+          tool_input: { file_path: file },
+          tool_response: 'ok',
+          cwd: root
+        },
+        root
+      ).reply
+    assert.match(
+      session().hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+    for (const r of [touch('t1', 'src/a.ts'), touch('t2', 'src/b.ts')]) {
+      const ctx = r.hookSpecificOutput.additionalContext ?? ''
+      assert.ok(!ctx.includes('claim before editing'))
+    }
+    assert.match(
+      session().hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+    writeCodexWorkingSetParent(root, 'changed codex rule')
+    assert.match(
+      touch('t3', 'src/c.ts').hookSpecificOutput.additionalContext,
+      /changed codex rule/
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a Codex subagent gets a changed rule and the main agent still gets it', () => {
+  const root = canonicalTempDir('ns-codex-gr-sub-')
+  try {
+    writeCodexWorkingSetParent(root, 'claim before editing')
+    runCodexReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-codex-gc',
+        cwd: root
+      },
+      root
+    )
+    // Codex 0.170 sends a spawned agent's hooks with the parent session id
+    // plus agent_id (seen in a live run).
+    const touch = (id, file, extra = {}) =>
+      runCodexReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-codex-gc',
+          tool_name: 'Read',
+          tool_use_id: id,
+          tool_input: { file_path: file },
+          tool_response: 'ok',
+          cwd: root,
+          ...extra
+        },
+        root
+      ).reply
+    writeCodexWorkingSetParent(root, 'subagent-visible rule')
+    const sub = touch('s1', 'src/s.ts', { agent_id: 'agent-1' })
+    assert.match(
+      sub.hookSpecificOutput.additionalContext,
+      /subagent-visible rule/
+    )
+    const main = touch('m1', 'src/m.ts')
+    assert.match(
+      main.hookSpecificOutput.additionalContext,
+      /subagent-visible rule/
+    )
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('working-set GC SessionStart UserPromptSubmit and Stop emit native shapes', () => {
   const root = canonicalTempDir('ns-codex-ws-context-')
   try {
@@ -818,9 +912,8 @@ test('working-set GC failures and unknown events return neutral success', () => 
 // ── PR #400: event-specific hook failure replies ────────────────────────
 test('hook runner replies in the shape of the failing event (#400)', async () => {
   const { spawnSync } = await import('node:child_process')
-  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import(
-    'node:fs'
-  )
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } =
+    await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join, dirname } = await import('node:path')
   const { fileURLToPath } = await import('node:url')

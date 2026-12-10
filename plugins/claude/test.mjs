@@ -842,7 +842,10 @@ test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', 
     assert.ok(!out.hookSpecificOutput.updatedToolOutput.includes(raw))
     // Claude Code rejects the whole reply unless additionalContext is a string.
     assert.equal(typeof out.hookSpecificOutput.additionalContext, 'string')
-    assert.match(out.hookSpecificOutput.additionalContext, /task:task-claude-gc/)
+    assert.match(
+      out.hookSpecificOutput.additionalContext,
+      /task:task-claude-gc/
+    )
 
     const mixed = runClaudeReply(
       {
@@ -865,6 +868,111 @@ test('working-set GC PostToolUse maps updatedToolOutput and additionalContext', 
       'additionalContext',
       'hookEventName'
     ])
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Golden Rules go out once per session start, not on every tool call', () => {
+  const root = canonicalTempDir('ns-claude-gr-once-')
+  try {
+    writeClaudeWorkingSetParent(root, 'claim before editing')
+    const start = runClaudeReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-claude-gc',
+        source: 'startup',
+        cwd: root
+      },
+      root
+    )
+    assert.match(
+      start.hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+    const touch = (id, file) =>
+      runClaudeReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-claude-gc',
+          tool_name: 'Read',
+          tool_use_id: id,
+          tool_input: { file_path: file },
+          tool_response: 'ok',
+          cwd: root
+        },
+        root
+      )
+    const a = touch('t1', 'src/a.ts')
+    const b = touch('t2', 'src/b.ts')
+    for (const r of [a, b]) {
+      const ctx = r.hookSpecificOutput.additionalContext ?? ''
+      assert.ok(!ctx.includes('claim before editing'))
+    }
+    const compact = runClaudeReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-claude-gc',
+        source: 'compact',
+        cwd: root
+      },
+      root
+    )
+    assert.match(
+      compact.hookSpecificOutput.additionalContext,
+      /claim before editing/
+    )
+    writeClaudeWorkingSetParent(root, 'changed claude rule')
+    const c = touch('t3', 'src/c.ts')
+    assert.match(c.hookSpecificOutput.additionalContext, /changed claude rule/)
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a subagent PostToolUse gets a changed rule but the main agent still does too', () => {
+  const root = canonicalTempDir('ns-claude-gr-sub-')
+  try {
+    writeClaudeWorkingSetParent(root, 'claim before editing')
+    runClaudeReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-claude-gc',
+        source: 'startup',
+        cwd: root
+      },
+      root
+    )
+    const touch = (id, file, extra = {}) =>
+      runClaudeReply(
+        {
+          hook_event_name: 'PostToolUse',
+          session_id: 'ses-claude-gc',
+          tool_name: 'Read',
+          tool_use_id: id,
+          tool_input: { file_path: file },
+          tool_response: 'ok',
+          cwd: root,
+          ...extra
+        },
+        root
+      )
+    writeClaudeWorkingSetParent(root, 'subagent-visible rule')
+    const sub = touch('s1', 'src/s.ts', {
+      agent_id: 'agent-1',
+      agent_type: 'general-purpose'
+    })
+    assert.match(
+      sub.hookSpecificOutput.additionalContext,
+      /subagent-visible rule/
+    )
+    const main = touch('m1', 'src/m.ts')
+    assert.match(
+      main.hookSpecificOutput.additionalContext,
+      /subagent-visible rule/
+    )
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
@@ -1084,7 +1192,10 @@ test('UserPromptSubmit activates typed-edge neighbors before the model call', ()
     )
     assert.equal(reply.hookSpecificOutput.hookEventName, 'UserPromptSubmit')
     assert.equal(typeof reply.hookSpecificOutput.additionalContext, 'string')
-    assert.match(reply.hookSpecificOutput.additionalContext, /task:task-claude-gc/)
+    assert.match(
+      reply.hookSpecificOutput.additionalContext,
+      /task:task-claude-gc/
+    )
     assert.match(reply.hookSpecificOutput.additionalContext, /mem:r1/)
     const persisted = JSON.parse(readFileSync(path, 'utf8')).working_set
     assert.equal(persisted.turn_seq, 1)
