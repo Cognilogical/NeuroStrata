@@ -10951,6 +10951,59 @@ describe('PR #435 regression tests', () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  it('runWorkingSetToolCycle changed discriminates OR-vs-AND when frame_fingerprint is stale but final matches last_injected (C-N1)', async () => {
+    const root = canonicalTempDir('ns-core-ws-or-and-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      // Deliver an initial frame so last_injected_fingerprint is set.
+      const first = await runWorkingSetToolCycle({
+        scope,
+        toolName: 'Bash',
+        toolInput: { command: 'true' },
+        rawText: 'ok\n',
+        outputIsText: true,
+        isError: false,
+        advanceTurn: false
+      })
+      assert.equal(first.changed, true)
+      const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
+      const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
+      const injected = session.working_set.last_injected_fingerprint
+      assert.equal(typeof injected, 'string')
+      assert.notEqual(injected, '')
+      // Simulate a preserved/stale frame_fingerprint while keeping the actual
+      // frame content identical to the one that produced `injected`.
+      // Tool cycles do not update frame_fingerprint, so it stays at the zero
+      // default while last_injected_fingerprint is set. Rewind rule_window_seq
+      // so the next no-op tool cycle (which increments it once for
+      // advanceTurn:false) lands on the same value and produces the same
+      // finalized fingerprint.
+      session.working_set.frame_fingerprint = '0'.repeat(64)
+      session.working_set.rule_window_seq =
+        (session.working_set.rule_window_seq ?? 0) === 0
+          ? 0
+          : session.working_set.rule_window_seq - 1
+      writeFileSync(sessionFile, JSON.stringify(session))
+
+      const second = await runWorkingSetToolCycle({
+        scope,
+        toolName: 'Bash',
+        toolInput: { command: 'true' },
+        rawText: 'ok\n',
+        outputIsText: true,
+        isError: false,
+        advanceTurn: false
+      })
+      // OR: changed (frame_fingerprint stale) -> true. AND would wrongly
+      // return false because final == last_injected.
+      assert.equal(second.changed, true)
+      assert.equal(second.fingerprint, injected)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
 
 // ──────────────────────────────────────────────────────────────────────

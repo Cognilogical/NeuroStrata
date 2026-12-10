@@ -296,7 +296,8 @@ async function main() {
       await mod.runWorkingSetTurnBoundary(
         scope,
         stopEventId(event),
-        asString(event.turn_id ?? event.turnId)
+        asString(event.turn_id ?? event.turnId),
+        true
       )
     }
     // Claude Code feeds Stop additionalContext back to the model as a new

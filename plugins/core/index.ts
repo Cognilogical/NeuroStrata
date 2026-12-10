@@ -6136,7 +6136,8 @@ function wsFinalize(
 export async function runWorkingSetTurnBoundary(
   scopeInput: WorkingSetScope,
   eventId?: string,
-  turnId?: string
+  turnId?: string,
+  preserveFingerprints = false
 ): Promise<{
   frame: string
   fingerprint: string
@@ -6187,13 +6188,22 @@ export async function runWorkingSetTurnBoundary(
   const changed =
     final.fingerprint !== before.frame_fingerprint ||
     final.state.turn_seq !== before.turn_seq
-  if (
-    before.last_injected_fingerprint !== wsEmptyFingerprint() &&
-    renderWorkingSetFrame({ ...final.state, turn_seq: before.turn_seq }, parent)
-      .fingerprint === before.last_injected_fingerprint
-  ) {
-    final.state.last_injected_fingerprint = final.fingerprint
-    rememberWorkingSetInjection(scope, final.fingerprint)
+  if (!preserveFingerprints) {
+    if (
+      before.last_injected_fingerprint !== wsEmptyFingerprint() &&
+      renderWorkingSetFrame(
+        { ...final.state, turn_seq: before.turn_seq },
+        parent
+      ).fingerprint === before.last_injected_fingerprint
+    ) {
+      final.state.last_injected_fingerprint = final.fingerprint
+      rememberWorkingSetInjection(scope, final.fingerprint)
+    }
+  } else {
+    // #668: a native Stop must leave both fingerprints unchanged so the next
+    // tool reply still detects the frame as uninjected.
+    final.state.frame_fingerprint = before.frame_fingerprint
+    final.state.last_injected_fingerprint = before.last_injected_fingerprint
   }
   await persistWorkingSet(scope, final.state)
   return {

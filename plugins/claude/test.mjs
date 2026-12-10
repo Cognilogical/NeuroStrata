@@ -1042,8 +1042,8 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
     )
 
     // Even when Stop carries a turn/event id that advances the turn boundary
-    // while a rule changed, last_injected_fingerprint stays behind and the next
-    // tool call still delivers the changed frame.
+    // while a rule changed, both fingerprints stay unchanged and the next tool
+    // call still delivers the changed frame (#668 acceptance criteria).
     const session2 = JSON.parse(readFileSync(sessionFile, 'utf8'))
     const injectedBeforeTurnStop =
       session2.working_set.last_injected_fingerprint
@@ -1066,6 +1066,10 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
     assert.equal(
       afterTurnStop.last_injected_fingerprint,
       injectedBeforeTurnStop
+    )
+    assert.equal(
+      afterTurnStop.frame_fingerprint,
+      session2.working_set.frame_fingerprint
     )
     const nextAfterTurnStop = runClaudeReply(
       {
@@ -1145,6 +1149,43 @@ test('Stop drops additionalContext from the handler reply and keeps its other fi
       systemMessage: 'kept',
       hookSpecificOutput: { hookEventName: 'Stop' }
     })
+  } finally {
+    resetModuleState()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Stop strips hookSpecificOutput.additionalContext when a frame is pending (C-N2)', () => {
+  const root = canonicalTempDir('ns-claude-stop-strip-')
+  try {
+    writeClaudeWorkingSetParent(root)
+    runClaudeReply(
+      {
+        hook_event_name: 'SessionStart',
+        session_id: 'ses-claude-strip',
+        cwd: root
+      },
+      root
+    )
+    // Make a pending frame change so the boundary has something it could emit.
+    const sessionFile = join(root, '.NeuroStrata', 'active_session.json')
+    const session = JSON.parse(readFileSync(sessionFile, 'utf8'))
+    session.golden_rules = ['strip-me rule']
+    writeFileSync(sessionFile, JSON.stringify(session))
+
+    const stop = runClaudeReply(
+      {
+        hook_event_name: 'Stop',
+        session_id: 'ses-claude-strip',
+        turn_id: 'turn-strip',
+        event_id: 'stop-strip-1',
+        cwd: root
+      },
+      root
+    )
+    // Stop must not feed additionalContext back to Claude (would wake model).
+    assert.deepEqual(stop, { continue: true })
+    assert.equal(Object.prototype.hasOwnProperty.call(stop, 'hookSpecificOutput'), false)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })
