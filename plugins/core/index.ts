@@ -7168,6 +7168,18 @@ const pendingPrefetchDeliveries = new Map<
 /** Bound like its neighbours: a dropped confirm must not grow it forever. */
 const PENDING_PREFETCH_MAX = 64
 
+/** Drops the pending touches recorded by one session; another session's
+ *  entries belong to its own context and must survive this reset. */
+function clearPendingPrefetchForSession(
+  sessionId: string | null | undefined
+): void {
+  const sid = sessionId ?? '__default__'
+  for (const [key, entry] of pendingPrefetchDeliveries) {
+    if ((entry.session.session_id ?? '__default__') === sid)
+      pendingPrefetchDeliveries.delete(key)
+  }
+}
+
 function setPendingPrefetch(
   key: string,
   entry: { session: TouchSession; pending?: boolean }
@@ -8624,7 +8636,7 @@ export function incrementSessionEpoch(
   forgetWorkingSetInjections(sessionId)
   // A new epoch is a new context: nothing pending from the old one can be
   // delivered or given back usefully.
-  pendingPrefetchDeliveries.clear()
+  clearPendingPrefetchForSession(sessionId)
 }
 
 export function sessionSeenFiles(
@@ -8636,7 +8648,7 @@ export function sessionSeenFiles(
 export function resetSessionEpoch(sessionId: string | null | undefined): void {
   sessionEpochs.delete(sessionId ?? '__default__')
   forgetWorkingSetInjections(sessionId)
-  pendingPrefetchDeliveries.clear()
+  clearPendingPrefetchForSession(sessionId)
 }
 
 export function resetAllSessionEpochs(): void {

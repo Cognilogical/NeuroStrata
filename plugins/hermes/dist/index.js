@@ -5825,6 +5825,15 @@ let openCodeSessionStream = false;
 const pendingPrefetchDeliveries = new Map();
 /** Bound like its neighbours: a dropped confirm must not grow it forever. */
 const PENDING_PREFETCH_MAX = 64;
+/** Drops the pending touches recorded by one session; another session's
+ *  entries belong to its own context and must survive this reset. */
+function clearPendingPrefetchForSession(sessionId) {
+    const sid = sessionId ?? '__default__';
+    for (const [key, entry] of pendingPrefetchDeliveries) {
+        if ((entry.session.session_id ?? '__default__') === sid)
+            pendingPrefetchDeliveries.delete(key);
+    }
+}
 function setPendingPrefetch(key, entry) {
     // Re-insert so the entry is the newest, then evict the oldest insertions.
     pendingPrefetchDeliveries.delete(key);
@@ -7023,7 +7032,7 @@ export function incrementSessionEpoch(sessionId) {
     forgetWorkingSetInjections(sessionId);
     // A new epoch is a new context: nothing pending from the old one can be
     // delivered or given back usefully.
-    pendingPrefetchDeliveries.clear();
+    clearPendingPrefetchForSession(sessionId);
 }
 export function sessionSeenFiles(sessionId) {
     return sessionEpochState(sessionId).seenFiles;
@@ -7031,7 +7040,7 @@ export function sessionSeenFiles(sessionId) {
 export function resetSessionEpoch(sessionId) {
     sessionEpochs.delete(sessionId ?? '__default__');
     forgetWorkingSetInjections(sessionId);
-    pendingPrefetchDeliveries.clear();
+    clearPendingPrefetchForSession(sessionId);
 }
 export function resetAllSessionEpochs() {
     sessionEpochs.clear();

@@ -178,6 +178,7 @@ import {
   extractToolName,
   currentSessionEpoch,
   incrementSessionEpoch,
+  resetSessionEpoch,
   extractTurnCandidates,
   postTurnCandidates,
   extractConceptualBridges,
@@ -1794,6 +1795,45 @@ describe('file touch through context_plan', () => {
       assert.equal(pendingPrefetchCountForTesting(), 1)
       // Nothing confirms it: the entry must not outlive its epoch.
       incrementSessionEpoch('s1')
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('drops only the resetting session', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [a] = await prefetchMemoriesForFiles('pref-ns', ['src/a.ts'], {
+        sessionId: 's1'
+      })
+      const [b] = await prefetchMemoriesForFiles('pref-ns', ['src/b.ts'], {
+        sessionId: 's2'
+      })
+      assert.equal(pendingPrefetchCountForTesting(), 2)
+      incrementSessionEpoch('s1')
+      assert.equal(pendingPrefetchCountForTesting(), 1, 's2 kept')
+      // s1's entry is gone: a denied edit of it has nothing to give back.
+      const calls = counters.contextPlanArgs.length
+      await restorePrefetchDelivery('pref-ns', [a])
+      assert.equal(counters.contextPlanArgs.length, calls)
+      // s2's entry survives: its denied edit still gives the request back.
+      await restorePrefetchDelivery('pref-ns', [b])
+      const back = counters.contextPlanArgs.at(-1)
+      assert.equal(back.session_id, 's2')
+      assert.deepEqual(back.forget_request, [b.request])
+      assert.equal(pendingPrefetchCountForTesting(), 0)
+      // The same scoping holds for an explicit session reset.
+      await prefetchMemoriesForFiles('pref-ns', ['src/c.ts'], {
+        sessionId: 's3'
+      })
+      await prefetchMemoriesForFiles('pref-ns', ['src/d.ts'], {
+        sessionId: 's4'
+      })
+      resetSessionEpoch('s3')
+      assert.equal(pendingPrefetchCountForTesting(), 1)
+      resetSessionEpoch('s4')
       assert.equal(pendingPrefetchCountForTesting(), 0)
     } finally {
       server.close()
