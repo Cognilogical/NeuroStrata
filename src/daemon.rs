@@ -775,6 +775,15 @@ fn current_uid() -> u32 {
 /// Env var naming the project the daemon serves.
 const PROJECT_ROOT_ENV: &str = "NEUROSTRATA_PROJECT_ROOT";
 
+/// The single reader of [`PROJECT_ROOT_ENV`]: both [`resolve_project_root`]
+/// and [`served_project_root`] consume this, so the "unset or empty means
+/// fall back" rule cannot drift between them.
+fn project_root_env() -> Option<PathBuf> {
+    std::env::var_os(PROJECT_ROOT_ENV)
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+}
+
 /// The project the daemon serves, named by the operator. Under
 /// `systemd --user` the daemon's cwd is `$HOME`, so the process directory is
 /// not the tree any pulse belongs to; an echo written there lands in the
@@ -786,9 +795,9 @@ const PROJECT_ROOT_ENV: &str = "NEUROSTRATA_PROJECT_ROOT";
 /// This root also bounds caller-path checks, so it always answers; where the
 /// daemon writes files is [`served_project_root`]'s answer.
 pub(crate) fn resolve_project_root() -> PathBuf {
-    match std::env::var_os(PROJECT_ROOT_ENV) {
-        Some(root) if !root.is_empty() => PathBuf::from(root),
-        _ => match std::env::current_dir() {
+    match project_root_env() {
+        Some(root) => root,
+        None => match std::env::current_dir() {
             Ok(dir) => dir,
             // An empty root would make the echo path relative to the process
             // directory -- the very `$HOME` symptom the env anchor exists to
@@ -810,10 +819,14 @@ pub(crate) fn resolve_project_root() -> PathBuf {
 /// checkout or a folder holding `.NeuroStrata/config.json`). An autostarted
 /// daemon starts in the home folder or the binary's folder, and files written
 /// there belong to no project, so then there is no served root.
+///
+/// Scope note: this answer gates the `.NeuroStrata/sessions/` pointers only.
+/// The harness plugin refresh is driven by the configured projects instead,
+/// so a daemon with no served root still refreshes plugins for every project
+/// that has a `.NeuroStrata` folder; the two are deliberately not the same
+/// set.
 pub(crate) fn served_project_root() -> Option<PathBuf> {
-    let env = std::env::var_os(PROJECT_ROOT_ENV)
-        .filter(|root| !root.is_empty())
-        .map(PathBuf::from);
+    let env = project_root_env();
     // An unreadable cwd becomes the empty path, which is refused like a
     // filesystem root.
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -3939,6 +3952,23 @@ mod tests {
         assert_eq!(
             served_root_for(None, &checkout, None),
             Some(checkout.clone())
+        );
+
+        // A linked worktree's `.git` is a FILE naming its gitdir, not a
+        // directory; it is still a checkout root and must be served.
+        let linked = scratch_root("served-git-file");
+        let admin = scratch_root("served-git-file-admin");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", admin.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            served_root_for(None, &linked, None),
+            Some(linked.clone()),
+            "a .git file (linked worktree) is a checkout too"
         );
 
         let configured = scratch_root("served-config");

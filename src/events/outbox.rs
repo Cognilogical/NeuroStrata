@@ -1572,6 +1572,30 @@ mod tests {
             .collect()
     }
 
+    /// A metadata error on an ancestor that is not `NotFound` must abort the
+    /// safety check, not be skipped: skipping would let the following
+    /// create/open follow a path the check could not vouch for. A regular file
+    /// used as a directory yields `ENOTDIR` from `symlink_metadata`, the
+    /// deterministic non-`NotFound` error a test can produce on any Unix.
+    #[cfg(unix)]
+    #[test]
+    fn reject_unsafe_path_aborts_on_a_non_not_found_ancestor_error() {
+        let dir = scratch("ancestor-error");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let path = blocker.join("nested").join("outbox.json");
+        let err = reject_unsafe_path(&path, false)
+            .expect_err("an unreadable ancestor must abort, not pass");
+        match err {
+            EventOutboxError::Io(e) => assert_eq!(
+                e.raw_os_error(),
+                Some(libc::ENOTDIR),
+                "the metadata error surfaces unchanged: {e}"
+            ),
+            other => panic!("expected the metadata error, got {other:?}"),
+        }
+    }
+
     /// Two independently opened handles over the same directory must not
     /// allocate the same sequence or lose each other's acknowledged prefix
     /// (#8). The OS lock is per operation, so a second handle can coexist

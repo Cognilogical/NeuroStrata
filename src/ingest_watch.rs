@@ -72,7 +72,6 @@ fn enqueue_coalesced(
     }
 }
 
-/// Translate one native notification into the normalized core event. Returns
 /// Whether a rename's old path, gone and unlabelled, counts as a file on this
 /// host. On Linux and macOS it does: a moved file named `build` must drop its
 /// node, and the price is one extra ingest when a skipped folder itself is
@@ -82,15 +81,73 @@ const UNLABELLED_GONE_PATH_IS_A_FILE: bool = !cfg!(windows);
 /// Was a rename's old path a file? A rename moves the entry, so a regular
 /// file at the destination says yes and a folder there says no. Without
 /// this, moving `scripts/build` into `target/` would leave its node: the old
-/// path would count as a folder and the new one is skipped. A destination
-/// that is already gone says nothing, so the host's default decides.
+/// path would count as a folder and the new one is skipped.
+///
+/// A destination that is already gone says nothing, so the host's default
+/// decides. A symlink destination is classified as an entry by
+/// `symlink_metadata`, never by what it points at: a dangling link still
+/// exists, and counting it as a file is the safe side (a stale node is
+/// dropped, and a still-present path is re-ingested by its next event).
 fn rename_source_was_file(destination: &Path) -> bool {
-    if crate::parser::ingest::is_regular_file(destination) {
-        return true;
+    match std::fs::symlink_metadata(destination) {
+        // A file or any symlink (even dangling) is an entry: the old path had
+        // something to move, so its node must drop.
+        Ok(meta) => meta.is_file() || meta.file_type().is_symlink(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            UNLABELLED_GONE_PATH_IS_A_FILE
+        }
+        // Unreadable for another reason (permissions, a race): the answer is
+        // unknown. Keep the host default, the safe side on Unix, and log the
+        // approximation so an unexpected error is visible.
+        Err(error) => {
+            tracing::debug!(
+                "rename destination {} unreadable ({}); using the host default",
+                destination.display(),
+                error
+            );
+            UNLABELLED_GONE_PATH_IS_A_FILE
+        }
     }
-    std::fs::symlink_metadata(destination).is_err() && UNLABELLED_GONE_PATH_IS_A_FILE
 }
 
+/// Whether the unlabelled side of an FSEvents/kqueue rename is gone. Only
+/// `NotFound` proves it. Any other metadata error (permissions, a race) is
+/// logged and still read as gone: treating it as present would turn a real
+/// removal into an upsert of a path that may no longer exist, while reading
+/// it as gone costs at most one extra ingest when the path is actually there.
+fn unlabelled_rename_side_is_gone(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            tracing::debug!(
+                "unlabelled rename path {} unreadable ({}); treating it as gone",
+                path.display(),
+                error
+            );
+            true
+        }
+    }
+}
+
+/// Whether a normalized event's old path was a file. One derivation feeds both
+/// the paired rename path (destination known) and the main match (destination
+/// may be absent), so a fix to one cannot silently miss the other.
+fn removed_file_for(kind: WatchEventKind, native: &EventKind, new_path: Option<&Path>) -> bool {
+    match kind {
+        WatchEventKind::Remove => match native {
+            EventKind::Remove(RemoveKind::File) => true,
+            // The old side of a rename whose destination was never seen:
+            // moved out of the watched root, or the pair was lost.
+            EventKind::Modify(ModifyKind::Name(_)) => UNLABELLED_GONE_PATH_IS_A_FILE,
+            _ => false,
+        },
+        WatchEventKind::Rename => new_path.is_some_and(rename_source_was_file),
+        _ => false,
+    }
+}
+
+/// Translate one native notification into the normalized core event. Returns
 /// `None` for read-side notifications: ingesting a root reads its files, and
 /// re-enqueuing those reads would make a watched root re-ingest itself forever.
 fn translate_native_event(
@@ -138,7 +195,8 @@ fn translate_native_event(
                 Err(_) => None,
             };
             if let Some((old, _)) = paired {
-                let removed_file = rename_source_was_file(&resolved_new);
+                let removed_file =
+                    removed_file_for(WatchEventKind::Rename, &event.kind, Some(&resolved_new));
                 return Some(WatchEvent {
                     root: PathBuf::from("/"),
                     path: old,
@@ -153,7 +211,7 @@ fn translate_native_event(
         // FSEvents and kqueue report both sides of a rename as `Name(Any)`;
         // the side that is gone is the old path, so it is a removal.
         EventKind::Modify(ModifyKind::Name(RenameMode::Any))
-            if std::fs::symlink_metadata(&path).is_err() =>
+            if unlabelled_rename_side_is_gone(&path) =>
         {
             (WatchEventKind::Remove, None)
         }
@@ -169,18 +227,8 @@ fn translate_native_event(
     // the eligibility check keeps treating it as a folder there.
     //
     // A rename's old path is gone and no backend labels its kind, so
-    // `rename_source_was_file` decides it.
-    let removed_file = match kind {
-        WatchEventKind::Remove => match event.kind {
-            EventKind::Remove(RemoveKind::File) => true,
-            // The old side of a rename whose destination was never seen:
-            // moved out of the watched root, or the pair was lost.
-            EventKind::Modify(ModifyKind::Name(_)) => UNLABELLED_GONE_PATH_IS_A_FILE,
-            _ => false,
-        },
-        WatchEventKind::Rename => new_path.as_deref().is_some_and(rename_source_was_file),
-        _ => false,
-    };
+    // `removed_file_for` decides it.
+    let removed_file = removed_file_for(kind, &event.kind, new_path.as_deref());
     Some(WatchEvent {
         root: PathBuf::from("/"),
         path,
@@ -1793,6 +1841,35 @@ mod tests {
             assert_eq!(paired.kind, WatchEventKind::Rename);
             assert_eq!(paired.path, old);
             assert_eq!(paired.removed_file, expected, "paired {dest:?}");
+        }
+    }
+
+    /// A symlink destination is an entry, not a folder and not a hole: the
+    /// classification reads `symlink_metadata`, so a link to a directory or a
+    /// dangling link still marks the rename's old path as a file.
+    #[cfg(unix)]
+    #[test]
+    fn translate_native_rename_classifies_a_symlink_destination_as_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("scripts").join("build");
+        let target_dir = dir.path().join("target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let link_to_dir = target_dir.join("link-dir");
+        std::os::unix::fs::symlink(&target_dir, &link_to_dir).unwrap();
+        let dangling = target_dir.join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+        for dest in [&link_to_dir, &dangling] {
+            let both = Event {
+                kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                paths: vec![old.clone(), dest.clone()],
+                attrs: Default::default(),
+            };
+            let pending = Mutex::new(HashMap::new());
+            let translated = translate_native_event(&both, &pending).unwrap();
+            assert!(
+                translated.removed_file,
+                "a symlink destination is an entry: {dest:?}"
+            );
         }
     }
 
