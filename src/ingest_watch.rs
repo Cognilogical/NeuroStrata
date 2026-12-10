@@ -88,9 +88,14 @@ fn enqueue_coalesced(
 }
 
 /// Whether a rename's old path, gone and unlabelled, counts as a file on this
-/// host. On Linux and macOS it does: a moved file named `build` must drop its
-/// node, and the price is one extra ingest when a skipped folder itself is
+/// host. On non-Windows hosts it does: a moved file named `build` must drop
+/// its node, and the price is one extra ingest when a skipped folder itself is
 /// renamed. Windows keeps the gone-path-is-a-folder rule for every removal.
+///
+/// This is a host-default heuristic (not a backend proof): TOCTOU races and
+/// unlabelled rename/remove kinds mean the answer can be approximate. The
+/// tradeoff is deliberate — preventing stale nodes is preferred over an
+/// occasional extra ingest.
 const UNLABELLED_GONE_PATH_IS_A_FILE: bool = !cfg!(windows);
 
 /// Was a rename's old path a file? A rename moves the entry, so a regular
@@ -103,6 +108,9 @@ const UNLABELLED_GONE_PATH_IS_A_FILE: bool = !cfg!(windows);
 /// `symlink_metadata`, never by what it points at: a dangling link still
 /// exists, and counting it as a file is the safe side (a stale node is
 /// dropped, and a still-present path is re-ingested by its next event).
+///
+/// Inherent TOCTOU: the destination may be recreated/retyped between the
+/// native event and this stat; we classify from observed state at translation.
 fn rename_source_was_file(destination: &Path) -> bool {
     match std::fs::symlink_metadata(destination) {
         // A file or any symlink (even dangling) is an entry: the old path had
@@ -111,36 +119,34 @@ fn rename_source_was_file(destination: &Path) -> bool {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             UNLABELLED_GONE_PATH_IS_A_FILE
         }
-        // Unreadable for another reason (permissions, a race): the answer is
-        // unknown. Keep the host default, the safe side on Unix, and log the
-        // approximation so an unexpected error is visible.
+        // Unreadable for another reason (permissions, ELOOP, ENOTDIR, race):
+        // the answer is unknown. Do not claim "file" — unknown is not proof of
+        // deletion/kind, and a false file claim could retire a live node.
         Err(error) => {
             tracing::debug!(
-                "rename destination {} unreadable ({}); using the host default",
+                "rename destination {} unreadable ({}); treating kind as unknown",
                 destination.display(),
                 error
             );
-            UNLABELLED_GONE_PATH_IS_A_FILE
+            false
         }
     }
 }
 
 /// Whether the unlabelled side of an FSEvents/kqueue rename is gone. Only
-/// `NotFound` proves it. Any other metadata error (permissions, a race) is
-/// logged and still read as gone: treating it as present would turn a real
-/// removal into an upsert of a path that may no longer exist, while reading
-/// it as gone costs at most one extra ingest when the path is actually there.
+/// `NotFound` proves it. Any other metadata error (permissions, race) is
+/// unknown; treat as not-gone so we do not convert a live path into a removal.
 fn unlabelled_rename_side_is_gone(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(_) => false,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(error) => {
             tracing::debug!(
-                "unlabelled rename path {} unreadable ({}); treating it as gone",
+                "unlabelled rename path {} unreadable ({}); treating as not gone",
                 path.display(),
                 error
             );
-            true
+            false
         }
     }
 }
@@ -155,6 +161,15 @@ fn removed_file_for(kind: WatchEventKind, native: &EventKind, new_path: Option<&
             // The old side of a rename whose destination was never seen:
             // moved out of the watched root, or the pair was lost.
             EventKind::Modify(ModifyKind::Name(_)) => UNLABELLED_GONE_PATH_IS_A_FILE,
+            // A generic Modify translated to Remove because the path stat'd as
+            // NotFound (raced modify-then-delete). Host default applies.
+            EventKind::Modify(_) => UNLABELLED_GONE_PATH_IS_A_FILE,
+            EventKind::Remove(RemoveKind::Folder) => false,
+            // Unlabelled removals: Windows reports Any for all removals;
+            // non-Windows hosts use the host default to avoid stale nodes.
+            EventKind::Remove(RemoveKind::Any) | EventKind::Remove(RemoveKind::Other) => {
+                UNLABELLED_GONE_PATH_IS_A_FILE
+            }
             _ => false,
         },
         WatchEventKind::Rename => new_path.is_some_and(rename_source_was_file),
@@ -285,19 +300,25 @@ fn translate_native_event(
         {
             (WatchEventKind::Remove, None)
         }
-        EventKind::Modify(_) => (WatchEventKind::Modify, None),
+        // A raced modify-then-delete can surface as Modify for a path that is
+        // already gone. Only a proven NotFound is translated to Remove; other
+        // stat errors stay Modify (unknown != deleted).
+        EventKind::Modify(_) => match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (WatchEventKind::Remove, None)
+            }
+            _ => (WatchEventKind::Modify, None),
+        },
         EventKind::Remove(_) => (WatchEventKind::Remove, None),
         EventKind::Any | EventKind::Other => (WatchEventKind::Modify, None),
     };
-    // notify 8.2 labels removals on Linux (inotify: IN_DELETE without
-    // IN_ISDIR is RemoveKind::File) and on macOS (FSEvents: ItemRemoved with
-    // ItemIsFile is RemoveKind::File, ItemIsDir is Folder, a symlink is
-    // Other). Windows (ReadDirectoryChangesW) and kqueue report every removal
-    // as RemoveKind::Any: the path is gone, so nothing says what it was, and
-    // the eligibility check keeps treating it as a folder there.
-    //
-    // A rename's old path is gone and no backend labels its kind, so
-    // `removed_file_for` decides it.
+    // notify labels removals differently by backend: Linux/inotify may label a
+    // file removal as RemoveKind::File; macOS/FSEvents may label File/Folder;
+    // Windows ReadDirectoryChangesW and kqueue commonly report RemoveKind::Any.
+    // The path is already gone, so kind can be unlabelled — `removed_file_for`
+    // applies host-default heuristics (non-Windows: treat unlabelled gone path
+    // as file to avoid stale nodes; Windows: keep folder rule). Any
+    // stat/TOCTOU uncertainty is handled inside the helpers above.
     let removed_file = removed_file_for(kind, &event.kind, new_path.as_deref());
     Some(WatchEvent {
         root: watch_root,
@@ -377,9 +398,13 @@ pub struct WatchEvent {
     pub path: PathBuf,
     pub kind: WatchEventKind,
     pub new_path: Option<PathBuf>,
-    /// True for a `Remove` the backend labelled as a file, and for a `Rename`
-    /// whose destination is a regular file (then the old path was a file).
-    /// Every other event, and a remove of unknown kind, leaves it false.
+    /// True when the old path should be treated as a removed file (not a
+    /// folder): a `Remove` labelled as a file; an unlabelled remove/rename
+    /// side on non-Windows hosts (host default heuristic); a `Rename` whose
+    /// destination is a regular file/symlink; or a raced Modify->NotFound.
+    /// False for folder removals, unknown stat errors (not proof), and
+    /// Windows unlabelled removals. This is intentionally a narrow bool
+    /// (known-file vs unknown/folder), not a full epistemic enum.
     pub removed_file: bool,
 }
 
@@ -1918,7 +1943,8 @@ mod tests {
         assert!(translate_native_event(&write, &pending, &roots).is_some());
     }
 
-    /// Only a removal the backend labelled as a file sets `removed_file`.
+    /// A file-labelled removal is always a file; a folder is never one; an
+    /// unlabelled removal follows the host default (file on non-Windows).
     #[test]
     fn translate_native_remove_keeps_only_a_known_file_kind() {
         let pending = Mutex::new(HashMap::new());
@@ -1927,8 +1953,8 @@ mod tests {
         for (kind, expected) in [
             (RemoveKind::File, true),
             (RemoveKind::Folder, false),
-            (RemoveKind::Any, false),
-            (RemoveKind::Other, false),
+            (RemoveKind::Any, cfg!(not(windows))),
+            (RemoveKind::Other, cfg!(not(windows))),
         ] {
             let ev = Event {
                 kind: EventKind::Remove(kind),
@@ -1958,7 +1984,7 @@ mod tests {
         for (dest, expected) in [
             (&file_dest, true),
             (&folder_dest, false),
-            (&gone_dest, UNLABELLED_GONE_PATH_IS_A_FILE),
+            (&gone_dest, cfg!(not(windows))),
         ] {
             let both = Event {
                 kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
@@ -2146,23 +2172,107 @@ mod tests {
         let empty = Mutex::new(HashSet::new());
         assert_eq!(containing_watched_root(&path, &empty), PathBuf::from("/"));
     }
+    /// P2-2a: a raced modify-then-delete of a skipped-name file (scripts/build)
+    /// surfaces as Modify but the path is already gone. Only NotFound is
+    /// translated to Remove; host default marks removed_file.
+    #[test]
+    fn translate_native_modify_not_found_becomes_remove_for_skipped_name_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("scripts").join("build");
+        // Path does not exist.
+        let roots = Mutex::new(HashSet::from([dir.path().to_path_buf()]));
+        let pending = Mutex::new(HashMap::new());
+        let ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+            paths: vec![gone.clone()],
+            attrs: Default::default(),
+        };
+        let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Remove);
+        assert_eq!(translated.removed_file, cfg!(not(windows)));
+    }
+
+    /// P2-2a negative: a Modify for an existing path stays Modify (no stat-based
+    /// deletion guess when the path is present).
+    #[test]
+    fn translate_native_modify_existing_path_stays_modify() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scripts").join("build");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        let roots = Mutex::new(HashSet::from([dir.path().to_path_buf()]));
+        let pending = Mutex::new(HashMap::new());
+        let ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+            paths: vec![path],
+            attrs: Default::default(),
+        };
+        let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Modify);
+        assert!(!translated.removed_file);
+    }
+
+    /// P3-2a: a stat error that is not `NotFound` (here ENOTDIR through a
+    /// regular file) is unknown, not proof of a file, so the answer is false.
+    #[cfg(unix)]
+    #[test]
+    fn rename_source_was_file_non_not_found_error_is_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let through_file = file.join("child");
+        assert!(!rename_source_was_file(&through_file));
+    }
+
+    /// P3-2b/c: a non-`NotFound` stat error is unknown, so an unlabelled
+    /// rename side must not be read as gone (which would turn a live path
+    /// into a removal).
+    #[cfg(unix)]
+    #[test]
+    fn unlabelled_rename_side_non_not_found_error_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let through_file = file.join("child");
+        assert!(!unlabelled_rename_side_is_gone(&through_file));
+    }
+
+    /// P3-2c at the translation boundary: a `Modify` whose stat fails for a
+    /// reason other than `NotFound` stays a `Modify` upsert, not a removal.
+    #[cfg(unix)]
+    #[test]
+    fn translate_native_modify_non_not_found_error_stays_modify() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let through_file = file.join("child");
+        let roots = Mutex::new(HashSet::from([dir.path().to_path_buf()]));
+        let pending = Mutex::new(HashMap::new());
+        let ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+            paths: vec![through_file],
+            attrs: Default::default(),
+        };
+        let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Modify);
+        assert!(!translated.removed_file);
+    }
+
     /// A rename's old side seen alone (moved out of the root, or the pair was
     /// lost, or FSEvents' `Name(Any)` for a gone path) is a removal, and it
-    /// counts as a file except on Windows.
+    /// counts as a file on non-Windows hosts; Windows keeps the folder rule.
     #[test]
     fn translate_native_unpaired_rename_source_follows_the_host_rule() {
         let dir = tempfile::tempdir().unwrap();
         let old = dir.path().join("scripts").join("build");
         let roots = Mutex::new(HashSet::new());
+        let gone_expected = cfg!(not(windows));
         for kind in [RenameMode::From, RenameMode::Any] {
             let event = Event::new(EventKind::Modify(ModifyKind::Name(kind))).add_path(old.clone());
             let pending = Mutex::new(HashMap::new());
             let translated = translate_native_event(&event, &pending, &roots).unwrap();
             assert_eq!(translated.kind, WatchEventKind::Remove, "{kind:?}");
-            assert_eq!(
-                translated.removed_file, UNLABELLED_GONE_PATH_IS_A_FILE,
-                "{kind:?}"
-            );
+            assert_eq!(translated.removed_file, gone_expected, "{kind:?}");
         }
         // `Name(Any)` for a path that still exists is the new side.
         std::fs::create_dir_all(old.parent().unwrap()).unwrap();
@@ -2798,6 +2908,30 @@ mod tests {
         assert_eq!(service.status(None).roots[0].pending_paths_count, 0);
         folder_or_unknown.removed_file = true;
         service.ingest_event(folder_or_unknown, t0).unwrap();
+        assert_eq!(service.status(None).roots[0].pending_paths_count, 1);
+    }
+
+    /// P2-2a/P2-3 discriminating: a Modify event for a deleted scripts/build
+    /// (modify-then-delete race) is translated to Remove+removed_file and
+    /// becomes remove-pending through the real service ingest_event path.
+    #[tokio::test]
+    async fn modify_not_found_for_skipped_name_file_becomes_remove_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, canonical) = service_with(&dir, Arc::new(RecordingTrigger::default()));
+        service.register("NeuroStrata", &canonical).unwrap();
+        let gone = canonical.join("scripts").join("build");
+        let t0 = tokio::time::Instant::now();
+        let roots = Mutex::new(HashSet::from([canonical.clone()]));
+        let pending = Mutex::new(HashMap::new());
+        let ev = Event {
+            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+            paths: vec![gone.clone()],
+            attrs: Default::default(),
+        };
+        let translated = translate_native_event(&ev, &pending, &roots).unwrap();
+        assert_eq!(translated.kind, WatchEventKind::Remove);
+        assert_eq!(translated.removed_file, cfg!(not(windows)));
+        service.ingest_event(translated, t0).unwrap();
         assert_eq!(service.status(None).roots[0].pending_paths_count, 1);
     }
 
