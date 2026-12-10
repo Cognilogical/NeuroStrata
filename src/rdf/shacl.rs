@@ -168,6 +168,10 @@ fn ttl_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() && (c as u32) <= 0x1F => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c if c == '\u{7F}' => out.push_str("\\u007F"),
             c => out.push(c),
         }
     }
@@ -1463,6 +1467,29 @@ ns:CriticalityShape a sh:NodeShape ;
                     || x.field.contains("source")),
             "{v:?}"
         );
+    }
+
+    #[test]
+    fn ttl_string_escapes_all_c0_controls() {
+        let mut s = String::new();
+        for b in 0u8..=0x1F {
+            s.push(b as char);
+        }
+        s.push('\u{7F}');
+        let out = super::ttl_string(&s);
+        // No raw C0 control chars should remain inside the quoted string.
+        let inner = &out[1..out.len() - 1];
+        for b in 0u8..=0x1F {
+            let c = b as char;
+            if c == '\n' || c == '\r' || c == '\t' {
+                continue;
+            }
+            assert!(!inner.contains(c), "raw control U+{b:04X} remained: {out}");
+        }
+        assert!(!inner.contains('\u{7F}'));
+        assert!(out.contains("\\u0000"));
+        assert!(out.contains("\\u001F"));
+        assert!(out.contains("\\u007F"));
     }
 
     #[test]

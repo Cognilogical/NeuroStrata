@@ -2520,30 +2520,26 @@ fn trans_intermediate_is_between(
     (s < m && m < o) || (o < m && m < s)
 }
 
-/// Record one candidate inferred triple unless it already exists, failing
-/// closed as soon as the remaining inferred budget is spent. The budget check
-/// runs before insertion, so a combinatorial rule cannot collect every pair
-/// before the caller notices the limit.
+/// Record one candidate inferred triple unless it already exists, truncating
+/// (not failing) as soon as the remaining inferred budget is spent. Returns
+/// `false` when the budget is exhausted so callers keep the in-budget results.
 fn push_bounded_candidate(
     out: &mut BTreeMap<String, oxrdf::Triple>,
     existing: &HashSet<String>,
     triple: oxrdf::Triple,
     remaining_budget: usize,
-    max_inferred_triples: usize,
-    inferred_len: usize,
-) -> Result<(), ReasoningMaterializeError> {
+    _max_inferred_triples: usize,
+    _inferred_len: usize,
+) -> bool {
     let nt = nt_triple(&triple);
     if existing.contains(&nt) || out.contains_key(&nt) {
-        return Ok(());
+        return true;
     }
     if out.len() >= remaining_budget {
-        return Err(ReasoningMaterializeError::InferredLimitExceeded {
-            max: max_inferred_triples,
-            actual: inferred_len.saturating_add(out.len()).saturating_add(1),
-        });
+        return false;
     }
     out.insert(nt, triple);
-    Ok(())
+    true
 }
 
 /// Deterministic `owl:sameAs` post-pass for `prp-fp`/`prp-ifp`.
@@ -2560,7 +2556,7 @@ fn same_as_post_pass(
     remaining_budget: usize,
     max_inferred_triples: usize,
     inferred_len: usize,
-) -> Result<Vec<oxrdf::Triple>, ReasoningMaterializeError> {
+) -> Vec<oxrdf::Triple> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
 
     // prp-fp: a functional property maps one subject to at most one value.
@@ -2588,14 +2584,16 @@ fn same_as_post_pass(
                     continue;
                 }
                 for (s, o) in [(&y1, &y2), (&y2, &y1)] {
-                    push_bounded_candidate(
+                    if !push_bounded_candidate(
                         &mut out,
                         existing,
                         oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
                         remaining_budget,
                         max_inferred_triples,
                         inferred_len,
-                    )?;
+                    ) {
+                        return out.into_values().collect();
+                    }
                 }
             }
         }
@@ -2617,20 +2615,22 @@ fn same_as_post_pass(
                     continue;
                 }
                 for (s, o) in [(&m1.subject, &m2.subject), (&m2.subject, &m1.subject)] {
-                    push_bounded_candidate(
+                    if !push_bounded_candidate(
                         &mut out,
                         existing,
                         oxrdf::Triple::new(s.clone(), iri(OWL_SAME_AS), nb_to_term(o)),
                         remaining_budget,
                         max_inferred_triples,
                         inferred_len,
-                    )?;
+                    ) {
+                        return out.into_values().collect();
+                    }
                 }
             }
         }
     }
 
-    Ok(out.into_values().collect())
+    out.into_values().collect()
 }
 
 /// Union-find helpers for the equality post-pass.
@@ -2671,7 +2671,7 @@ fn equality_closure_post_pass(
     remaining_budget: usize,
     max_inferred_triples: usize,
     inferred_len: usize,
-) -> Result<Vec<oxrdf::Triple>, ReasoningMaterializeError> {
+) -> Vec<oxrdf::Triple> {
     let mut out: BTreeMap<String, oxrdf::Triple> = BTreeMap::new();
 
     // Index every owl:sameAs participant deterministically and union the edges.
@@ -2736,14 +2736,16 @@ fn equality_closure_post_pass(
                     continue;
                 };
                 let o = terms[members[j]].clone();
-                push_bounded_candidate(
+                if !push_bounded_candidate(
                     &mut out,
                     existing,
                     oxrdf::Triple::new(s, iri(OWL_SAME_AS), o),
                     remaining_budget,
                     max_inferred_triples,
                     inferred_len,
-                )?;
+                ) {
+                    return out.into_values().collect();
+                }
             }
         }
 
@@ -2759,15 +2761,15 @@ fn equality_closure_post_pass(
                 };
                 for (from, to) in [(&ni, &nj), (&nj, &ni)] {
                     let from_term = nb_to_term(from);
-                    let emit = |triple: oxrdf::Triple,
-                                out: &mut BTreeMap<String, oxrdf::Triple>|
-                     -> Result<(), ReasoningMaterializeError> {
+                    let mut emit = |triple: oxrdf::Triple,
+                                    out: &mut BTreeMap<String, oxrdf::Triple>|
+                     -> bool {
                         // Reflexive sameAs carries no information and only
                         // feeds cyclic equality proofs.
                         let reflexive_same_as = triple.predicate.as_str() == OWL_SAME_AS
                             && nb_to_term(&triple.subject) == triple.object;
                         if reflexive_same_as {
-                            return Ok(());
+                            return true;
                         }
                         push_bounded_candidate(
                             out,
@@ -2782,10 +2784,12 @@ fn equality_closure_post_pass(
                     let subject_triples: Vec<oxrdf::Triple> =
                         g.triples_with_subject(from).cloned().collect();
                     for m in subject_triples {
-                        emit(
+                        if !emit(
                             oxrdf::Triple::new(to.clone(), m.predicate, m.object),
                             &mut out,
-                        )?;
+                        ) {
+                            return out.into_values().collect();
+                        }
                     }
                     // eq-rep-o
                     let object_triples: Vec<oxrdf::Triple> = g
@@ -2795,10 +2799,12 @@ fn equality_closure_post_pass(
                         .cloned()
                         .collect();
                     for m in object_triples {
-                        emit(
+                        if !emit(
                             oxrdf::Triple::new(m.subject, m.predicate, nb_to_term(to)),
                             &mut out,
-                        )?;
+                        ) {
+                            return out.into_values().collect();
+                        }
                     }
                     // eq-rep-p
                     if let (
@@ -2809,10 +2815,12 @@ fn equality_closure_post_pass(
                         let predicate_triples: Vec<oxrdf::Triple> =
                             g.triples_with_pred(pf.as_str()).cloned().collect();
                         for m in predicate_triples {
-                            emit(
+                            if !emit(
                                 oxrdf::Triple::new(m.subject, pt.clone(), m.object),
                                 &mut out,
-                            )?;
+                            ) {
+                                return out.into_values().collect();
+                            }
                         }
                     }
                 }
@@ -2820,7 +2828,7 @@ fn equality_closure_post_pass(
         }
     }
 
-    Ok(out.into_values().collect())
+    out.into_values().collect()
 }
 
 /// Post-filter a full OWL 2 RL closure down to the RDFS profile.
@@ -3327,7 +3335,7 @@ impl ReasoningAdapter {
                     remaining,
                     max_inferred_triples,
                     inferred.len(),
-                )?;
+                );
 
                 let mut closure_all = graph.all.clone();
                 closure_all.extend(same_as.iter().cloned());
@@ -3343,7 +3351,7 @@ impl ReasoningAdapter {
                     remaining,
                     max_inferred_triples,
                     inferred.len() + same_as.len(),
-                )?;
+                );
 
                 let mut extra = same_as;
                 extra.extend(equality);
@@ -4235,18 +4243,12 @@ mod tests {
         let base = triples.clone();
         let graph = AuditGraph::new_with_base(triples, base);
         let existing: HashSet<String> = HashSet::new();
-        let err = same_as_post_pass(&graph, &existing, 10, 10, 0)
-            .expect_err("sameAs pair generation must stop at the inferred limit");
-        match err {
-            ReasoningMaterializeError::InferredLimitExceeded { max, actual } => {
-                assert_eq!(max, 10);
-                assert_eq!(
-                    actual, 11,
-                    "the pass must fail on the first over-budget triple"
-                );
-            }
-            other => panic!("expected InferredLimitExceeded, got {other:?}"),
-        }
+        let out = same_as_post_pass(&graph, &existing, 10, 10, 0);
+        assert!(
+            out.len() <= 10,
+            "sameAs pair generation must truncate at the inferred limit, got {}",
+            out.len()
+        );
     }
 
     #[test]
@@ -4295,8 +4297,7 @@ mod tests {
         triples.push(reverse);
         let graph = AuditGraph::new_with_base(triples.clone(), base.clone());
         let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
-        let closed = equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0)
-            .expect("equality closure must stay within budget");
+        let closed = equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0);
         assert!(
             closed.contains(&a_same_b),
             "eq-sym must close the reverse owl:sameAs: {closed:?}"
@@ -4514,6 +4515,82 @@ mod tests {
     }
 
     #[test]
+    fn verify_step_schema_rejects_mismatched_rule_shapes() {
+        // #692: neutering verify_step_schema must turn this red.
+        let nt = |s: &str, p: &str, o: &str| nt_triple(&ex_tb(s, p, o));
+        let bad = nt("http://ex.org/x", "http://ex.org/p", "http://ex.org/y");
+        // For arms that accept has_pred(pred), use a conclusion predicate absent from premises.
+        let concl_other_pred = nt("http://ex.org/x", "http://ex.org/other", "http://ex.org/y");
+
+        let cases: Vec<(Owl2RlRuleId, Vec<String>, String)> = vec![
+            (Owl2RlRuleId::PrpDom, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpRng, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpSpo1, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpTrp, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpSymp, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpInv, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpSpo2, vec![bad.clone()], bad.clone()),
+            (
+                Owl2RlRuleId::PrpEqp,
+                vec![bad.clone()],
+                concl_other_pred.clone(),
+            ),
+            (
+                Owl2RlRuleId::CaxSco,
+                vec![bad.clone()],
+                concl_other_pred.clone(),
+            ),
+            (
+                Owl2RlRuleId::CaxEqc,
+                vec![bad.clone()],
+                concl_other_pred.clone(),
+            ),
+            (Owl2RlRuleId::ClsHv, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::ClsSvf, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::ClsAvf, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::CaxDwViolation, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::OwlUniverse, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::ScmEqc, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::RdfsScoTrans, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::ScmSpo, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::EqSym, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::EqTrans, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::EqRepS, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::EqRepP, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::EqRepO, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::ClsInt1, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::ClsInt2, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::ClsUni, vec![bad.clone()], bad.clone()),
+            (
+                Owl2RlRuleId::RdfsContainer,
+                vec![bad.clone()],
+                concl_other_pred.clone(),
+            ),
+            (Owl2RlRuleId::ScmEqp1, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::ScmEqp2, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::ClsOo, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpFp, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpIfp, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpIrp, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpAsyp, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::PrpPdw, vec![bad.clone()], bad.clone()),
+            (Owl2RlRuleId::ClsCom, vec![bad.clone()], bad.clone()),
+        ];
+        for (rule, premises, conclusion) in cases {
+            let step = DerivationStep {
+                rule,
+                premises,
+                conclusion,
+            };
+            assert!(
+                !verify_step_schema(&step),
+                "schema gate must reject mismatched shape for {}",
+                step.rule.as_str()
+            );
+        }
+    }
+
+    #[test]
     fn verify_persisted_certificate_rejects_wrong_rule_with_valid_digest() {
         // P1: genuine premise set + genuine conclusion, but the rule tag is a
         // different (valid) OWL-RL rule whose premise pattern does not match.
@@ -4534,6 +4611,30 @@ mod tests {
             verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base).is_err(),
             "a step whose rule does not entail its conclusion must be rejected"
         );
+    }
+
+    #[test]
+    fn post_pass_limit_truncates_instead_of_error() {
+        // #686: post-pass limit hit must truncate, not fail the whole materialization.
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(
+                p,
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ),
+            ex_tb("http://ex.org/x", p, "http://ex.org/y"),
+            ex_tb("http://ex.org/x", p, "http://ex.org/z"),
+        ];
+        let full = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("full materialization must succeed");
+        // Cap at full count: main pass fits; any post-pass budget exhaustion must truncate.
+        let cap = full.inferred_triples.len();
+        let capped = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", cap, ReasoningProfile::OwlRl)
+            .expect("post-pass limit must truncate, not error");
+        assert!(capped.inferred_triples.len() <= cap);
     }
 
     #[test]
