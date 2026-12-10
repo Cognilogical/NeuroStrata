@@ -1890,7 +1890,7 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "HOLDER_STATUS|true|true|caller|live|allow",
         "HOLDER_STATUS|true|true|other|stale|allow",
         "HOLDER_STATUS|true|false|other|live|allow",
-        "HOLDER_STATUS|false|true|other|live|allow",
+        "HOLDER_STATUS|false|true|other|live|refuse_not_holder",
         "SOVEREIGNTY_GATE|true|false|false|true|true|not_shareable",
         "SOVEREIGNTY_GATE|true|true|true|true|true|forbidden_runtime_counter",
         "IMPORT_PRECHECK|true|false|false|refuse_private_sovereign",

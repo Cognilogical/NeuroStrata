@@ -29,7 +29,7 @@ The memory model is organized into three strata that mirror the cognitive scienc
 
 A task claim is a lease held by one session, live only while that session keeps calling; its claim decisions are proven in the formal kernel.
 
-Only the session holding a task's claim, or its subagents, may change the task's status or complete it; another session takes a live claim only by an explicit takeover with a reason, which the claim's history records. These decisions are proven in the formal kernel, which also records its own trust boundaries: a session-less caller is trusted rather than checked, `names_holder` must come from the stored claim, and the status→state forcing stays in the claim adapter outside the verified surface.
+Only the session holding a task's claim, or its subagents, may change the task's status or complete it; a sessionless caller cannot bypass a live claim held by another session. Another session takes a live claim only by an explicit takeover with a reason and authenticated admin/owner authority (caller-supplied takeover args alone are not sufficient), which the claim's history records. Holder-gate refusals do not disclose the raw holder session id. These decisions are proven in the formal kernel, which also records its own trust boundaries: `names_holder` must come from the stored claim, and the status→state forcing stays in the claim adapter outside the verified surface.
 
 On top of these strata sits **SynapticGraph**, the retrieval substrate: a usage-and-provenance gain subtracted from vector distance, then a bounded directed graph expansion over `RELATES_TO`/`CONTAINS`/`GOVERNS` edges. Retrieval is deterministic and never depends on lexical search.
 

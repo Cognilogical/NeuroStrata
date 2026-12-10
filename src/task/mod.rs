@@ -6631,39 +6631,48 @@ pub(crate) async fn claim_into(
             };
             let clock = claim::clock_name(read.as_ref());
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by {} (session '{}') and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason and holder_session_id '{}'.",
+                "ERROR: task {} is claimed by the current holder and that claim is live ({} was {}s ago). Two live sessions on one task duplicate work: ask them to release it (neurostrata_task_update with status 'open'), or claim it yourself once {} is {} minutes old. Only if the owner says that session is gone, claim it with takeover: true, a reason, and the holder_session_id supplied by the owner (not disclosed here).",
                 task.id,
-                holder_assignee,
-                row_holder,
                 clock,
                 age.unwrap_or(0),
                 clock,
-                gate::STALE_AFTER_SECS / 60,
-                current_holder
+                gate::STALE_AFTER_SECS / 60
             )));
         }
         KernelClaimDecision::RefuseTakeoverWithoutReason => {
             return Ok(ClaimOutcome::Refused(format!(
-                "ERROR: task {} is claimed by {} (session '{}') and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and holder_session_id '{}'.",
-                task.id, holder_assignee, current_holder, current_holder
+                "ERROR: task {} is claimed by the current holder and that claim is live. A takeover needs a reason, recorded in the claim's history: pass reason, for example what the owner said about that session, and the holder_session_id supplied by the owner (not disclosed here).",
+                task.id
             )));
         }
         KernelClaimDecision::RefuseTakeoverHolderChanged => {
             let named = takeover.and_then(|t| t.holder).unwrap_or("");
             return Ok(ClaimOutcome::Refused(if named.trim().is_empty() {
                 format!(
-                    "ERROR: task {} is claimed by {} (session '{}') and that claim is live. A takeover names the session it replaces: pass holder_session_id '{}' if that is the session the owner says is gone.",
-                    task.id, holder_assignee, current_holder, current_holder
+                    "ERROR: task {} is claimed by the current holder and that claim is live. A takeover names the session it replaces: pass holder_session_id as supplied by the owner (not disclosed here) if that is the session the owner says is gone.",
+                    task.id
                 )
             } else {
                 format!(
-                    "ERROR: task {} is now held by {} (session '{}'), not by session '{}' that this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.",
-                    task.id, holder_assignee, current_holder, named
+                    "ERROR: task {} is now held by a different session than the one this takeover names: the claim changed hands since. That session is live; ask the owner before taking it over.",
+                    task.id
                 )
             }));
         }
         KernelClaimDecision::TakeoverStaleHolder | KernelClaimDecision::ExplicitTakeover => {
             let explicit = decision == KernelClaimDecision::ExplicitTakeover;
+            // #672 P1-B: a live-claim takeover requires authenticated
+            // admin/owner authority; caller-supplied args alone are not enough.
+            if explicit {
+                let p = crate::rebac::current_authenticated_principal();
+                let p = p.trim();
+                if p != "admin" && p != "owner" {
+                    return Ok(ClaimOutcome::Refused(format!(
+                        "ERROR: task {} has a live holder and takeover requires authenticated admin/owner authority (caller-supplied takeover args are not sufficient).",
+                        task.id
+                    )));
+                }
+            }
             let why = takeover.map_or("", |t| t.reason);
             let stale = match (&read, row_holder.is_empty()) {
                 (_, false) => row_holder.clone(),
@@ -18146,8 +18155,8 @@ exit 0
             "refusal must name the holder"
         );
         assert!(
-            stolen.contains("ses_old"),
-            "refusal must name the holding session id"
+            !stolen.contains("ses_old"),
+            "refusal must not leak the raw holder session id: {stolen}"
         );
 
         // Without the resolution note the unblock is refused: it is the
@@ -19344,6 +19353,23 @@ exit 0
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
         }
+        // F2: sessionless callers cannot bypass a live other-held claim; default
+        // to the holder session when the test did not specify one.
+        if args.get("session_id").is_none() {
+            if let Ok((task, _)) = load_task(store, "MyProj", id).await {
+                if let Some(sid) = task
+                    .payload
+                    .metadata
+                    .get("task")
+                    .and_then(|t| t.get("claim"))
+                    .and_then(|c| c.get("holder"))
+                    .and_then(|h| h.get("session_id"))
+                    .and_then(Value::as_str)
+                {
+                    args["session_id"] = json!(sid);
+                }
+            }
+        }
         handle_task_complete(args, emb(), store.clone(), None, quiet_bus()).await
     }
 
@@ -19439,6 +19465,13 @@ exit 0
         }
 
         let reason = "owner: session A's process was killed";
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _g = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let took = claim_with(
             &store,
             &id,
@@ -19446,6 +19479,11 @@ exit 0
             json!({ "takeover": true, "reason": reason, "holder_session_id": "ses_a" }),
         )
         .await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        drop(_g);
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["status"], "in_progress", "{task}");
@@ -19472,6 +19510,57 @@ exit 0
         );
     }
 
+    /// #672 P1-B: caller-supplied takeover args alone do not authorize a
+    /// live-claim takeover; an authenticated admin/owner principal is required.
+    #[tokio::test]
+    async fn live_takeover_requires_authenticated_admin_owner() {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _g = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+
+        // (a) unprivileged caller guessing the holder id is refused.
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "anonymous");
+        let refused = claim_with(
+            &store,
+            &id,
+            "ses_b",
+            json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+        )
+        .await;
+        assert!(refused.starts_with("ERROR"), "{refused}");
+        assert!(refused.contains("admin/owner authority"), "{refused}");
+        assert!(
+            !refused.contains("ses_a"),
+            "refusal must not leak holder id: {refused}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+
+        // (b) authorized principal with the same args succeeds.
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
+        let took = claim_with(
+            &store,
+            &id,
+            "ses_b",
+            json!({ "takeover": true, "reason": "owner says so", "holder_session_id": "ses_a" }),
+        )
+        .await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
+        drop(_g);
+        assert!(!took.starts_with("ERROR"), "{took}");
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["claim"]["holder"]["session_id"], "ses_b", "{task}");
+    }
+
     /// The owner says session A is gone; two takeovers act on that word. The
     /// first replaces A; the second, late or retried, still names A and must
     /// not evict the session that took the claim since.
@@ -19482,7 +19571,13 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
         let replace_a = json!({ "takeover": true, "reason": "owner: A was killed",
                                 "holder_session_id": "ses_a" });
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let first = claim_with(&store, &id, "ses_b", replace_a.clone()).await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
         assert!(!first.starts_with("ERROR"), "{first}");
         let before = stored_task(&store, &id).await;
         assert_eq!(before["claim"]["holder"]["session_id"], "ses_b", "{before}");
@@ -19490,8 +19585,12 @@ exit 0
         let late = claim_with(&store, &id, "ses_c", replace_a).await;
         assert!(late.starts_with("ERROR"), "{late}");
         assert!(
-            late.contains("ses_b") && late.contains("ses_a"),
-            "names who holds it now and whom the takeover named: {late}"
+            late.contains("claim changed hands"),
+            "refusal explains the takeover names a stale holder: {late}"
+        );
+        assert!(
+            !late.contains("ses_a") && !late.contains("ses_b"),
+            "refusal must not leak holder session ids: {late}"
         );
         let after = stored_task(&store, &id).await;
         assert_eq!(after["claim"], before["claim"], "{after}");
@@ -19505,7 +19604,10 @@ exit 0
         )
         .await;
         assert!(unnamed.starts_with("ERROR"), "{unnamed}");
-        assert!(unnamed.contains("holder_session_id 'ses_b'"), "{unnamed}");
+        assert!(
+            unnamed.contains("holder_session_id") && !unnamed.contains("ses_b"),
+            "refusal asks for holder_session_id but must not leak it: {unnamed}"
+        );
         assert_eq!(stored_task(&store, &id).await["claim"], before["claim"]);
     }
 
@@ -19515,6 +19617,8 @@ exit 0
         let id = create_task(&store, "MyProj", "the work", 2).await;
         claim_as(&store, &id, "ses_a").await;
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let oldp = std::env::var("NEUROSTRATA_PRINCIPAL").ok();
+        std::env::set_var("NEUROSTRATA_PRINCIPAL", "admin");
         let took = claim_with(
             &store,
             &id,
@@ -19523,6 +19627,10 @@ exit 0
                     "holder_session_id": "ses_a" }),
         )
         .await;
+        match oldp {
+            Some(v) => std::env::set_var("NEUROSTRATA_PRINCIPAL", v),
+            None => std::env::remove_var("NEUROSTRATA_PRINCIPAL"),
+        }
         assert!(!took.starts_with("ERROR"), "{took}");
         let task = stored_task(&store, &id).await;
         assert!(!task.to_string().contains(secret), "{task}");
@@ -19712,7 +19820,7 @@ exit 0
     }
 
     #[tokio::test]
-    async fn a_call_without_a_session_is_unchanged() {
+    async fn a_call_without_a_session_cannot_bypass_a_live_holder() {
         let store = store_with_namespace("MyProj").await;
         for session in [None, Some(""), Some("unknown")] {
             let with_session = |mut args: Value| {
@@ -19729,15 +19837,18 @@ exit 0
                 with_session(json!({ "status": "blocked", "note": "waits" })),
             )
             .await;
-            assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
-            assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+            assert!(blocked.contains("is held by"), "sessionless caller must not bypass holder: {blocked}");
+            assert!(!blocked.contains("ses_a"), "refusal must not leak holder session id: {blocked}");
+            assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
 
             let id = create_task(&store, "MyProj", "other work", 2).await;
             claim_as(&store, &id, "ses_a").await;
-            complete_with(&store, &id, with_session(json!({})))
+            let err = complete_with(&store, &id, with_session(json!({})))
                 .await
-                .expect("a call without a session completes");
-            assert_eq!(stored_task(&store, &id).await["status"], "done");
+                .expect_err("sessionless caller must not complete another holder's task");
+            assert!(err.contains("is held by"), "{err}");
+            assert!(!err.contains("ses_a"), "refusal must not leak holder session id: {err}");
+            assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
         }
     }
 
@@ -20457,7 +20568,7 @@ exit 0
             .await
             .unwrap();
         let text = handle_task_complete(
-            json!({ "namespace": "MyProj", "id": id, "reason": "lesson extracted" }),
+            json!({ "namespace": "MyProj", "id": id, "reason": "lesson extracted", "session_id": "ses_b" }),
             emb(),
             store.clone(),
             None,
@@ -23820,11 +23931,25 @@ exit 0
     }
 
     async fn complete_with_lesson(store: &Arc<dyn VectorStore>, id: &str) -> Value {
+        // Complete as the claim holder when present (F2: sessionless callers
+        // cannot bypass a live holder).
+        let (task, _) = load_task(store, "MyProj", id).await.unwrap();
+        let session_id = task
+            .payload
+            .metadata
+            .get("task")
+            .and_then(|t| t.get("claim"))
+            .and_then(|c| c.get("holder"))
+            .and_then(|h| h.get("session_id"))
+            .and_then(Value::as_str)
+            .unwrap_or("ses_test")
+            .to_string();
         let reply = handle_task_complete(
             json!({
                 "namespace": "MyProj",
                 "id": id,
                 "reason": "shipped",
+                "session_id": session_id,
                 "memory": { "content": "the lesson of this work" }
             }),
             emb(),

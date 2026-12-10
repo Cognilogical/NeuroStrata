@@ -230,14 +230,19 @@ async fn session_authorized_for_mutation(
 
 /// Applies one lifecycle report. Replies
 /// `{"ok": true, "did": [..], "skipped": null | "<reason>"}`.
-pub async fn handle_session_event(ev: SessionEvent, store: Arc<dyn VectorStore>) -> Value {
+pub async fn handle_session_event(
+    ev: SessionEvent,
+    store: Arc<dyn VectorStore>,
+    principal: &str,
+) -> Value {
     let now = chrono::Utc::now().timestamp();
-    handle_session_event_at(ev, store, now).await
+    handle_session_event_at(ev, store, principal, now).await
 }
 
 pub(crate) async fn handle_session_event_at(
     ev: SessionEvent,
     store: Arc<dyn VectorStore>,
+    principal: &str,
     now: i64,
 ) -> Value {
     let Some(raw_ns) = ev.namespace.as_deref() else {
@@ -288,6 +293,14 @@ pub(crate) async fn handle_session_event_at(
                 out["error"] = json!(e);
                 return out;
             }
+        }
+    }
+    // #672 P1-2: a folder-authorized caller may only end its own session's
+    // claims; ending another session namespace-wide requires admin/owner.
+    if matches!(kind, SessionEventKind::End) {
+        let p = principal.trim();
+        if p != "admin" && p != "owner" && p != session {
+            return reply(vec![], Some("caller is not authorized to end this session"));
         }
     }
     match kind {
@@ -1036,7 +1049,13 @@ mod tests {
     }
 
     async fn send(f: &Fixture, body: Value, now: i64) -> Value {
-        handle_session_event_at(SessionEvent::from_json(&body), f.store.clone(), now).await
+        handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "admin",
+            now,
+        )
+        .await
     }
 
     /// A store that fails its writes or its listing on demand.
@@ -1280,24 +1299,24 @@ mod tests {
         });
         let store: Arc<dyn VectorStore> = flaky.clone();
         let end = SessionEvent::from_json(&event("end", "ses-a", &f.root()));
-        let reply = handle_session_event_at(end.clone(), store.clone(), NOW + 5).await;
+        let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
         assert_eq!(reply["ok"], json!(false), "{reply}");
         assert_eq!(http_status(&reply), 503, "{reply}");
         assert!(claim_of(&f.store, "t-1").await.ended.is_none());
 
         flaky.fail_writes.store(false, Ordering::SeqCst);
         flaky.fail_list.store(true, Ordering::SeqCst);
-        let reply = handle_session_event_at(end.clone(), store.clone(), NOW + 5).await;
+        let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
         assert_eq!(http_status(&reply), 503, "a failed listing: {reply}");
 
         flaky.fail_list.store(false, Ordering::SeqCst);
-        let reply = handle_session_event_at(end.clone(), store.clone(), NOW + 6).await;
+        let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 6).await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
         let mut start = event("start", "ses-c", &f.root());
         start["replaces"] = json!("ses-a");
         let start = SessionEvent::from_json(&start);
-        handle_session_event_at(start.clone(), store.clone(), NOW + 7).await;
+        handle_session_event_at(start.clone(), store.clone(), "admin", NOW + 7).await;
         let before = task_of(&f.store, "t-1").await;
         assert_eq!(
             claim::read_claim(&before).unwrap().holder.session_id,
@@ -1306,9 +1325,9 @@ mod tests {
 
         // Replays: the end finds no claim of ses-a left, the start finds
         // nothing ses-a still holds or ended in the grace.
-        let again = handle_session_event_at(end, store.clone(), NOW + 8).await;
+        let again = handle_session_event_at(end, store.clone(), "admin", NOW + 8).await;
         assert_eq!(again["did"], json!([]), "{again}");
-        let again = handle_session_event_at(start, store, NOW + 9).await;
+        let again = handle_session_event_at(start, store, "admin", NOW + 9).await;
         assert_eq!(again["did"], json!([]), "{again}");
         assert_eq!(task_of(&f.store, "t-1").await, before);
     }
@@ -2005,5 +2024,57 @@ mod tests {
             assert_eq!(reply["skipped"], json!(why), "{body}: {reply}");
             assert_eq!(http_status(&reply), 200);
         }
+    }
+
+    /// #672 P1-2: a non-admin caller may not end another session's claims.
+    #[tokio::test]
+    async fn end_session_refuses_other_session_without_admin() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-victim", None), &f.root(), NOW).await;
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "ses-attacker",
+            NOW + 5,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("caller is not authorized to end this session"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-1").await;
+        assert!(c.ended.is_none(), "victim claim must remain live: {c:?}");
+    }
+
+    /// #672 P1-2: a session may end its own claims; admin may end any.
+    #[tokio::test]
+    async fn end_session_allows_own_session_or_admin() {
+        let f = fixture().await;
+        seed(&f.store, "t-self", ("ses-self", None), &f.root(), NOW).await;
+        seed(&f.store, "t-admin", ("ses-other", None), &f.root(), NOW).await;
+        let own = event("end", "ses-self", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&own),
+            f.store.clone(),
+            "ses-self",
+            NOW + 5,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(claim_of(&f.store, "t-self").await.ended.is_some());
+
+        let admin = event("end", "ses-other", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&admin),
+            f.store.clone(),
+            "admin",
+            NOW + 6,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
     }
 }
