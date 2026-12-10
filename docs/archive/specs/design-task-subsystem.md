@@ -172,10 +172,12 @@ async fn handle_task_setup(args: Value, emb: Arc<dyn Embedder>, store: Arc<dyn V
   }, "required": ["namespace","title"] } }
 ```
 
-**neurostrata_task_claim** — `{id, namespace, assignee, session_id}` →
-transition open→in_progress. Error if claimed by another live session. A
-successful claim records the caller's current Git branch and canonical worktree
-path for strict-gate scoping (§5.3).
+**neurostrata_task_claim** — `{id, namespace, assignee, session_id, agent_id?,
+takeover?, reason?, holder_session_id?}` → transition open→in_progress. Error if
+claimed by another live session, unless `takeover: true` with a `reason` and the
+holder's `holder_session_id` (§5.3.1). A successful
+claim records the caller's current Git branch and canonical worktree path for
+strict-gate scoping (§5.3).
 
 **neurostrata_task_update**
 ```json
@@ -482,12 +484,30 @@ state (live, stale, ended). It lives in `src/formal_kernel.rs`
 session end closed (`ReviveOwnEnded`), unless another session has claimed the
 task since; any call it makes that the daemon credits to the task revives it
 too. Another session's live claim is refused until it goes stale or the
-holder releases it. An explicit takeover is not part of this change.
+holder releases it, unless the caller asks for an explicit takeover
+(`takeover: true`), gives a `reason` and names the session it replaces
+(`holder_session_id`); a takeover without a reason is refused, and so is one
+naming a session that no longer holds the claim, so a late or retried takeover
+never evicts the session that took it since (`ExplicitTakeover`,
+`RefuseTakeoverWithoutReason`, `RefuseTakeoverHolderChanged`). Agents take
+over only on the owner's word: the takeover is for a holder that vanished
+without an end signal, not for hurrying a busy one.
+
+**Holder checks.** While the task is in progress and its claim object is live,
+only the holder's session (any agent id) may change the task's status through
+`task_update` or complete it (`may_change_status` in the kernel, proved in
+`TaskClaim.lean`, one parity row per input). The refusal names the holder,
+when it was last seen, and both ways forward. Notes and other field changes
+stay open to every session. A caller with no session id, a legacy claim and a
+claim that is not live are not checked, as before. This finishes R04 of the
+2026-10-24 deep-dive verdict.
 
 **How a claim ends.** Release ends it `released`. Completion ends it
 `completed`; a done row keeps the old fields as before. A takeover of a stale
-holder archives that holder in `history` as `stale`. A session's end ends its
-claims `session_ended`, and a handover ends them `handed_over`.
+holder archives that holder in `history` as `stale`; an explicit takeover
+archives it as `taken_over`, with `by` naming the new holder and `note` the
+reason. A session's end ends its claims `session_ended`, and a handover ends
+them `handed_over`.
 
 **Session end and handover.** The harness plugins report a session's start,
 end and compaction to `POST /session/event` (`src/task/session_events.rs`).
