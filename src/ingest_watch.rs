@@ -2932,7 +2932,15 @@ mod tests {
         assert_eq!(translated.kind, WatchEventKind::Remove);
         assert_eq!(translated.removed_file, cfg!(not(windows)));
         service.ingest_event(translated, t0).unwrap();
-        assert_eq!(service.status(None).roots[0].pending_paths_count, 1);
+        // Windows reports removed_file=false here, so the gone
+        // scripts/build is rejected by ordinary eligibility and nothing
+        // goes pending; elsewhere removed_file=true bypasses the
+        // skipped-name check and the path goes remove-pending.
+        let expected_pending = if cfg!(windows) { 0 } else { 1 };
+        assert_eq!(
+            service.status(None).roots[0].pending_paths_count,
+            expected_pending
+        );
     }
 
     #[tokio::test]
