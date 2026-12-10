@@ -7429,8 +7429,12 @@ const executeAfterHandler = async (output, secondArg) => {
     const epoch = currentSessionEpoch(sessionId);
     const scope = workingSetHookScope(config, sessionId);
     const resultContent = event?.result?.content;
+    // J-22: empty content[] and all-empty text parts are not successful text
+    // output — a blank tool result must not be reported as text to the model.
     const outputIsText = Array.isArray(resultContent)
-        ? resultContent.every((part) => part && part.type === 'text' && typeof part.text === 'string')
+        ? resultContent.length > 0 &&
+            resultContent.every((part) => part && part.type === 'text' && typeof part.text === 'string') &&
+            resultContent.some((part) => part.text !== '')
         : [
             event?.result?.output,
             event?.output,

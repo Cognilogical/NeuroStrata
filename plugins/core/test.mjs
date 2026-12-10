@@ -10293,6 +10293,50 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
+  it('J-22: empty and all-empty V2 result content is not recorded as text output', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-empty-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      const after = await registerAfter(root)
+      const empty = {
+        name: 'read',
+        callID: 'call-empty',
+        sessionID: scope.sessionId,
+        args: { path: 'src/empty.ts' },
+        status: 'completed',
+        result: { content: [] }
+      }
+      await after(empty)
+      assert.equal((await loadWorkingSet(scope)).tool_output_digests.length, 0)
+
+      const blank = {
+        name: 'read',
+        callID: 'call-blank',
+        sessionID: scope.sessionId,
+        args: { path: 'src/blank.ts' },
+        status: 'completed',
+        result: { content: [{ type: 'text', text: '' }] }
+      }
+      await after(blank)
+      assert.equal((await loadWorkingSet(scope)).tool_output_digests.length, 0)
+
+      const real = {
+        name: 'read',
+        callID: 'call-real',
+        sessionID: scope.sessionId,
+        args: { path: 'src/real.ts' },
+        status: 'completed',
+        result: { content: [{ type: 'text', text: 'real output' }] }
+      }
+      await after(real)
+      assert.equal((await loadWorkingSet(scope)).tool_output_digests.length, 1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('dehydrates execute.after text once per read and preserves non-text parts', async () => {
     const root = canonicalTempDir('ns-core-ws-after-hook-')
     try {
