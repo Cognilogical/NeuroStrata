@@ -192,9 +192,30 @@ export declare function addSessionWorktree(toolName: string, args: Record<string
  * lookup (#433 point 2). A claim records the id, an update carries it even when
  * the agent passed none (a holderless update becomes the caller's claim), a
  * completion attributes its receipt, and a lookup credits the caller's task.
- * Changes `args` in place; true when it did.
+ * A subagent's call also gets the harness's `agent_id` (the daemon's holder
+ * check counts it as its session's); without one the call is the session's
+ * own, so an agent_id the agent made up is dropped. An OpenCode subagent runs
+ * as a child session with an id of its own, so [callerSession] sends it as its
+ * top-level session with the child as `agent_id`. Changes `args` in place;
+ * true when it did.
  */
-export declare function stampHarnessSessionId(toolName: string, args: Record<string, unknown>, sessionId: string | undefined): boolean;
+export declare function stampHarnessSessionId(toolName: string, args: Record<string, unknown>, hostSessionId: string | undefined, hostAgentId?: string): boolean;
+/** Records that `child` is a subagent session of `parent`. */
+export declare function recordSessionParent(child: string, parent: string): void;
+/** Reads the map an earlier load of the plugin kept for `folder`. */
+export declare function loadSessionParents(folder: string): void;
+/** The top-level session of `id`: itself unless it is a known subagent's. */
+export declare function rootSessionOf(id: string): string;
+/**
+ * The caller of a call in the shape the daemon reads: the top-level session
+ * and, for a subagent, its id. `agentId` is the harness's subagent id when it
+ * gives one (Claude Code, Codex); an OpenCode child session is its own agent
+ * id.
+ */
+export declare function callerSession(sessionId: string, agentId?: string): {
+    sessionId: string;
+    agentId?: string;
+};
 /**
  * 1. Walk up to findProjectRoot(startDir) checking <dir>/.NeuroStrata/session_queries.json;
  *    if it parses as JSON with a non-empty string .namespace, return it trimmed.
@@ -1006,8 +1027,8 @@ export declare function reportSessionStart(event: Record<string, unknown>, env?:
  * Maps one OpenCode event-stream event to a lifecycle report for `folder`,
  * or undefined. `session.created` in the folder reports a start that
  * replaces nothing (`/new` opens a new session beside the old one); a
- * subagent's child session (`parentID`) is not reported, its calls count as
- * the parent's. `session.compaction.ended` reports `compact`;
+ * subagent's child session (`parentID`) is not reported; its parent is
+ * recorded, so its calls count as the parent's ([callerSession]). `session.compaction.ended` reports `compact`;
  * `session.deleted` reports `end`. Both count for any session but one seen
  * starting in another folder or as a child (`notOurs`), or whose event
  * names another folder: a session resumed after the plugin subscribed sends
