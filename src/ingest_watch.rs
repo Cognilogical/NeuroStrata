@@ -94,19 +94,25 @@ fn rename_source_was_file(destination: &Path) -> bool {
 type PendingRenameMap = HashMap<(PathBuf, usize), (PathBuf, tokio::time::Instant)>;
 
 /// Resolve the watched root that contains `path` (choosing the longest
-/// matching root if nested), or `PathBuf::from("/")` when `watched_roots` is
-/// empty (e.g., unit tests that construct synthetic events directly).
+/// matching root if nested), or `PathBuf::from("/")` when no watched root
+/// contains it -- including when the set is empty (unit tests that construct
+/// synthetic events directly).
+///
+/// A poisoned lock still holds a readable set, so it is recovered rather than
+/// treated as "no roots watched": the fallback is about no match, not about a
+/// panic elsewhere (C-N2).
 fn containing_watched_root(path: &Path, watched_roots: &Mutex<HashSet<PathBuf>>) -> PathBuf {
+    let roots = watched_roots
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut best: Option<PathBuf> = None;
-    if let Ok(roots) = watched_roots.lock() {
-        for root in roots.iter() {
-            if path.starts_with(root)
-                && best
-                    .as_ref()
-                    .is_none_or(|b| root.as_os_str().len() > b.as_os_str().len())
-            {
-                best = Some(root.clone());
-            }
+    for root in roots.iter() {
+        if path.starts_with(root)
+            && best
+                .as_ref()
+                .is_none_or(|b| root.as_os_str().len() > b.as_os_str().len())
+        {
+            best = Some(root.clone());
         }
     }
     best.unwrap_or_else(|| PathBuf::from("/"))
@@ -1853,12 +1859,44 @@ mod tests {
         assert_eq!(unpaired_b.kind, WatchEventKind::Create);
         assert_eq!(unpaired_b.path, root_b.join("src/b_new.rs"));
         assert!(unpaired_b.new_path.is_none());
+        assert_eq!(unpaired_b.root, root_b);
 
         // root_a's To event still pairs cleanly with root_a's From event.
         let paired_a = translate_native_event(&to_a, &pending, &roots).unwrap();
         assert_eq!(paired_a.kind, WatchEventKind::Rename);
         assert_eq!(paired_a.path, root_a.join("src/a_old.rs"));
         assert_eq!(paired_a.new_path, Some(root_a.join("src/a_new.rs")));
+        assert_eq!(paired_a.root, root_a);
+    }
+
+    /// The root an event is attributed to is the longest watched root that
+    /// contains it; the "/" fallback is only for no match, and a poisoned
+    /// lock still yields the real roots (C-N2).
+    #[test]
+    fn containing_watched_root_picks_longest_match_and_recovers_poisoned_lock() {
+        let outer = PathBuf::from("/tmp/watch-outer");
+        let inner = outer.join("nested");
+        let path = inner.join("src/lib.rs");
+        let roots = Mutex::new(HashSet::from([outer.clone(), inner.clone()]));
+        assert_eq!(containing_watched_root(&path, &roots), inner);
+
+        // A panicking holder poisons the lock; the set is still readable.
+        let shared = std::sync::Arc::new(Mutex::new(HashSet::from([outer.clone()])));
+        let clone = std::sync::Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = clone.lock().unwrap();
+            panic!("poison the watched-roots lock");
+        })
+        .join();
+        assert!(shared.is_poisoned());
+        assert_eq!(
+            containing_watched_root(&outer.join("src/lib.rs"), &shared),
+            outer
+        );
+
+        // No roots at all: the documented fallback.
+        let empty = Mutex::new(HashSet::new());
+        assert_eq!(containing_watched_root(&path, &empty), PathBuf::from("/"));
     }
 
     /// A rename's old side seen alone (moved out of the root, or the pair was

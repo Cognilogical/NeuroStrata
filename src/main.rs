@@ -3627,7 +3627,15 @@ impl ReadSource {
     }
 
     async fn list(&self, namespace: &str) -> anyhow::Result<Vec<SearchResult>> {
-        Ok(self.list_with_active_generations(namespace).await?.0)
+        match self {
+            ReadSource::Direct(s) => s.list(namespace, None, None).await,
+            // A plain listing needs only the rows: it never reads the
+            // generation set, so it must not fail on that extra field (A-N2).
+            ReadSource::Daemon => {
+                let reply = daemon_list_reply(namespace).await?;
+                Ok(serde_json::from_value(reply["rows"].clone())?)
+            }
+        }
     }
 
     async fn list_with_active_generations(
@@ -3641,23 +3649,82 @@ impl ReadSource {
                 Ok((rows, active))
             }
             ReadSource::Daemon => {
-                let res = daemon_http_client()
-                    .post("http://127.0.0.1:34343/cli/read")
-                    .json(&serde_json::json!({ "op": "list", "namespace": namespace }))
-                    .send()
-                    .await?;
-                if !res.status().is_success() {
-                    anyhow::bail!("daemon /cli/read returned HTTP {}", res.status());
-                }
-                let v: serde_json::Value = res.json().await?;
-                let rows: Vec<SearchResult> = serde_json::from_value(v["rows"].clone())?;
-                let active: std::collections::HashSet<u64> = v
-                    .get("active_generations")
-                    .and_then(|val| serde_json::from_value(val.clone()).ok())
-                    .unwrap_or_default();
+                let reply = daemon_list_reply(namespace).await?;
+                let rows: Vec<SearchResult> = serde_json::from_value(reply["rows"].clone())?;
+                let active = pinned_generations_from_daemon_list(namespace, &reply)?;
                 Ok((rows, active))
             }
         }
+    }
+}
+
+/// The daemon `/cli/read` `list` reply, shared by callers that need only the
+/// rows and by those that also pin the live generation set.
+async fn daemon_list_reply(namespace: &str) -> anyhow::Result<serde_json::Value> {
+    let res = daemon_http_client()
+        .post("http://127.0.0.1:34343/cli/read")
+        .json(&serde_json::json!({ "op": "list", "namespace": namespace }))
+        .send()
+        .await?;
+    if !res.status().is_success() {
+        anyhow::bail!("daemon /cli/read returned HTTP {}", res.status());
+    }
+    Ok(res.json().await?)
+}
+
+/// Read the pinned generation set out of a daemon `list` reply.
+///
+/// Field presence and parseability are the contract, not emptiness: an
+/// absent field means a stale daemon that cannot pin the live set, and an
+/// unparseable one means a broken reply. Collapsing either to an empty set
+/// would make `KnownIds::build` skip generation filtering and silently index
+/// superseded history (#632, PR #671 F2). A present-but-empty set is a
+/// legitimate answer (the namespace has no active generation) and is accepted.
+fn pinned_generations_from_daemon_list(
+    namespace: &str,
+    reply: &serde_json::Value,
+) -> anyhow::Result<std::collections::HashSet<u64>> {
+    let field = reply.get("active_generations").ok_or_else(|| {
+        anyhow::anyhow!(
+            "daemon /cli/read list reply for '{namespace}' is missing 'active_generations'; \
+             refusing to treat unpinned rows as live (stale daemon?)"
+        )
+    })?;
+    serde_json::from_value(field.clone()).map_err(|e| {
+        anyhow::anyhow!(
+            "daemon /cli/read list reply for '{namespace}' has malformed \
+             'active_generations': {e}"
+        )
+    })
+}
+
+#[cfg(test)]
+mod daemon_list_generation_tests {
+    use super::pinned_generations_from_daemon_list;
+
+    /// PR #671 F2: an absent or unparseable `active_generations` must be
+    /// refused, not collapsed to an empty set that disables generation
+    /// filtering. A present-but-empty set stays legitimate.
+    #[test]
+    fn daemon_list_generations_require_presence_and_parseability_not_emptiness() {
+        let missing = serde_json::json!({ "rows": [] });
+        let err = pinned_generations_from_daemon_list("ns", &missing)
+            .expect_err("missing active_generations must be refused");
+        assert!(err.to_string().contains("missing"), "{err}");
+
+        let malformed = serde_json::json!({ "rows": [], "active_generations": ["4"] });
+        let err = pinned_generations_from_daemon_list("ns", &malformed)
+            .expect_err("malformed active_generations must be refused");
+        assert!(err.to_string().contains("malformed"), "{err}");
+
+        let empty = serde_json::json!({ "rows": [], "active_generations": [] });
+        let got = pinned_generations_from_daemon_list("ns", &empty)
+            .expect("a present-but-empty generation set is legitimate");
+        assert!(got.is_empty());
+
+        let pinned = serde_json::json!({ "rows": [], "active_generations": [3, 7] });
+        let got = pinned_generations_from_daemon_list("ns", &pinned).unwrap();
+        assert_eq!(got, std::collections::HashSet::from([3, 7]));
     }
 }
 
@@ -3983,7 +4050,17 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
     }
 
     for ns in &namespaces {
-        let (memories, active_generations) = read.list_with_active_generations(ns).await?;
+        // Pinning needs the live generation set. If it cannot be read (or a
+        // stale daemon does not send it), skip this namespace rather than
+        // classifying unpinned and counting superseded history as live -- the
+        // same fail-closed choice the snapshot doctor makes (#632, #671 F2).
+        let (memories, active_generations) = match read.list_with_active_generations(ns).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("doctor skipped '{ns}': cannot pin its live generation set: {e}");
+                continue;
+            }
+        };
         let targets = crate::diagnostic::classify::classify_namespace_targets(
             ns,
             &memories,
