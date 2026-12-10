@@ -11,6 +11,7 @@
 //! its own-namespace-stripped alias; it never suffix/legacy-resolves.
 
 use crate::store::ladybug::{edge_specs, has_exact_edge_targets, KnownIds};
+use crate::traits::{SearchResult, VectorStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TargetClass {
@@ -148,6 +149,46 @@ pub fn classify_unmatched(
         )));
     }
     Ok(None)
+}
+
+/// How many times a pinned read retries when an ingest publication flips the
+/// active generation set between the row read and its bracket.
+pub const PIN_READ_ATTEMPTS: usize = 3;
+
+/// Read rows with the live generation set bracketed around them.
+///
+/// The pin is `None` when the set changed on every bounded attempt: callers may
+/// still use the rows, but must not present them as pinned (doctor skips the
+/// namespace, the daemon omits the field). Never loops unbounded (F1).
+pub async fn read_rows_with_optional_pin(
+    store: &dyn VectorStore,
+    namespace: &str,
+) -> anyhow::Result<(Vec<SearchResult>, Option<std::collections::HashSet<u64>>)> {
+    let mut rows = Vec::new();
+    for _ in 0..PIN_READ_ATTEMPTS {
+        let before = store.active_generations(namespace).await?;
+        rows = store.list(namespace, None, None).await?;
+        let after = store.active_generations(namespace).await?;
+        if before == after {
+            return Ok((rows, Some(after)));
+        }
+    }
+    Ok((rows, None))
+}
+
+/// Fail-closed variant: a namespace whose generation set cannot be pinned is
+/// an error, so classification never runs against a transient view.
+pub async fn read_pinned_snapshot(
+    store: &dyn VectorStore,
+    namespace: &str,
+) -> anyhow::Result<(Vec<SearchResult>, std::collections::HashSet<u64>)> {
+    let (rows, pin) = read_rows_with_optional_pin(store, namespace).await?;
+    match pin {
+        Some(active) => Ok((rows, active)),
+        None => anyhow::bail!(
+            "active generation set for '{namespace}' changed across {PIN_READ_ATTEMPTS} consecutive reads; refusing to classify a transient view"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -469,5 +510,40 @@ mod tests {
         assert_eq!(s.materialized, 1);
         assert_eq!(s.orphaned, 0);
         assert!(s.declared_targets.is_empty());
+    }
+
+    /// F1: a generation flip between the row read and its bracket retries the
+    /// whole read; the settled set is the one returned.
+    #[tokio::test]
+    async fn pinned_read_retries_a_moved_generation_then_settles() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generations_sequence(vec![
+            active(&[1]),
+            active(&[2]),
+            active(&[2]),
+            active(&[2]),
+        ]);
+        let store: &dyn VectorStore = &mock;
+        let (_, pin) = read_pinned_snapshot(store, "ns").await.unwrap();
+        assert_eq!(pin, active(&[2]));
+    }
+
+    /// F1: an unsettled set is never guessed. The fail-closed read errors, and
+    /// the optional-pin read still returns rows but no pin.
+    #[tokio::test]
+    async fn pinned_read_fails_closed_when_the_set_never_settles() {
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generations_sequence((1..=6).map(|g| active(&[g])).collect());
+        let store: &dyn VectorStore = &mock;
+        let err = read_pinned_snapshot(store, "ns")
+            .await
+            .expect_err("an unstable pin must fail closed");
+        assert!(err.to_string().contains("changed across"), "{err}");
+
+        let mock = crate::guard::testkit::MockStore::new();
+        mock.set_active_generations_sequence((1..=6).map(|g| active(&[g])).collect());
+        let store: &dyn VectorStore = &mock;
+        let (_, pin) = read_rows_with_optional_pin(store, "ns").await.unwrap();
+        assert_eq!(pin, None, "an unsettled pin is omitted, never guessed");
     }
 }
