@@ -7286,7 +7286,8 @@ export async function prefetchMemoriesForFiles(
     } catch {
       // ledger is best-effort
     }
-    if (memories.some((m) => asString(asRecord(m).delivery_key)))
+    // A stateless call recorded nothing: there is nothing to give back.
+    if (sessionId && memories.some((m) => asString(asRecord(m).delivery_key)))
       pendingPrefetchDeliveries.set(`${namespace}:${requestId}:${path}`, {
         session,
         ...(pending ? { pending: true } : {})
