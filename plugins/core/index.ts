@@ -6468,9 +6468,11 @@ export async function runWorkingSetToolCycle(input: {
     state.rule_window_seq =
       state.rule_window_seq === U32_MAX ? 0 : state.rule_window_seq + 1
   const final = wsFinalize(state, scope, parent)
-  const changed =
-    final.fingerprint !== beforeFingerprint &&
-    final.fingerprint !== beforeInjected
+  const changed = input.advanceTurn
+    ? final.fingerprint !== beforeFingerprint &&
+      final.fingerprint !== beforeInjected
+    : final.fingerprint !== beforeInjected ||
+      final.fingerprint !== beforeFingerprint
   if (changed && !input.advanceTurn) {
     final.state.last_injected_fingerprint = final.fingerprint
     rememberWorkingSetInjection(scope, final.fingerprint)

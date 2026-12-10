@@ -956,6 +956,49 @@ test('working-set GC SessionStart and Stop emit native shapes', () => {
       /changed claude rule/
     )
 
+    // Even when Stop carries a turn/event id that advances the turn boundary
+    // while a rule changed, last_injected_fingerprint stays behind and the next
+    // tool call still delivers the changed frame.
+    const session2 = JSON.parse(readFileSync(sessionFile, 'utf8'))
+    const injectedBeforeTurnStop =
+      session2.working_set.last_injected_fingerprint
+    session2.golden_rules = ['second changed claude rule']
+    writeFileSync(sessionFile, JSON.stringify(session2))
+    const stopWithTurn = runClaudeReply(
+      {
+        hook_event_name: 'Stop',
+        session_id: 'ses-claude-gc',
+        turn_id: 'turn-with-stop',
+        event_id: 'stop-evt-1',
+        cwd: root
+      },
+      root
+    )
+    assert.deepEqual(stopWithTurn, { continue: true })
+    const afterTurnStop = JSON.parse(
+      readFileSync(sessionFile, 'utf8')
+    ).working_set
+    assert.equal(
+      afterTurnStop.last_injected_fingerprint,
+      injectedBeforeTurnStop
+    )
+    const nextAfterTurnStop = runClaudeReply(
+      {
+        hook_event_name: 'PostToolUse',
+        session_id: 'ses-claude-gc',
+        tool_name: 'Bash',
+        tool_use_id: 'tool-after-turn-stop',
+        tool_input: { command: 'true' },
+        tool_response: 'ok',
+        cwd: root
+      },
+      root
+    )
+    assert.match(
+      nextAfterTurnStop.hookSpecificOutput.additionalContext ?? '',
+      /second changed claude rule/
+    )
+
     const subagent = runClaudeReply(
       {
         hook_event_name: 'SubagentStop',
