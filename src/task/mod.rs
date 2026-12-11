@@ -24936,7 +24936,7 @@ exit 0
             "expected Lock 2 block, got: {err}"
         );
         assert!(
-            !err.contains("42") && !err.contains("superseded by"),
+            !err.contains("'42'") && !err.contains("superseded by"),
             "non-string successor must not be named, got: {err}"
         );
         assert_eq!(

@@ -18880,7 +18880,11 @@ mod tests {
                             content,
                             user_id: "default".to_string(),
                             memory_type: "fact".to_string(),
-                            agent_name: None,
+                            // Seeds stand in for vault-written rows; only
+                            // the trusted importer keeps vault stamps.
+                            agent_name: Some(
+                                crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string(),
+                            ),
                             location: String::new(),
                             location_lines: String::new(),
                             metadata,
@@ -23042,6 +23046,9 @@ mod tests {
         let (vector, mut seeded) = store.get("probe", &old_id).await.unwrap().unwrap();
         seeded.metadata["vault_source"] = serde_json::json!(true);
         seeded.metadata["exact_edge_targets"] = serde_json::json!(true);
+        // Promotion is a vault write: only the trusted importer keeps its
+        // stamps past the store boundary.
+        seeded.agent_name = Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string());
         store
             .upsert("probe", &old_id, vector, seeded)
             .await
@@ -25263,7 +25270,7 @@ mod tests {
     /// The doctor names the same three missing targets whichever read it used
     /// and whatever order the store returned the rows in.
     #[tokio::test]
-    async fn doctor_samples_are_the_same_whatever_read_or_order() {
+    async fn doctor_counts_are_the_same_whatever_read_or_order() {
         fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
             let mut p = payload(&format!("row {id}"));
             p.memory_type = memory_type.to_string();
@@ -25319,11 +25326,18 @@ mod tests {
                     get_snapshot_reading(serde_json::json!({ "namespace": "probe" }), store, read)
                         .await
                         .expect("snapshot");
+                // P3-12: the caller-facing snapshot reports counts only;
+                // raw target names stay in the local doctor CLI.
                 assert!(
-                    text.contains(
-                        "declared targets matching nothing: 4 (e.g. miss-a, miss-b, miss-c)"
-                    ),
+                    text.contains("declared targets matching nothing: 4"),
                     "{read:?} reversed={reversed}: {text}"
+                );
+                assert!(
+                    !text.contains("miss-a")
+                        && !text.contains("miss-b")
+                        && !text.contains("miss-c")
+                        && !text.contains("miss-d"),
+                    "{read:?} reversed={reversed}: snapshot must not leak raw targets: {text}"
                 );
             }
         }
@@ -29529,10 +29543,12 @@ mod tests {
             .await
             .expect("snapshot");
         assert!(
-            text.contains(
-                "declared targets matching nothing: 1 (e.g. other-ns::src/not-ingested.rs)"
-            ),
-            "the doctor must report the real orphan: {text}"
+            text.contains("declared targets matching nothing: 1"),
+            "the doctor must report the real orphan count: {text}"
+        );
+        assert!(
+            !text.contains("declared targets matching nothing: 1 (e.g."),
+            "P3-12: doctor findings are count-only, with no raw-target samples: {text}"
         );
     }
 

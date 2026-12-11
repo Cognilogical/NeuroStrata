@@ -5489,7 +5489,9 @@ mod tests {
                     memory_type: "fact".to_string(),
                     location: String::new(),
                     user_id: "me".to_string(),
-                    agent_name: None,
+                    // Vault-owned seed: only the trusted importer keeps
+                    // its stamps past the store boundary.
+                    agent_name: Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string()),
                     location_lines: String::new(),
                     metadata: serde_json::json!({
                         "canonical_sha256": alias.canonical_sha256,
@@ -5522,7 +5524,7 @@ mod tests {
                     memory_type: "fact".to_string(),
                     location: String::new(),
                     user_id: owner.to_string(),
-                    agent_name: None,
+                    agent_name: Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string()),
                     location_lines: String::new(),
                     metadata: metadata.clone(),
                 },
@@ -5544,7 +5546,7 @@ mod tests {
                     memory_type: "fact".to_string(),
                     location: String::new(),
                     user_id: owner.to_string(),
-                    agent_name: None,
+                    agent_name: Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string()),
                     location_lines: String::new(),
                     metadata: declared,
                 },

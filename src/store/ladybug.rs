@@ -27419,7 +27419,7 @@ fn explicit_retirement_marker(metadata: &Value) -> bool {
 /// chose: integer, finite float (truncated), or RFC 3339 string. A present
 /// but unreadable value reads as 0 (retired): an expiry nobody can parse
 /// must not keep a row live on any surface.
-fn parse_valid_to_epoch(metadata: &Value) -> Option<i64> {
+pub(crate) fn parse_valid_to_epoch(metadata: &Value) -> Option<i64> {
     let value = metadata.get("valid_to").filter(|v| !v.is_null())?;
     if let Some(i) = value.as_i64() {
         return Some(i);
@@ -31370,6 +31370,61 @@ eurostrata\src\daemon.rs",
         );
     }
 
+    /// PR #736 Codex P2: a future float or RFC 3339 `valid_to` is live under
+    /// the unified retirement parser, so a Tantivy rebuild must index the
+    /// normalized epoch. The raw-integer read dropped both shapes to epoch
+    /// 0 (present, past) and filtered live rows as expired after rebuild.
+    #[tokio::test]
+    async fn tantivy_rebuild_normalizes_future_float_and_rfc3339_valid_to() {
+        let store = retired_test_store().await;
+        let now = chrono::Utc::now().timestamp();
+        let future = now + 86_400;
+        for (id, meta) in [
+            ("float-live", json!({ "valid_to": future as f64 })),
+            ("rfc-live", json!({ "valid_to": "2999-01-01T00:00:00Z" })),
+            ("float-dead", json!({ "valid_to": (now - 10) as f64 })),
+            ("rfc-dead", json!({ "valid_to": "2000-01-01T00:00:00Z" })),
+        ] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.0; 4],
+                    tantivy_exclusion_payload("rebuildtoken row", meta),
+                )
+                .await
+                .unwrap();
+        }
+        // The store predicate itself reads both future shapes as live.
+        assert!(!is_retired_at(&json!({ "valid_to": future as f64 }), now));
+        assert!(!is_retired_at(
+            &json!({ "valid_to": "2999-01-01T00:00:00Z" }),
+            now
+        ));
+        store.rebuild_tantivy_lexical(Some("probe")).await.unwrap();
+        let outcome = store
+            .search_tantivy_lexical("probe", "rebuildtoken", 10, false, false, &[], "tester")
+            .await
+            .unwrap();
+        let ids: Vec<&str> = outcome.results.iter().map(|r| r.id.as_str()).collect();
+        assert!(
+            ids.contains(&"float-live"),
+            "future float valid_to must survive rebuild as live, got: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"rfc-live"),
+            "future RFC3339 valid_to must survive rebuild as live, got: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"float-dead"),
+            "past float valid_to must stay expired, got: {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"rfc-dead"),
+            "past RFC3339 valid_to must stay expired, got: {ids:?}"
+        );
+    }
+
     #[tokio::test]
     async fn par02_tantivy_hydration_respects_archive_escape_hatch() {
         let store = retired_test_store().await;
@@ -35300,22 +35355,23 @@ eurostrata\src\daemon.rs",
             ("ordinary-bare", false, "src/a.rs"),
             ("exact-bare", true, "src/a.rs"),
         ] {
+            // Exact rows are vault-owned: only the trusted importer may
+            // mint their stamps (the store boundary strips caller stamps).
+            let mut payload = retired_test_payload(
+                "fact",
+                "agent",
+                json!({
+                    "governs": [target],
+                    "exact_edge_targets": exact,
+                    "vault_source": exact,
+                    "valid_from": 1_700_000_000,
+                }),
+            );
+            if exact {
+                payload.agent_name = Some(VAULT_IMPORTER_AGENT.to_string());
+            }
             store
-                .upsert(
-                    "probe",
-                    id,
-                    vec![0.0; 4],
-                    retired_test_payload(
-                        "fact",
-                        "agent",
-                        json!({
-                            "governs": [target],
-                            "exact_edge_targets": exact,
-                            "vault_source": exact,
-                            "valid_from": 1_700_000_000,
-                        }),
-                    ),
-                )
+                .upsert("probe", id, vec![0.0; 4], payload)
                 .await
                 .unwrap();
         }
@@ -61410,6 +61466,9 @@ mod store_migration {
             "vault_source": true,
             "related_to": ["orphan", "alpha::live-target"],
         });
+        // Vault-owned seed: only the trusted importer keeps its stamps
+        // past the store boundary.
+        vault_payload.agent_name = Some(VAULT_IMPORTER_AGENT.to_string());
         store
             .upsert("alpha", "alpha-vault", vec![0.0; DIMS], vault_payload)
             .await

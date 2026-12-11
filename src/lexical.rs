@@ -29,6 +29,21 @@ use serde_json::Value;
 ///
 /// The `as_u64` fallback matters: serde_json keeps values above `i64::MAX` as
 /// `u64`, so an `as_i64`-only read would treat such a tombstone as live.
+/// Indexed expiry for one payload, normalized through the store's single
+/// retirement epoch parser: integer, finite-float, and RFC 3339 `valid_to`
+/// values index as their epoch second, a present but unreadable value as 0
+/// (retired), and an absent/null value as no expiry. The write path already
+/// hands the index an integer epoch (`lexical_doc`); the rebuild path passes
+/// raw stored metadata, and a raw `as_i64().unwrap_or(0)` read there dropped
+/// every future float/RFC 3339 expiry to epoch 0, filtering live rows as
+/// expired after a rebuild. Both index writers read expiry here instead.
+fn indexed_valid_to(metadata: &Value) -> (i64, i64) {
+    match crate::store::ladybug::parse_valid_to_epoch(metadata) {
+        Some(epoch) => (epoch, 1),
+        None => (0, 0),
+    }
+}
+
 pub(crate) fn archived_flag(metadata: &Value) -> bool {
     match metadata.get("archived") {
         Some(Value::Bool(flag)) => *flag,
@@ -592,22 +607,8 @@ impl TantivyLexicalIndex {
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         doc.add_i64(self.valid_from_f, valid_from);
-        let valid_to: i64 = payload
-            .metadata
-            .get("valid_to")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let (valid_to, has_valid_to) = indexed_valid_to(&payload.metadata);
         doc.add_i64(self.valid_to_f, valid_to);
-        let has_valid_to: i64 = if payload
-            .metadata
-            .get("valid_to")
-            .map(|v| !v.is_null())
-            .unwrap_or(false)
-        {
-            1
-        } else {
-            0
-        };
         doc.add_i64(self.has_valid_to_f, has_valid_to);
         let archived: i64 = i64::from(archived_flag(&payload.metadata));
         doc.add_i64(self.archived_f, archived);
@@ -717,22 +718,8 @@ impl TantivyLexicalIndex {
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 doc.add_i64(self.valid_from_f, valid_from);
-                let valid_to: i64 = payload
-                    .metadata
-                    .get("valid_to")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
+                let (valid_to, has_valid_to) = indexed_valid_to(&payload.metadata);
                 doc.add_i64(self.valid_to_f, valid_to);
-                let has_valid_to: i64 = if payload
-                    .metadata
-                    .get("valid_to")
-                    .map(|v| !v.is_null())
-                    .unwrap_or(false)
-                {
-                    1
-                } else {
-                    0
-                };
                 doc.add_i64(self.has_valid_to_f, has_valid_to);
                 let archived: i64 = i64::from(archived_flag(&payload.metadata));
                 doc.add_i64(self.archived_f, archived);
