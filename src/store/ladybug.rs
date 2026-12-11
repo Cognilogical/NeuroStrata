@@ -37615,6 +37615,42 @@ eurostrata\src\daemon.rs",
         assert!(!ids.contains(&"retired-rule".to_string()), "{:?}", ids);
     }
 
+    /// #699 F5: self-mention exclusion must drop raw, namespace-canonical,
+    /// and bare-id spellings. Bare ids canonicalize unchanged (raw==canonical),
+    /// while a mis-cased qualified id yields distinct raw/canonical spellings;
+    /// both must be excluded by the retain predicate used by mention paths.
+    #[test]
+    fn mention_self_edge_exclusion_covers_raw_canonical_and_bare_spellings() {
+        let namespace = "NeuroStrata";
+
+        // Bare-id spelling: canonicalize is identity for bare ids.
+        let bare_raw = "task-699-bare".to_string();
+        let bare_canonical =
+            crate::domain::canonicalize_id_for_namespace(&bare_raw, namespace).unwrap();
+        assert_eq!(bare_canonical, bare_raw);
+        let mut bare_mentions = vec![bare_raw.clone(), "NeuroStrata::other".to_string()];
+        bare_mentions.retain(|m| m != &bare_raw && m != &bare_canonical);
+        assert_eq!(bare_mentions, vec!["NeuroStrata::other".to_string()]);
+
+        // Qualified mis-cased spelling: raw and namespace-canonical differ.
+        let raw_id = "neurostrata::task-699".to_string();
+        let canonical_id =
+            crate::domain::canonicalize_id_for_namespace(&raw_id, namespace).unwrap();
+        assert_eq!(canonical_id, "NeuroStrata::task-699");
+        assert_ne!(raw_id, canonical_id);
+        let mut mentions = vec![
+            raw_id.clone(),
+            canonical_id.clone(),
+            "NeuroStrata::other".to_string(),
+        ];
+        mentions.retain(|m| m != &raw_id && m != &canonical_id);
+        assert_eq!(
+            mentions,
+            vec!["NeuroStrata::other".to_string()],
+            "raw and namespace-canonical self spellings must be excluded"
+        );
+    }
+
     /// The mention symbol cache is keyed by the generation set alone, and a
     /// generation counter is per namespace, so two namespaces that each
     /// published generation 1 share the key {1}. The second namespace was then

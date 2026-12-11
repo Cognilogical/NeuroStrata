@@ -1976,6 +1976,133 @@ mod tests {
         );
     }
 
+    /// #680: handover sweep must not write session files in foreign-namespace
+    /// folders, while legitimate same-namespace cross-worktree refresh still works.
+    #[tokio::test]
+    async fn handover_sweep_skips_foreign_namespace_session_file_but_refreshes_legit() {
+        let f = fixture().await;
+        let foreign = git_repo();
+        let legit = git_repo();
+        let foreign_root = foreign.path().to_string_lossy().into_owned();
+        let legit_root = legit.path().to_string_lossy().into_owned();
+
+        // Foreign folder: active session/config names a different namespace.
+        let foreign_ns_dir = foreign.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&foreign_ns_dir).unwrap();
+        let foreign_session = foreign_ns_dir.join("active_session.json");
+        let foreign_bytes =
+            br#"{"namespace":"OtherNS","session_id":"ses-a","task_id":"t-foreign"}"#.to_vec();
+        std::fs::write(&foreign_session, &foreign_bytes).unwrap();
+        std::fs::write(
+            foreign_ns_dir.join("config.json"),
+            br#"{"version":1,"namespace":"OtherNS"}"#,
+        )
+        .unwrap();
+
+        // Legit folder: same namespace marker/session file so sweep is authorized.
+        let legit_ns_dir = legit.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&legit_ns_dir).unwrap();
+        let legit_session = legit_ns_dir.join("active_session.json");
+        let legit_bytes =
+            br#"{"namespace":"LifecycleNs","session_id":"ses-a","task_id":"t-legit"}"#.to_vec();
+        std::fs::write(&legit_session, &legit_bytes).unwrap();
+        std::fs::write(
+            legit_ns_dir.join("config.json"),
+            br#"{"version":1,"namespace":"LifecycleNs"}"#,
+        )
+        .unwrap();
+
+        // Both tasks are in-progress claims held by ses-a in different worktrees.
+        // Handover moves both; sweep must skip foreign and refresh legit.
+        seed(&f.store, "t-foreign", ("ses-a", None), &foreign_root, NOW).await;
+        seed(&f.store, "t-legit", ("ses-a", None), &legit_root, NOW).await;
+
+        let mut did = Outcome::default();
+        let ev = SessionEvent {
+            namespace: Some("LifecycleNs".into()),
+            session_id: Some("ses-b".into()),
+            folder: Some(f.root()),
+            kind: Some(SessionEventKind::Start),
+            reason: Some("handover".into()),
+            replaces: Some("ses-a".into()),
+            replaced_ended: true,
+            excerpt: None,
+            occurred_at: Some(NOW + 5),
+        };
+        replace_session(
+            &f.store,
+            "LifecycleNs",
+            std::path::Path::new(&f.root()),
+            "ses-a",
+            "ses-b",
+            "handover",
+            &ev,
+            NOW + 5,
+            &mut did,
+        )
+        .await;
+
+        // Foreign namespace folder must be denied by the sweep guard and remain byte-unchanged.
+        let registry_root = super::super::registry_project_root(&f.store, "LifecycleNs").await;
+        let homes = super::super::session_home_dirs();
+        let foreign_denied = super::super::session_root_denied(
+            foreign.path(),
+            "LifecycleNs",
+            registry_root.as_deref(),
+            &homes,
+        );
+        assert!(
+            foreign_denied.is_some(),
+            "foreign-namespace folder should be denied: {foreign_denied:?}"
+        );
+        let foreign_after = std::fs::read(&foreign_session).unwrap();
+        assert_eq!(
+            foreign_after, foreign_bytes,
+            "foreign namespace session file must be byte-unchanged"
+        );
+
+        // Legit same-namespace folder is authorized and refresh writes it.
+        let legit_denied = super::super::session_root_denied(
+            legit.path(),
+            "LifecycleNs",
+            registry_root.as_deref(),
+            &homes,
+        );
+        assert!(
+            legit_denied.is_none(),
+            "legit folder must not be denied: {legit_denied:?}"
+        );
+        assert!(
+            super::super::session_root_authorized(
+                legit.path(),
+                "LifecycleNs",
+                registry_root.as_deref(),
+                true,
+            ),
+            "legit folder must be authorized"
+        );
+        let (_, legit_payload) = f
+            .store
+            .get("LifecycleNs", "t-legit")
+            .await
+            .unwrap()
+            .unwrap();
+        super::super::refresh_active_session_file(
+            &f.store,
+            legit.path(),
+            "LifecycleNs",
+            &[],
+            Some(("t-legit", &legit_payload)),
+            None,
+        )
+        .await;
+        let legit_after = std::fs::read(&legit_session).unwrap();
+        assert_ne!(
+            legit_after, legit_bytes,
+            "legit cross-worktree session file should be refreshed"
+        );
+    }
+
     #[tokio::test]
     async fn end_closes_every_claim_of_the_session() {
         let f = fixture().await;

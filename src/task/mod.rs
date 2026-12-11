@@ -8479,6 +8479,25 @@ fn committed_completion_row(id: &str, payload: &MemoryPayload) -> SearchResult {
     }
 }
 
+/// Merge the committed completion rows into a listing so the reply reflects
+/// this commit even when the listing is stale or came from a pre-commit read.
+/// Replaces any existing rows for the completed task and its committed writes.
+fn merge_committed_rows(
+    mut rows: Vec<SearchResult>,
+    batch: &crate::rdf::action::ActionWriteSet,
+    completed_id: &str,
+    completed_payload: &MemoryPayload,
+) -> Vec<SearchResult> {
+    rows.retain(|m| m.id != completed_id && !batch.writes.iter().any(|w| w.id == m.id));
+    for w in &batch.writes {
+        if w.id != completed_id {
+            rows.push(committed_completion_row(&w.id, &w.payload));
+        }
+    }
+    rows.push(committed_completion_row(completed_id, completed_payload));
+    rows
+}
+
 pub async fn handle_task_complete(
     args: Value,
     emb: Arc<dyn Embedder>,
@@ -9969,33 +9988,11 @@ pub async fn handle_task_complete(
     // The commit already succeeded, so a listing failure (or a row the
     // listing has not caught up with yet) must not be reported as a failed
     // completion: fall back to the payload this call committed.
-    let fallback_memories = || {
-        let mut rows = memories.clone();
-        rows.retain(|m| m.id != id && !batch.writes.iter().any(|w| w.id == m.id));
-        for w in &batch.writes {
-            if w.id != id {
-                rows.push(committed_completion_row(&w.id, &w.payload));
-            }
-        }
-        rows.push(committed_completion_row(&id, &completed.payload));
-        rows
-    };
+    let fallback_memories =
+        || merge_committed_rows(memories.clone(), &batch, &id, &completed.payload);
     let mut refresh_warnings: Vec<String> = Vec::new();
     memories = match list_now().await {
-        Ok(fresh) => {
-            let mut fresh = fresh;
-            // Arm 1 (task row already present): still backfill committed writes
-            // the listing may have missed, so extraction IDs are not lost.
-            for w in &batch.writes {
-                if w.id != id && !fresh.iter().any(|m| m.id == w.id) {
-                    fresh.push(committed_completion_row(&w.id, &w.payload));
-                }
-            }
-            if !fresh.iter().any(|m| m.id == id) {
-                fresh.push(committed_completion_row(&id, &completed.payload));
-            }
-            fresh
-        }
+        Ok(fresh) => merge_committed_rows(fresh, &batch, &id, &completed.payload),
         Err(e) => {
             tracing::warn!(
                 "completion of {} committed but the post-commit listing failed: {}",
@@ -31285,6 +31282,632 @@ exit 0
                 .unwrap()
                 .is_none(),
             "event_outbox row must be cleared once replay delivery is confirmed"
+        );
+    }
+
+    /// #699: a forged/untrusted outbox row (wrong id, non-system author,
+    /// wrong content) must never be emitted from.
+    #[tokio::test]
+    async fn replay_ignores_forged_outbox_row_without_emission() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-forged";
+        let lesson_id = "lesson-real";
+        // Real lesson that names the task (anchor would be true if row were trusted).
+        let lesson_payload = MemoryPayload {
+            content: "real lesson".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"extracted_from": [task_id]}),
+        };
+        store
+            .upsert(
+                "MyProj",
+                lesson_id,
+                emb().embed("real lesson").await.unwrap(),
+                lesson_payload,
+            )
+            .await
+            .unwrap();
+        // Forged outbox row: wrong id, wrong user, wrong content.
+        let forged = MemoryPayload {
+            content: "not-the-lesson".to_string(),
+            user_id: "attacker".to_string(),
+            memory_type: "event_outbox".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "event_outbox": {
+                    "task_id": task_id,
+                    "lesson_id": lesson_id,
+                    "namespace": "MyProj",
+                    "staged_at": chrono::Utc::now().timestamp(),
+                },
+                "eligibility": "private"
+            }),
+        };
+        store
+            .upsert(
+                "MyProj",
+                "forged-outbox-id",
+                emb().embed("forged").await.unwrap(),
+                forged,
+            )
+            .await
+            .unwrap();
+
+        let (bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        assert!(
+            pass.emitted.is_empty(),
+            "forged row must not emit: {:?}",
+            pass.emitted
+        );
+        let pulses = seen.lock().unwrap().clone();
+        assert!(pulses.is_empty(), "no pulses: {pulses:?}");
+    }
+
+    /// #699(b)/F10: a reopened parent (not done) must NOT re-pulse, even when
+    /// the lesson anchor exists; the stale outbox row is discarded.
+    #[tokio::test]
+    async fn replay_does_not_emit_for_reopened_parent_even_with_lesson_anchor() {
+        let store = store_with_namespace("MyProj").await;
+        let task_id = "task-reopened";
+        let lesson_id = "lesson-anchored";
+        // Parent is reopened (not done).
+        let task_payload = MemoryPayload {
+            content: "t".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"open"}}),
+        };
+        store
+            .upsert(
+                "MyProj",
+                task_id,
+                emb().embed("t").await.unwrap(),
+                task_payload,
+            )
+            .await
+            .unwrap();
+        // Lesson exists and names the task.
+        let lesson_payload = MemoryPayload {
+            content: lesson_id.to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"extracted_from":[task_id]}),
+        };
+        store
+            .upsert(
+                "MyProj",
+                lesson_id,
+                emb().embed("l").await.unwrap(),
+                lesson_payload,
+            )
+            .await
+            .unwrap();
+        // Properly anchored outbox row.
+        let outbox_payload = MemoryPayload {
+            content: lesson_id.to_string(),
+            user_id: "system".to_string(),
+            memory_type: "event_outbox".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "event_outbox": {
+                    "task_id": task_id,
+                    "lesson_id": lesson_id,
+                    "namespace": "MyProj",
+                    // Stale (not in-flight): reopened-parent orphan should be discarded.
+                    "staged_at": chrono::Utc::now().timestamp() - 120,
+                },
+                "eligibility": "private"
+            }),
+        };
+        store
+            .upsert(
+                "MyProj",
+                &completion_event_outbox_id(task_id),
+                emb().embed("o").await.unwrap(),
+                outbox_payload,
+            )
+            .await
+            .unwrap();
+
+        let (bus, seen) = recording_bus();
+        let pass = replay_pending_completion_events(&store, &bus).await;
+        // F10: a reopened (not-done) parent must not re-pulse as completed,
+        // even when the lesson anchor exists. The stale outbox row is discarded.
+        assert!(
+            pass.emitted.is_empty(),
+            "reopened parent must not emit: {:?}",
+            pass.emitted
+        );
+        assert!(!pass.pending, "stale reopened outbox must be cleaned up");
+        let pulses = seen.lock().unwrap().clone();
+        assert!(pulses.is_empty(), "no pulses: {pulses:?}");
+        let row = store
+            .get("MyProj", &completion_event_outbox_id(task_id))
+            .await
+            .unwrap();
+        assert!(row.is_none(), "stale reopened outbox row must be deleted");
+    }
+    /// #699(c): handle_task_complete registry leg rebuilds from fresh read and
+    /// retries when commit_action_batch returns a CAS conflict on the registry row.
+    #[tokio::test]
+    async fn completion_registry_cas_conflict_rebuilds_and_retries() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct RegistryConflictStore {
+            inner: Arc<dyn VectorStore>,
+            conflicted: AtomicBool,
+        }
+        impl crate::traits::AsAny for RegistryConflictStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for RegistryConflictStore {
+            async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+                self.inner.init(namespace).await
+            }
+            async fn upsert(
+                &self,
+                namespace: &str,
+                id: &str,
+                vector: Vec<f32>,
+                payload: MemoryPayload,
+            ) -> anyhow::Result<crate::traits::UpsertReport> {
+                self.inner.upsert(namespace, id, vector, payload).await
+            }
+            async fn search(
+                &self,
+                namespace: &str,
+                vector: Vec<f32>,
+                limit: usize,
+                include_tasks: bool,
+                include_archived: bool,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner
+                    .search(namespace, vector, limit, include_tasks, include_archived)
+                    .await
+            }
+            async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+                self.inner.delete(namespace, id).await
+            }
+            async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+                self.inner.clear_ingested(namespace).await
+            }
+            async fn relink_edges(
+                &self,
+                namespace: &str,
+                source_key: &str,
+            ) -> anyhow::Result<usize> {
+                self.inner.relink_edges(namespace, source_key).await
+            }
+            async fn list(
+                &self,
+                namespace: &str,
+                user_id: Option<&str>,
+                memory_type: Option<&str>,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner.list(namespace, user_id, memory_type).await
+            }
+            async fn get(
+                &self,
+                namespace: &str,
+                id: &str,
+            ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+                self.inner.get(namespace, id).await
+            }
+            async fn relocate(
+                &self,
+                id: &str,
+                from: &str,
+                to: &str,
+            ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+                self.inner.relocate(id, from, to).await
+            }
+            async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+                self.inner.list_namespaces().await
+            }
+            async fn export_graph(
+                &self,
+                include_retired: bool,
+                include_archived: bool,
+                project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+                anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> anyhow::Result<serde_json::Value> {
+                self.inner
+                    .export_graph(
+                        include_retired,
+                        include_archived,
+                        project_contexts,
+                        anchor_override,
+                    )
+                    .await
+            }
+            async fn increment_access_count(
+                &self,
+                namespace: &str,
+                id: &str,
+            ) -> anyhow::Result<()> {
+                self.inner.increment_access_count(namespace, id).await
+            }
+            async fn commit_action_batch(
+                &self,
+                namespace: &str,
+                batch: crate::rdf::action::ActionWriteSet,
+            ) -> std::result::Result<(), crate::rdf::action::ActionError> {
+                let reg_id = crate::registry::registry_row_id(namespace);
+                let touches_registry = batch.writes.iter().any(|w| w.id == reg_id);
+                if touches_registry && !self.conflicted.swap(true, Ordering::SeqCst) {
+                    // Simulate cross-process writer: move registry head forward.
+                    if let Ok(Some((vec, mut payload))) = self.inner.get(namespace, &reg_id).await {
+                        let mut domains = crate::registry::registry_domains(&payload.metadata);
+                        if !domains.iter().any(|d| d == "gamma") {
+                            domains.push("gamma".to_string());
+                            domains.sort();
+                        }
+                        let meta = crate::registry::registry_metadata(&domains);
+                        if let Some(obj) = payload.metadata.as_object_mut() {
+                            if let Some(dr) = meta.get("domain_registry").cloned() {
+                                obj.insert("domain_registry".to_string(), dr);
+                            }
+                        }
+                        let _ = self.inner.upsert(namespace, &reg_id, vec, payload).await;
+                    }
+                    return Err(crate::rdf::action::ActionError::ConflictWithNewerVersion {
+                        receipt_id: reg_id,
+                        superseded_by: "concurrent-writer".to_string(),
+                    });
+                }
+                self.inner.commit_action_batch(namespace, batch).await
+            }
+            async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+                self.inner.export_database(dir).await
+            }
+            async fn checkpoint(&self) -> anyhow::Result<()> {
+                self.inner.checkpoint().await
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let inner = store_with_namespace("MyProj").await;
+        let _ =
+            crate::registry::write_registry(&inner, &emb(), "MyProj", &["alpha".to_string()]).await;
+        let store: Arc<dyn VectorStore> = Arc::new(RegistryConflictStore {
+            inner: inner.clone(),
+            conflicted: AtomicBool::new(false),
+        });
+        let id = create_task(&store, "MyProj", "cas registry", 2).await;
+        let (task, vec) = load_task(&store, "MyProj", &id).await.unwrap();
+        let mut p = task.payload.clone();
+        p.metadata["task"]["domain"] = json!("beta");
+        inner.upsert("MyProj", &id, vec, p).await.unwrap();
+        claim(&store, &id).await;
+
+        let out = handle_task_complete(
+            json!({
+                "id": id,
+                "namespace": "MyProj",
+                "session_id":"ses_a",
+                "register_domain": true,
+                "memory":{"content":"lesson", "metadata":{"domain":"beta"}}
+            }),
+            Arc::new(StubEmbedder),
+            store.clone(),
+            None,
+            Arc::new(crate::events::ThalamicBus::new(16)),
+        )
+        .await
+        .expect("completion must succeed after registry CAS rebuild+retry");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["transition"]["to"], "done",
+            "completion must land done: {v}"
+        );
+
+        let (_v, reg) = inner
+            .get("MyProj", &crate::registry::registry_row_id("MyProj"))
+            .await
+            .unwrap()
+            .expect("registry row exists");
+        let domains = crate::registry::registry_domains(&reg.metadata);
+        assert!(
+            domains.iter().any(|d| d == "alpha"),
+            "kept alpha: {domains:?}"
+        );
+        assert!(
+            domains.iter().any(|d| d == "beta"),
+            "merged beta: {domains:?}"
+        );
+        assert!(
+            domains.iter().any(|d| d == "gamma"),
+            "merged concurrent gamma: {domains:?}"
+        );
+    }
+
+    /// #699(c): write_registry_locked fresh-read slug re-merge rebuilds on conflict.
+    #[tokio::test]
+    async fn write_registry_locked_rebuilds_on_concurrent_slug_conflict() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct RegistryRaceStore {
+            inner: Arc<dyn VectorStore>,
+            upserts: AtomicUsize,
+        }
+        impl crate::traits::AsAny for RegistryRaceStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for RegistryRaceStore {
+            async fn init(&self, namespace: &str) -> anyhow::Result<()> {
+                self.inner.init(namespace).await
+            }
+            async fn upsert(
+                &self,
+                namespace: &str,
+                id: &str,
+                vector: Vec<f32>,
+                payload: MemoryPayload,
+            ) -> anyhow::Result<crate::traits::UpsertReport> {
+                let res = self
+                    .inner
+                    .upsert(namespace, id, vector.clone(), payload)
+                    .await?;
+                let reg_id = crate::registry::registry_row_id(namespace);
+                let n = self.upserts.fetch_add(1, Ordering::SeqCst) + 1;
+                if id == reg_id && n == 1 {
+                    // Concurrent writer lands gamma but drops beta.
+                    let mut p = self.inner.get(namespace, &reg_id).await.unwrap().unwrap().1;
+                    let meta = crate::registry::registry_metadata(&[
+                        "alpha".to_string(),
+                        "gamma".to_string(),
+                    ]);
+                    if let Some(obj) = p.metadata.as_object_mut() {
+                        if let Some(dr) = meta.get("domain_registry").cloned() {
+                            obj.insert("domain_registry".to_string(), dr);
+                        }
+                    }
+                    let _ = self.inner.upsert(namespace, &reg_id, vector, p).await;
+                }
+                Ok(res)
+            }
+            async fn search(
+                &self,
+                namespace: &str,
+                vector: Vec<f32>,
+                limit: usize,
+                include_tasks: bool,
+                include_archived: bool,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner
+                    .search(namespace, vector, limit, include_tasks, include_archived)
+                    .await
+            }
+            async fn delete(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
+                self.inner.delete(namespace, id).await
+            }
+            async fn clear_ingested(&self, namespace: &str) -> anyhow::Result<()> {
+                self.inner.clear_ingested(namespace).await
+            }
+            async fn relink_edges(
+                &self,
+                namespace: &str,
+                source_key: &str,
+            ) -> anyhow::Result<usize> {
+                self.inner.relink_edges(namespace, source_key).await
+            }
+            async fn list(
+                &self,
+                namespace: &str,
+                user_id: Option<&str>,
+                memory_type: Option<&str>,
+            ) -> anyhow::Result<Vec<SearchResult>> {
+                self.inner.list(namespace, user_id, memory_type).await
+            }
+            async fn get(
+                &self,
+                namespace: &str,
+                id: &str,
+            ) -> anyhow::Result<Option<(Vec<f32>, MemoryPayload)>> {
+                self.inner.get(namespace, id).await
+            }
+            async fn relocate(
+                &self,
+                id: &str,
+                from: &str,
+                to: &str,
+            ) -> anyhow::Result<crate::traits::RelocateOutcome> {
+                self.inner.relocate(id, from, to).await
+            }
+            async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+                self.inner.list_namespaces().await
+            }
+            async fn export_graph(
+                &self,
+                include_retired: bool,
+                include_archived: bool,
+                project_contexts: &std::collections::HashMap<String, std::path::PathBuf>,
+                anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> anyhow::Result<serde_json::Value> {
+                self.inner
+                    .export_graph(
+                        include_retired,
+                        include_archived,
+                        project_contexts,
+                        anchor_override,
+                    )
+                    .await
+            }
+            async fn increment_access_count(
+                &self,
+                namespace: &str,
+                id: &str,
+            ) -> anyhow::Result<()> {
+                self.inner.increment_access_count(namespace, id).await
+            }
+            async fn export_database(&self, dir: &str) -> anyhow::Result<()> {
+                self.inner.export_database(dir).await
+            }
+            async fn checkpoint(&self) -> anyhow::Result<()> {
+                self.inner.checkpoint().await
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let inner = store_with_namespace("MyProj").await;
+        let _ =
+            crate::registry::write_registry(&inner, &emb(), "MyProj", &["alpha".to_string()]).await;
+        let store: Arc<dyn VectorStore> = Arc::new(RegistryRaceStore {
+            inner: inner.clone(),
+            upserts: AtomicUsize::new(0),
+        });
+        let warn =
+            crate::registry::write_registry(&store, &emb(), "MyProj", &["beta".to_string()]).await;
+        assert!(warn.is_none(), "retry should reconcile: {warn:?}");
+        let (_v, reg) = inner
+            .get("MyProj", &crate::registry::registry_row_id("MyProj"))
+            .await
+            .unwrap()
+            .expect("registry row exists");
+        let domains = crate::registry::registry_domains(&reg.metadata);
+        assert!(
+            domains.iter().any(|d| d == "alpha"),
+            "kept alpha: {domains:?}"
+        );
+        assert!(
+            domains.iter().any(|d| d == "beta"),
+            "merged beta: {domains:?}"
+        );
+        assert!(
+            domains.iter().any(|d| d == "gamma"),
+            "merged concurrent gamma: {domains:?}"
+        );
+    }
+    /// of failing the whole request.
+    #[tokio::test]
+    async fn related_rulings_omitted_when_task_list_fails() {
+        let inner = store_with_namespace("MyProj").await;
+        let a = create_related_task(&inner, "task a", json!({ "labels": ["y"] })).await;
+        let b = create_related_task(&inner, "task b", json!({ "labels": ["y"] })).await;
+        add_dated_note(&inner, &a, "Owner: decided to keep the old wire format", 1).await;
+
+        let mut fault = FaultStore::new(inner.clone());
+        fault.fail_list = true;
+        let store: Arc<dyn VectorStore> = Arc::new(fault);
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(json!({ "id": b, "namespace": "MyProj" }), store).await,
+        )
+        .unwrap();
+        assert!(
+            read.get("related_rulings").is_none(),
+            "reply must omit related_rulings when listing fails: {read}"
+        );
+        assert_eq!(read["id"], b, "task_get itself still succeeds: {read}");
+    }
+
+    /// #678: a blocked task with a live claim refuses non-holder status change
+    /// and completion, while the holder remains allowed.
+    #[tokio::test]
+    async fn blocked_live_claim_refuses_non_holder_update_and_complete() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim(&store, &id).await;
+
+        // Force status to blocked while preserving the live claim (discriminating
+        // state for #678: claim liveness must govern every status).
+        let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        payload.metadata["task"]["status"] = json!("blocked");
+        payload.metadata["task"]["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+        store.upsert("MyProj", &id, vector, payload).await.unwrap();
+
+        let (_, payload) = store
+            .get("MyProj", &id)
+            .await
+            .unwrap()
+            .expect("task exists");
+        let task_json = serde_json::to_value(&payload).unwrap();
+        let task_obj = task_json["metadata"]["task"].clone();
+        let view = crate::task::claim::view_of(Some(&task_obj), chrono::Utc::now().timestamp());
+        assert_eq!(
+            view["live"], true,
+            "blocked live claim must report live: {view}"
+        );
+        assert_eq!(task_json["metadata"]["task"]["status"], "blocked");
+
+        let non_holder_update = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "status": "in_progress",
+                "session_id": "ses_b",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(
+            non_holder_update
+                .contains("only the holder's session may change its status or complete it"),
+            "non-holder update must be refused: {non_holder_update}"
+        );
+
+        let non_holder_complete = handle_task_complete(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": "ses_b",
+                "memory": { "content": "should not complete" }
+            }),
+            emb(),
+            store.clone(),
+            None,
+            quiet_bus(),
+        )
+        .await;
+        let non_holder_complete_err =
+            non_holder_complete.expect_err("non-holder complete must be refused");
+        assert!(
+            non_holder_complete_err
+                .contains("only the holder's session may change its status or complete it"),
+            "non-holder complete must be refused: {non_holder_complete_err}"
+        );
+
+        // Holder is still allowed to move the task forward.
+        let resumed = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "status": "in_progress",
+                "session_id": "ses_a",
+                "note": "unblocked"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let resumed_v: Value = serde_json::from_str(&resumed).expect("resumed reply json");
+        assert_eq!(
+            resumed_v["status"], "in_progress",
+            "holder can resume: {resumed}"
         );
     }
 }
