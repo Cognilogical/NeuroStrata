@@ -31353,7 +31353,7 @@ exit 0
     /// #699(b)/F10: a reopened parent (not done) must NOT re-pulse, even when
     /// the lesson anchor exists; the stale outbox row is discarded.
     #[tokio::test]
-    async fn replay_emits_for_reopened_parent_when_lesson_anchor_exists() {
+    async fn replay_does_not_emit_for_reopened_parent_even_with_lesson_anchor() {
         let store = store_with_namespace("MyProj").await;
         let task_id = "task-reopened";
         let lesson_id = "lesson-anchored";
