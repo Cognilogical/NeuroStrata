@@ -1903,6 +1903,9 @@ pub struct LadybugStore {
     /// false so the next upsert retries instead of caching an empty map.
     #[cfg(test)]
     legacy_alias_load_failures: std::sync::atomic::AtomicUsize,
+    /// Test-only: number of `write_with_deadline_migration` calls observed.
+    #[cfg(test)]
+    migration_write_deadline_calls: std::sync::atomic::AtomicUsize,
     /// The report of this process's store-open migration (`#408`), retained
     /// after `init` so callers and tests can inspect what the open did.
     migration_report: Arc<std::sync::Mutex<Option<MigrationReport>>>,
@@ -6989,6 +6992,8 @@ impl LadybugStore {
             legacy_alias_load_race: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             legacy_alias_load_failures: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            migration_write_deadline_calls: std::sync::atomic::AtomicUsize::new(0),
             migration_report: Arc::new(std::sync::Mutex::new(None)),
             migration_recovery_pending: std::sync::atomic::AtomicBool::new(false),
             census_reads: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -7241,7 +7246,20 @@ impl LadybugStore {
         // while this read is in flight, the map describes a state that no
         // longer exists and must not be installed as current.
         let epoch_at_start = LEGACY_ALIAS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-        let loaded: HashMap<String, String> = self
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct AliasLoadDecision {
+            alias_table_exists: bool,
+            alias_complete: bool,
+            has_null_namespace: bool,
+        }
+
+        enum AliasLoadPlan {
+            Ready(HashMap<String, String>),
+            NeedsMigration(AliasLoadDecision),
+        }
+
+        let plan: AliasLoadPlan = self
             .with_conn(move |conn| {
                 if !open_verified {
                     // An unverified recovery open must never mutate persistent
@@ -7249,7 +7267,7 @@ impl LadybugStore {
                     // alias table is safe; an absent one simply answers empty
                     // and the next verified open migrates (`#17`).
                     if !table_exists_checked(conn, "LegacyIdAlias")? {
-                        return Ok(HashMap::new());
+                        return Ok(AliasLoadPlan::Ready(HashMap::new()));
                     }
                     // `#8`/`#15`: an existing ledger that is not `complete`
                     // proves an interrupted alias migration left a partial
@@ -7263,7 +7281,9 @@ impl LadybugStore {
                             "legacy alias migration is incomplete; refusing to publish partial aliases on an unverified open"
                         );
                     }
-                    return Ok(read_legacy_alias_pairs(conn)?.into_iter().collect());
+                    return Ok(AliasLoadPlan::Ready(
+                        read_legacy_alias_pairs(conn)?.into_iter().collect(),
+                    ));
                 }
 
                 // A legacy store whose primary-key rebuild never finished cannot
@@ -7278,7 +7298,7 @@ impl LadybugStore {
                     .into());
                 }
                 if !table_exists_checked(conn, "Memory")? {
-                    return Ok(HashMap::new());
+                    return Ok(AliasLoadPlan::Ready(HashMap::new()));
                 }
                 let columns = inspect_memory_columns(conn)?;
                 if needs_primary_key_rebuild(&columns) {
@@ -7307,31 +7327,58 @@ impl LadybugStore {
                         .query("MATCH (m:Memory) WHERE m.namespace IS NULL RETURN m.id LIMIT 1")?
                         .next()
                         .is_some();
-                let mut alias_refresh_needed = !alias_complete;
-                if has_null_namespace {
+                let decision = AliasLoadDecision {
+                    alias_table_exists,
+                    alias_complete,
+                    has_null_namespace,
+                };
+                if !has_null_namespace && alias_complete {
+                    // No migration work needed; read aliases in this short
+                    // read turn.
+                    return Ok(AliasLoadPlan::Ready(
+                        read_legacy_alias_pairs(conn)?.into_iter().collect(),
+                    ));
+                }
+                Ok(AliasLoadPlan::NeedsMigration(decision))
+            })
+            .await?;
+
+        let loaded: HashMap<String, String> = match plan {
+            AliasLoadPlan::Ready(pairs) => pairs,
+            AliasLoadPlan::NeedsMigration(decision) => {
+                // Run only the needed migration work under the migration
+                // budget (600s). `with_conn` above used the short read
+                // budget and performed no writes.
+                let mut alias_refresh_needed = !decision.alias_complete;
+                if decision.has_null_namespace {
                     // Recover eligible NULL namespaces BEFORE recording
                     // aliases: a recovered row's namespace is what its
                     // canonical identity is built from, so the reverse order
                     // would alias a row that is about to move (or be
                     // quarantined) under its old, unknown owner.
-                    let (recovered, quarantined) = migrate_null_namespaces(conn)?;
+                    let (recovered, quarantined) = self
+                        .write_with_deadline_migration("migrate_null_namespaces", move |conn| {
+                            migrate_null_namespaces(conn)
+                        })
+                        .await?;
                     if recovered > 0 || quarantined > 0 {
                         alias_refresh_needed = true;
                     }
                 }
                 if alias_refresh_needed {
-                    migrate_legacy_id_aliases(conn)?;
+                    self.write_with_deadline_migration("migrate_legacy_id_aliases", move |conn| {
+                        migrate_legacy_id_aliases(conn).map(|_| ())
+                    })
+                    .await?;
                 }
 
-                // The cache is shared by reads and writes, so it includes
-                // protected aliases: qualified reads must find sovereign rows
-                // rather than miss them. Write paths re-check the target in
-                // their writer turn (`legacy_alias_in_conn`) and refuse it.
+                // Re-read aliases in a short read turn after migration.
                 // A failed migration above propagates with `?`, so a partial
                 // cache is never published.
-                Ok(read_legacy_alias_pairs(conn)?.into_iter().collect())
-            })
-            .await?;
+                self.with_conn(move |conn| Ok(read_legacy_alias_pairs(conn)?.into_iter().collect()))
+                    .await?
+            }
+        };
         #[cfg(test)]
         if self
             .legacy_alias_load_race
@@ -8287,6 +8334,12 @@ impl LadybugStore {
         T: Send + 'static,
         F: Fn(&Connection) -> Result<T> + Clone + Send + 'static,
     {
+        #[cfg(test)]
+        {
+            let _ = what;
+            self.migration_write_deadline_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.write_with_deadline_admitted(what, None, false, migration_write_budget(), f)
             .await
     }
@@ -8358,30 +8411,25 @@ impl LadybugStore {
         // budget, so the worker can't outlive the outer deadline.
         let outer_deadline = compute_cap_lock_deadline(budget);
 
-        // One deadline covers both the wait for the writer's turn and the
-        // statement itself. A caller that cannot get the turn hears that the
-        // store is busy; a caller that gives up after the statement was
-        // dispatched still leaves the dirty mark behind, because the mark is
-        // owned by the blocking task rather than by this future.
+        // Split queue wait from execution. The queue wait uses a short,
+        // independent bound so a writer queued behind a stuck holder reports
+        // store-busy promptly instead of consuming the full migration budget
+        // (600s). The execution phase keeps the full budget for
+        // cap-lock/statement work. The turn guard stays alive across both
+        // phases; no statement is started before the turn is acquired.
+        let queue_wait_budget = write_queue_wait_budget();
+        write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut turn = bounded(what, queue_wait_budget, false, async {
+            Ok(write_lock.lock_owned().await)
+        })
+        .await?;
+        write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
         let outcome = bounded(
             what,
             outer_deadline.saturating_duration_since(std::time::Instant::now()),
             true,
             async move {
-            // One writer at a time, because the engine refuses the second
-            // rather than making it wait. The deadline covers this queue too:
-            // a caller stuck behind a stalled write hears that the database is
-            // busy instead of waiting indefinitely for its turn. Giving up
-            // while merely waiting for the turn leaks nothing -- no statement
-            // has been started yet.
-            // Two bumps bracket the wait: one when the write is submitted and
-            // one when it owns the turn. A writer queued before a sample but
-            // committing after it therefore still moves the generation, so a
-            // balanced write cannot pass for an all-clear (#579). Reads take
-            // this same turn but never reach this path.
-            write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut turn = write_lock.lock_owned().await;
-            write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
             // Serialize the measurement against every handle and process that
             // honours this cap. The in-process turn alone cannot order a second
@@ -27359,6 +27407,18 @@ fn migration_write_budget() -> std::time::Duration {
     std::time::Duration::from_secs(secs.min(u32::MAX as u64))
 }
 
+/// How long a writer may wait for the write turn before reporting store-busy.
+/// This is independent of the execution budget: a migration queued behind a
+/// stuck holder must fail promptly, not after the full migration budget.
+fn write_queue_wait_budget() -> std::time::Duration {
+    let secs = std::env::var("NEUROSTRATA_WRITE_QUEUE_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .unwrap_or(250);
+    std::time::Duration::from_millis(secs.min(60_000))
+}
+
 /// How many times a write retries after being refused the write transaction.
 /// Waits are 25ms, 50ms and so on, and the caller's deadline caps the total
 /// regardless, so this only decides how patient a single attempt is.
@@ -30489,9 +30549,10 @@ eurostrata\src\daemon.rs",
 
     /// PR #453 re-review: a sidecar-lock test that locks the file directly
     /// proves nothing about admission. Drive two real capped writes and
-    /// assert the second waits for the first. LadybugDB permits only one open
-    /// Database per path per process, so cross-process exclusion is exercised
-    /// by the preceding test's competing sidecar handle; this one proves the
+    /// assert the second cannot bypass the held writer turn with a stale
+    /// pre-flight measurement. LadybugDB permits only one open Database per
+    /// path per process, so cross-process exclusion is exercised by the
+    /// preceding test's competing sidecar handle; this one proves the
     /// admission call itself serializes.
     #[tokio::test]
     async fn capped_writes_serialize_admission_while_a_write_is_detached() {
@@ -30519,7 +30580,7 @@ eurostrata\src\daemon.rs",
                 .unwrap()
                 .expect("the first admission's write started");
             let result = tokio::time::timeout(
-                std::time::Duration::from_millis(250),
+                std::time::Duration::from_secs(2),
                 store.write_with_deadline_within_cap("second admission", Some(1), |_| Ok(())),
             )
             .await;
@@ -30528,10 +30589,18 @@ eurostrata\src\daemon.rs",
         };
         let (held_result, queued_result) = tokio::join!(held, queued);
         held_result.expect("the held write completes");
+        let inner = queued_result
+            .expect("the second admission must return promptly, not hang behind the held turn");
+        let err = inner.expect_err(
+            "the second admission must not run while the writer turn is held by the first admission",
+        );
         assert!(
-            matches!(queued_result, Err(ref e) if e.to_string().contains("elapsed")),
-            "the second admission must wait in the writer turn, not refuse \
-             from a stale pre-flight measurement: {queued_result:?}"
+            is_store_busy(&err),
+            "the second admission must report store-busy while queued, not refuse from a stale pre-flight measurement: {err:#}"
+        );
+        assert!(
+            !err.to_string().contains("STORE_FULL"),
+            "queue wait must not be misreported as store-full: {err:#}"
         );
 
         let err = store
@@ -61082,6 +61151,78 @@ mod store_migration {
                 .load(std::sync::atomic::Ordering::Acquire),
             "a map that raced a publication stays unloaded"
         );
+    }
+
+    /// Finding 1 (#590): legacy alias migration must run under the migration
+    /// write budget, not the 250ms read turn budget used by `with_conn`.
+    #[tokio::test]
+    async fn load_legacy_aliases_runs_migration_under_migration_write_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.lbug");
+        seed(
+            &db,
+            &memory_ddl("id"),
+            &[&insert_row("src/main.rs", None, r#"{"namespace":"alpha"}"#)],
+        );
+        let store = open(&db);
+        assert_eq!(
+            store
+                .migration_write_deadline_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+
+        store
+            .load_legacy_aliases()
+            .await
+            .expect("lazy alias load should migrate under migration budget");
+
+        assert!(
+            store
+                .migration_write_deadline_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1,
+            "null-namespace migration must run via write_with_deadline_migration (migration budget), not inside read with_conn budget"
+        );
+        assert!(
+            store
+                .legacy_aliases_loaded
+                .load(std::sync::atomic::Ordering::Acquire),
+            "alias map is published after migration"
+        );
+    }
+
+    /// Finding 2 (#590): a writer queued behind a held turn must report busy
+    /// within the short queue-wait bound, not the full migration budget.
+    #[tokio::test]
+    async fn migration_write_queue_wait_times_out_promptly_while_turn_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("busy.lbug");
+        let store = open(&db);
+        store.init("ns").await.expect("init store");
+
+        let _held = store.write_lock.clone().lock_owned().await;
+        let start = std::time::Instant::now();
+        let err = store
+            .write_with_deadline_migration("held migration", |_conn| Ok(()))
+            .await
+            .expect_err("queued migration must report busy while turn is held");
+        let elapsed = start.elapsed();
+
+        assert!(
+            is_store_busy(&err),
+            "expected store-busy error, got: {err:#}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "queue wait must be short, not migration budget; elapsed={elapsed:?}"
+        );
+
+        drop(_held);
+        store
+            .write_with_deadline_migration("after release", |_conn| Ok(()))
+            .await
+            .expect("migration write should succeed after holder releases");
     }
 
     // =====================================================================
