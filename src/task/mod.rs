@@ -7720,13 +7720,17 @@ pub async fn handle_task_update(
         );
     }
     let from = task.status();
-    let non_status_mutation = target.is_none()
-        && (new_title.is_some()
-            || priority.is_some()
-            || assignee.is_some()
-            || !add_labels.is_empty()
-            || has_blocked_by);
-    if target.is_some_and(|to| to != from) || non_status_mutation {
+    // A status transition OR any non-status field change requires holder
+    // ownership. Evaluate the non-status fields independently of whether a
+    // status was supplied: a caller that echoes the current status alongside a
+    // field change must still be refused when it is not the live holder.
+    let status_change = target.is_some_and(|to| to != from);
+    let non_status_change = new_title.is_some()
+        || priority.is_some()
+        || assignee.is_some()
+        || !add_labels.is_empty()
+        || has_blocked_by;
+    if status_change || non_status_change {
         let now = chrono::Utc::now().timestamp();
         let row = task
             .payload
@@ -20747,6 +20751,45 @@ exit 0
         .await;
         assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
         assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+    }
+
+    #[tokio::test]
+    async fn a_non_holder_cannot_change_fields_even_when_echoing_current_status() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        // Non-holder echoes the current status alongside a field change:
+        // must be refused, and the field must be left untouched.
+        let refused = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "priority": 0 }),
+        )
+        .await;
+        assert!(
+            refused.starts_with("ERROR"),
+            "expected ERROR refusal: {refused}"
+        );
+        assert!(
+            refused.contains("is held by"),
+            "names the holder: {refused}"
+        );
+        assert!(
+            !refused.contains("ses_a"),
+            "must not leak holder session id: {refused}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["priority"], 2, "priority must be unchanged: {task}");
+        // The live holder may still make the same change.
+        let ok = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "status": "in_progress", "priority": 0 }),
+        )
+        .await;
+        assert!(!ok.starts_with("ERROR"), "expected non-ERROR reply: {ok}");
+        assert_eq!(stored_task(&store, &id).await["priority"], 0);
     }
 
     #[tokio::test]

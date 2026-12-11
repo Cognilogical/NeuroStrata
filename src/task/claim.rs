@@ -364,7 +364,27 @@ pub fn write_legacy_holder(
             session_id: session.into(),
             agent_id: None,
         };
-        end_object(task, EndReason::TakenOver, at, Some(by));
+        // A holder that has gone stale is recorded as stale, not taken over:
+        // the staleness is what released it, and the new holder only picks up
+        // the row. A still-live holder is recorded as taken over. The raw
+        // claim object's `seen_at` is the evidence.
+        let now = chrono::DateTime::parse_from_rfc3339(at)
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0);
+        let reason =
+            serde_json::from_value::<Claim>(task.get("claim").cloned().unwrap_or(Value::Null))
+                .ok()
+                .and_then(|c| c.seen_at.clone())
+                .and_then(|seen| age_of_timestamp(&seen, now))
+                .map(|age| {
+                    if age.max(0) > STALE_AFTER_SECS {
+                        EndReason::Stale
+                    } else {
+                        EndReason::TakenOver
+                    }
+                })
+                .unwrap_or(EndReason::TakenOver);
+        end_object(task, reason, at, Some(by));
     }
     if let Some(a) = assignee {
         task.insert("assignee".into(), json!(a));
