@@ -31350,7 +31350,8 @@ exit 0
         assert!(pulses.is_empty(), "no pulses: {pulses:?}");
     }
 
-    /// #699: a reopened parent (not done) still emits when the lesson anchor exists.
+    /// #699(b)/F10: a reopened parent (not done) must NOT re-pulse, even when
+    /// the lesson anchor exists; the stale outbox row is discarded.
     #[tokio::test]
     async fn replay_emits_for_reopened_parent_when_lesson_anchor_exists() {
         let store = store_with_namespace("MyProj").await;
@@ -31407,7 +31408,8 @@ exit 0
                     "task_id": task_id,
                     "lesson_id": lesson_id,
                     "namespace": "MyProj",
-                    "staged_at": chrono::Utc::now().timestamp(),
+                    // Stale (not in-flight): reopened-parent orphan should be discarded.
+                    "staged_at": chrono::Utc::now().timestamp() - 120,
                 },
                 "eligibility": "private"
             }),
@@ -31424,10 +31426,21 @@ exit 0
 
         let (bus, seen) = recording_bus();
         let pass = replay_pending_completion_events(&store, &bus).await;
-        assert_eq!(pass.emitted, vec![task_id.to_string()]);
-        assert!(!pass.pending);
-        let pulses = pulses_seen(&seen, 1).await;
-        assert_eq!(pulses.len(), 1);
+        // F10: a reopened (not-done) parent must not re-pulse as completed,
+        // even when the lesson anchor exists. The stale outbox row is discarded.
+        assert!(
+            pass.emitted.is_empty(),
+            "reopened parent must not emit: {:?}",
+            pass.emitted
+        );
+        assert!(!pass.pending, "stale reopened outbox must be cleaned up");
+        let pulses = seen.lock().unwrap().clone();
+        assert!(pulses.is_empty(), "no pulses: {pulses:?}");
+        let row = store
+            .get("MyProj", &completion_event_outbox_id(task_id))
+            .await
+            .unwrap();
+        assert!(row.is_none(), "stale reopened outbox row must be deleted");
     }
     /// #699(c): handle_task_complete registry leg rebuilds from fresh read and
     /// retries when commit_action_batch returns a CAS conflict on the registry row.
