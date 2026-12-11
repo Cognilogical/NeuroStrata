@@ -628,7 +628,7 @@ pub async fn execute_locate(
     };
 
     let principal = resolve_principal(
-        trusted_principal.unwrap_or(&crate::rebac::current_authenticated_principal()),
+        trusted_principal.unwrap_or(&crate::server::current_authenticated_principal()),
         request.principal.as_deref(),
     );
 
@@ -1725,5 +1725,67 @@ mod tests {
             .await
             .expect("locate");
         assert!(!as_admin.locations.is_empty(), "admin sees the row");
+    }
+
+    /// §2.7 / #672 P2-11: with no trusted principal argument, locate must use
+    /// the request-scoped principal (the task-local the daemon installs), not
+    /// the process-wide config/env fallback.
+    #[tokio::test]
+    async fn locate_uses_request_scoped_principal_when_no_trusted_principal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn VectorStore> =
+            Arc::new(LadybugStore::new(dir.path().join("db"), 384).expect("store init"));
+        let ns = "LocateScopedPrincipalNs";
+        store.init(ns).await.unwrap();
+        store
+            .upsert(
+                ns,
+                "sym-alice-owned",
+                vec![0.1; 384],
+                MemoryPayload {
+                    content: "functions scoped_principal in src/priv.rs\nlines 1-9\n\nfn scoped_principal() {}".to_string(),
+                    location: "src/priv.rs".to_string(),
+                    location_lines: "1-9".to_string(),
+                    memory_type: "code_ast".to_string(),
+                    metadata: json!({
+                        "domain": "code_ast",
+                        "symbol": "scoped_principal",
+                        "symbol_kind": "functions",
+                        "visible_to": ["alice"],
+                    }),
+                    user_id: "alice".to_string(),
+                    agent_name: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let project_dir = tempfile::tempdir().expect("project_dir");
+        std::fs::create_dir_all(project_dir.path().join(".NeuroStrata")).unwrap();
+        let req = LocateRequest {
+            namespace: ns.to_string(),
+            query: "scoped_principal".to_string(),
+            path_prefix: None,
+            symbols_only: None,
+            max_locations: Some(8),
+            max_bytes: Some(6144),
+            project_root: Some(project_dir.path().to_string_lossy().to_string()),
+            principal: None,
+        };
+
+        // Outside any request scope the process fallback applies; inside the
+        // scope the task-local principal must win. Only the scoped half is
+        // asserted: the process fallback is env/config dependent and other
+        // tests mutate those globals in parallel.
+        let scoped = crate::server::with_authenticated_principal_for_test(
+            "alice",
+            execute_locate(&store, None, &req, None),
+        )
+        .await
+        .expect("locate");
+        assert!(
+            !scoped.locations.is_empty(),
+            "the request-scoped principal must be honored when no trusted principal is passed"
+        );
     }
 }

@@ -748,7 +748,7 @@ pub async fn execute_diff_tour(
         .unwrap_or(DEFAULT_MAX_BLAST_RADIUS_CALLERS)
         .clamp(1, 100);
     let principal = resolve_principal(
-        trusted_principal.unwrap_or(&crate::rebac::current_authenticated_principal()),
+        trusted_principal.unwrap_or(&crate::server::current_authenticated_principal()),
         request.principal.as_deref(),
     );
 

@@ -2566,6 +2566,9 @@ fn charge_same_as_work(work: &mut usize) -> Result<(), ReasoningMaterializeError
 ///
 /// The upstream reasoner's rule coverage is an external dependency, so the
 /// adapter re-derives these entailments itself before the audit fixpoint.
+/// Only resources participate: `term_to_nb` rejects literals, so a
+/// literal-valued clash is deliberately not collapsed into `owl:sameAs`
+/// (#672 P3-9).
 /// Both directions of each equality are emitted: `owl:sameAs` is symmetric,
 /// and emitting only the canonical orientation would leave the reverse fact
 /// uncertifiable. Returns only triples not already present, sorted by
@@ -3316,6 +3319,21 @@ pub fn verify_persisted_certificate(
     // Disjointness/inconsistency violations carry the same proof obligation:
     // re-derive the authoritative violation set and require an exact match. The
     // RDFS profile omits every OWL violation by construction.
+    //
+    // The profile label is attacker-controlled certificate data, so it cannot
+    // by itself excuse the OWL audit: an RDFS certificate whose steps include
+    // any OWL-only rule is rejected instead of silently skipping disjointness
+    // (#672 P2-8).
+    if certificate.profile == ReasoningProfile::Rdfs
+        && certificate
+            .steps
+            .iter()
+            .any(|st| !is_rdfs_profile_rule(&st.rule))
+    {
+        return Err(ReasoningMaterializeError::KernelVerificationFailed {
+            reason: "rdfs certificate contains a non-RDFS rule step".to_string(),
+        });
+    }
     let expected_violations: HashSet<_> = if certificate.profile == ReasoningProfile::Rdfs {
         HashSet::new()
     } else {
@@ -4610,6 +4628,138 @@ mod tests {
             closed_out.len() < 1_000,
             "only a small number of new facts are needed, got {}",
             closed_out.len()
+        );
+    }
+
+    /// #672 N-C1: the `eq-trans` span guard certifies a chain step only when
+    /// the intermediate sorts strictly between its endpoints; out-of-span and
+    /// literal intermediates are rejected.
+    #[test]
+    fn trans_intermediate_must_sort_between_endpoints() {
+        let s = oxrdf::NamedOrBlankNode::NamedNode(iri("http://ex.org/a"));
+        let o = named_term("http://ex.org/c");
+        assert!(trans_intermediate_is_between(
+            &s,
+            &named_term("http://ex.org/b"),
+            &o
+        ));
+        // Out of span on either side: the chain step is not certifiable.
+        assert!(!trans_intermediate_is_between(
+            &s,
+            &named_term("http://ex.org/z"),
+            &o
+        ));
+        assert!(!trans_intermediate_is_between(
+            &s,
+            &named_term("http://ex.org/a0"),
+            &o
+        ));
+        // Literals are not named-or-blank nodes.
+        assert!(!trans_intermediate_is_between(
+            &s,
+            &oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("b")),
+            &o
+        ));
+    }
+
+    /// #672 N-Q2: the `prp-ifp` branch stops generating `owl:sameAs` pairs at
+    /// the inferred-triple budget and reports truncation instead of collecting
+    /// every pair and rejecting afterwards.
+    #[test]
+    fn inverse_functional_property_same_as_stops_at_max_inferred_triples_limit() {
+        // 20 subjects sharing one object are 190 unordered pairs, i.e. 380
+        // directed owl:sameAs facts: far past the budget. The ifp branch must
+        // stop while generating, not collect every pair and reject afterwards.
+        let p = "http://ex.org/p";
+        let mut triples = vec![ex_tb(p, RDF_TYPE, OWL_INVERSE_FUNCTIONAL_PROPERTY)];
+        for i in 0..20 {
+            triples.push(ex_tb(
+                &format!("http://ex.org/s{i:02}"),
+                p,
+                "http://ex.org/o",
+            ));
+        }
+        let base = triples.clone();
+        let graph = AuditGraph::new_with_base(triples, base);
+        let existing: HashSet<String> = HashSet::new();
+        let mut work = 0usize;
+        let (out, truncated) = same_as_post_pass(&graph, &existing, 10, 10, 0, &mut work)
+            .expect("ifp post-pass should truncate, not error");
+        assert!(
+            truncated,
+            "ifp pair generation must signal truncation at the inferred limit"
+        );
+        assert!(
+            out.len() <= 10,
+            "ifp pair generation must truncate at the inferred limit, got {}",
+            out.len()
+        );
+    }
+
+    /// #672 N-Q3: a 3-member equality class is transitively joined and
+    /// `eq-rep-s` substitutes every equal subject in an existing triple.
+    #[test]
+    fn equality_closure_joins_transitive_members_and_replaces_subject() {
+        let (a, b, c) = ("http://ex.org/a", "http://ex.org/b", "http://ex.org/c");
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(a, OWL_SAME_AS, b),
+            ex_tb(b, OWL_SAME_AS, c),
+            ex_tb(a, p, "http://ex.org/v"),
+        ];
+        let mut triples = base.clone();
+        // A generated edge (not in base) activates the class for the post-pass.
+        triples.push(ex_tb(c, OWL_SAME_AS, a));
+        let graph = AuditGraph::new_with_base(triples.clone(), base);
+        let existing: HashSet<String> = triples.iter().map(nt_triple).collect();
+        let mut work = 0usize;
+        let (closed, truncated) =
+            equality_closure_post_pass(&graph, &existing, 50_000, 50_000, 0, &mut work)
+                .expect("closure must not error at a generous budget");
+        assert!(!truncated, "generous budget must not truncate");
+        assert!(
+            closed.contains(&ex_tb(a, OWL_SAME_AS, c)),
+            "transitively joined pair must be materialized: {closed:?}"
+        );
+        for member in [b, c] {
+            assert!(
+                closed.contains(&ex_tb(member, p, "http://ex.org/v")),
+                "eq-rep-s must substitute the equal subject {member}: {closed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_persisted_certificate_rejects_forged_rdfs_profile() {
+        let p = "http://ex.org/p";
+        let base = vec![
+            ex_tb(p, RDF_TYPE, OWL_SYMMETRIC),
+            ex_tb("http://ex.org/x", p, "http://ex.org/y"),
+        ];
+        let out = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect("symmetric-property materialization must certify");
+        assert!(
+            out.certificate
+                .steps
+                .iter()
+                .any(|s| s.rule == Owl2RlRuleId::PrpSymp),
+            "fixture must contain an OWL-only step"
+        );
+        let mut forged = out.certificate.clone();
+        forged.profile = ReasoningProfile::Rdfs;
+        forged.disjointness_violations.clear();
+        let material = canonical_certificate_material(
+            forged.profile,
+            &forged.steps,
+            &forged.disjointness_violations,
+        );
+        forged.certificate_sha256 = certificate_digest(&material);
+        let err = verify_persisted_certificate(&forged, &out.inferred_triples, &base)
+            .expect_err("a self-declared rdfs profile must not excuse OWL-only steps");
+        assert!(
+            format!("{err:?}").contains("non-RDFS"),
+            "unexpected error: {err:?}"
         );
     }
 
@@ -6029,6 +6179,14 @@ mod tests {
 
     #[test]
     fn owl2rl_rule_tag_round_trip_matches_kernel() {
+        // The rule set is a hand-duplicated table (Rust enum, kernel tags, Lean
+        // mirror): pin its cardinality and name uniqueness so an insertion or
+        // copy/paste can never drift silently (#672 P2-9).
+        assert_eq!(Owl2RlRuleId::ALL.len(), 36, "W3C OWL 2 RL rule cardinality");
+        let mut names: Vec<&str> = Owl2RlRuleId::ALL.iter().map(|r| r.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 36, "rule names must be unique");
         for (idx, rule) in Owl2RlRuleId::ALL.iter().enumerate() {
             let tag = rule.to_kernel_tag() as usize;
             assert_eq!(tag, idx, "tag index drift for {}", rule.as_str());
@@ -6036,6 +6194,11 @@ mod tests {
             assert_eq!(&round, rule);
             let k = crate::formal_kernel::kernel_rule_from_tag(tag as u8).expect("kernel tag");
             assert_eq!(k.as_str(), rule.as_str(), "kernel/rust name drift");
+            assert!(
+                rule.min_premise_count() >= 1 || matches!(rule, Owl2RlRuleId::OwlUniverse),
+                "only owl-universe may have zero premises: {}",
+                rule.as_str()
+            );
         }
     }
 
