@@ -2740,6 +2740,23 @@ mod tests {
         assert!(last.contains("[REDACTED:github_pat]"), "{last}");
     }
 
+    /// A future-dated end has a negative age and never hands over, exactly
+    /// as the kernel's `handover_allowed` judges it: the candidate from a
+    /// recent real end is offered, the one from a future end is not.
+    #[test]
+    fn a_future_dated_end_is_never_a_handover_candidate() {
+        let recent = handoff_row("t-recent", "ses-old", None, Some(NOW - 10), NOW);
+        assert!(
+            handover_candidate(&row_task(&recent), "ses-old", NOW).is_some(),
+            "a recent end hands over"
+        );
+        let future = handoff_row("t-future", "ses-old", None, Some(NOW + 60), NOW);
+        assert!(
+            handover_candidate(&row_task(&future), "ses-old", NOW).is_none(),
+            "a future-dated end never hands over"
+        );
+    }
+
     fn handoff_row(
         id: &str,
         session: &str,

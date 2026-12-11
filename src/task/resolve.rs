@@ -565,6 +565,47 @@ mod tests {
         assert_eq!(stored_claim(&store, ns).await.seen_at, Some(iso(now)));
     }
 
+    /// Clock rollback: a claim whose `seen_at` sits ahead of the daemon
+    /// clock must not strand — `state` clamps the negative age to Live —
+    /// until the stored stamp ages out. The holder's next call repairs
+    /// the stamp to the daemon clock, after which the claim goes stale
+    /// on the normal window and another session can take over. Repair
+    /// is not revival: a future-dated `SessionEnded` is still refused.
+    #[tokio::test]
+    async fn a_future_seen_at_is_repaired_so_the_claim_can_go_stale() {
+        let now = 1_800_000_000;
+        let (store, ns) = renew_store(&iso(now + 7200), false).await;
+        assert!(
+            renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await,
+            "the holder's call repairs the future stamp"
+        );
+        let repaired = stored_claim(&store, ns).await;
+        assert_eq!(
+            repaired.seen_at,
+            Some(iso(now)),
+            "the stored stamp is the daemon clock, not the future one"
+        );
+        assert_eq!(
+            claim::state(
+                &repaired,
+                Some(now),
+                now + crate::task::gate::STALE_AFTER_SECS + 1,
+            ),
+            KernelClaimState::Stale,
+            "after repair the claim goes stale on the normal window, so another session can take over"
+        );
+
+        let (store, ns) = renew_store(&iso(now + 7200), true).await;
+        assert!(
+            !renew_seen_at(&store, ns, "task-r", "ses-a", now, None, true).await,
+            "a future-dated end is not revived by a renewal call"
+        );
+        assert!(
+            stored_claim(&store, ns).await.ended.is_some(),
+            "the future-dated end stands"
+        );
+    }
+
     #[tokio::test]
     async fn a_call_from_the_holder_revives_its_ended_claim() {
         let now = 1_800_000_000;
