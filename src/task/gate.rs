@@ -470,7 +470,9 @@ pub(crate) fn age_secs(meta: Option<&Value>, keys: &[&str], now: i64) -> Option<
 
 /// Seconds since the RFC 3339 stamp `ts`; `None` (logged) when it is malformed.
 /// Corrupt clocks can be arbitrarily far from `now`, so the age saturates
-/// instead of overflowing the i64 on a debug build.
+/// instead of overflowing the i64 on a debug build. A future-dated stamp
+/// yields a **negative** age (never clamped to 0): callers that accept an
+/// age range must exclude negatives, as `revive_due`/`handover_allowed` do.
 pub(crate) fn age_of_timestamp(ts: &str, now: i64) -> Option<i64> {
     match chrono::DateTime::parse_from_rfc3339(ts) {
         Ok(stamp) => Some(now.saturating_sub(stamp.timestamp())),

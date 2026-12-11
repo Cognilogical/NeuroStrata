@@ -475,8 +475,11 @@ pub fn state(claim: &Claim, task_updated_at: Option<i64>, now: i64) -> KernelCla
         .as_deref()
         .and_then(|t| age_of_timestamp(t, now))
     {
-        // A future stamp reads as age zero, not as a negative age that
-        // stays under the stale bound forever; the next call renews it.
+        // A future stamp reads as age zero for liveness, not as a negative
+        // age that stays under the stale bound forever (above this bound's
+        // worth of future skew it would strand the claim). The holder's
+        // next call repairs the stamp to the daemon clock ([`seen_at_due`]),
+        // after which this clamp ages normally and the claim can go stale.
         Some(a) if a.max(0) <= STALE_AFTER_SECS => KernelClaimState::Live,
         _ => KernelClaimState::Stale,
     }
@@ -521,8 +524,15 @@ pub fn seen_at_due(claim: &Claim, now: i64) -> bool {
         .seen_at
         .as_deref()
         .and_then(|t| age_of_timestamp(t, now))
-        // A future stamp is due at once: otherwise it would read live while
-        // never being renewed, until the wall clock caught up with it.
+        // A future stamp (negative age — clock rollback or a corrupt
+        // clock) is due at once so the holder's next call **repairs** it:
+        // `renew_seen_at` rewrites the stored stamp to the daemon's `now`.
+        // Leaving it in place would strand the claim, because [`state`]
+        // clamps a negative age to zero and keeps reading Live until the
+        // wall clock passes the stored stamp plus the stale window. This
+        // repair is not a revival: a future-dated `SessionEnded` still
+        // fails [`revive_due`]'s `0..=` age range and is refused. (A
+        // missing or unreadable stamp is likewise due at once.)
         .is_none_or(|age| age < 0 || age >= SEEN_AT_REFRESH_SECS)
 }
 
@@ -871,6 +881,22 @@ mod tests {
             !revive_due(&future, NOW),
             "a future-dated end does not revive"
         );
+    }
+
+    #[test]
+    fn seen_at_due_repairs_a_future_stamp_and_renews_an_aged_one() {
+        assert!(
+            seen_at_due(&claim(-60), NOW),
+            "a future-dated seen_at is due so the holder's call repairs it to the daemon clock"
+        );
+        assert!(!seen_at_due(&claim(10), NOW), "a fresh seen_at is not due");
+        assert!(
+            seen_at_due(&claim(SEEN_AT_REFRESH_SECS + 1), NOW),
+            "an aged seen_at renews"
+        );
+        let mut missing = claim(10);
+        missing.seen_at = None;
+        assert!(seen_at_due(&missing, NOW), "a missing seen_at renews");
     }
 
     #[test]
