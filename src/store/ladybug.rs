@@ -10504,7 +10504,7 @@ impl<'a> KnownIds<'a> {
         if let Some((namespace, rest)) =
             declared.split_once(crate::parser::ingest::NAMESPACE_SEPARATOR)
         {
-            if !namespace.contains('/') && !declared.starts_with('/') {
+            if !namespace.contains('/') {
                 if let Some((scoped_ns, declared_gen, bare)) =
                     crate::parser::ingest::split_scoped_id(&declared)
                 {
@@ -10621,6 +10621,49 @@ pub fn has_exact_edge_targets(metadata: &serde_json::Value) -> bool {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     exact && vault
+}
+
+/// The only in-tree writer trusted to mint vault provenance at the store
+/// boundary. Vault-sync stamps this agent name on every payload it writes
+/// (`vault_ld::vault_sync`); the external handlers strip the stamps before
+/// `upsert`, so a caller who merely names this agent still cannot mint a
+/// vault row through a handler.
+pub(crate) const VAULT_IMPORTER_AGENT: &str = "NeuroStrata-VaultLD";
+
+/// Whether metadata claims trusted vault provenance (either stamp).
+fn metadata_claims_vault_provenance(metadata: &serde_json::Value) -> bool {
+    metadata
+        .get("vault_source")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        || metadata
+            .get("exact_edge_targets")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
+
+/// Strip both vault provenance stamps from metadata in place.
+fn strip_vault_provenance(metadata: &mut serde_json::Value) {
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.remove("exact_edge_targets");
+        obj.remove("vault_source");
+    }
+}
+
+/// Whether the row the store already holds for `id` is a vault row. Used to
+/// preserve provenance on updates to an existing vault row while refusing
+/// to mint it on a fresh row.
+async fn existing_row_is_vault(store: &LadybugStore, namespace: &str, id: &str) -> bool {
+    match store.get_row(namespace, id, false).await {
+        Ok(Some((_, payload))) => {
+            payload
+                .metadata
+                .get("vault_source")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        }
+        _ => false,
+    }
 }
 
 /// Source coordinates shared by every declaration on one row.
@@ -19586,8 +19629,20 @@ impl VectorStore for LadybugStore {
         namespace: &str,
         id: &str,
         vector: Vec<f32>,
-        payload: MemoryPayload,
+        mut payload: MemoryPayload,
     ) -> Result<crate::traits::UpsertReport> {
+        // Store-boundary vault provenance: caller-supplied `vault_source` /
+        // `exact_edge_targets` are stripped here so no handler that forgot
+        // can mint a vault-owned row. The trusted vault importer (stamped
+        // agent) and updates to a row that is already vault-owned keep
+        // their stamps; every external handler strips before this point,
+        // so naming the importer agent through a handler gains nothing.
+        if metadata_claims_vault_provenance(&payload.metadata)
+            && payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
+            && !existing_row_is_vault(self, namespace, id).await
+        {
+            strip_vault_provenance(&mut payload.metadata);
+        }
         // A zero vector carries metadata only: it is not embedder output and
         // must not record a producer identity (#409 re-review). An empty vector
         // means the same thing as an all-zero one -- no embedder produced it --
@@ -27330,33 +27385,71 @@ fn is_retired(metadata: &Value) -> bool {
 }
 
 /// The retirement check every read surface shares (search, file recall,
-/// GraphQL, SPARQL, exports). Callers that fetch many rows in one pass
-/// capture `now` once.
+/// GraphQL, SPARQL, exports) and the task gate delegates to. Callers that
+/// fetch many rows in one pass capture `now` once.
 ///
 /// The time test is `formal_kernel::is_retired_at` on `effective_valid_to`.
 /// `archived` is not part of this check, because `include_archived` reads it
-/// on its own. The task gate keeps its own, `valid_to`-only check
-/// (`task::gate::is_retired`).
+/// on its own.
 pub(crate) fn is_retired_at(metadata: &Value, now: i64) -> bool {
     crate::formal_kernel::is_retired_at(effective_valid_to(metadata, now), now)
 }
 
+/// Explicit retirement markers outside `valid_to`/`superseded_by`: the
+/// kernel's `retired` tombstone (bool, or a stringified bool from an import)
+/// and a mesh lifecycle state that says the row is no longer active. This is
+/// the single reading the store, the task gate, and Lock 2 share, so a
+/// marker-only row is retired on every surface, not forgiven on reads.
+fn explicit_retirement_marker(metadata: &Value) -> bool {
+    let retired = match metadata.get("retired") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    };
+    let lifecycle = metadata
+        .get("lifecycle_state")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            s.eq_ignore_ascii_case("superseded") || s.eq_ignore_ascii_case("tombstoned")
+        });
+    retired || lifecycle
+}
+
+/// A present `valid_to` as an epoch second, in whichever shape a writer
+/// chose: integer, finite float (truncated), or RFC 3339 string. A present
+/// but unreadable value reads as 0 (retired): an expiry nobody can parse
+/// must not keep a row live on any surface.
+fn parse_valid_to_epoch(metadata: &Value) -> Option<i64> {
+    let value = metadata.get("valid_to").filter(|v| !v.is_null())?;
+    if let Some(i) = value.as_i64() {
+        return Some(i);
+    }
+    if let Some(f) = value.as_f64().filter(|f| f.is_finite()) {
+        return Some(f as i64);
+    }
+    if let Some(epoch) = value
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.timestamp())
+    {
+        return Some(epoch);
+    }
+    Some(0)
+}
+
 /// When a row stops being live, as every retirement reader sees it at `now`
-/// (this module's check, and the lexical document and WASM export built from
-/// it at write time).
+/// (this module's check, the task gate, and the lexical document and WASM
+/// export built from it at write time).
 ///
-/// A non-null `valid_to` that is not an integer reads as 0, so an unreadable
-/// expiry hides the row. A row that names its replacement in `superseded_by`
-/// is retired no later than `now`, whatever its `valid_to` says: supersede
-/// writes both fields, but a hand-edited or imported row may carry only the
-/// pointer (retired at an unknown time, read as 0) or a later expiry. A real
-/// supersede time already in the past is kept.
+/// A row that names its replacement in `superseded_by`, or carries an
+/// explicit retirement marker, is retired no later than `now`, whatever its
+/// `valid_to` says: supersede writes both fields, but a hand-edited or
+/// imported row may carry only the pointer (retired at an unknown time,
+/// read as 0) or a later expiry. A real supersede time already in the past
+/// is kept.
 pub(crate) fn effective_valid_to(metadata: &Value, now: i64) -> Option<i64> {
-    let valid_to = metadata
-        .get("valid_to")
-        .filter(|v| !v.is_null())
-        .map(|v| v.as_i64().unwrap_or(0));
-    if is_superseded(metadata) {
+    let valid_to = parse_valid_to_epoch(metadata);
+    if is_superseded(metadata) || explicit_retirement_marker(metadata) {
         Some(valid_to.map_or(0, |v| v.min(now)))
     } else {
         valid_to
@@ -28184,6 +28277,80 @@ eurostrata\src\daemon.rs",
         store.test_cleanup_dir = Some(TestCleanupDir(dir));
         store.init("probe").await.expect("create the schema");
         store
+    }
+
+    /// P2-3: vault provenance stamps are stripped at the store boundary for
+    /// ordinary writers, preserved for the trusted vault importer and for
+    /// updates to a row that is already vault-owned.
+    #[tokio::test]
+    async fn upsert_strips_caller_vault_stamps_but_preserves_importer_and_vault_rows() {
+        let store = retired_test_store().await;
+        let payload = |agent: Option<&str>| MemoryPayload {
+            content: "stamped row".to_string(),
+            user_id: "agent".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: agent.map(str::to_string),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "vault_source": true, "exact_edge_targets": true }),
+        };
+        // An ordinary writer cannot mint vault provenance.
+        store
+            .upsert(
+                "probe",
+                "forged-vault",
+                vec![1.0, 0.0, 0.0, 0.0],
+                payload(None),
+            )
+            .await
+            .unwrap();
+        let (_, p) = store.get("probe", "forged-vault").await.unwrap().unwrap();
+        assert!(
+            p.metadata.get("vault_source").is_none()
+                && p.metadata.get("exact_edge_targets").is_none(),
+            "caller stamps must be stripped at the store boundary: {:?}",
+            p.metadata
+        );
+        // The trusted vault importer keeps its stamps.
+        store
+            .upsert(
+                "probe",
+                "imported-vault",
+                vec![1.0, 0.0, 0.0, 0.0],
+                payload(Some(VAULT_IMPORTER_AGENT)),
+            )
+            .await
+            .unwrap();
+        let (_, p) = store.get("probe", "imported-vault").await.unwrap().unwrap();
+        assert_eq!(
+            p.metadata.get("vault_source"),
+            Some(&json!(true)),
+            "{:?}",
+            p.metadata
+        );
+        assert_eq!(
+            p.metadata.get("exact_edge_targets"),
+            Some(&json!(true)),
+            "{:?}",
+            p.metadata
+        );
+        // An ordinary update to an already-vault row preserves provenance.
+        store
+            .upsert(
+                "probe",
+                "imported-vault",
+                vec![1.0, 0.0, 0.0, 0.0],
+                payload(None),
+            )
+            .await
+            .unwrap();
+        let (_, p) = store.get("probe", "imported-vault").await.unwrap().unwrap();
+        assert_eq!(
+            p.metadata.get("vault_source"),
+            Some(&json!(true)),
+            "vault row update must keep provenance: {:?}",
+            p.metadata
+        );
     }
 
     /// Candidates created in the same second tie on created_at, so the id
@@ -32139,6 +32306,33 @@ eurostrata\src\daemon.rs",
         assert!(is_retired_at(&json!({ "valid_to": now }), now));
         // The store's policy for an unreadable expiry is unchanged: hidden.
         assert!(is_retired_at(&json!({ "valid_to": "soon" }), now));
+        // Shape parity with the task gate (the gate delegates here): float
+        // and RFC 3339 expiries parse to their epoch instead of reading as
+        // 0, and explicit markers retire a row with no expiry at all.
+        assert!(is_retired_at(&json!({ "valid_to": (now - 1) as f64 }), now));
+        assert!(!is_retired_at(
+            &json!({ "valid_to": (now + 10) as f64 }),
+            now
+        ));
+        assert_eq!(
+            effective_valid_to(&json!({ "valid_to": (now + 10) as f64 }), now),
+            Some(now + 10)
+        );
+        assert!(!is_retired_at(
+            &json!({ "valid_to": "2999-01-01T00:00:00Z" }),
+            now
+        ));
+        assert!(is_retired_at(&json!({ "retired": true }), now));
+        assert!(is_retired_at(&json!({ "retired": "true" }), now));
+        assert!(is_retired_at(
+            &json!({ "lifecycle_state": "superseded" }),
+            now
+        ));
+        assert!(!is_retired_at(&json!({ "retired": false }), now));
+        assert_eq!(
+            effective_valid_to(&json!({ "retired": true, "valid_to": now + 10 }), now),
+            Some(now)
+        );
     }
 
     /// A chain written without `valid_to` (an older daemon, a hand edit or an
@@ -55166,6 +55360,17 @@ impl LadybugStore {
         // batch, so a transaction never begins with a malformed address.
         crate::domain::validate_namespace(namespace)
             .map_err(|e| ActionError::Storage(e.to_string()))?;
+        // Store-boundary vault provenance, as in `upsert`: a staged write
+        // may not mint vault stamps unless it comes from the trusted vault
+        // importer or updates a row that is already vault-owned.
+        for write in &mut batch.writes {
+            if metadata_claims_vault_provenance(&write.payload.metadata)
+                && write.payload.agent_name.as_deref() != Some(VAULT_IMPORTER_AGENT)
+                && !existing_row_is_vault(self, namespace, &write.id).await
+            {
+                strip_vault_provenance(&mut write.payload.metadata);
+            }
+        }
         // Validate ownership/syntax here and retain BOTH spellings: the one the
         // caller used and the exact one this namespace canonicalizes to. The
         // transaction resolves which spelling names a live row; rewriting the

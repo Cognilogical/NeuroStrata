@@ -7873,11 +7873,9 @@ async fn get_snapshot_reading(
                 }
             }
         }
-        let mut missing_samples = targets.orphaned_targets.clone();
-        // The three smallest, so the sample does not depend on which read
-        // the doctor used or the order the store returned its rows.
-        missing_samples.sort();
-        missing_samples.truncate(3);
+        // Snapshot findings carry counts only for target classes: raw
+        // declared spellings are graph-internal spellings and stay out of
+        // caller-facing output (the local `doctor` CLI names them).
         let mut findings: Vec<String> = Vec::new();
         // If version changed, auto-upgrade namespace hygiene.
         if !last_run_version.is_empty() && last_run_version != current_version {
@@ -7908,27 +7906,15 @@ async fn get_snapshot_reading(
             ));
         }
         if targets.declared > 0 {
-            let mut raw = targets.raw_declared_targets.clone();
-            raw.sort();
-            raw.truncate(3);
-            if raw.is_empty() {
-                findings.push(format!(
-                    "  resolvable declared targets (older form): {}",
-                    targets.declared
-                ));
-            } else {
-                findings.push(format!(
-                    "  resolvable declared targets (older form): {} (e.g. {})",
-                    targets.declared,
-                    raw.join(", ")
-                ));
-            }
+            findings.push(format!(
+                "  resolvable declared targets (older form): {}",
+                targets.declared
+            ));
         }
         if targets.orphaned > 0 {
             findings.push(format!(
-                "  declared targets matching nothing: {} (e.g. {})",
-                targets.orphaned,
-                missing_samples.join(", ")
+                "  declared targets matching nothing: {}",
+                targets.orphaned
             ));
         }
         // Ontology warnings (F21): advisory, never blocks.
@@ -12236,23 +12222,29 @@ async fn handle_supersede_memory(
     // marker only for verified vault-synced rows AND only when the caller did
     // not supply new edge targets/locations (a caller retarget supersede must
     // be re-validated, so never carry exact_edge_targets forward then).
-    let caller_supplied_targets = arguments.get("locations").is_some()
-        || arguments.get("related_to").is_some()
-        || arguments.get("contained_by").is_some()
-        || arguments.get("governs").is_some()
-        || arguments.get("depends_on").is_some();
+    // An argument counts as supplied only with a real value: an explicit
+    // `null` retarget is a no-op and must not strip inherited provenance.
+    // `extracted_from` is enumerated too, so a future read of that argument
+    // cannot bypass the strip below.
+    let supplied = |key: &str| arguments.get(key).is_some_and(|value| !value.is_null());
+    let caller_supplied_targets = supplied("locations")
+        || supplied("related_to")
+        || supplied("contained_by")
+        || supplied("governs")
+        || supplied("depends_on")
+        || supplied("extracted_from");
     let preserve_exact_edge_targets = !caller_supplied_targets
         && old_payload
             .metadata
             .get("vault_source")
             .and_then(|v| v.as_bool())
             == Some(true);
-    if let Some(obj) = new_payload.metadata.as_object_mut() {
-        if !preserve_exact_edge_targets {
+    if !preserve_exact_edge_targets {
+        // Both stamps go together: `vault_source` is trusted provenance a
+        // caller must never inject, and an unpreserved exact marker would
+        // suppress AC4 resolution on the replacement.
+        if let Some(obj) = new_payload.metadata.as_object_mut() {
             obj.remove("exact_edge_targets");
-        }
-        // vault_source is trusted provenance; never allow caller to inject it.
-        if !preserve_exact_edge_targets {
             obj.remove("vault_source");
         }
     }

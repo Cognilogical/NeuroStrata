@@ -924,12 +924,18 @@ async fn exact_keep_targets(
 /// a vault declaration.
 fn vault_declared_targets(prior: &crate::traits::MemoryPayload) -> Option<Vec<String>> {
     let metadata = &prior.metadata;
-    // `has_exact_edge_targets` implies `vault_source`, so the provenance check
-    // alone decides whether this head is vault-owned.
+    // Vault-owned by provenance stamp - or by the legacy leg: a row written
+    // before `vault_source` existed carries `exact_edge_targets` alone. The
+    // store boundary strips caller-supplied stamps on new writes, so a
+    // stored exact-only row is a legacy vault row, not a caller forgery.
     let vault_owned = metadata
         .get("vault_source")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || metadata
+            .get("exact_edge_targets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     if !vault_owned {
         return None;
     }
