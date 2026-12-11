@@ -14,8 +14,10 @@
 # proc-macro-error2 2.0.1) that are deliberately NOT ignored so they keep
 # being visible in the report.
 #
-# Reachability of quick-xml in the CURRENT dependency graph (verified with
-# `cargo tree -i quick-xml` on 2026-11-16):
+# Reachability of quick-xml in the dependency graph as verified with
+# `cargo tree -i quick-xml` on 2026-11-16 (HISTORICAL — superseded by the
+# 2026-12-11 closure below: the current graph resolves quick-xml only at
+# 0.42.0, via sparesults 0.3.6 and spareval 0.2.10):
 #
 #   neurostrata-mcp -> sparesults 0.3.5 -> quick-xml 0.37.5
 #   neurostrata-mcp -> spareval 0.2.9  -> sparesults 0.3.5 -> quick-xml
