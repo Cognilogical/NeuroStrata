@@ -6459,7 +6459,9 @@ pub async fn replay_pending_completion_events(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if task_id.is_empty() || lesson_id.is_empty() {
-                let _ = store.delete(&namespace, &row.id).await;
+                if store.delete(&namespace, &row.id).await.is_err() {
+                    pending = true;
+                }
                 continue;
             }
             // Serialize with in-flight completion: a completion may have
@@ -6499,6 +6501,7 @@ pub async fn replay_pending_completion_events(
             // ago); a legacy row without one falls back to the parent stamp.
             // A future stamp reads as fresh rather than negative age.
             let now = chrono::Utc::now().timestamp();
+            const OUTBOX_FRESHNESS_SECS: i64 = 60;
             let fresh = outbox
                 .get("staged_at")
                 .and_then(Value::as_i64)
@@ -6507,11 +6510,12 @@ pub async fn replay_pending_completion_events(
                         crate::store::ladybug::extract_row_updated_at_epoch(&parent.metadata)
                     })
                 })
-                .map(|ts| now.saturating_sub(ts) < 60)
+                .map(|ts| ts <= now && now.saturating_sub(ts) < OUTBOX_FRESHNESS_SECS)
                 .unwrap_or(false);
             // Anchor 4: the lesson row exists and names this task as its
             // source. This is the evidence that survives a reopened parent --
             // the extraction committed even when the task is no longer done.
+            let mut lesson_missing = false;
             let lesson_committed = match store.get(&namespace, lesson_id).await {
                 Ok(Some((_, lesson))) => lesson
                     .metadata
@@ -6519,7 +6523,10 @@ pub async fn replay_pending_completion_events(
                     .and_then(Value::as_array)
                     .map(|ids| ids.iter().any(|v| v.as_str() == Some(task_id)))
                     .unwrap_or(false),
-                Ok(None) => false,
+                Ok(None) => {
+                    lesson_missing = true;
+                    false
+                }
                 Err(e) => {
                     tracing::warn!(
                         "completion outbox replay: lesson read failed for {} in {}, retaining outbox row: {}",
@@ -6545,12 +6552,13 @@ pub async fn replay_pending_completion_events(
                     completion_event_outbox_id(task_id),
                     lesson_id
                 );
-                if lesson_committed {
-                    // A real extraction stands behind it: keep the row for
-                    // inspection rather than destroying the only breadcrumb.
+                // An untrusted row is never emitted from; do not retain it
+                // indefinitely. Retain only while fresh (in-flight), otherwise
+                // delete (#672 F9/F23).
+                if fresh {
                     pending = true;
-                } else {
-                    let _ = store.delete(&namespace, &row.id).await;
+                } else if store.delete(&namespace, &row.id).await.is_err() {
+                    pending = true;
                 }
                 continue;
             }
@@ -6566,10 +6574,27 @@ pub async fn replay_pending_completion_events(
                 }
                 continue;
             }
+            if lesson_missing {
+                // The lesson read returned Ok(None): retain for retry rather
+                // than destroying the only pulse record (#672 F8).
+                pending = true;
+                continue;
+            }
             if !lesson_committed {
                 // The parent is done but the pulse target is gone: emitting
                 // would point at a row that does not exist. Drop the row.
-                let _ = store.delete(&namespace, &row.id).await;
+                if store.delete(&namespace, &row.id).await.is_err() {
+                    pending = true;
+                }
+                continue;
+            }
+            if !committed {
+                // A reopened task must not re-pulse as completed (#672 F10).
+                if fresh {
+                    pending = true;
+                } else if store.delete(&namespace, &row.id).await.is_err() {
+                    pending = true;
+                }
                 continue;
             }
             if bus
@@ -6585,7 +6610,9 @@ pub async fn replay_pending_completion_events(
                 .is_ok()
             {
                 emitted.push(task_id.to_string());
-                let _ = store.delete(&namespace, &row.id).await;
+                if store.delete(&namespace, &row.id).await.is_err() {
+                    pending = true;
+                }
             } else {
                 pending = true;
             }
@@ -7693,7 +7720,17 @@ pub async fn handle_task_update(
         );
     }
     let from = task.status();
-    if target.is_some_and(|to| to != from) {
+    // A status transition OR any non-status field change requires holder
+    // ownership. Evaluate the non-status fields independently of whether a
+    // status was supplied: a caller that echoes the current status alongside a
+    // field change must still be refused when it is not the live holder.
+    let status_change = target.is_some_and(|to| to != from);
+    let non_status_change = new_title.is_some()
+        || priority.is_some()
+        || assignee.is_some()
+        || !add_labels.is_empty()
+        || has_blocked_by;
+    if status_change || non_status_change {
         let now = chrono::Utc::now().timestamp();
         let row = task
             .payload
@@ -7701,12 +7738,6 @@ pub async fn handle_task_update(
             .get("task")
             .cloned()
             .unwrap_or_default();
-        // `session_id` is caller-supplied, but every harness plugin stamps its
-        // own session id over it before the call leaves the host (the tools in
-        // SESSION_STAMPED_TOOLS, plugins/core/index.ts, kept equal to
-        // SESSION_SCOPE_MATCHER in harness_plugins.rs). The gate trusts that
-        // stamp and binds nothing itself; a caller that bypasses the plugin is
-        // responsible for the id it sends.
         if let Some(why) = claim::refuse_non_holder(&row, arg_str(&args, "session_id"), now) {
             return format!("ERROR: task {} {}", id, why);
         }
@@ -7745,7 +7776,8 @@ pub async fn handle_task_update(
     match target {
         Some(to) if to != from => {
             let caller_session = caller_session_id(arg_str(&args, "session_id"));
-            let claiming = to == Status::InProgress;
+            let claiming =
+                to == Status::InProgress && (from == Status::Open || from == Status::Blocked);
             // A blocked row is unblocked and then claimed: the machine has no
             // Blocked -> InProgress edge, and the row must not come back to
             // in_progress under the claim of whoever blocked it.
@@ -7792,8 +7824,11 @@ pub async fn handle_task_update(
                         task_obj_mut(&mut task.payload),
                         claim::EndReason::Released,
                         &machine::timestamp(),
-                        None,
-                        true,
+                        Some(claim::Holder::of_caller(
+                            session.clone(),
+                            arg_str(&args, "agent_id"),
+                        )),
+                        false,
                     );
                 }
                 let scope = judged_scope(&args, &store, &namespace, "task_update");
@@ -9947,14 +9982,18 @@ pub async fn handle_task_complete(
     };
     let mut refresh_warnings: Vec<String> = Vec::new();
     memories = match list_now().await {
-        Ok(fresh) if fresh.iter().any(|m| m.id == id) => fresh,
-        Ok(mut fresh) => {
+        Ok(fresh) => {
+            let mut fresh = fresh;
+            // Arm 1 (task row already present): still backfill committed writes
+            // the listing may have missed, so extraction IDs are not lost.
             for w in &batch.writes {
                 if w.id != id && !fresh.iter().any(|m| m.id == w.id) {
                     fresh.push(committed_completion_row(&w.id, &w.payload));
                 }
             }
-            fresh.push(committed_completion_row(&id, &completed.payload));
+            if !fresh.iter().any(|m| m.id == id) {
+                fresh.push(committed_completion_row(&id, &completed.payload));
+            }
             fresh
         }
         Err(e) => {
@@ -9993,7 +10032,18 @@ pub async fn handle_task_complete(
             // after a confirmed emit, so a listing failure here loses nothing
             // but freshness -- keep the rows already in hand.
             match list_now().await {
-                Ok(fresh) => memories = fresh,
+                Ok(fresh) => {
+                    let mut merged = fresh;
+                    for w in &batch.writes {
+                        if w.id != id && !merged.iter().any(|m| m.id == w.id) {
+                            merged.push(committed_completion_row(&w.id, &w.payload));
+                        }
+                    }
+                    if !merged.iter().any(|m| m.id == id) {
+                        merged.push(committed_completion_row(&id, &completed.payload));
+                    }
+                    memories = merged;
+                }
                 Err(e) => {
                     tracing::warn!(
                         "completion of {} delivered but the post-emit listing failed: {}",
@@ -20701,6 +20751,45 @@ exit 0
         .await;
         assert!(!blocked.starts_with("ERROR"), "expected non-ERROR reply");
         assert_eq!(stored_task(&store, &id).await["status"], "blocked");
+    }
+
+    #[tokio::test]
+    async fn a_non_holder_cannot_change_fields_even_when_echoing_current_status() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        // Non-holder echoes the current status alongside a field change:
+        // must be refused, and the field must be left untouched.
+        let refused = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_b", "status": "in_progress", "priority": 0 }),
+        )
+        .await;
+        assert!(
+            refused.starts_with("ERROR"),
+            "expected ERROR refusal: {refused}"
+        );
+        assert!(
+            refused.contains("is held by"),
+            "names the holder: {refused}"
+        );
+        assert!(
+            !refused.contains("ses_a"),
+            "must not leak holder session id: {refused}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "in_progress", "{task}");
+        assert_eq!(task["priority"], 2, "priority must be unchanged: {task}");
+        // The live holder may still make the same change.
+        let ok = update_with(
+            &store,
+            &id,
+            json!({ "session_id": "ses_a", "status": "in_progress", "priority": 0 }),
+        )
+        .await;
+        assert!(!ok.starts_with("ERROR"), "expected non-ERROR reply: {ok}");
+        assert_eq!(stored_task(&store, &id).await["priority"], 0);
     }
 
     #[tokio::test]

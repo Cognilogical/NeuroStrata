@@ -8638,7 +8638,9 @@ export async function watchOpenCodeSessions(stream, folder) {
                     startHandoffsToShow.delete(body.session_id);
                 rememberStartHandoffs(body, result);
             })
-                .catch(() => undefined);
+                .catch((err) => {
+                console.error("neurostrata: session event report failed:", err);
+            });
         }
     }
     catch {

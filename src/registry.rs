@@ -621,6 +621,7 @@ pub(crate) async fn write_registry_locked(
         let obj = meta.as_object_mut().unwrap();
 
         if is_v2
+            || base.is_none()
             || obj
                 .get("domain_registry")
                 .and_then(|r| r.get("domains"))

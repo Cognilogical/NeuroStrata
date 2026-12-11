@@ -121,3 +121,5 @@ To add a new harness adapter:
 4. Ensure `resolveProjectRoot` and `discoverProjectNamespace` are wired into the harness's project-root discovery
 
 The adapter must not hardcode the project name or namespace; both are discovered at runtime from the workspace filesystem.
+
+<!-- PR #733: plugins/core session-event report errors are now logged instead of swallowed. -->

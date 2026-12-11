@@ -10569,7 +10569,9 @@ export async function watchOpenCodeSessions(
           if (body.kind !== 'start') startHandoffsToShow.delete(body.session_id)
           rememberStartHandoffs(body, result)
         })
-        .catch(() => undefined)
+        .catch((err) => {
+          console.error("neurostrata: session event report failed:", err)
+        })
     }
   } catch {
     // The stream is a convenience: without it OpenCode claims age out.
