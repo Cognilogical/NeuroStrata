@@ -90,6 +90,11 @@ pub fn classify_namespace_targets(
     // newer row (#632).
     let known = KnownIds::pinned(memories.iter().map(|m| m.id.as_str()), active_generations);
     let mut summary = TargetClassificationSummary::default();
+    // Counts stay per-edge; the reported lists are sets in first-seen order,
+    // so one target declared by many rows is named once, not once per row.
+    let mut seen_declared: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_raw: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_orphaned: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for m in memories {
         for edge in edge_specs(&m.payload.metadata) {
@@ -109,17 +114,24 @@ pub fn classify_namespace_targets(
                     // write — the resolved one when resolution produced it,
                     // the raw target otherwise — so downstream consumers
                     // (the AC4 precheck) name the canonical fixable id.
-                    if !resolved_id.is_empty() {
-                        summary.declared_targets.push(resolved_id);
+                    let reported = if resolved_id.is_empty() {
+                        edge.target_id.clone()
                     } else {
-                        summary.declared_targets.push(edge.target_id.clone());
+                        resolved_id
+                    };
+                    if seen_declared.insert(reported.clone()) {
+                        summary.declared_targets.push(reported);
                     }
                     // Keep the raw declared target for doctor/CLI reporting.
-                    summary.raw_declared_targets.push(edge.target_id.clone());
+                    if seen_raw.insert(edge.target_id.clone()) {
+                        summary.raw_declared_targets.push(edge.target_id.clone());
+                    }
                 }
                 TargetClass::Orphaned => {
                     summary.orphaned += 1;
-                    summary.orphaned_targets.push(edge.target_id.clone());
+                    if seen_orphaned.insert(edge.target_id.clone()) {
+                        summary.orphaned_targets.push(edge.target_id.clone());
+                    }
                 }
             }
         }
@@ -347,6 +359,38 @@ mod tests {
         );
         assert_eq!(s.raw_declared_targets, vec!["src/lib.rs".to_string()]);
         assert_eq!(s.orphaned, 1);
+        assert_eq!(s.orphaned_targets, vec!["docs/absent.md".to_string()]);
+    }
+
+    /// I-3: counts stay per-edge, but reported target lists name each
+    /// unique target once, however many rows declare it.
+    #[test]
+    fn classify_summary_lists_dedupe_targets() {
+        let memories = vec![
+            row(
+                "NeuroStrata::src/lib.rs",
+                "auto-ingestor",
+                serde_json::json!({}),
+            ),
+            row(
+                "rule-1",
+                "agent",
+                serde_json::json!({ "governs": ["src/lib.rs", "docs/absent.md"] }),
+            ),
+            row(
+                "rule-2",
+                "agent",
+                serde_json::json!({ "governs": ["src/lib.rs", "docs/absent.md"] }),
+            ),
+        ];
+        let s = classify_namespace_targets("NeuroStrata", &memories, &active(&[]));
+        assert_eq!(s.declared, 2, "counts remain per-edge");
+        assert_eq!(s.orphaned, 2, "counts remain per-edge");
+        assert_eq!(
+            s.declared_targets,
+            vec!["NeuroStrata::src/lib.rs".to_string()]
+        );
+        assert_eq!(s.raw_declared_targets, vec!["src/lib.rs".to_string()]);
         assert_eq!(s.orphaned_targets, vec!["docs/absent.md".to_string()]);
     }
 

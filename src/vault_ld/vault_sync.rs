@@ -924,12 +924,18 @@ async fn exact_keep_targets(
 /// a vault declaration.
 fn vault_declared_targets(prior: &crate::traits::MemoryPayload) -> Option<Vec<String>> {
     let metadata = &prior.metadata;
-    // `has_exact_edge_targets` implies `vault_source`, so the provenance check
-    // alone decides whether this head is vault-owned.
+    // Vault-owned by provenance stamp - or by the legacy leg: a row written
+    // before `vault_source` existed carries `exact_edge_targets` alone. The
+    // store boundary strips caller-supplied stamps on new writes, so a
+    // stored exact-only row is a legacy vault row, not a caller forgery.
     let vault_owned = metadata
         .get("vault_source")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || metadata
+            .get("exact_edge_targets")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     if !vault_owned {
         return None;
     }
@@ -5483,7 +5489,9 @@ mod tests {
                     memory_type: "fact".to_string(),
                     location: String::new(),
                     user_id: "me".to_string(),
-                    agent_name: None,
+                    // Vault-owned seed: only the trusted importer keeps
+                    // its stamps past the store boundary.
+                    agent_name: Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string()),
                     location_lines: String::new(),
                     metadata: serde_json::json!({
                         "canonical_sha256": alias.canonical_sha256,
@@ -5516,7 +5524,7 @@ mod tests {
                     memory_type: "fact".to_string(),
                     location: String::new(),
                     user_id: owner.to_string(),
-                    agent_name: None,
+                    agent_name: Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string()),
                     location_lines: String::new(),
                     metadata: metadata.clone(),
                 },
@@ -5538,7 +5546,7 @@ mod tests {
                     memory_type: "fact".to_string(),
                     location: String::new(),
                     user_id: owner.to_string(),
-                    agent_name: None,
+                    agent_name: Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string()),
                     location_lines: String::new(),
                     metadata: declared,
                 },

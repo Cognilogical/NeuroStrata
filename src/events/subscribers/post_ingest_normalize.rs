@@ -65,8 +65,21 @@ pub(crate) fn normalize_payload_metadata(
         return false;
     }
     // Exact-target rows name other rows by id on purpose; rewriting any of
-    // their targets could relink a declaration to a different node.
+    // their targets could relink a declaration to a different node. A row
+    // carrying the exact marker without vault provenance is a legacy vault
+    // row (the store boundary strips caller-supplied stamps on new writes):
+    // preserve it too, and say so in the log instead of rewriting silently.
     if crate::store::ladybug::has_exact_edge_targets(metadata) {
+        return false;
+    }
+    if metadata
+        .get("exact_edge_targets")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        tracing::warn!(
+            "post-ingest normalize preserving legacy exact_edge_targets row without vault_source provenance"
+        );
         return false;
     }
     // A row imported from another instance through the mesh is sovereign.

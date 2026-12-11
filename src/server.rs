@@ -7892,11 +7892,9 @@ async fn get_snapshot_reading(
                 }
             }
         }
-        let mut missing_samples = targets.orphaned_targets.clone();
-        // The three smallest, so the sample does not depend on which read
-        // the doctor used or the order the store returned its rows.
-        missing_samples.sort();
-        missing_samples.truncate(3);
+        // Snapshot findings carry counts only for target classes: raw
+        // declared spellings are graph-internal spellings and stay out of
+        // caller-facing output (the local `doctor` CLI names them).
         let mut findings: Vec<String> = Vec::new();
         // If version changed, auto-upgrade namespace hygiene.
         if !last_run_version.is_empty() && last_run_version != current_version {
@@ -7927,27 +7925,15 @@ async fn get_snapshot_reading(
             ));
         }
         if targets.declared > 0 {
-            let mut raw = targets.raw_declared_targets.clone();
-            raw.sort();
-            raw.truncate(3);
-            if raw.is_empty() {
-                findings.push(format!(
-                    "  resolvable declared targets (older form): {}",
-                    targets.declared
-                ));
-            } else {
-                findings.push(format!(
-                    "  resolvable declared targets (older form): {} (e.g. {})",
-                    targets.declared,
-                    raw.join(", ")
-                ));
-            }
+            findings.push(format!(
+                "  resolvable declared targets (older form): {}",
+                targets.declared
+            ));
         }
         if targets.orphaned > 0 {
             findings.push(format!(
-                "  declared targets matching nothing: {} (e.g. {})",
-                targets.orphaned,
-                missing_samples.join(", ")
+                "  declared targets matching nothing: {}",
+                targets.orphaned
             ));
         }
         // Ontology warnings (F21): advisory, never blocks.
@@ -12255,23 +12241,29 @@ async fn handle_supersede_memory(
     // marker only for verified vault-synced rows AND only when the caller did
     // not supply new edge targets/locations (a caller retarget supersede must
     // be re-validated, so never carry exact_edge_targets forward then).
-    let caller_supplied_targets = arguments.get("locations").is_some()
-        || arguments.get("related_to").is_some()
-        || arguments.get("contained_by").is_some()
-        || arguments.get("governs").is_some()
-        || arguments.get("depends_on").is_some();
+    // An argument counts as supplied only with a real value: an explicit
+    // `null` retarget is a no-op and must not strip inherited provenance.
+    // `extracted_from` is enumerated too, so a future read of that argument
+    // cannot bypass the strip below.
+    let supplied = |key: &str| arguments.get(key).is_some_and(|value| !value.is_null());
+    let caller_supplied_targets = supplied("locations")
+        || supplied("related_to")
+        || supplied("contained_by")
+        || supplied("governs")
+        || supplied("depends_on")
+        || supplied("extracted_from");
     let preserve_exact_edge_targets = !caller_supplied_targets
         && old_payload
             .metadata
             .get("vault_source")
             .and_then(|v| v.as_bool())
             == Some(true);
-    if let Some(obj) = new_payload.metadata.as_object_mut() {
-        if !preserve_exact_edge_targets {
+    if !preserve_exact_edge_targets {
+        // Both stamps go together: `vault_source` is trusted provenance a
+        // caller must never inject, and an unpreserved exact marker would
+        // suppress AC4 resolution on the replacement.
+        if let Some(obj) = new_payload.metadata.as_object_mut() {
             obj.remove("exact_edge_targets");
-        }
-        // vault_source is trusted provenance; never allow caller to inject it.
-        if !preserve_exact_edge_targets {
             obj.remove("vault_source");
         }
     }
@@ -18913,7 +18905,11 @@ mod tests {
                             content,
                             user_id: "default".to_string(),
                             memory_type: "fact".to_string(),
-                            agent_name: None,
+                            // Seeds stand in for vault-written rows; only
+                            // the trusted importer keeps vault stamps.
+                            agent_name: Some(
+                                crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string(),
+                            ),
                             location: String::new(),
                             location_lines: String::new(),
                             metadata,
@@ -23075,6 +23071,9 @@ mod tests {
         let (vector, mut seeded) = store.get("probe", &old_id).await.unwrap().unwrap();
         seeded.metadata["vault_source"] = serde_json::json!(true);
         seeded.metadata["exact_edge_targets"] = serde_json::json!(true);
+        // Promotion is a vault write: only the trusted importer keeps its
+        // stamps past the store boundary.
+        seeded.agent_name = Some(crate::store::ladybug::VAULT_IMPORTER_AGENT.to_string());
         store
             .upsert("probe", &old_id, vector, seeded)
             .await
@@ -25296,7 +25295,7 @@ mod tests {
     /// The doctor names the same three missing targets whichever read it used
     /// and whatever order the store returned the rows in.
     #[tokio::test]
-    async fn doctor_samples_are_the_same_whatever_read_or_order() {
+    async fn doctor_counts_are_the_same_whatever_read_or_order() {
         fn row(id: &str, memory_type: &str, metadata: Value) -> (String, MemoryPayload) {
             let mut p = payload(&format!("row {id}"));
             p.memory_type = memory_type.to_string();
@@ -25352,11 +25351,18 @@ mod tests {
                     get_snapshot_reading(serde_json::json!({ "namespace": "probe" }), store, read)
                         .await
                         .expect("snapshot");
+                // P3-12: the caller-facing snapshot reports counts only;
+                // raw target names stay in the local doctor CLI.
                 assert!(
-                    text.contains(
-                        "declared targets matching nothing: 4 (e.g. miss-a, miss-b, miss-c)"
-                    ),
+                    text.contains("declared targets matching nothing: 4"),
                     "{read:?} reversed={reversed}: {text}"
+                );
+                assert!(
+                    !text.contains("miss-a")
+                        && !text.contains("miss-b")
+                        && !text.contains("miss-c")
+                        && !text.contains("miss-d"),
+                    "{read:?} reversed={reversed}: snapshot must not leak raw targets: {text}"
                 );
             }
         }
@@ -29562,10 +29568,12 @@ mod tests {
             .await
             .expect("snapshot");
         assert!(
-            text.contains(
-                "declared targets matching nothing: 1 (e.g. other-ns::src/not-ingested.rs)"
-            ),
-            "the doctor must report the real orphan: {text}"
+            text.contains("declared targets matching nothing: 1"),
+            "the doctor must report the real orphan count: {text}"
+        );
+        assert!(
+            !text.contains("declared targets matching nothing: 1 (e.g."),
+            "P3-12: doctor findings are count-only, with no raw-target samples: {text}"
         );
     }
 

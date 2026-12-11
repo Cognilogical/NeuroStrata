@@ -1,13 +1,30 @@
 //! AC4 task_complete pre-check — dirty-target normalization (Task 4).
 //! Before gating task to Done (Lock 2), verify 0 resolvable targets remain.
 
+/// What the whole-namespace AC4 precheck found, returned to the caller as
+/// the consumer-readable surface for declared targets (J-10). Raw spellings
+/// stay in this return value for internal diagnostics; logs carry counts
+/// only, never the target strings themselves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrecheckSummary {
+    pub declared_targets: Vec<String>,
+    pub raw_declared_targets: Vec<String>,
+}
+
 /// Full AC4 pass over one namespace before completion: normalize declared
 /// targets in place, then re-classify and enforce the gate (orphaned targets
 /// warn and pass; resolvable declared targets block).
+///
+/// Scope note (P3-5): this pass is namespace-wide and runs before the
+/// completion batch exists. The commit-time recheck in
+/// `task_complete` (`src/task/mod.rs`) is deliberately narrower - only the
+/// batch's own targets - and additionally retirement/existence-checks them
+/// under CAS guards in the committing batch. The two passes are
+/// complementary legs of one gate, not two definitions of it.
 pub async fn normalize_and_precheck_namespace(
     store: &dyn crate::traits::VectorStore,
     namespace: &str,
-) -> Result<(), String> {
+) -> Result<PrecheckSummary, String> {
     crate::events::subscribers::post_ingest_normalize::normalize_namespace_targets(
         store, namespace,
     )
@@ -65,16 +82,20 @@ pub async fn normalize_and_precheck_namespace(
         Ok(None) => {}
         Err(e) => tracing::warn!("task_complete_precheck classify_unmatched blocked: {e}"),
     }
-    // J-10: surface raw declared targets in diagnostics (what was stored) so
-    // precheck/doctor consumers can see source ids, not only resolved ids.
+    // J-10: surface raw declared targets to the caller via the returned
+    // summary (what was stored, not only resolved ids). Logs carry the
+    // count only - raw target strings stay out of log output.
     if !summary.raw_declared_targets.is_empty() {
         tracing::debug!(
-            "ac4 precheck raw declared targets ({}): {:?}",
-            summary.raw_declared_targets.len(),
-            summary.raw_declared_targets
+            "ac4 precheck raw declared targets: {} unique",
+            summary.raw_declared_targets.len()
         );
     }
-    task_complete_precheck(&summary.declared_targets)
+    task_complete_precheck(&summary.declared_targets)?;
+    Ok(PrecheckSummary {
+        declared_targets: summary.declared_targets,
+        raw_declared_targets: summary.raw_declared_targets,
+    })
 }
 
 pub fn task_complete_precheck(dirty_target_ids: &[String]) -> Result<(), String> {
@@ -131,7 +152,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(normalize_and_precheck_namespace(store, "ns").await, Ok(()));
+        assert!(normalize_and_precheck_namespace(store, "ns").await.is_ok());
     }
 
     /// A rule naming a moved or deleted file keeps its target: normalization
@@ -171,7 +192,7 @@ mod tests {
             .await
             .unwrap();
         // An orphaned target warns and passes.
-        assert_eq!(normalize_and_precheck_namespace(store, "ns").await, Ok(()));
+        assert!(normalize_and_precheck_namespace(store, "ns").await.is_ok());
         let (_, rule) = store.get("ns", "rule-1").await.unwrap().unwrap();
         assert_eq!(
             rule.metadata["governs"],
@@ -191,7 +212,7 @@ mod tests {
             std::collections::HashSet::from([2_u64]), // stable
         ]);
         let store: &dyn crate::traits::VectorStore = &mock;
-        assert_eq!(normalize_and_precheck_namespace(store, "ns").await, Ok(()));
+        assert!(normalize_and_precheck_namespace(store, "ns").await.is_ok());
     }
 
     /// #700: a never-stable generation set must fail closed with a bounded,

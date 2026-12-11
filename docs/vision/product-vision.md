@@ -27,7 +27,7 @@ The memory model is organized into three strata that mirror the cognitive scienc
 2. **Domain** — project-scoped and namespace-scoped rules and facts
 3. **Task** — the working memory of a single unit of work, including the **Central Executive** task machine that enforces locks and completion gates
 
-A task claim is a lease held by one session, live only while that session keeps calling; its claim decisions are proven in the formal kernel.
+A task claim is a lease held by one session, live only while that session keeps calling; its claim decisions are proven in the formal kernel. Row retirement has one predicate across the store, the task gate, and completion extraction: an expiry in any writer shape (integer, float, or RFC 3339), a named replacement, an explicit retirement marker, or an unreadable expiry value all retire the row everywhere, so no surface forgives a row another hides.
 
 Only the session holding a task's claim, or its subagents, may change the task's status or complete it; a sessionless caller cannot bypass a live claim held by another session. Another session takes a live claim only by an explicit takeover with a reason and authenticated admin/owner authority (caller-supplied takeover args alone are not sufficient), which the claim's history records. Holder-gate refusals do not disclose the raw holder session id. These decisions are proven in the formal kernel, which also records its own trust boundaries: `names_holder` must come from the stored claim, and the status→state forcing stays in the claim adapter outside the verified surface.
 
