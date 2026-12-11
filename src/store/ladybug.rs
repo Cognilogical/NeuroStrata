@@ -7346,31 +7346,29 @@ impl LadybugStore {
         let loaded: HashMap<String, String> = match plan {
             AliasLoadPlan::Ready(pairs) => pairs,
             AliasLoadPlan::NeedsMigration(decision) => {
-                // Run only the needed migration work under the migration
-                // budget (600s). `with_conn` above used the short read
-                // budget and performed no writes.
-                let mut alias_refresh_needed = !decision.alias_complete;
-                if decision.has_null_namespace {
-                    // Recover eligible NULL namespaces BEFORE recording
-                    // aliases: a recovered row's namespace is what its
-                    // canonical identity is built from, so the reverse order
-                    // would alias a row that is about to move (or be
-                    // quarantined) under its old, unknown owner.
-                    let (recovered, quarantined) = self
-                        .write_with_deadline_migration("migrate_null_namespaces", move |conn| {
-                            migrate_null_namespaces(conn)
-                        })
-                        .await?;
-                    if recovered > 0 || quarantined > 0 {
-                        alias_refresh_needed = true;
+                // Run needed migration work under the migration budget (600s)
+                // in ONE writer turn. Combining recovery + alias refresh avoids
+                // a race where a concurrent upsert sees recovered namespaces but
+                // a stale complete alias ledger and caches a missing alias.
+                self.write_with_deadline_migration("migrate_legacy_aliases", move |conn| {
+                    let mut alias_refresh_needed = !decision.alias_complete;
+                    if decision.has_null_namespace {
+                        // Recover eligible NULL namespaces BEFORE recording
+                        // aliases: a recovered row's namespace is what its
+                        // canonical identity is built from, so the reverse
+                        // order would alias a row that is about to move (or be
+                        // quarantined) under its old, unknown owner.
+                        let (recovered, quarantined) = migrate_null_namespaces(conn)?;
+                        if recovered > 0 || quarantined > 0 {
+                            alias_refresh_needed = true;
+                        }
                     }
-                }
-                if alias_refresh_needed {
-                    self.write_with_deadline_migration("migrate_legacy_id_aliases", move |conn| {
-                        migrate_legacy_id_aliases(conn).map(|_| ())
-                    })
-                    .await?;
-                }
+                    if alias_refresh_needed {
+                        migrate_legacy_id_aliases(conn)?;
+                    }
+                    Ok(())
+                })
+                .await?;
 
                 // Re-read aliases in a short read turn after migration.
                 // A failed migration above propagates with `?`, so a partial
@@ -8406,17 +8404,13 @@ impl LadybugStore {
         let cap_lock_path = incoming_bytes.map(|_| cap_lock_path_for(&local_path));
         let dirty = Arc::clone(&self.dirty);
 
-        // MEDIUM 4822961524: pass the *remaining* time from the outer deadline
-        // into the spawn_blocking cap-lock acquisition instead of starting a fresh
-        // budget, so the worker can't outlive the outer deadline.
-        let outer_deadline = compute_cap_lock_deadline(budget);
-
         // Split queue wait from execution. The queue wait uses a short,
         // independent bound so a writer queued behind a stuck holder reports
         // store-busy promptly instead of consuming the full migration budget
-        // (600s). The execution phase keeps the full budget for
-        // cap-lock/statement work. The turn guard stays alive across both
-        // phases; no statement is started before the turn is acquired.
+        // (600s). The execution phase gets a FRESH deadline after turn
+        // acquisition so queue wait does not consume execution budget.
+        // The turn guard stays alive across both phases; no statement is
+        // started before the turn is acquired.
         let queue_wait_budget = write_queue_wait_budget();
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut turn = bounded(what, queue_wait_budget, false, async {
@@ -8425,9 +8419,16 @@ impl LadybugStore {
         .await?;
         write_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
+        // MEDIUM 4822961524: pass the *remaining* time from the execution
+        // deadline into the spawn_blocking cap-lock acquisition instead of
+        // starting a fresh budget, so the worker can't outlive the outer
+        // deadline. This deadline starts AFTER queue wait so queue time does
+        // not shrink the execution budget.
+        let exec_deadline = compute_cap_lock_deadline(budget);
+
         let outcome = bounded(
             what,
-            outer_deadline.saturating_duration_since(std::time::Instant::now()),
+            exec_deadline.saturating_duration_since(std::time::Instant::now()),
             true,
             async move {
 
@@ -8443,12 +8444,12 @@ impl LadybugStore {
             // cap-lock would leak a stuck blocking thread past the write budget.
             // Try-lock + short sleeps keeps the guard lifetime semantics while
             // guaranteeing the blocking task exits by the deadline (#515).
-            // MEDIUM 4822961524: use remaining time from outer deadline for cap-lock
-            // acquisition so the blocking task cannot outlive the write turn budget.
+            // MEDIUM 4822961524: use remaining time from execution deadline for
+            // cap-lock acquisition so the worker can't outlive the write budget.
             let cap_guard = if let Some(lock_path) = cap_lock_path {
-                // The deadline is the outer one, anchored before this blocking
-                // task existed: the lock wait and the statement share one budget.
-                let cap_deadline = outer_deadline;
+                // Execution deadline starts after queue wait; queue time must
+                // not shrink cap-lock/statement budget.
+                let cap_deadline = exec_deadline;
                 // Capture the display path before the closure moves lock_path.
                 let lock_path_display = lock_path.display().to_string();
                 match tokio::task::spawn_blocking(move || {
@@ -61155,6 +61156,8 @@ mod store_migration {
 
     /// Finding 1 (#590): legacy alias migration must run under the migration
     /// write budget, not the 250ms read turn budget used by `with_conn`.
+    /// PR #741 P2: recovery + alias refresh must run in ONE writer turn so a
+    /// concurrent upsert cannot observe recovered namespaces with stale aliases.
     #[tokio::test]
     async fn load_legacy_aliases_runs_migration_under_migration_write_budget() {
         let dir = tempfile::tempdir().unwrap();
@@ -61177,18 +61180,23 @@ mod store_migration {
             .await
             .expect("lazy alias load should migrate under migration budget");
 
-        assert!(
+        assert_eq!(
             store
                 .migration_write_deadline_calls
-                .load(std::sync::atomic::Ordering::Relaxed)
-                >= 1,
-            "null-namespace migration must run via write_with_deadline_migration (migration budget), not inside read with_conn budget"
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "null-namespace recovery and alias refresh must run in one write_with_deadline_migration turn"
         );
         assert!(
             store
                 .legacy_aliases_loaded
                 .load(std::sync::atomic::Ordering::Acquire),
             "alias map is published after migration"
+        );
+        assert_eq!(
+            alias_target(&store, "alpha::src/main.rs").await.as_deref(),
+            Some("src/main.rs"),
+            "recovered row must be present in published alias map"
         );
     }
 
@@ -61223,6 +61231,48 @@ mod store_migration {
             .write_with_deadline_migration("after release", |_conn| Ok(()))
             .await
             .expect("migration write should succeed after holder releases");
+    }
+
+    /// Finding 2 (#741 P2): queue wait must not consume the execution budget.
+    /// Execution deadline starts after turn acquisition.
+    #[tokio::test]
+    async fn queued_write_execution_budget_starts_after_turn_acquired() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("busy.lbug");
+        let store = open(&db);
+        store.init("ns").await.expect("init store");
+
+        let held = store.write_lock.clone().lock_owned().await;
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            drop(held);
+        });
+
+        // Budget is 500ms. Old code anchored deadline before 150ms queue wait,
+        // leaving ~350ms for execution, so a 420ms statement times out.
+        // New code starts execution deadline after acquiring the turn, so the
+        // full 500ms execution budget remains.
+        let start = std::time::Instant::now();
+        store
+            .write_with_deadline_admitted(
+                "post-queue write",
+                None,
+                false,
+                std::time::Duration::from_millis(500),
+                |_conn| {
+                    std::thread::sleep(std::time::Duration::from_millis(420));
+                    Ok(())
+                },
+            )
+            .await
+            .expect("execution budget must be fresh after queue wait");
+        let elapsed = start.elapsed();
+        releaser.await.expect("releaser");
+
+        assert!(
+            elapsed >= std::time::Duration::from_millis(550),
+            "test must actually wait in queue then execute: {elapsed:?}"
+        );
     }
 
     // =====================================================================
