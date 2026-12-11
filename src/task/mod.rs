@@ -8087,9 +8087,9 @@ pub async fn handle_task_update(
         .filter(|h| h.len() > history_before)
         .and_then(|h| h.last())
         .cloned();
-    // task_update cannot change the description, and the caller already
-    // has it (it created or claimed the task), so the echo leaves it out:
-    // it was most of the reply's size.
+    // task_update cannot change the description, and the caller almost
+    // always has it already (from the create or claim; task_get otherwise),
+    // so the echo leaves it out: it was most of the reply's size.
     let mut summary = task_summary(&id, &task.payload, false);
     if let Some(obj) = summary.as_object_mut() {
         obj.remove("description");
