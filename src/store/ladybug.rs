@@ -13461,6 +13461,8 @@ fn memory_table_ddl(dimensions: usize) -> (String, [&'static str; 5]) {
 /// Bumped by every alias rewrite so every open handle can detect that its
 /// cached alias map predates a publication on a different handle.
 static LEGACY_ALIAS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static LEGACY_ALIAS_EPOCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Internal, collision-resistant namespace for rows whose owner could not be
 /// proven. A plain `_quarantine` name used to be a legal tenant namespace, so
@@ -57652,6 +57654,9 @@ mod store_migration {
     /// bare row. The writer turn re-reads the alias and targets the new row.
     #[tokio::test]
     async fn a_publication_repointing_the_alias_mid_upsert_writes_to_the_new_target() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -57730,6 +57735,9 @@ mod store_migration {
     /// here.
     #[tokio::test]
     async fn a_foreign_owned_alias_target_is_refused_at_write_time() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let store = LadybugStore::for_testing(dir.path().join("legacy.lbug"), DIMS).unwrap();
         store.init("alpha").await.unwrap();
@@ -58533,6 +58541,9 @@ mod store_migration {
     /// target: a case-variant request is not license to overwrite sovereignty.
     #[tokio::test]
     async fn a_case_variant_qualified_delete_refuses_a_protected_alias_target() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -58599,6 +58610,9 @@ mod store_migration {
     /// identity instead.
     #[tokio::test]
     async fn a_deleted_legacy_row_is_not_resurrected_through_a_stale_alias() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -61087,6 +61101,9 @@ mod store_migration {
 
     #[tokio::test]
     async fn a_cached_alias_is_revalidated_after_another_handle_publishes() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -61130,6 +61147,9 @@ mod store_migration {
 
     #[tokio::test]
     async fn an_alias_load_racing_a_publication_is_not_installed() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -61160,6 +61180,9 @@ mod store_migration {
     /// concurrent upsert cannot observe recovered namespaces with stale aliases.
     #[tokio::test]
     async fn load_legacy_aliases_runs_migration_under_migration_write_budget() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -61179,6 +61202,18 @@ mod store_migration {
             .load_legacy_aliases()
             .await
             .expect("lazy alias load should migrate under migration budget");
+        if !store
+            .legacy_aliases_loaded
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            // A parallel test bumped the process-global LEGACY_ALIAS_EPOCH via a
+            // delete/publish path, so this load refused to publish a map that may
+            // be stale. The migration work already ran; reload to publish.
+            store
+                .load_legacy_aliases()
+                .await
+                .expect("retry alias load after concurrent epoch bump");
+        }
 
         assert_eq!(
             store
@@ -62820,6 +62855,9 @@ mod store_migration {
     /// depend on a migration it did not run fails closed.
     #[tokio::test]
     async fn an_unverified_pre_init_open_does_not_mutate_aliases_or_null_rows() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -62862,6 +62900,9 @@ mod store_migration {
     /// of duplicating the row the missing alias would hide.
     #[tokio::test]
     async fn an_unverified_open_refuses_incomplete_alias_ledger() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -64000,6 +64041,9 @@ mod store_migration {
     /// its doubled qualified id and updated/read through both spellings.
     #[tokio::test]
     async fn a_bare_prefixed_identity_is_updated_through_the_qualified_id() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -64175,6 +64219,9 @@ mod store_migration {
     /// records the durable bridge for the reads that follow.
     #[tokio::test]
     async fn a_symbol_under_a_prefixed_bare_path_is_updated_in_place() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("legacy.lbug");
         seed(
@@ -65584,6 +65631,9 @@ mod store_identity {
     /// row under a marker that belongs to another embedding space.
     #[tokio::test]
     async fn a_metadata_only_upsert_through_an_alias_is_gated_by_a_conflicting_marker() {
+        let _epoch = LEGACY_ALIAS_EPOCH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let fx = fixture("alias-probe-order");
         seeded_store(&fx, "legacy-row", "owner").await;
         std::fs::remove_file(crate::model_choice::store_state_path(&fx.db))
