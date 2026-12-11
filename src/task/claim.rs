@@ -5,6 +5,7 @@
 //! module is the single reader and writer of them.
 
 use super::gate::{age_of_timestamp, age_secs, STALE_AFTER_SECS};
+use super::machine::Status;
 use crate::formal_kernel::{may_change_status, KernelClaimState, KernelHolderRelation};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -737,13 +738,26 @@ pub fn view_of(task: Option<&Value>, now: i64) -> Value {
             "corrupt_downgraded": corrupt,
         });
     };
-    // Only an in-progress task is held; a blocked or done row's claim is not live.
-    let in_progress =
-        task.and_then(|t| t.get("status")).and_then(Value::as_str) == Some("in_progress");
-    let st = if in_progress {
-        state(&c, updated_at_of(task, now), now)
+    // Claim liveness governs active statuses (#678): a live claim protects its
+    // holder even when the task is blocked/open. Done rows do not report a live
+    // claim (terminal rows are not holder-gated by liveness in the view).
+    let status = task
+        .and_then(|t| {
+            t.get("status").and_then(Value::as_str).or_else(|| {
+                t.get("task")
+                    .and_then(|x| x.get("status"))
+                    .and_then(Value::as_str)
+            })
+        })
+        .and_then(Status::parse);
+    let st = state(&c, updated_at_of(task, now), now);
+    let st = if status == Some(Status::Done) {
+        match st {
+            KernelClaimState::Live => KernelClaimState::Stale,
+            other => other,
+        }
     } else {
-        KernelClaimState::Stale
+        st
     };
     let mut view = claim_view(&c, st);
     if let Some(obj) = view.as_object_mut() {
