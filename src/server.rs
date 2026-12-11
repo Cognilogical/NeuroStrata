@@ -656,7 +656,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_update",
-                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, or blockers. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
+                        "description": "Update a task: title (the rename surface: rewrites the task's content and re-embeds it, with the old and new wording appended to history), status (open/in_progress/blocked; while another session holds a live claim on the task, only that session may change it), a note appended to history (the Breath prompt lands here; open to every session), priority, assignee, labels, or blockers. The reply's task leaves out the description; neurostrata_task_get returns it. 'done' is rejected here on purpose: finish with neurostrata_task_complete. Notes are not searched: when a note records a decision or ruling, also save it with neurostrata_add_memory as a rule or fact (metadata.waits_on names the task it waits on). When a note reads as a ruling, the reply's ruling_nudge also names up to three stored rules or facts the ruling may change, found by searching the note: supersede the one it changes, with the exception and the owner's reason.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -26049,6 +26049,38 @@ mod tests {
                 tool["inputSchema"]["properties"]
             );
         }
+    }
+
+    /// The update reply leaves out the description, so the tool description
+    /// says so and names where to read it.
+    #[tokio::test]
+    async fn task_update_description_names_task_get_for_the_description() {
+        let (store, _) = store_with_one_rule("probe").await;
+        let ingests = Arc::new(crate::ingest_jobs::IngestJobs::new());
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(serde_json::json!(1)),
+            method: "tools/list".to_string(),
+            params: Some(serde_json::json!({})),
+        };
+        let (bus, _seen) = recording_bus();
+        let response =
+            process_mcp_request(request, Arc::new(StubEmbedder), store, ingests, None, bus).await;
+        let tools = response["result"]["tools"]
+            .as_array()
+            .expect("tools/list returns an array");
+        let description = tools
+            .iter()
+            .find(|t| t["name"] == "neurostrata_task_update")
+            .expect("task_update is listed")["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            description.contains(
+                "The reply's task leaves out the description; neurostrata_task_get returns it."
+            ),
+            "{description}"
+        );
     }
 
     #[tokio::test]
