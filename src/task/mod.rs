@@ -6286,8 +6286,10 @@ pub async fn task_create_with_delivery(
             return "ERROR: 'title' is required.".to_string();
         }
     };
+    // Before the first store read, so a clear or compact during any of them
+    // ends this epoch. A scope folds case, so the raw name finds it.
+    let reply_scope = delivered.open_reply(&args, namespace);
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    let reply_scope = delivered.open_reply(&args, &namespace);
     if let Some(parent) = &parent_id {
         if let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace) {
             return e.to_string();
@@ -6432,6 +6434,7 @@ pub async fn task_create_with_delivery(
                 );
             }
             let full_rows = wants_metadata(&args);
+            let _turn = delivered.reply_turn();
             let keys = reply_scope
                 .as_ref()
                 .map(|(scope, _)| leave_out_delivered(&mut hits_json, full_rows, delivered, scope));
@@ -7384,8 +7387,10 @@ pub async fn task_claim_with_delivery(
     if let Some(rejection) = scan_raw_task_args(&args, "task_claim") {
         return rejection;
     }
+    // Before the first store read, so a clear or compact during any of them
+    // ends this epoch. A scope folds case, so the raw name finds it.
+    let reply_scope = delivered.open_reply(&args, namespace);
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    let reply_scope = delivered.open_reply(&args, &namespace);
     // A qualified task id names its owner; a foreign prefix must not load or
     // claim a row through this namespace.
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
@@ -7660,15 +7665,6 @@ pub async fn task_claim_with_delivery(
             dirty_tree_hash: binding.dirty_tree_hash,
         });
     }
-    let full_rows = wants_metadata(&args);
-    let keys = reply_scope
-        .as_ref()
-        .map(|(scope, _)| leave_out_delivered(&mut hits_json, full_rows, delivered, scope));
-    let hits_json = if full_rows {
-        hits_json
-    } else {
-        trimmed_graph_context(&hits_json)
-    };
     // A fresh claim is the crash-recovery read: it carries the whole history.
     let mut reply = json!({
         "id": id,
@@ -7678,7 +7674,7 @@ pub async fn task_claim_with_delivery(
         "transition": { "from": from.as_str(), "to": "in_progress" },
         "task": task_summary(&id, &task.payload, true),
         "claim": claim::view_of(task.payload.metadata.get("task"), now),
-        "auto_retrieved_context": hits_json,
+        "auto_retrieved_context": null,
         "subagent_prompt_injection": subagent_prompt,
     });
     drop(_claim_guard);
@@ -7690,6 +7686,18 @@ pub async fn task_claim_with_delivery(
     {
         reply["root_hint"] = json!(hint);
     }
+    // No await from here on: the turn covers planning and recording.
+    let _turn = delivered.reply_turn();
+    let full_rows = wants_metadata(&args);
+    let keys = reply_scope
+        .as_ref()
+        .map(|(scope, _)| leave_out_delivered(&mut hits_json, full_rows, delivered, scope));
+    let hits_json = if full_rows {
+        hits_json
+    } else {
+        trimmed_graph_context(&hits_json)
+    };
+    reply["auto_retrieved_context"] = hits_json;
     let reply = encode(&reply);
     if let Some(((scope, epoch), keys)) = reply_scope.zip(keys) {
         delivered.record(&scope, Some(epoch), None, false, &keys);
@@ -30115,8 +30123,20 @@ exit 0
         // After a compact the context is empty.
         let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
         ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Compact);
-        let reply = once_call(&store, &ledger, None, main).await;
+        let reply = once_call(&store, &ledger, None, main.clone()).await;
         assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+
+        // A clear while a create or claim looks up its namespace: the reply
+        // goes to the old context, so the new one still gets everything.
+        for claim in [None, Some(id)] {
+            let clearing: Arc<dyn VectorStore> = Arc::new(FaultStore {
+                clear_on_namespaces: Some((ledger.clone(), scope.clone())),
+                ..FaultStore::new(store.clone())
+            });
+            once_call(&clearing, &ledger, claim, main.clone()).await;
+            let reply = once_call(&store, &ledger, None, main.clone()).await;
+            assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+        }
     }
 
     #[tokio::test]
@@ -30873,6 +30893,11 @@ exit 0
         fail_list: bool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
+        /// Clears this session's context while the namespaces are read.
+        clear_on_namespaces: Option<(
+            crate::context::delivered::DeliveredLedger,
+            crate::context::delivered::SessionScope,
+        )>,
     }
 
     impl FaultStore {
@@ -30885,6 +30910,7 @@ exit 0
                 fail_list: false,
                 fail_get_id: None,
                 fail_namespaces: false,
+                clear_on_namespaces: None,
             }
         }
     }
@@ -30973,6 +30999,9 @@ exit 0
         async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
             if self.fail_namespaces {
                 anyhow::bail!("injected namespace list failure");
+            }
+            if let Some((ledger, scope)) = &self.clear_on_namespaces {
+                ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
             }
             self.inner.list_namespaces().await
         }
