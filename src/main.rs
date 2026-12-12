@@ -4822,6 +4822,57 @@ mod tests {
     }
 
     #[test]
+    fn rollback_helper_removes_an_unchanged_installed_member() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-rollback-ours-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let dest = root.join("dest");
+        std::fs::write(&dest, b"ours").unwrap();
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        remove_installed_member_if_ours(&dest, Some(&meta));
+        assert!(
+            !dest.exists(),
+            "unchanged installed member must be removed on rollback"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_helper_preserves_a_foreign_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-rollback-foreign-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let installed = root.join("installed");
+        std::fs::write(&installed, b"installed").unwrap();
+        let meta = std::fs::symlink_metadata(&installed).unwrap();
+
+        let dest = root.join("dest");
+        std::fs::write(&dest, b"foreign").unwrap();
+        // ensure dest is a different inode than the installed identity
+        let dest_meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(
+            !same_staged_identity(&meta, &dest_meta),
+            "test setup must produce a different inode for the foreign replacement"
+        );
+
+        remove_installed_member_if_ours(&dest, Some(&meta));
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"foreign",
+            "foreign replacement must be preserved byte-identical"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_mistyped_subcommand_is_an_error_not_an_execution() {
         let parsed = Cli::try_parse_from(["neurostrata-mcp", "lsit"]);
         assert!(
@@ -9180,6 +9231,25 @@ fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -
     }
 }
 
+/// Remove a committed member during rollback only when the dest still has the
+/// same inode identity as the staged file this restore installed. A foreign or
+/// replaced file is left untouched.
+fn remove_installed_member_if_ours(
+    dest: &std::path::Path,
+    identity: Option<&std::fs::Metadata>,
+) {
+    let ours = identity
+        .map(|id| {
+            std::fs::symlink_metadata(dest)
+                .map(|now| same_staged_identity(id, &now))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if ours {
+        let _ = std::fs::remove_file(dest);
+    }
+}
+
 /// Copy a snapshot's files into place for a restore: the store file, its
 /// WAL under the role the snapshot recorded, the checkpoint shadow and its
 /// pinned marker, and the store-state sidecar. Extracted from the Restore arm
@@ -9487,7 +9557,10 @@ fn copy_snapshot_into_place_verified(
     let rollback = |committed: usize| {
         // Remove any target files created by a partial commit.
         for member in staged.iter().take(committed) {
-            let _ = std::fs::remove_file(&member.dest);
+            remove_installed_member_if_ours(
+                &member.dest,
+                member.verified.as_ref().map(|(_, m)| m),
+            );
         }
         // Restore stashed companions, if any.
         for (prev, dest) in &stashed {
