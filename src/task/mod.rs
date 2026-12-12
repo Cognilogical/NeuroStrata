@@ -2240,7 +2240,7 @@ const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already
 
 /// Leaves out of a task_get `reply` each related ruling the session's context
 /// already holds, names them in `related_rulings_already_delivered`
-/// (`{task_id, at}`), and returns the ledger keys to record once the reply is
+/// (`{task_id, task_status, at}`), and returns the ledger keys to record once the reply is
 /// built. A ruling counts as held by the note text the agent reads.
 fn leave_out_delivered_rulings(
     reply: &mut Value,
@@ -2274,7 +2274,8 @@ fn leave_out_delivered_rulings(
         reply["related_rulings"] = sent.into_iter().map(|(r, _)| r.clone()).collect();
         reply["related_rulings_already_delivered"] = left_out
             .into_iter()
-            .map(|(r, _)| json!({ "task_id": r["task_id"], "at": r["at"] }))
+            // The status is sent each time: it can change after the ruling was.
+            .map(|(r, _)| json!({ "task_id": r["task_id"], "task_status": r["task_status"], "at": r["at"] }))
             .collect();
         reply["related_rulings_already_delivered_note"] = json!(RULINGS_ALREADY_DELIVERED_NOTE);
     }
@@ -19792,6 +19793,7 @@ exit 0
         assert!(note.unwrap().contains("include_history: true"), "{again}");
         let held = &again["related_rulings_already_delivered"];
         assert_eq!(held[0]["task_id"], json!(a), "{again}");
+        assert_eq!(held[0]["task_status"], json!("open"), "{again}");
         assert!(held[0]["at"].is_string(), "{again}");
 
         // Another note with the same timestamp is another ruling.
