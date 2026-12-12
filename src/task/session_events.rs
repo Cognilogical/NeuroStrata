@@ -1204,7 +1204,11 @@ mod tests {
         // An ended session has nothing left out, even when a later session
         // passes its id by mistake; a resume takes it up where it was.
         let ended = DeliveredLedger::default();
-        let opens = |l: &DeliveredLedger| l.open_reply(&json!({"session_id": "s1"}), NS).is_some();
+        let opens = |l: &DeliveredLedger| {
+            l.open_reply(&json!({"session_id": "s1"}), NS)
+                .unwrap()
+                .is_some()
+        };
         begin_recall_epoch(&report("start", Some("startup")), NS, &ended);
         ended.mark_delivered(&scope, &keys);
         assert!(opens(&ended));

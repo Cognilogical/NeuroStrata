@@ -8606,10 +8606,16 @@ pub async fn task_get_with_delivery(
     if let Err(e) = crate::domain::validate_id(&id) {
         return e.to_string();
     }
-    // Before the first store read, so a clear or compact during any of them
-    // ends this epoch. A scope folds case, so the raw name finds it.
-    let reply_scope = delivered.open_reply(&args, namespace);
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    // Before the first store read that feeds the reply, so a clear or compact
+    // during it ends this epoch. A scope folds case, so the raw name finds it.
+    let reply_scope = match delivered.open_reply(&args, &namespace) {
+        Ok(v) => v,
+        Err(msg) => {
+            return serde_json::json!({"error":{"type":"invalid_request","message":msg},"content":[]})
+                .to_string()
+        }
+    };
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
         return e.to_string();
     }
@@ -8649,10 +8655,16 @@ pub async fn task_get_with_delivery(
     let _turn = delivered.reply_turn();
     let keys = reply_scope
         .as_ref()
-        .map(|(scope, _)| leave_out_delivered_rulings(&mut reply, delivered, scope));
+        .map(|rc| leave_out_delivered_rulings(&mut reply, delivered, &rc.scope));
     let reply = encode(&reply);
-    if let Some(((scope, epoch), keys)) = reply_scope.zip(keys) {
-        delivered.record(&scope, Some(epoch), None, false, &keys);
+    if let Some((rc, keys)) = reply_scope.zip(keys) {
+        delivered.record(
+            &rc.scope,
+            Some(rc.epoch),
+            rc.request.as_deref(),
+            rc.pending,
+            &keys,
+        );
     }
     reply
 }
