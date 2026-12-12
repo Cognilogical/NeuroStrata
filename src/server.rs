@@ -25373,6 +25373,10 @@ mod tests {
         let second = get_snapshot_with_delivery(args, store, delivered)
             .await
             .expect("second");
+        assert!(
+            second.contains("### Already delivered (4): 2, 3, 4, 5"),
+            "{second}"
+        );
         let body = body_after_already_delivered(&second);
         assert!(body.contains("NOT DEFINITION: the new limit"), "{second}");
     }
