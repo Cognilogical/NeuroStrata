@@ -342,7 +342,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_get_snapshot",
-                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting.",
+                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting. A caller-supplied non-blank session_id scopes once-per-context delivery; optional agent_id gives a subagent its own delivered set. The top-five body rows are sent once per context and backfilled with unseen ranked rows, omitted ids are named in a `### Already delivered (N): ...` line, and a blank or absent session_id stays stateless.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
