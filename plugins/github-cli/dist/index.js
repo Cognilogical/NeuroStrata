@@ -8193,9 +8193,17 @@ export async function handleHookEvent(event) {
         // lookup, so nothing is recorded as sent.
         if (isFileTouchTool(toolNameRaw) && event.recall_dropped !== true) {
             const files = extractFilePaths(toolInput, undefined, toolInputRaw).map((f) => absoluteToolPath(f, asString(event.cwd) ?? process.cwd()));
+            // The daemon scopes a subagent's context by (top-level session, agent):
+            // a parent lifecycle reset must clear its child's ledger. Canonicalize
+            // only the prefetch args; touchSession stays raw for session-event
+            // stamping/guard paths that must keep raw ids.
+            const canonicalTouch = eventSessionId
+                ? callerSession(eventSessionId, touchSession.agentId)
+                : { sessionId: undefined, agentId: touchSession.agentId };
             // The guard may yet deny a mutating call.
             recalls = await prefetchMemoriesForFiles(config.namespace, files, {
-                ...touchSession,
+                sessionId: canonicalTouch.sessionId,
+                ...(canonicalTouch.agentId ? { agentId: canonicalTouch.agentId } : {}),
                 pending: isMutatingTool(toolNameRaw)
             });
         }

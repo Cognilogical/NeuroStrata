@@ -1299,6 +1299,38 @@ describe('handleHookEvent / handleClaudeHookEvent alias', () => {
     }
   })
 
+  it('PreToolUse file-touch prefetch canonicalizes child session to parent', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    try {
+      resetClientForTesting()
+      const ctx = {
+        config: {
+          namespace: 'pref-ns',
+          endpoint: url,
+          bearerToken: 'tok',
+          strictMode: false,
+          requestTimeoutMs: 2000
+        },
+        tool: { hook: async () => {} },
+        hooks: {}
+      }
+      await initialize(ctx)
+      recordSessionParent('ses-child', 'ses-parent')
+      await handleHookEvent({
+        hook_event_name: 'PreToolUse',
+        tool_name: 'read',
+        tool_input: { file_path: 'src/foo.ts' },
+        session_id: 'ses-child'
+      })
+      const plan = counters.contextPlanArgs.at(-1)
+      assert.equal(plan.session_id, 'ses-parent')
+      assert.equal(plan.agent_id, 'ses-child')
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('PreToolUse file-touch with no daemon still allows (fail-soft)', async () => {
     const out = await runWithoutDaemon(async () => {
       return await handleHookEvent({
