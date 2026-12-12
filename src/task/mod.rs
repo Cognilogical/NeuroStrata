@@ -596,7 +596,42 @@ fn truncate_bytes(text: &str, max_bytes: usize) -> String {
     format!("{}...", &text[..end])
 }
 
-/// The latest note on a task's history: where a Breath or handoff note lands.
+/// The note a claim's own move records when nobody supplied one.
+const CLAIM_NOTE: &str = "claim";
+/// The note recorded when a parent's completion opens its follow-up.
+const FOLLOW_UP_ACTIVATED_NOTE: &str = "follow-up activated: its parent completion is done";
+
+/// Whether the daemon wrote this history entry by itself. Entries store no
+/// author kind, so the rows already stored can only be told by the move and
+/// the wording together. `from == to` alone is not enough: an agent's note can
+/// ride on a move. A new automatic note must be added here.
+fn is_automatic_note(entry: &Value, note: &str) -> bool {
+    let moved = |from: &str, to: &str| {
+        entry.get("from").and_then(Value::as_str) == Some(from)
+            && entry.get("to").and_then(Value::as_str) == Some(to)
+    };
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| note.starts_with(p));
+    if moved("open", "in_progress") {
+        return note == CLAIM_NOTE
+            || starts(&[
+                "claim (took over a stale claim by ",
+                "claim (took over a live claim by ",
+            ]);
+    }
+    if moved("in_progress", "open") {
+        return starts(&[
+            "release: session '",
+            "release: the claim by session '",
+            "release: the holder never recorded a session",
+        ]);
+    }
+    note == FOLLOW_UP_ACTIVATED_NOTE
+        || (note.starts_with("renamed: '") && note.contains("' -> '") && note.ends_with('\''))
+        || session_events::is_lifecycle_note(note)
+}
+
+/// The latest note a person or agent wrote on a task's history: where a
+/// Breath or handoff note lands. The daemon's own notes are skipped.
 pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
     payload
         .metadata
@@ -604,14 +639,14 @@ pub fn latest_task_note(payload: &MemoryPayload) -> Option<String> {
         .and_then(|t| t.get("history"))
         .and_then(Value::as_array)
         .and_then(|history| {
-            // Trailing history entries with no `note` field or blank notes are
-            // skipped so an earlier non-empty note is still found.
+            // Trailing history entries with no `note` field, blank notes and
+            // automatic ones are skipped so an earlier real note is still found.
             history.iter().rev().find_map(|entry| {
                 entry
                     .get("note")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|note| !note.is_empty())
+                    .filter(|note| !note.is_empty() && !is_automatic_note(entry, note))
                     .map(str::to_string)
             })
         })
@@ -966,6 +1001,49 @@ mod session_start_section_tests {
             Some("newer position despite older timestamp")
         );
 
+        // The daemon's own notes are not a handoff, whatever state move or
+        // lifecycle report wrote them; an agent's note on a move is.
+        let automatic = [
+            json!({ "from": "open", "to": "in_progress", "note": "claim" }),
+            json!({ "from": "in_progress", "to": "open", "note": "release: session 'ses_a' went stale after 60 minutes" }),
+            json!({ "from": "in_progress", "to": "open", "note": "release: session 'ses_a' was taken over by session 'ses_b': it is gone" }),
+            json!({ "from": "in_progress", "to": "open", "note": "release: the claim by session 'ses_a' had ended" }),
+            json!({ "from": "in_progress", "to": "open", "note": "release: the holder never recorded a session" }),
+            json!({ "from": "open", "to": "in_progress", "note": "claim (took over a stale claim by agent-a)" }),
+            json!({ "from": "open", "to": "in_progress", "note": "claim (took over a live claim by agent-a: it is gone)" }),
+            json!({ "from": "blocked", "to": "open", "note": FOLLOW_UP_ACTIVATED_NOTE }),
+            json!({ "from": "in_progress", "to": "in_progress", "note": "renamed: 'old title' -> 'new title'" }),
+            json!({ "from": "in_progress", "to": "in_progress", "note": "handoff (compact, 2026-12-08T10:00:00Z): status in_progress." }),
+            json!({ "from": "in_progress", "to": "in_progress", "note": "session ses_a replaced by ses_c (clear)" }),
+        ];
+        for entry in &automatic {
+            assert_eq!(
+                latest_task_note(&task_with_history(json!([entry]))),
+                None,
+                "{entry}"
+            );
+        }
+        let mut history = vec![
+            json!({ "from": "open", "to": "in_progress", "note": "Next: run the parser tests" }),
+        ];
+        history.extend(automatic);
+        assert_eq!(
+            latest_task_note(&task_with_history(json!(history))).as_deref(),
+            Some("Next: run the parser tests")
+        );
+        for note in [
+            "claim the release slot, then tag",
+            "handoff (see below): run the tests",
+            "session notes were replaced by a plan",
+            "renamed: 'parse' -> 'parse_expr' in the parser; next: fix the callers",
+        ] {
+            let history = json!([{ "from": "in_progress", "to": "in_progress", "note": note }]);
+            assert_eq!(
+                latest_task_note(&task_with_history(history)).as_deref(),
+                Some(note)
+            );
+        }
+
         // #638: A task with an empty history array yields None.
         let no_history = task_with_history(json!([]));
         assert_eq!(latest_task_note(&no_history), None);
@@ -1273,7 +1351,7 @@ async fn activate_staged_follow_up(
     };
     if task.status() != Status::Open {
         let ctx = Ctx {
-            reason: "follow-up activated: its parent completion is done".to_string(),
+            reason: FOLLOW_UP_ACTIVATED_NOTE.to_string(),
             extraction_edge_exists: false,
             actor: "system".to_string(),
             session: String::new(),
@@ -2560,20 +2638,6 @@ fn persist_session_file_dropping_stale(
     let mut active: Map<String, Value> = read_session_object(&session_path).unwrap_or_default();
 
     active.insert("namespace".to_string(), json!(namespace));
-    // Named sections within one byte budget: the handoff note first, then the
-    // Golden Rules, whole rules while they fit and the rest by first sentence.
-    let handoff = active_task.and_then(|(_, payload)| latest_task_note(payload));
-    let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), golden_rules);
-    match handoff_note {
-        Some(note) => {
-            active.insert("handoff_note".to_string(), json!(note));
-        }
-        None => {
-            active.remove("handoff_note");
-        }
-    }
-    active.insert("golden_rules".to_string(), json!(golden_strings));
-
     let mut claims = take_session_claims(&mut active);
     // Only an entry that still names the task found stale is dropped: a
     // claim written since then keeps its entry.
@@ -2756,6 +2820,7 @@ fn persist_session_file_dropping_stale(
     }
     put_session_claims(&mut active, claims);
 
+    let mut handoff = None;
     if let Some((tid, payload)) = active_task {
         let task_obj = payload.metadata.get("task");
         let incoming_ts = task_obj
@@ -2781,6 +2846,15 @@ fn persist_session_file_dropping_stale(
             (incoming_ts, existing_ts),
             (Some(incoming), Some(existing)) if incoming < existing
         );
+        // The handoff belongs to the task the top level names.
+        handoff = if demotes_newer {
+            active
+                .get("handoff_note")
+                .and_then(Value::as_str)
+                .map(String::from)
+        } else {
+            latest_task_note(payload)
+        };
         if !demotes_newer {
             active.insert("task_id".to_string(), json!(tid));
             let status = task_obj
@@ -2831,6 +2905,19 @@ fn persist_session_file_dropping_stale(
         }
         active.insert("updated_at".to_string(), json!(machine::timestamp_millis()));
     }
+
+    // Named sections within one byte budget: the handoff note first, then the
+    // Golden Rules, whole rules while they fit and the rest by first sentence.
+    let (handoff_note, golden_strings) = session_start_sections(handoff.as_deref(), golden_rules);
+    match handoff_note {
+        Some(note) => {
+            active.insert("handoff_note".to_string(), json!(note));
+        }
+        None => {
+            active.remove("handoff_note");
+        }
+    }
+    active.insert("golden_rules".to_string(), json!(golden_strings));
 
     if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
         if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
@@ -4349,6 +4436,43 @@ pub(crate) async fn refresh_active_session_file(
         stale_observed_at,
     )
     .await;
+}
+
+/// After a note is saved on `task`: refresh each session file whose top level
+/// names it, so the next session start shows that note. A file that names
+/// another task, or an earlier holder of this one, is left as it is.
+async fn refresh_handoff_after_note(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task: &Task,
+    roots: &[std::path::PathBuf],
+) {
+    let registry_root = registry_project_root(store, namespace).await;
+    let homes = session_home_dirs();
+    let mut seen = HashSet::new();
+    let roots: Vec<&std::path::PathBuf> = roots
+        .iter()
+        .chain(registry_root.as_ref())
+        .filter(|root| seen.insert(root.join(".NeuroStrata")))
+        .filter(|root| {
+            session_root_denied(root, namespace, registry_root.as_deref(), &homes).is_none()
+                && session_root_authorized(root, namespace, registry_root.as_deref(), true)
+        })
+        .filter(|root| {
+            session_file_task_id(root).is_some_and(|(named, session)| {
+                named == task.id && file_names_current_claim(session.as_deref(), task)
+            })
+        })
+        .collect();
+    if roots.is_empty() {
+        return;
+    }
+    let golden = collect_golden_rules(store, namespace, None).await;
+    for root in roots {
+        // Not passed as `claimed`: the refresh re-reads under the lock which
+        // task the file names, so a claim that landed meanwhile keeps its place.
+        refresh_active_session_file(store, root, namespace, &golden, None, None).await;
+    }
 }
 
 /// The per-session entries of the session file at `project_root` whose task
@@ -7414,7 +7538,7 @@ pub async fn task_claim_with_delivery(
     }
     let from = task.status();
     let ctx = Ctx {
-        reason: "claim".to_string(),
+        reason: CLAIM_NOTE.to_string(),
         extraction_edge_exists: false,
         actor: assignee.clone(),
         session: session.clone(),
@@ -8145,6 +8269,8 @@ pub async fn handle_task_update(
                 .await;
             }
         }
+    } else if note.is_some() && task.status() == Status::InProgress {
+        refresh_handoff_after_note(&store, &namespace, &task, &session_roots).await;
     }
     drop(_claim_guard);
     let event_id = arg_str(&args, "event_id")
@@ -22142,6 +22268,136 @@ exit 0
         let file = stored_session(root.path());
         assert!(file.get("sessions").is_none(), "{file}");
         assert!(file.get("task_id").is_none(), "{file}");
+    }
+
+    async fn note_on(store: &Arc<dyn VectorStore>, id: &str, session: &str, note: &str) -> String {
+        let args = json!({ "namespace": "MyProj", "id": id, "session_id": session, "note": note });
+        let reply = handle_task_update(args, emb(), store.clone()).await;
+        assert!(reply.contains("\"appended\""), "note failed: {reply}");
+        reply
+    }
+
+    /// A claim writes its own history note, which must not hide the note the
+    /// last holder left for the next one.
+    #[tokio::test]
+    async fn session_handoff_survives_a_claim_after_a_real_note() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        note_on(&store, &id, "s1", "Next: run the parser tests").await;
+
+        claim_from(&store, &id, "s1", root.path()).await;
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["handoff_note"],
+            json!("Next: run the parser tests"),
+            "{file}"
+        );
+
+        // A stale takeover adds a release and a claim entry of its own.
+        age_claim(&store, &id).await;
+        claim_from(&store, &id, "s2", root.path()).await;
+        let file = stored_session(root.path());
+        assert_eq!(file["session_id"], json!("s2"), "{file}");
+        assert_eq!(
+            file["handoff_note"],
+            json!("Next: run the parser tests"),
+            "{file}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_handoff_is_absent_when_a_task_has_only_automatic_notes() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_from(&store, &id, "s1", root.path()).await;
+        let renamed = handle_task_update(
+            json!({ "namespace": "MyProj", "id": id, "session_id": "s1", "title": "the real work" }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(renamed.contains("renamed: '"), "{renamed}");
+        age_claim(&store, &id).await;
+        claim_from(&store, &id, "s2", root.path()).await;
+
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let history = payload.metadata["task"]["history"].as_array().unwrap();
+        assert_eq!(
+            history.len(),
+            4,
+            "claim, rename, release, claim: {history:?}"
+        );
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(id), "{file}");
+        assert!(file.get("handoff_note").is_none(), "{file}");
+    }
+
+    /// The session-start hook reads the file without asking the daemon, so a
+    /// note saved on the active task must reach it at once. Notes are open to
+    /// every session, so another session's note counts too.
+    #[tokio::test]
+    async fn session_handoff_follows_an_update_note_on_the_active_task() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_from(&store, &id, "s1", root.path()).await;
+
+        note_on(&store, &id, "s1", "Next: write the parser").await;
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["handoff_note"],
+            json!("Next: write the parser"),
+            "{file}"
+        );
+        assert_eq!(file["task_id"], json!(id), "{file}");
+        assert!(
+            file["golden_rules"].is_array(),
+            "the rest of the file stays: {file}"
+        );
+
+        note_on(&store, &id, "s9", "Parser spec moved to docs").await;
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["handoff_note"],
+            json!("Parser spec moved to docs"),
+            "{file}"
+        );
+        assert_eq!(file["session_id"], json!("s1"), "{file}");
+    }
+
+    /// Two sessions share one folder: the file's handoff is the one of the
+    /// task its top level names, whatever the other session does.
+    #[tokio::test]
+    async fn session_handoff_of_another_sessions_task_is_not_overwritten() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        let t1 = create_task(&store, "MyProj", "first session's work", 2).await;
+        let t2 = create_task(&store, "MyProj", "second session's work", 2).await;
+        claim_from(&store, &t1, "s1", root.path()).await;
+        claim_from(&store, &t2, "s2", root.path()).await;
+        note_on(&store, &t2, "s2", "second: next step").await;
+
+        note_on(&store, &t1, "s1", "first: next step").await;
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(t2), "{file}");
+        assert_eq!(file["session_id"], json!("s2"), "{file}");
+        assert_eq!(file["handoff_note"], json!("second: next step"), "{file}");
+
+        // A repeat claim of a task older than the named one keeps it too.
+        edit_task(&store, &t1, |t| {
+            t["updated_at"] = json!("2020-01-01T00:00:00Z")
+        })
+        .await;
+        claim_from(&store, &t1, "s1", root.path()).await;
+        let file = stored_session(root.path());
+        assert_eq!(file["task_id"], json!(t2), "{file}");
+        assert_eq!(file["handoff_note"], json!("second: next step"), "{file}");
     }
 
     /// Blocking a task removes its session's entry, as it clears the
