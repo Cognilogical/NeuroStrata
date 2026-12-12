@@ -179,6 +179,13 @@ fn removed_file_for(kind: WatchEventKind, native: &EventKind, new_path: Option<&
 
 type PendingRenameMap = HashMap<(PathBuf, usize), (PathBuf, tokio::time::Instant)>;
 
+/// Normalize a watched root for identity/comparison. Canonicalize when the
+/// path exists (real watch roots do); fall back to the raw path for synthetic
+/// or already-deleted paths so matching stays best-effort.
+fn normalize_watch_path(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Resolve the watched root that contains `path` (choosing the longest
 /// matching root if nested), or `PathBuf::from("/")` when no watched root
 /// contains it -- including when the set is empty (unit tests that construct
@@ -191,9 +198,11 @@ fn containing_watched_root(path: &Path, watched_roots: &Mutex<HashSet<PathBuf>>)
     let roots = watched_roots
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let normalized = normalize_watch_path(path);
     let mut best: Option<PathBuf> = None;
     for root in roots.iter() {
-        if path.starts_with(root)
+        let matches = normalized.starts_with(root) || path.starts_with(root);
+        if matches
             && best
                 .as_ref()
                 .is_none_or(|b| root.as_os_str().len() > b.as_os_str().len())
@@ -619,17 +628,18 @@ impl WatchEventSource for NotifyEventSource {
             .watched_roots
             .lock()
             .map_err(|_| "watch roots mutex poisoned".to_string())?;
-        roots.insert(root.to_path_buf());
+        roots.insert(normalize_watch_path(root));
         Ok(())
     }
 
     fn unwatch_root(&self, root: &Path) -> Result<(), String> {
+        let normalized = normalize_watch_path(root);
         let watched = {
             let roots = self
                 .watched_roots
                 .lock()
                 .map_err(|_| "watch roots mutex poisoned".to_string())?;
-            roots.contains(root)
+            roots.contains(&normalized) || roots.contains(root)
         };
         if !watched {
             return Ok(());
@@ -647,6 +657,7 @@ impl WatchEventSource for NotifyEventSource {
             .watched_roots
             .lock()
             .map_err(|_| "watch roots mutex poisoned".to_string())?;
+        roots.remove(&normalized);
         roots.remove(root);
         Ok(())
     }
@@ -2096,9 +2107,11 @@ mod tests {
                 .set_tracker(11);
             assert!(translate_native_event(&from, &pending, &roots).is_some());
             let paired = translate_native_event(&to, &pending, &roots).unwrap();
+            let expected_root = containing_watched_root(&new, &roots);
             assert_eq!(paired.kind, WatchEventKind::Rename, "{old:?} -> {new:?}");
             assert_eq!(paired.path, old);
-            assert_eq!(paired.new_path, Some(new));
+            assert_eq!(paired.new_path, Some(new.clone()));
+            assert_eq!(paired.root, expected_root, "{old:?} -> {new:?}");
         }
     }
 

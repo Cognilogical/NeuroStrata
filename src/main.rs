@@ -3633,7 +3633,7 @@ impl ReadSource {
             // generation set, so it must not fail on that extra field (A-N2).
             ReadSource::Daemon => {
                 let reply = daemon_list_reply(namespace).await?;
-                Ok(serde_json::from_value(reply["rows"].clone())?)
+                daemon_rows_from_reply(&reply)
             }
         }
     }
@@ -3651,7 +3651,7 @@ impl ReadSource {
             }
             ReadSource::Daemon => {
                 let reply = daemon_list_reply(namespace).await?;
-                let rows: Vec<SearchResult> = serde_json::from_value(reply["rows"].clone())?;
+                let rows = daemon_rows_from_reply(&reply)?;
                 let active = pinned_generations_from_daemon_list(namespace, &reply)?;
                 Ok((rows, active))
             }
@@ -3671,6 +3671,11 @@ async fn daemon_list_reply(namespace: &str) -> anyhow::Result<serde_json::Value>
         anyhow::bail!("daemon /cli/read returned HTTP {}", res.status());
     }
     Ok(res.json().await?)
+}
+
+fn daemon_rows_from_reply(reply: &serde_json::Value) -> anyhow::Result<Vec<SearchResult>> {
+    serde_json::from_value(reply["rows"].clone())
+        .map_err(|e| anyhow::anyhow!("daemon /cli/read list rows could not be parsed: {e}"))
 }
 
 /// Read the pinned generation set out of a daemon `list` reply.
@@ -3882,16 +3887,6 @@ async fn run_learn_train(version: &str) -> anyhow::Result<()> {
     )?;
 
     // Mirror promoted bundle to serving location so `learn train` (and serving) loads the correct bundle.
-    let _root_model = paths
-        .root_dir()
-        .join("artifacts")
-        .join("laya-bundle")
-        .join("model.onnx");
-    let _root_manifest = paths
-        .root_dir()
-        .join("artifacts")
-        .join("laya-bundle")
-        .join("manifest.json");
     let _ = std::fs::create_dir_all(paths.root_dir().join("artifacts").join("laya-bundle"));
     if manifest.active_version.is_some() {
         // Copy active bundle files to serving location for live access.
@@ -4050,6 +4045,7 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
         println!("No namespaces differ only by case.\n");
     }
 
+    let mut skipped = 0usize;
     for ns in &namespaces {
         // Pinning needs the live generation set. If it cannot be read (or a
         // stale daemon does not send it), skip this namespace rather than
@@ -4058,7 +4054,8 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
         let (memories, active_generations) = match read.list_with_active_generations(ns).await {
             Ok(pair) => pair,
             Err(e) => {
-                eprintln!("doctor skipped '{ns}': cannot pin its live generation set: {e}");
+                skipped += 1;
+                eprintln!("doctor skipped '{ns}': cannot list/pin live generation set: {e}");
                 continue;
             }
         };
@@ -4067,7 +4064,7 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             &memories,
             &active_generations,
         );
-        let resolvable = targets.raw_declared_targets;
+        let raw_declared = targets.raw_declared_targets;
         let missing = targets.orphaned_targets;
         let mut never_read = 0;
         let mut ingested = 0;
@@ -4120,9 +4117,9 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
         println!(
             "  [{}] declared targets that need the older absolute form resolved: {}",
             ns,
-            resolvable.len()
+            raw_declared.len()
         );
-        for target in resolvable.iter().take(3) {
+        for target in raw_declared.iter().take(3) {
             println!("    {}", target);
         }
         println!(
@@ -4160,6 +4157,10 @@ async fn run_doctor(read: &ReadSource, scope: Option<&str>) -> anyhow::Result<()
             }
         }
         println!();
+    }
+
+    if skipped > 0 {
+        eprintln!("doctor: skipped {skipped} namespace(s); results are incomplete.");
     }
 
     Ok(())
