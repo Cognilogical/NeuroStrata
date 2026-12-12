@@ -716,10 +716,28 @@ mod tests {
         let embedder: Arc<dyn Embedder> = Arc::new(StubEmbedder);
         let evaluator = Arc::new(SemanticEvaluator::new(store.clone(), embedder, "guard"));
         let mut handles = Vec::new();
-        for _ in 0..25 {
+        for slot in 0..25u32 {
             let evaluator = evaluator.clone();
             handles.push(tokio::spawn(async move {
-                evaluator.increment_hit_count("rule-concurrent").await
+                // Retry only the typed pre-dispatch StoreBusy condition. The write-queue
+                // wait timed out before any statement ran (dispatched=false), so no
+                // increment was applied and re-reading + re-applying is exactly one
+                // count. The backoff is offset per task so the 25 writers do not retry
+                // in lockstep. Any other error, or exhausting the budget, still fails
+                // loudly.
+                let mut attempts = 0u32;
+                loop {
+                    attempts += 1;
+                    match evaluator.increment_hit_count("rule-concurrent").await {
+                        Ok(()) => return Ok::<(), anyhow::Error>(()),
+                        Err(err) if attempts < 16 && crate::store::ladybug::is_store_busy(&err) => {
+                            let backoff_ms =
+                                u64::from((attempts * 10).min(100)) + u64::from(slot) * 3;
+                            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
             }));
         }
         for handle in handles {
