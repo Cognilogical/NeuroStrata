@@ -5210,6 +5210,50 @@ const CONTEXT_MEMORY_LISTS: [&str; 4] = [
 /// create or on the claim that takes the task.
 const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
 
+/// One memory row as [`trimmed_graph_context`] sends it.
+fn slim_row(row: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in [
+        "id",
+        "memory_type",
+        "location",
+        "snippet",
+        "deprecation_banner",
+        "not_definition",
+    ] {
+        if let Some(v) = row.get(key) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+    let metadata = row.get("metadata");
+    if let Some(symbol) = metadata
+        .and_then(|m| m.get("symbol"))
+        .filter(|v| v.is_string())
+    {
+        out.insert("symbol".to_string(), symbol.clone());
+    }
+    let refs: Vec<Value> = metadata
+        .and_then(|m| m.get("refs"))
+        .and_then(Value::as_array)
+        .map(|refs| {
+            // Only file and symbol, and only a ref that has both: a ref
+            // can also carry lines and a source_context, which are
+            // details, not the name.
+            refs.iter()
+                .filter(|r| {
+                    r.get("file").is_some_and(Value::is_string)
+                        && r.get("symbol").is_some_and(Value::is_string)
+                })
+                .map(|r| json!({ "file": r.get("file"), "symbol": r.get("symbol") }))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !refs.is_empty() {
+        out.insert("refs".to_string(), Value::Array(refs));
+    }
+    Value::Object(out)
+}
+
 /// The context `task_claim` and `task_create` answer with by default: the
 /// same keys, each memory row cut to id, type, location and snippet (plus a
 /// deprecation or not-definition banner when the row has one), and, when
@@ -5222,54 +5266,12 @@ const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet. One memory's 
 /// context. The prompt block returned as `subagent_prompt_injection` is the
 /// same either way.
 fn trimmed_graph_context(context: &Value) -> Value {
-    fn slim(row: &Value) -> Value {
-        let mut out = serde_json::Map::new();
-        for key in [
-            "id",
-            "memory_type",
-            "location",
-            "snippet",
-            "deprecation_banner",
-            "not_definition",
-        ] {
-            if let Some(v) = row.get(key) {
-                out.insert(key.to_string(), v.clone());
-            }
-        }
-        let metadata = row.get("metadata");
-        if let Some(symbol) = metadata
-            .and_then(|m| m.get("symbol"))
-            .filter(|v| v.is_string())
-        {
-            out.insert("symbol".to_string(), symbol.clone());
-        }
-        let refs: Vec<Value> = metadata
-            .and_then(|m| m.get("refs"))
-            .and_then(Value::as_array)
-            .map(|refs| {
-                // Only file and symbol, and only a ref that has both: a ref
-                // can also carry lines and a source_context, which are
-                // details, not the name.
-                refs.iter()
-                    .filter(|r| {
-                        r.get("file").is_some_and(Value::is_string)
-                            && r.get("symbol").is_some_and(Value::is_string)
-                    })
-                    .map(|r| json!({ "file": r.get("file"), "symbol": r.get("symbol") }))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !refs.is_empty() {
-            out.insert("refs".to_string(), Value::Array(refs));
-        }
-        Value::Object(out)
-    }
     let mut out = context.clone();
     if let Some(obj) = out.as_object_mut() {
         let mut trimmed = false;
         for key in CONTEXT_MEMORY_LISTS {
             if let Some(rows) = obj.get(key).and_then(Value::as_array) {
-                let slimmed: Vec<Value> = rows.iter().map(slim).collect();
+                let slimmed: Vec<Value> = rows.iter().map(slim_row).collect();
                 trimmed |= slimmed != *rows;
                 obj.insert(key.to_string(), Value::Array(slimmed));
             }
@@ -5286,9 +5288,9 @@ fn trimmed_graph_context(context: &Value) -> Value {
 /// session's context already holds, names their ids in `already_delivered`,
 /// and returns the ledger keys to record once the reply is built.
 ///
-/// A row counts as held when the text the agent reads (`snippet`) was sent.
-/// A full row (`include_metadata: true`) counts only when it was sent with
-/// the same metadata, so a short row sent earlier does not hold it back.
+/// A row counts as held when the same row was sent: a short one by every
+/// field it shows, a full one (`include_metadata: true`) by its metadata too,
+/// so a short row sent earlier does not hold it back.
 fn leave_out_delivered(
     context: &mut Value,
     full_rows: bool,
@@ -5307,7 +5309,7 @@ fn leave_out_delivered(
             content: if full_rows {
                 full_row_text(row)
             } else {
-                field(row, "snippet")
+                short_row_text(row)
             },
         })
         .collect();
@@ -5318,10 +5320,10 @@ fn leave_out_delivered(
         if let Some(rows) = context[list].as_array_mut() {
             rows.retain(|row| !held.contains(&field(row, "id").as_str()));
             if full_rows {
-                // A full row also delivers the text a short row carries.
+                // A full row also delivers what a short row shows.
                 keys.extend(
                     rows.iter()
-                        .map(|row| delivery_key(&field(row, "id"), &field(row, "snippet"))),
+                        .map(|row| delivery_key(&field(row, "id"), &short_row_text(row))),
                 );
             }
         }
@@ -5332,18 +5334,19 @@ fn leave_out_delivered(
     keys
 }
 
-/// What a full row is keyed on: its text and metadata, whatever the key
-/// order, without `access_count`, which every read changes.
+/// What a short row is keyed on: every field it shows.
+fn short_row_text(row: &Value) -> String {
+    crate::did::canonicalize_json_value(&slim_row(row)).to_string()
+}
+
+/// What a full row is keyed on: the short row and its metadata, whatever the
+/// key order, without `access_count`, which every read changes.
 fn full_row_text(row: &Value) -> String {
     let mut metadata = row["metadata"].clone();
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("access_count");
     }
-    json!([
-        row["snippet"],
-        crate::did::canonicalize_json_value(&metadata)
-    ])
-    .to_string()
+    crate::did::canonicalize_json_value(&json!([slim_row(row), metadata])).to_string()
 }
 
 /// Full rows only when the caller passes `include_metadata: true`.
@@ -29860,6 +29863,14 @@ exit 0
         store
     }
 
+    /// A ledger that heard session `s1` start.
+    fn started_ledger() -> crate::context::delivered::DeliveredLedger {
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        ledger
+    }
+
     /// Creates a task, or claims `claim` when given; returns the whole reply.
     async fn once_call(
         store: &Arc<dyn VectorStore>,
@@ -29903,7 +29914,7 @@ exit 0
     #[tokio::test]
     async fn a_claim_leaves_out_what_the_create_sent() {
         let store = once_store().await;
-        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let ledger = started_ledger();
         let main = json!({"session_id": "s1"});
         let created = once_call(&store, &ledger, None, main.clone()).await;
         assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
@@ -29937,15 +29948,51 @@ exit 0
     }
 
     #[tokio::test]
-    async fn a_create_without_a_session_or_stateless_sends_everything() {
+    async fn a_reply_without_a_reported_session_sends_everything() {
         let store = once_store().await;
-        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let ledger = started_ledger();
         let stateless = json!({"session_id": "s1", "stateless": true});
-        for args in [json!({}), json!({}), stateless, json!({"session_id": "s1"})] {
+        // No start, clear or compact was ever reported for `label`.
+        let label = json!({"session_id": "label"});
+        for args in [
+            json!({}),
+            json!({}),
+            stateless,
+            label.clone(),
+            label,
+            json!({"session_id": "s1"}),
+        ] {
             let reply = once_call(&store, &ledger, None, args).await;
             assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
             let ctx = &reply["auto_retrieved_context"];
             assert!(ctx.get("already_delivered").is_none(), "{ctx}");
+        }
+    }
+
+    /// A row is sent again when a field the agent reads changed, the text
+    /// unchanged.
+    #[tokio::test]
+    async fn a_deprecated_or_moved_memory_is_sent_again() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        once_call(&store, &ledger, None, main.clone()).await;
+        let read = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
+        let (vector, mut row) = read;
+        row.location = "src/moved.rs".to_string();
+        let moved = row.clone();
+        row.metadata["refs"] = json!([{"file": "src/moved.rs", "symbol": "run"}]);
+        let renamed = row.clone();
+        row.metadata["deprecation"] = json!({"status": "deprecated", "reason": "replaced"});
+        for changed in [moved, renamed, row] {
+            store
+                .upsert("OnceNs", "fact-1", vector.clone(), changed)
+                .await
+                .unwrap();
+            let reply = once_call(&store, &ledger, None, main.clone()).await;
+            assert_eq!(sent_and_held(&reply), (vec!["fact-1"], vec!["rule-1"]));
+            let reply = once_call(&store, &ledger, None, main.clone()).await;
+            assert_eq!(sent_and_held(&reply), (vec![], BOTH.to_vec()));
         }
     }
 
@@ -29954,7 +30001,7 @@ exit 0
     #[tokio::test]
     async fn a_full_row_is_sent_once_per_metadata() {
         let store = once_store().await;
-        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let ledger = started_ledger();
         let short = json!({"session_id": "s1"});
         let full = json!({"session_id": "s1", "include_metadata": true});
         once_call(&store, &ledger, None, short.clone()).await;

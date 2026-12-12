@@ -145,6 +145,9 @@ struct ScopeState {
     delivered: HashMap<String, HashSet<Option<String>>>,
     requests: HashMap<String, (Request, Instant)>,
     last_used: Option<Instant>,
+    /// A lifecycle report named this session, so the daemon hears when its
+    /// context is emptied. Kept across epochs, dropped with the scope.
+    reported: bool,
 }
 
 impl ScopeState {
@@ -379,7 +382,9 @@ impl DeliveredLedger {
 
     /// [`Self::begin_epoch`] for `scope` and every other scope of its
     /// session (its subagents): a lifecycle report names no agent, and a
-    /// subagent context reset in step costs only a second copy.
+    /// subagent context reset in step costs only a second copy. Only a
+    /// lifecycle report calls it: it marks the session as reported, which
+    /// [`Self::open_reply`] asks for.
     pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         let mut inner = self.lock();
         let siblings: Vec<SessionScope> = inner
@@ -395,12 +400,16 @@ impl DeliveredLedger {
         for s in &siblings {
             inner.begin(s, start);
         }
-        inner.begin(scope, start)
+        let epoch = inner.begin(scope, start);
+        inner.touch(scope).reported = true;
+        epoch
     }
 
     /// The scope a tool reply is planned in, and its epoch, from the call's
-    /// `session_id` and `agent_id`. `None` without a session id or with
-    /// `stateless: true`: the reply leaves nothing out and records nothing.
+    /// `session_id` and `agent_id`. `None` without a session id, with
+    /// `stateless: true`, or when no lifecycle report has named the session
+    /// (its client may never say that a context was emptied): the reply then
+    /// leaves nothing out and records nothing.
     /// Call it when the request begins and pass the epoch to [`Self::record`]:
     /// a clear or compact in between then records nothing.
     pub fn open_reply(
@@ -413,6 +422,10 @@ impl DeliveredLedger {
             return None;
         }
         let session = caller_session_id(arg_str(args, "session_id"))?;
+        let parent = SessionScope::new(namespace, &session, None);
+        if !self.lock().scopes.get(&parent).is_some_and(|s| s.reported) {
+            return None;
+        }
         let agent = caller_session_id(arg_str(args, "agent_id"));
         let scope = SessionScope::new(namespace, &session, agent.as_deref());
         let epoch = self.begin_epoch(&scope, EpochStart::Resume);
@@ -592,9 +605,13 @@ mod tests {
     }
 
     #[test]
-    fn open_reply_needs_a_session_and_keeps_a_subagent_apart() {
-        let l = DeliveredLedger::new(8);
+    fn open_reply_needs_a_reported_session_and_keeps_a_subagent_apart() {
+        let l = DeliveredLedger::new(2);
         let open = |args: serde_json::Value| l.open_reply(&args, "ns");
+        // A file touch or a snapshot opens a scope but reports nothing.
+        l.begin_epoch(&scope("s1", None), EpochStart::Resume);
+        assert!(open(serde_json::json!({"session_id": "s1"})).is_none());
+        l.begin_session_epoch(&scope("s1", None), EpochStart::Resume);
         for args in [
             serde_json::json!({}),
             serde_json::json!({"session_id": "  "}),
@@ -606,6 +623,12 @@ mod tests {
         assert_eq!((&main, epoch), (&scope("s1", None), 1));
         let (sub, _) = open(serde_json::json!({"session_id": "s1", "agent_id": "a1"})).unwrap();
         assert_eq!(sub, scope("s1", Some("a1")));
+        // A clear keeps the report; an evicted scope loses it.
+        l.begin_epoch(&main, EpochStart::Clear);
+        assert!(open(serde_json::json!({"session_id": "s1"})).is_some());
+        l.begin_epoch(&scope("s2", None), EpochStart::Resume);
+        l.begin_epoch(&scope("s3", None), EpochStart::Resume);
+        assert!(open(serde_json::json!({"session_id": "s1"})).is_none());
     }
 
     #[test]
