@@ -19748,6 +19748,8 @@ exit 0
         let b = create_related_task(&store, "task b", label).await;
         add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
         let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
         let read = |extra: Value| {
             let (store, ledger) = (store.clone(), ledger.clone());
             let mut args = json!({ "id": b, "namespace": "MyProj" });
@@ -19763,6 +19765,9 @@ exit 0
         for whole in [
             json!({}),
             json!({ "session_id": "s1", "stateless": true }),
+            // No start, clear or compact was ever reported for `label`.
+            json!({ "session_id": "label" }),
+            json!({ "session_id": "label" }),
             main.clone(),
             json!({ "session_id": "s1", "agent_id": "sub-1" }),
         ] {
@@ -19786,7 +19791,6 @@ exit 0
         let reply = read(main.clone()).await;
         assert_eq!(ruling_notes(&reply), [twin["note"].as_str().unwrap()]);
 
-        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
         ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Compact);
         assert_eq!(ruling_notes(&read(main).await).len(), 2);
     }
