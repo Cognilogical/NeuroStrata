@@ -5525,6 +5525,7 @@ mod tests {
         )));
         all_inferred_are_certified(&out);
     }
+    #[test]
     fn post_pass_limit_truncates_instead_of_error() {
         // #686/#718: a post-pass limit hit must truncate to the in-budget
         // certified prefix, not fail the whole materialization and not silently

@@ -229,15 +229,18 @@ pub fn below_root<'a>(path: &'a Path, root: &Path) -> Option<std::borrow::Cow<'a
     if let Ok(rest) = path.strip_prefix(root) {
         return Some(std::borrow::Cow::Borrowed(rest));
     }
-    // Stage 2 (Windows): the lexical remainder is already in the host's
+    // Stage 3 (Windows): the lexical remainder is already in the host's
     // separator form, so no host round-trip is needed.
     if cfg!(windows) {
         return Some(std::borrow::Cow::Owned(PathBuf::from(rel)));
     }
-    // Stage 3 (non-Windows): the root may have been spelled with `..`
+    // Stage 4 (non-Windows): the root may have been spelled with `..`
     // (`repo/src/..`), which only the host's own component collapse can line
-    // up. The lexical gate above already proved containment, so this cannot
-    // escape the root; it only recovers the relative part.
+    // up. The lexical gate above already proved containment. This fallback
+    // still cannot escape: both sides are collapsed before `strip_prefix`,
+    // which succeeds only on a component-wise prefix and returns `None`
+    // otherwise -- it never yields a `..`-bearing remainder. It only
+    // recovers the relative part.
     collapse_host_components(path)
         .strip_prefix(collapse_host_components(root))
         .ok()
