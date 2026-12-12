@@ -4720,6 +4720,107 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_restores_the_only_copy_of_a_stashed_companion() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-stash-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy-wal").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(reclaimed, "dead stage with sole-copy stash must be reclaimed");
+        assert!(!stage.exists(), "stage dir must be removed after recovery");
+        let wal = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(".wal");
+            std::path::PathBuf::from(os)
+        };
+        assert_eq!(
+            std::fs::read(&wal).unwrap(),
+            b"only-copy-wal",
+            "the only copy of the stashed companion must be restored to its dest"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_refuses_when_companion_dest_is_occupied() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-stash-occupied-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy-wal").unwrap();
+
+        let wal = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(".wal");
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&wal, b"newer-wal").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(
+            !reclaimed,
+            "must not reclaim when a companion dest already exists"
+        );
+        assert!(stage.exists(), "stage dir must remain for manual recovery");
+        assert_eq!(
+            std::fs::read(stage.join("stash-0")).unwrap(),
+            b"only-copy-wal",
+            "stash bytes must remain intact"
+        );
+        assert_eq!(
+            std::fs::read(&wal).unwrap(),
+            b"newer-wal",
+            "existing dest must not be overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_refuses_an_unknown_stash_index() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-stash-badidx-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-99"), b"unknown").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(
+            !reclaimed,
+            "must not reclaim when stash index is out of range"
+        );
+        assert!(stage.exists(), "stage dir must remain intact");
+        assert_eq!(
+            std::fs::read(stage.join("stash-99")).unwrap(),
+            b"unknown",
+            "unknown stash must not be deleted"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_mistyped_subcommand_is_an_error_not_an_execution() {
         let parsed = Cli::try_parse_from(["neurostrata-mcp", "lsit"]);
@@ -8780,6 +8881,16 @@ fn stage_snapshot_member(from: &std::path::Path, stage: &std::path::Path) -> std
 /// never removed.
 const RESTORE_STAGE_MARKER: &str = "creator-pid";
 
+/// Companion suffixes stashed/restored as a group. Index is the stash slot
+/// (`stash-<index>`) used by the stage-dir scheme; order must stay stable.
+const RESTORE_COMPANION_SUFFIXES: [&str; 5] = [
+    ".wal",
+    ".wal.checkpoint",
+    ".store-state.json",
+    ".shadow",
+    ".pinned.tmp",
+];
+
 /// Prefix shared by every staging directory for a target: `.<name>.restore-`.
 /// A sweep matches on it, so a dead restore's leftover is findable even though
 /// the rest of the name (pid + random nonce) is not predictable.
@@ -8788,6 +8899,39 @@ fn restore_stage_prefix(target_name: &std::ffi::OsStr) -> std::ffi::OsString {
     prefix.push(target_name);
     prefix.push(".restore-");
     prefix
+}
+
+/// Recover the target file name from a stage dir named
+/// `.<target>.restore-<pid>-<nonce>`. Uses encoded bytes so non-UTF-8 target
+/// names survive (J-6).
+fn restore_stage_target_name(stage_dir: &std::path::Path) -> Option<std::ffi::OsString> {
+    let name = stage_dir.file_name()?;
+    let bytes = name.as_encoded_bytes();
+    if !bytes.starts_with(b".") {
+        return None;
+    }
+    let needle = b".restore-";
+    let rel = bytes[1..]
+        .windows(needle.len())
+        .rposition(|w| w == needle)
+        .map(|p| p + 1)?;
+    if rel <= 1 {
+        return None;
+    }
+    let target = &bytes[1..rel];
+    if target.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(target).to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        // Fallback: best-effort UTF-8; non-Unix does not use the reclaim path.
+        Some(std::ffi::OsString::from(String::from_utf8_lossy(target).into_owned()))
+    }
 }
 
 /// Whether `pid` names a live process. On Linux `/proc/<pid>` is
@@ -8842,19 +8986,65 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
     if pid == std::process::id() || process_is_alive(pid) {
         return Ok(false);
     }
+    let mut stash_indices: Vec<usize> = Vec::new();
     for entry in std::fs::read_dir(stage_dir)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            return Ok(false);
-        }
         let name = entry.file_name();
-        let ours = name == std::ffi::OsStr::new(RESTORE_STAGE_MARKER)
-            || name.to_string_lossy().starts_with("member-")
-            || name.to_string_lossy().starts_with("stash-");
-        if !ours {
+        let ftype = entry.file_type()?;
+        if name == std::ffi::OsStr::new(RESTORE_STAGE_MARKER) {
+            if !ftype.is_file() {
+                return Ok(false);
+            }
+            continue;
+        }
+        let name_lossy = name.to_string_lossy();
+        if let Some(rest) = name_lossy.strip_prefix("member-") {
+            if !ftype.is_file() || rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return Ok(false);
+            }
+            continue;
+        }
+        if let Some(rest) = name_lossy.strip_prefix("stash-") {
+            if !(ftype.is_file() || ftype.is_symlink()) {
+                return Ok(false);
+            }
+            let Ok(index) = rest.parse::<usize>() else {
+                return Ok(false);
+            };
+            if index >= RESTORE_COMPANION_SUFFIXES.len() || stash_indices.contains(&index) {
+                return Ok(false);
+            }
+            stash_indices.push(index);
+            continue;
+        }
+        return Ok(false);
+    }
+
+    if !stash_indices.is_empty() {
+        let Some(target_name) = restore_stage_target_name(stage_dir) else {
             return Ok(false);
+        };
+        let Some(parent) = stage_dir.parent() else {
+            return Ok(false);
+        };
+        let target = parent.join(&target_name);
+        stash_indices.sort_unstable();
+        for index in &stash_indices {
+            let mut dest_os = target.as_os_str().to_os_string();
+            dest_os.push(RESTORE_COMPANION_SUFFIXES[*index]);
+            let dest = std::path::PathBuf::from(dest_os);
+            match std::fs::symlink_metadata(&dest) {
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Ok(false),
+            }
+            let stash = stage_dir.join(format!("stash-{index}"));
+            if std::fs::rename(&stash, &dest).is_err() {
+                return Ok(false);
+            }
         }
     }
+
     std::fs::remove_dir_all(stage_dir)?;
     Ok(true)
 }
@@ -9132,18 +9322,10 @@ fn copy_snapshot_into_place_verified(
     // Every companion name the target could hold, whether or not this
     // snapshot produces it: stale siblings of the wrong role, or from an
     // older store, must not survive the commit.
-    let companion_suffixes = [
-        ".wal",
-        ".wal.checkpoint",
-        ".store-state.json",
-        ".shadow",
-        ".pinned.tmp",
-    ];
-
     // Step A0: refuse a directory at any companion path BEFORE touching
     // anything. remove_file/rename cannot succeed there, so the commit would
     // fail partway and leave the target half-committed.
-    for suffix in companion_suffixes {
+    for suffix in RESTORE_COMPANION_SUFFIXES {
         let path = appended(target, suffix);
         if path.is_dir() {
             return Err(anyhow::anyhow!(
@@ -9279,7 +9461,7 @@ fn copy_snapshot_into_place_verified(
     // rollback, and a crash leaves it where the next restore's sweep can
     // reclaim it (J-2).
     let mut stashed: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    for (index, suffix) in companion_suffixes.iter().enumerate() {
+    for (index, suffix) in RESTORE_COMPANION_SUFFIXES.iter().enumerate() {
         let path = appended(target, suffix);
         // symlink_metadata, not exists: a dangling symlink companion is an
         // entry to move aside too, and rename moves the link, not its target.
