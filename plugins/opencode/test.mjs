@@ -774,7 +774,7 @@ function writeOpenCodeWorkingSetParent(
   )
 }
 
-test('working-set GC replaces eligible execute.after text exactly once', async () => {
+test('working-set GC shortens only an exact execute.after repeat, once per event', async () => {
   const root = canonicalTempDir('ns-opencode-ws-after-')
   try {
     writeOpenCodeWorkingSetParent(root)
@@ -788,6 +788,15 @@ test('working-set GC replaces eligible execute.after text exactly once', async (
       args: { path: 'src/a.ts' },
       result: { content: raw, output: raw }
     }
+    const first = {
+      ...event,
+      callID: 'call-first',
+      result: { content: raw, output: raw }
+    }
+    await after(first)
+    assert.equal(first.result.content, raw)
+    assert.equal(first.result.output, raw)
+
     await after(event)
     assert.match(event.result.content, /\[NeuroStrata GC Stub ->/)
     assert.equal(event.result.output, event.result.content)
@@ -819,7 +828,7 @@ test('working-set GC replaces eligible execute.after text exactly once', async (
       readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
     ).working_set
     assert.equal(state.tool_output_digests.length, 1)
-    assert.equal(state.tool_output_digests[0].read_count, 1)
+    assert.equal(state.tool_output_digests[0].read_count, 2)
   } finally {
     resetModuleState()
     rmSync(root, { recursive: true, force: true })

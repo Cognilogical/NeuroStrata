@@ -201,7 +201,6 @@ clears in-memory state before reuse.
 | `WORKING_SET_MAX_ACTIVE_SESSION_BYTES` |               `1048576` |
 | `WORKING_SET_STRIDE_MESSAGES`          |                     `8` |
 | `WORKING_SET_HOT_TAIL_MESSAGES`        |                    `12` |
-| `TOOL_GC_INLINE_THRESHOLD_BYTES`       |                  `3072` |
 | `TOOL_GC_HEAD_BYTES`                   |                   `512` |
 | `TOOL_GC_TAIL_BYTES`                   |                   `512` |
 | `TOOL_GC_STUB_MAX_BYTES`               |                   `512` |
@@ -296,8 +295,10 @@ runWorkingSetToolCycle(input: {
   toolInput: unknown,
   rawText: string | null,
   outputIsText: boolean,
+  partialText?: boolean,
   isError: boolean,
-  advanceTurn: boolean
+  advanceTurn: boolean,
+  agentId?: string
 }) -> Promise<{
   replacementText: string | null,
   frame: string,
@@ -757,14 +758,16 @@ The 12-hex digest is SHA-256 over normalized raw UTF-8 output. The stable ID is
 SHA-256 over this exact LF-delimited UTF-8 preimage:
 
 ```text
-project_id\nnamespace\nsession_id\nepoch\ntool_name\npath_key\nsha256
+project_id\nnamespace\nsession_id\nepoch\nagent_id\ntool_name\npath_key\nsha256(input)\nsha256(raw output)
 ```
 
+`agent_id` is empty for the main agent. `input` is the tool input as JSON with
+sorted keys. The raw output is hashed whole and without newline normalization.
+
 `id` is `tool:` followed by the full 64-hex result. Digests are sorted by
-`path_key`, `tool_name`, `sha256`, then `id`. A changed file creates a new digest;
-duplicate detection checks for any retained digest with the same `path_key` in
-the active scope and epoch. Cap eviction forgets old duplicate history but never
-changes heap authority.
+`path_key`, `tool_name`, `sha256`, then `id`. A changed file, another input, or
+another subagent creates a new digest; a repeat is a retained digest with the same
+`id`.
 
 ### 8.5 WorkingSetEdge and 1-Hop/2-Hop Spreading Activation
 
@@ -924,28 +927,30 @@ next reader validates scope and reconstructs on mismatch.
 
 ## 10. Tool Output and Recall Dehydration
 
-### 10.1 `dehydrateToolOutput`
+### 10.1 When a Result Is Shortened
 
-Signature:
+Only read-only inspection output from the existing `READ_FILE_TOOLS`
+classification can be shortened. Mutating results, guard verdicts, errors,
+unknown shapes, and output containing non-text content parts remain intact.
+
+A result goes out whole, whatever its size. It is shortened only when all of
+these hold:
+
+- the same tool call (tool, path, and full input) already returned exactly the
+  same text in the same project, namespace, session, subagent, and epoch;
+- the last delivery of that text was whole; and
+- the shortened text is smaller than the result.
+
+A changed file, another range, and another query are not repeats. The call after
+a shortened one gets the whole text again, so a repeat is always recoverable
+without storing raw output. A result also goes out whole when its call input is
+unknown, when the runner holds only part of it, or when the record could not be
+written.
+
+A shortened result contains:
 
 ```text
-dehydrateToolOutput(rawText, toolName, filePath, governingIds)
-  -> { text, dehydrated, digest? }
-```
-
-Dehydrate only read-only inspection output from the existing `READ_FILE_TOOLS`
-classification. Mutating results, guard verdicts, errors, unknown shapes, and
-output containing non-text content parts remain intact.
-
-Dehydration triggers when either condition holds:
-
-- normalized raw UTF-8 output is greater than `3072` bytes; or
-- the same normalized path was already read in the same project, namespace,
-  session, and epoch.
-
-A dehydrated result contains:
-
-```text
+[NeuroStrata] This exact result was already sent whole in this context, so only its start and end follow; make the same call again to get the whole text.
 [NeuroStrata GC Summary — head]
 <first 512 UTF-8 bytes>
 [NeuroStrata GC Summary — tail]
@@ -954,20 +959,27 @@ A dehydrated result contains:
 ```
 
 Head and tail are cut only at UTF-8 and code-point boundaries. CRLF is normalized
-to LF. Output of at most 1024 bytes uses the complete normalized text as head
-and an empty tail. Aggregate search output uses `path=-`.
+to LF in the head and tail, not in the comparison. Aggregate search output uses
+`path=-`.
 
 ### 10.2 `dehydrateRepeatedReadOutput`
 
-This helper owns same-epoch duplicate detection, digest persistence, and tool
-stub creation. It uses `path_key` and `tool_output_digests`. Every eligible
-inspection read creates or updates a digest and tool stub, including reads whose
-output stays inline; `dehydrated` controls replacement only. A changed file
-receives a new digest but remains a repeated read and is dehydrated.
+This helper owns duplicate detection, digest persistence, and tool stub creation.
+Every eligible inspection read creates or updates a digest and tool stub,
+including reads whose output stays whole; `dehydrated` controls replacement only.
+Reading the record, deciding, and writing happen under the session file lock, and
+`persistWorkingSet` keeps the record that is in the file, so parallel calls do not
+lose each other's entries.
 
-A digest is committed only with a valid tool stub. `read_count` increments on an
-identical retained digest and saturates at `u32::MAX`. If no valid stub fits, the
-output stays unchanged and no duplicate-history digest is committed.
+`read_count` increments on an identical retained digest and saturates at
+`u32::MAX`. An odd count is a whole delivery, an even count a shortened one. If no
+valid stub fits, the output stays unchanged and no digest is committed.
+
+`forgetDeliveredReads` clears a session's digests and tool stubs. It runs at
+session start (startup, resume, clear, compaction), at PreCompact and session
+end, and in OpenCode when the plugin process first sees a session, when the
+message list did not grow since the last model request, and when the folded part
+of the history changes.
 
 ### 10.3 Recall Blocks
 
@@ -1494,7 +1506,7 @@ The core suite verifies:
 - changed fingerprints replace exactly one mutable prior frame;
 - a small first read records duplicate history while staying inline; its next
   read produces a deterministic stub;
-- output over `3072` bytes and duplicate reads produce deterministic stubs;
+- a first read is whole at any size, and an exact repeat produces a deterministic stub;
 - mutating output, errors, unknown shapes, and non-text parts remain unchanged;
 - corrupt state, scope mismatch, missing session ID, and write failure never
   block tool execution;
