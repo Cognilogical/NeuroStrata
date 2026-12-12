@@ -8218,7 +8218,8 @@ export async function resolveActiveTaskFromDaemon(
     const text = await mcpClient.callTool('neurostrata_task_list', {
       namespace,
       status: 'in_progress',
-      ...(withPromptInjection ? {} : { include_prompt_injection: false })
+      // The daemon builds the block only when asked.
+      include_prompt_injection: withPromptInjection
     })
     let body: Record<string, unknown> = {}
     try {
