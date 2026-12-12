@@ -351,7 +351,7 @@ async fn _with_watch(
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
                                 "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets everything." },
-                                "stateless": { "type": "boolean", "description": "session_id only picks the active task; nothing is left out or recorded as delivered." },
+                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered. Only that: session_id still picks the active task and its handoffs, and renews its claim." },
                                 "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
                                 "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
                                 "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
@@ -25334,7 +25334,7 @@ mod tests {
     /// for get everything each time, and record nothing.
     #[tokio::test]
     async fn snapshot_sends_everything_to_a_caller_whose_context_is_unknown() {
-        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
         let delivered = reported_ledger();
         for extra in [
             serde_json::json!({ "session_id": "sess-a", "stateless": true }),
@@ -25349,7 +25349,12 @@ mod tests {
                         .await
                         .expect("snapshot");
                 assert!(!text.contains("### Already delivered"), "{extra}: {text}");
-                assert!(text.contains("\"id\": \"1\""), "{extra}: {text}");
+                for id in &ids[..5] {
+                    assert!(
+                        text.contains(&format!("\"id\": \"{id}\"")),
+                        "{extra} should show {id}: {text}"
+                    );
+                }
             }
         }
         let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
@@ -25364,9 +25369,11 @@ mod tests {
         let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
         let delivered = reported_ledger();
         let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
-        get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+        let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
             .await
             .expect("first");
+        assert!(first.contains("\"id\": \"1\""), "{first}");
+        assert!(!first.contains("NOT DEFINITION"), "{first}");
         let (vector, mut row) = store.get("probe", "1").await.unwrap().unwrap();
         row.metadata["not_definition"] = serde_json::json!("the new limit");
         store.upsert("probe", "1", vector, row).await.unwrap();
@@ -25536,15 +25543,36 @@ mod tests {
             .upsert("probe", "1", vector, p)
             .await
             .expect("re-upsert row 1");
+        // Enough rows for the second reply to fill its body (6 to 10) and
+        // still leave one for the strap.
+        for (id, count) in [("7", 4), ("8", 3), ("9", 2), ("10", 1), ("11", 0)] {
+            let mut p = payload(&format!("row-{id}"));
+            p.memory_type = "rule".to_string();
+            p.metadata = serde_json::json!({ "access_count": count, "domain": "demo" });
+            let vector = StubEmbedder.embed(&p.content).await.unwrap();
+            store
+                .upsert("probe", id, vector, p)
+                .await
+                .expect("seed row");
+        }
 
         let delivered = reported_ledger();
         let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
-        let _first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+        let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
             .await
             .expect("first snapshot");
         let second = get_snapshot_with_delivery(args, store, delivered)
             .await
             .expect("second snapshot");
+        assert!(first.contains("\"id\": \"1\""), "{first}");
+        assert!(
+            first.contains("Domain strap [mode: recent_domain] (2):"),
+            "{first}"
+        );
+        let (_, strap) = second
+            .split_once("Domain strap [mode: recent_domain] (1):")
+            .expect("the second strap holds one row");
+        assert!(strap.contains("\"id\": \"11\""), "{second}");
         assert_eq!(
             second.matches("\"id\": \"1\"").count(),
             0,

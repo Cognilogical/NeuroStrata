@@ -446,10 +446,13 @@ impl DeliveredLedger {
             return None;
         }
         let scope = SessionScope::new(namespace, &session, None);
-        if !self.lock().scopes.get(&scope).is_some_and(|s| s.reported) {
+        // One lock for both: a clear between the check and the epoch would
+        // hand this reply the new context's epoch.
+        let mut inner = self.lock();
+        if !inner.scopes.get(&scope).is_some_and(|s| s.reported) {
             return None;
         }
-        let epoch = self.begin_epoch(&scope, EpochStart::Resume);
+        let epoch = inner.begin(&scope, EpochStart::Resume);
         Some((scope, epoch))
     }
 
