@@ -18,7 +18,7 @@
 // ──────────────────────────────────────────────────────────────────────
 // Node built-ins only (ESM). Zero require(), zero external runtime deps.
 // ──────────────────────────────────────────────────────────────────────
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
@@ -3611,14 +3611,11 @@ export async function persistWorkingSet(scopeInput, stateInput) {
     mutateSessionFileLocked(scope.projectRoot, join(scope.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
         const parent = current ?? {};
         const held = wsValidateState(parent.working_set, scope);
-        parent.working_set =
-            held === null
-                ? state
-                : {
-                    ...state,
-                    tool_output_stubs: held.tool_output_stubs,
-                    tool_output_digests: held.tool_output_digests
-                };
+        parent.working_set = {
+            ...state,
+            tool_output_stubs: held?.tool_output_stubs ?? [],
+            tool_output_digests: held?.tool_output_digests ?? []
+        };
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
 }
@@ -4323,10 +4320,15 @@ export async function dehydrateRepeatedReadOutput(scopeInput, rawText, toolName,
     const scope = wsScope(scopeInput);
     if (scope === null)
         return whole;
+    const resetMarker = wsReadsResetMarker(scope.projectRoot, scope.sessionId);
     let result = whole;
     const recorded = mutateSessionFileLocked(scope.projectRoot, join(scope.projectRoot, '.NeuroStrata', 'active_session.json'), (current) => {
         const parent = current ?? {};
         const state = wsStateFromParent(parent, scope);
+        if (existsSync(resetMarker)) {
+            state.tool_output_stubs = [];
+            state.tool_output_digests = [];
+        }
         const candidate = wsRecordToolOutput(state, scope, rawText, toolName, filePath, governingIds, request);
         const next = wsValidateState(sweepWorkingSet(state), scope);
         if (candidate.digest === undefined || next === null)
@@ -4335,18 +4337,27 @@ export async function dehydrateRepeatedReadOutput(scopeInput, rawText, toolName,
         parent.working_set = next;
         return parent;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
-    return recorded ? result : whole;
+    if (!recorded)
+        return whole;
+    if (result !== whole)
+        rmSync(resetMarker, { force: true });
+    return result;
+}
+/** Stands in for a reset that could not be written to the session file. */
+function wsReadsResetMarker(projectRoot, sessionId) {
+    return join(projectRoot, '.NeuroStrata', `reads-reset-${wsSha(sessionId).slice(0, 12)}`);
 }
 /**
  * Forget which read results a session got: its context was started over or
- * cut, so it may no longer hold them. False when the record could not be
- * cleared.
+ * cut, so it may no longer hold them. When the session file cannot be
+ * written, a marker makes the session's next read clear the record instead.
+ * False when neither could be written.
  */
 export function forgetDeliveredReads(projectRoot, sessionId) {
     const path = join(projectRoot, '.NeuroStrata', 'active_session.json');
     if (!existsSync(path))
         return true;
-    return mutateSessionFileLocked(projectRoot, path, (current) => {
+    const cleared = mutateSessionFileLocked(projectRoot, path, (current) => {
         const state = wsRecord(current?.working_set);
         if (state === null || state.session_id !== sessionId)
             return undefined;
@@ -4354,6 +4365,19 @@ export function forgetDeliveredReads(projectRoot, sessionId) {
         state.tool_output_digests = [];
         return current;
     }, WORKING_SET_MAX_ACTIVE_SESSION_BYTES);
+    if (cleared)
+        return true;
+    const marker = wsReadsResetMarker(projectRoot, sessionId);
+    if (isHomeWithoutGit(projectRoot) ||
+        !safeProjectStateDir(projectRoot, dirname(marker), marker))
+        return false;
+    try {
+        writeFileSync(marker, '');
+        return true;
+    }
+    catch {
+        return false;
+    }
 }
 function wsRecallStub(state, block, memoryIds) {
     const normalized = wsNormalizedText(block);
