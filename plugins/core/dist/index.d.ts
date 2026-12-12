@@ -898,10 +898,10 @@ type RecallRef = Pick<FileRecall, 'path' | 'request'>;
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled with the
- * session's next touch.
+ * re-inject them. A pending touch the guard allowed is settled on daemon
+ * (local map only as fallback when daemon call fails).
  */
-export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): void;
+export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): Promise<void>;
 /**
  * Give back what recalls recorded as sent when they were never delivered
  * (the guard denied the edit), so the allowed retry still sees the

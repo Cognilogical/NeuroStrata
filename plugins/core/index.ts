@@ -7438,6 +7438,26 @@ async function giveBackRequests(
   }
 }
 
+/** Settles `requests` on daemon; on failure queues for next touch. */
+async function settleRequests(
+  namespace: string,
+  session: TouchSession,
+  requests: string[]
+): Promise<void> {
+  if (!mcpClient || requests.length === 0 || !session.session_id) return
+  try {
+    await mcpClient.callTool('neurostrata_context_plan', {
+      namespace,
+      trigger: 'file_touch',
+      files: [],
+      ...session,
+      settled: requests
+    })
+  } catch {
+    appendBounded(settledPending, giveBackKey(namespace, session), requests)
+  }
+}
+
 /**
  * `namespace:path` of files the OpenCode before-handler looked up for a call
  * it let run; its after-handler skips their lookup.
@@ -7763,33 +7783,33 @@ export async function prefetchMemoriesForFiles(
     )
     if (retry.length > 0) failedGiveBacks.delete(retryKey)
     if (settled.length > 0) settledPending.delete(retryKey)
-    // A daemon older than file_touch answers as the old planner: the first
-    // file is looked up as a plain memories_for_file call, as before.
+    // A daemon older than file_touch answers as the old planner: each file
+    // is looked up as a plain memories_for_file call, as before.
     if (!Array.isArray(body.files)) {
-      const path = files[0]
-      let entry: Record<string, unknown> = { path }
-      try {
-        const text = await memoriesForFileText(
-          namespace,
-          path,
-          PREFETCH_MAX_CHARS,
-          projectRoot
-        )
-        entry = { ...asRecord(JSON.parse(text)), path }
-      } catch {
-        // Shown as a file with nothing found.
+      const entries: Record<string, unknown>[] = []
+      for (const path of files) {
+        let entry: Record<string, unknown> = { path }
+        try {
+          const text = await memoriesForFileText(
+            namespace,
+            path,
+            PREFETCH_MAX_CHARS,
+            projectRoot
+          )
+          entry = { ...asRecord(JSON.parse(text)), path }
+        } catch {
+          // Shown as a file with nothing found.
+        }
+        entries.push(entry)
       }
-      body.files = [entry]
+      body.files = entries
     }
   } catch {
     // A stateless call recorded nothing to give back.
     if (!sessionId || !mcpClient) return []
-    // Awaited, briefly: a CLI hook process may exit right after. One that
-    // fails is kept and resent with this session's next file touch.
-    await Promise.race([
-      giveBackRequests(namespace, session, [...retry, requestId]),
-      new Promise((resolve) => setTimeout(resolve, 1000).unref())
-    ])
+    // Give back directly (daemon owns pending state). On failure it is
+    // queued and resent with this session's next file touch.
+    await giveBackRequests(namespace, session, [...retry, requestId])
     return []
   }
   const out: FileRecall[] = []
@@ -7861,7 +7881,7 @@ export async function prefetchMemoriesForFile(
   }
 ): Promise<string[]> {
   const [recall] = await prefetchMemoriesForFiles(namespace, [filePath], opts)
-  if (recall) confirmPrefetchDelivery(namespace, [recall])
+  if (recall) await confirmPrefetchDelivery(namespace, [recall])
   if (recall && opts?.resolved && recall.label !== recall.path)
     opts.resolved.path = recall.label
   return recall?.snippets ?? []
@@ -7898,18 +7918,26 @@ function takePending(namespace: string, recalls: RecallRef[]) {
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled with the
- * session's next touch.
+ * re-inject them. A pending touch the guard allowed is settled on daemon
+ * (local map only as fallback when daemon call fails).
  */
-export function confirmPrefetchDelivery(
+export async function confirmPrefetchDelivery(
   namespace: string,
   recalls: RecallRef[]
-): void {
-  for (const t of takePending(namespace, recalls))
-    if (t.pending)
-      appendBounded(settledPending, giveBackKey(namespace, t.session), [
-        t.request
-      ])
+): Promise<void> {
+  const bySession = new Map<string, [TouchSession, string[]]>()
+  for (const t of takePending(namespace, recalls)) {
+    if (!t.pending) continue
+    const k = giveBackKey(namespace, t.session)
+    const entry = bySession.get(k) ?? [t.session, []]
+    entry[1].push(t.request)
+    bySession.set(k, entry)
+  }
+  await Promise.all(
+    [...bySession.values()].map(([session, requests]) =>
+      settleRequests(namespace, session, [...new Set(requests)])
+    )
+  )
 }
 
 /**
@@ -9364,10 +9392,15 @@ const executeAfterHandler = async (
       } else if (!seen.has(dedupKey)) {
         let snippets: string[] = []
         try {
+          const agentId =
+            asString((event as Record<string, unknown>)?.agent_id) ??
+            asString((event as Record<string, unknown>)?.agentId) ??
+            (sessionId ? callerSession(sessionId).agentId : undefined)
           snippets = await prefetchMemoriesForFile(config.namespace, fp, {
             recordLedgerDir: config.projectRoot,
             resolved,
-            sessionId
+            sessionId,
+            ...(agentId ? { agentId } : {})
           })
           // Only mark the path as seen once the prefetch has actually run;
           // a failed/empty prefetch leaves the path unmarked so a retry
@@ -9588,12 +9621,15 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     const files = extractFilePaths(args, altArgs, input?.input).map((f) =>
       absoluteToolPath(f, agentDirFromCtx(pluginCtx))
     )
+    const sessionId = hostSessionId ?? activeSessionId
+    const agentId = sessionId ? callerSession(sessionId).agentId : undefined
     recalls = await prefetchMemoriesForFiles(config.namespace, files, {
       recordLedgerDir: config.projectRoot,
       projectRoot: config.projectRoot,
       // The guard may yet deny a mutating call.
       pending: isMutatingTool(toolName),
-      sessionId: hostSessionId ?? activeSessionId
+      sessionId,
+      ...(agentId ? { agentId } : {})
     })
   }
   const snippets = recalls.flatMap((r) => r.snippets)
@@ -9614,7 +9650,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   // Non-mutating file-touch with recalled snippets -> return the recall block.
   if (block && !isMutatingTool(toolName)) {
     enqueuePendingRecall(block, asRecord(input), args)
-    delivered()
+    await delivered()
     return { additionalContext: block, neurostrataContext: block, snippets }
   }
 
@@ -9708,7 +9744,7 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
       bumpMutationsSinceNote(session_id, active_task_id, worktree)
   }
 
-  delivered()
+  await delivered()
   if (block) {
     enqueuePendingRecall(block, asRecord(input), args)
     return { additionalContext: block, neurostrataContext: block, snippets }
