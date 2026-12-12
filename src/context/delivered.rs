@@ -106,7 +106,11 @@ pub fn plan_once<'a>(
         }
     }
 
-    OnceOnlyPlan { show, omitted, keys }
+    OnceOnlyPlan {
+        show,
+        omitted,
+        keys,
+    }
 }
 
 /// A pending request's keys (a call the guard may still deny) do not keep
