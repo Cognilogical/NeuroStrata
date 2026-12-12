@@ -1425,7 +1425,7 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         "priority": field("priority"),
         "task_type": field("task_type"),
         "assignee": holder.assignee,
-        "session_id": holder.session_id,
+        "session_id": Value::Null,
         "branch": holder.branch,
         "worktree": holder.worktree,
         "labels": field("labels"),
@@ -19888,7 +19888,10 @@ exit 0
         let task = &reply["task"];
         assert_eq!(task["status"], json!("in_progress"), "{reply}");
         assert_eq!(task["assignee"], json!("agent-a"), "{reply}");
-        assert_eq!(task["session_id"], json!("ses_a"), "{reply}");
+        assert!(
+            task["session_id"].is_null(),
+            "session_id must be redacted: {reply}"
+        );
         // The claim plus seven notes; the latest five come back, newest last.
         assert_eq!(task["history_count"], json!(8), "{reply}");
         let notes = task["history"].as_array().expect("history");
@@ -20928,25 +20931,11 @@ exit 0
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
         }
-        // F2: sessionless callers cannot bypass a live other-held claim. Default
-        // to the holder session when the test did not specify one. An explicit
-        // null means "no session" (used by sessionless-bypass tests).
+        // Missing or explicit null session_id => no session (sessionless-bypass
+        // tests rely on this). Callers that need holder authority pass session_id
+        // explicitly.
         if args.get("session_id").is_some_and(Value::is_null) {
             args.as_object_mut().unwrap().remove("session_id");
-        } else if args.get("session_id").is_none() {
-            if let Ok((task, _)) = load_task(store, "MyProj", id).await {
-                if let Some(sid) = task
-                    .payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("claim"))
-                    .and_then(|c| c.get("holder"))
-                    .and_then(|h| h.get("session_id"))
-                    .and_then(Value::as_str)
-                {
-                    args["session_id"] = json!(sid);
-                }
-            }
         }
         handle_task_update(args, emb(), store.clone()).await
     }
@@ -20961,25 +20950,11 @@ exit 0
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
         }
-        // F2: sessionless callers cannot bypass a live other-held claim. Default
-        // to the holder session when the test did not specify one. An explicit
-        // null means "no session" (used by sessionless-bypass tests).
+        // Missing or explicit null session_id => no session (sessionless-bypass
+        // tests rely on this). Callers that need holder authority pass session_id
+        // explicitly.
         if args.get("session_id").is_some_and(Value::is_null) {
             args.as_object_mut().unwrap().remove("session_id");
-        } else if args.get("session_id").is_none() {
-            if let Ok((task, _)) = load_task(store, "MyProj", id).await {
-                if let Some(sid) = task
-                    .payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("claim"))
-                    .and_then(|c| c.get("holder"))
-                    .and_then(|h| h.get("session_id"))
-                    .and_then(Value::as_str)
-                {
-                    args["session_id"] = json!(sid);
-                }
-            }
         }
         handle_task_complete(args, emb(), store.clone(), None, quiet_bus()).await
     }
@@ -21478,6 +21453,39 @@ exit 0
         assert_eq!(stored_task(&store, &other).await["status"], "blocked");
     }
 
+    #[tokio::test]
+    async fn missing_session_id_does_not_default_to_holder_for_update_or_complete() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+
+        // Missing session_id means no session: a holder-gated status change must be refused.
+        let refused = update_with(&store, &id, json!({ "status": "blocked", "note": "x" })).await;
+        assert!(
+            refused.contains("is held by") || refused.contains("holder"),
+            "missing session_id must not default to holder: {refused}"
+        );
+        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
+
+        let err = complete_with(&store, &id, json!({}))
+            .await
+            .expect_err("missing session_id must not default to holder for complete");
+        assert!(
+            err.contains("is held by") || err.contains("holder"),
+            "missing session_id must not default to holder: {err}"
+        );
+        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
+
+        // Explicit holder session still works.
+        let ok = update_with(
+            &store,
+            &id,
+            json!({ "status": "blocked", "note": "x", "session_id": "ses_a" }),
+        )
+        .await;
+        assert!(ok.contains("\"status\": \"blocked\""), "{ok}");
+    }
+
     /// An OpenCode subagent runs as a child session with an id of its own.
     /// Sent as the plugin stamps it (the top session as session_id, the
     /// child as agent_id), its status change and completion on its parent's
@@ -21922,7 +21930,11 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
         let read = read_task(&store, &id).await;
         let lease = &read["claim"];
-        assert_eq!(lease["holder"]["session_id"], "ses_a", "{read}");
+        assert!(
+            lease["holder"].get("session_id").is_none(),
+            "holder session_id must not be disclosed: {read}"
+        );
+        assert_eq!(lease["holder"]["agent_id"], Value::Null, "{read}");
         assert_eq!(lease["live"], true, "{read}");
         assert_eq!(lease["claimed_at"], lease["seen_at"], "{read}");
         assert!(lease["ended"].is_null(), "{read}");
@@ -21943,6 +21955,37 @@ exit 0
         let read = read_task(&store, &id).await;
         assert_eq!(read["claim"]["live"], false, "{read}");
         assert_eq!(read["claim"]["ended"]["reason"], "released", "{read}");
+    }
+
+    #[tokio::test]
+    async fn task_get_redacts_holder_session_id_from_claim_and_summary() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let claimed: Value = serde_json::from_str(
+            &handle_task_claim(
+                json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a", "agent_id": "sub-1" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(claimed["task"]["status"], "in_progress", "{claimed}");
+
+        let read = read_task(&store, &id).await;
+        assert!(
+            read["claim"]["holder"].get("session_id").is_none(),
+            "claim holder session_id leaked: {read}"
+        );
+        assert_eq!(read["claim"]["holder"]["agent_id"], "sub-1", "{read}");
+        assert!(
+            read["task"]["session_id"].is_null(),
+            "task summary session_id must be redacted: {read}"
+        );
+        assert_eq!(read["claim"]["live"], true, "{read}");
+        assert!(read["claim"]["claimed_at"].is_string(), "{read}");
+        assert!(read["claim"]["seen_at"].is_string(), "{read}");
+        assert_eq!(read["task"]["assignee"], "agent-a", "{read}");
+        assert_eq!(read["task"]["history_count"], 1, "{read}");
     }
 
     /// The holder's repeat claim renews `seen_at`, at most once per

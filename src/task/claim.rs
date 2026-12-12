@@ -784,16 +784,46 @@ pub fn touch(task: &mut Map<String, Value>, session: &str, now: i64, at: &str) -
     true
 }
 
+fn redacted_holder_view(h: &Holder) -> Value {
+    json!({ "agent_id": h.agent_id })
+}
+
+fn redacted_ended_view(e: &Ended) -> Value {
+    let mut v = serde_json::Map::new();
+    v.insert("reason".to_string(), json!(e.reason));
+    v.insert("at".to_string(), json!(e.at));
+    if let Some(by) = &e.by {
+        v.insert("by".to_string(), redacted_holder_view(by));
+    }
+    if let Some(note) = &e.note {
+        v.insert("note".to_string(), json!(note));
+    }
+    Value::Object(v)
+}
+
+fn redacted_history_view(history: &[PastClaim]) -> Vec<Value> {
+    history
+        .iter()
+        .map(|p| {
+            json!({
+                "holder": redacted_holder_view(&p.holder),
+                "claimed_at": p.claimed_at,
+                "ended": redacted_ended_view(&p.ended),
+            })
+        })
+        .collect()
+}
+
 /// `{holder, live, claimed_at, seen_at, ended, history, corrupt_downgraded}`
 /// for `task_get`.
 pub fn claim_view(c: &Claim, state: KernelClaimState) -> Value {
     json!({
-        "holder": c.holder,
+        "holder": redacted_holder_view(&c.holder),
         "live": state == KernelClaimState::Live,
         "claimed_at": c.claimed_at,
         "seen_at": c.seen_at,
-        "ended": c.ended,
-        "history": c.history,
+        "ended": c.ended.as_ref().map(redacted_ended_view),
+        "history": redacted_history_view(&c.history),
         // True when the stored object was unreadable and this view is the
         // old fields' downgrade: the caller can tell it lost the history.
         "corrupt_downgraded": c.corrupt_downgraded,
@@ -1778,9 +1808,49 @@ mod tests {
         let mut c = claim(10);
         hand_over(&mut c, holder("B"), &ts(0), "n".into());
         let v = claim_view(&c, KernelClaimState::Live);
-        assert_eq!(v["holder"]["session_id"], "B");
+        assert!(
+            v["holder"].get("session_id").is_none(),
+            "session_id must not be disclosed: {v}"
+        );
+        assert_eq!(v["holder"]["agent_id"], Value::Null);
         assert_eq!(v["live"], true);
         assert_eq!(v["history"].as_array().unwrap().len(), 1);
         assert!(v["ended"].is_null());
+    }
+
+    #[test]
+    fn claim_view_redacts_holder_session_id_but_keeps_lease_fields() {
+        let mut c = claim(10);
+        c.holder.agent_id = Some("sub-1".into());
+        hand_over(&mut c, holder("B"), &ts(0), "n".into());
+        // give current holder and ended.by agent_ids so we can assert they survive redaction
+        c.holder.agent_id = Some("sub-current".into());
+        c.history[0].ended.by.as_mut().unwrap().agent_id = Some("sub-2".into());
+
+        let v = claim_view(&c, KernelClaimState::Live);
+        assert_eq!(v["holder"]["agent_id"], "sub-current");
+        assert!(
+            v["holder"].get("session_id").is_none(),
+            "holder session_id must not be disclosed: {v}"
+        );
+        assert_eq!(v["live"], true);
+        assert_eq!(v["claimed_at"].as_str(), c.claimed_at.as_deref());
+        assert_eq!(v["seen_at"].as_str(), c.seen_at.as_deref());
+        assert!(v["ended"].is_null());
+        assert_eq!(v["corrupt_downgraded"], false);
+
+        let history = v["history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["holder"]["agent_id"], "sub-1");
+        assert!(
+            history[0]["holder"].get("session_id").is_none(),
+            "history holder session_id leaked: {v}"
+        );
+        assert!(
+            history[0]["ended"]["by"].get("session_id").is_none(),
+            "ended.by session_id leaked: {v}"
+        );
+        assert_eq!(history[0]["ended"]["by"]["agent_id"], "sub-2");
+        assert_eq!(history[0]["ended"]["reason"], "handed_over");
     }
 }
