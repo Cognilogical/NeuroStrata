@@ -2295,25 +2295,23 @@ mod tests {
 
     #[test]
     fn certified_closure_rejects_truncated_materialization() {
-        // rdfs:subClassOf chain yields inferences; tiny limit forces truncation.
-        let base = vec![
-            oxrdf::Triple::new(
-                oxrdf::NamedNode::new_unchecked("http://ex.org/a"),
-                oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
-                oxrdf::NamedNode::new_unchecked("http://ex.org/b"),
-            ),
-            oxrdf::Triple::new(
-                oxrdf::NamedNode::new_unchecked("http://ex.org/b"),
-                oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
-                oxrdf::NamedNode::new_unchecked("http://ex.org/c"),
-            ),
-            oxrdf::Triple::new(
-                oxrdf::NamedNode::new_unchecked("http://ex.org/c"),
-                oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
-                oxrdf::NamedNode::new_unchecked("http://ex.org/d"),
-            ),
-        ];
-        let err = certified_closure_with_limit(&base, "test/ns", 1).unwrap_err();
+        // Functional-property group larger than max_group_values triggers
+        // post-pass truncation (Ok(prefix,true), not an error). certified_closure
+        // must fail closed on truncated=true.
+        let mut base: Vec<oxrdf::Triple> = Vec::new();
+        base.push(oxrdf::Triple::new(
+            oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#FunctionalProperty"),
+        ));
+        for i in 0..5_000usize {
+            base.push(oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked("http://ex.org/x"),
+                oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/v{i}")),
+            ));
+        }
+        let err = certified_closure_with_limit(&base, "test/ns", 50_000).unwrap_err();
         match err {
             OntologyPlanError::Reasoning(msg) => assert!(msg.contains("truncated"), "{msg}"),
             other => panic!("expected Reasoning truncation error, got {other:?}"),
