@@ -6463,10 +6463,16 @@ pub async fn task_create_with_delivery(
             return "ERROR: 'title' is required.".to_string();
         }
     };
-    // Before the first store read, so a clear or compact during any of them
-    // ends this epoch. A scope folds case, so the raw name finds it.
-    let reply_scope = delivered.open_reply(&args, namespace);
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    // Before the first store read that feeds the reply, so a clear or compact
+    // during it ends this epoch. A scope folds case, so the raw name finds it.
+    let reply_scope = match delivered.open_reply(&args, &namespace) {
+        Ok(v) => v,
+        Err(msg) => {
+            return serde_json::json!({"error":{"type":"invalid_request","message":msg},"content":[]})
+                .to_string()
+        }
+    };
     if let Some(parent) = &parent_id {
         if let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace) {
             return e.to_string();
@@ -6611,10 +6617,9 @@ pub async fn task_create_with_delivery(
                 );
             }
             let full_rows = wants_metadata(&args);
-            let _turn = delivered.reply_turn();
-            let keys = reply_scope
-                .as_ref()
-                .map(|(scope, _)| leave_out_delivered(&mut hits_json, full_rows, delivered, scope));
+            let keys = reply_scope.as_ref().map(|rc| {
+                leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope)
+            });
             let hits_json = if full_rows {
                 hits_json
             } else {
@@ -6628,8 +6633,8 @@ pub async fn task_create_with_delivery(
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
             }));
-            if let Some(((scope, epoch), keys)) = reply_scope.zip(keys) {
-                delivered.record(&scope, Some(epoch), None, false, &keys);
+            if let Some((rc, keys)) = reply_scope.zip(keys) {
+                delivered.record(&rc.scope, Some(rc.epoch), rc.request.as_deref(), rc.pending, &keys);
             }
             reply
         }
@@ -7564,10 +7569,16 @@ pub async fn task_claim_with_delivery(
     if let Some(rejection) = scan_raw_task_args(&args, "task_claim") {
         return rejection;
     }
-    // Before the first store read, so a clear or compact during any of them
-    // ends this epoch. A scope folds case, so the raw name finds it.
-    let reply_scope = delivered.open_reply(&args, namespace);
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    // Before the first store read that feeds the reply, so a clear or compact
+    // during it ends this epoch. A scope folds case, so the raw name finds it.
+    let reply_scope = match delivered.open_reply(&args, &namespace) {
+        Ok(v) => v,
+        Err(msg) => {
+            return serde_json::json!({"error":{"type":"invalid_request","message":msg},"content":[]})
+                .to_string()
+        }
+    };
     // A qualified task id names its owner; a foreign prefix must not load or
     // claim a row through this namespace.
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
@@ -7866,9 +7877,9 @@ pub async fn task_claim_with_delivery(
     // No await from here on: the turn covers planning and recording.
     let _turn = delivered.reply_turn();
     let full_rows = wants_metadata(&args);
-    let keys = reply_scope
-        .as_ref()
-        .map(|(scope, _)| leave_out_delivered(&mut hits_json, full_rows, delivered, scope));
+    let keys = reply_scope.as_ref().map(|rc| {
+        leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope)
+    });
     let hits_json = if full_rows {
         hits_json
     } else {
@@ -7876,8 +7887,8 @@ pub async fn task_claim_with_delivery(
     };
     reply["auto_retrieved_context"] = hits_json;
     let reply = encode(&reply);
-    if let Some(((scope, epoch), keys)) = reply_scope.zip(keys) {
-        delivered.record(&scope, Some(epoch), None, false, &keys);
+    if let Some((rc, keys)) = reply_scope.zip(keys) {
+        delivered.record(&rc.scope, Some(rc.epoch), rc.request.as_deref(), rc.pending, &keys);
     }
     reply
 }
