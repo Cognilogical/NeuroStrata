@@ -12,7 +12,10 @@
 
 ## Global Constraints
 
-- Work only in worktree `/tmp/opencode/ns-743-p2`, branch `fix/issue-743-snapshot-once`.
+`<feature-worktree>` in commands below means the checkout of branch
+`fix/issue-743-snapshot-once`; substitute the absolute path of that worktree.
+
+- Work only in worktree `<feature-worktree>`, branch `fix/issue-743-snapshot-once`.
 - `CARGO_BUILD_JOBS=1`, `TMPDIR=/var/tmp`, disk-backed `CARGO_TARGET_DIR=/var/tmp/ns-743-target`; one cargo at a time.
 - No `--all-targets`; no `scripts/check-staged-quality.sh`; commits `--no-verify`; push with `NEUROSTRATA_SKIP_GATE=1`.
 - Owner merges only; builders never merge.
@@ -52,7 +55,7 @@ Names and assertions:
 
 - [ ] **Step 2: Run tests to verify failure**
 
-Run: `cd /tmp/opencode/ns-743-p2 && CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-743-target cargo test --bin neurostrata-mcp plan_once -- --nocapture`
+Run: `cd <feature-worktree> && CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-743-target cargo test --bin neurostrata-mcp plan_once -- --nocapture`
 Expected: compile error — `plan_once` not defined.
 
 - [ ] **Step 3: Implement `plan_once`**
@@ -92,7 +95,7 @@ Each builds a store with 6 ranked rows (access counts 10,9,8,7,6,5; sixth has a 
 
 - [ ] **Step 2: Run tests to verify failure**
 
-Run: `cd /tmp/opencode/ns-743-p2 && CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-743-target cargo test --bin neurostrata-mcp snapshot_once -- --nocapture`
+Run: `cd <feature-worktree> && CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-743-target cargo test --bin neurostrata-mcp snapshot_once -- --nocapture`
 Expected: compile error — `get_snapshot_with_delivery` not defined.
 
 - [ ] **Step 3: Implement the entry point and dispatcher change**
@@ -106,7 +109,7 @@ Expected: 5 pass, 0 fail.
 
 - [ ] **Step 5: Run the existing snapshot suite for regressions**
 
-Run: `cd /tmp/opencode/ns-743-p2 && CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-743-target cargo test --bin neurostrata-mcp snapshot -- --nocapture`
+Run: `cd <feature-worktree> && CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-743-target cargo test --bin neurostrata-mcp snapshot -- --nocapture`
 Expected: all pass, 0 fail.
 
 - [ ] **Step 6: Commit**
@@ -130,7 +133,7 @@ Add a short paragraph under `neurostrata_get_snapshot`: `session_id` scopes deli
 
 - [ ] **Step 2: Verify format and targeted tests**
 
-Run: `cd /tmp/opencode/ns-743-p2 && CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-743-target cargo fmt --check`
+Run: `cd <feature-worktree> && CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-743-target cargo fmt --check`
 Expected: no diff.
 
 Run: same target two commands from Tasks 1–2.
