@@ -19769,6 +19769,9 @@ exit 0
             json!({ "session_id": "label" }),
             json!({ "session_id": "label" }),
             main.clone(),
+            // A subagent gets everything each time: its own compaction may
+            // never be reported.
+            json!({ "session_id": "s1", "agent_id": "sub-1" }),
             json!({ "session_id": "s1", "agent_id": "sub-1" }),
         ] {
             let reply = read(whole).await;
