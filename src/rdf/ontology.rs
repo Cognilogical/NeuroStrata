@@ -1912,9 +1912,28 @@ fn certified_closure(
     triples: &[oxrdf::Triple],
     namespace: &str,
 ) -> Result<MaterializationCertificate, OntologyPlanError> {
-    ReasoningAdapter::new()
-        .materialize_owl2_rl_with_proofs(triples, namespace, 50_000, ReasoningProfile::OwlRl)
-        .map_err(|e| OntologyPlanError::Reasoning(e.to_string()))
+    certified_closure_with_limit(triples, namespace, 50_000)
+}
+
+fn certified_closure_with_limit(
+    triples: &[oxrdf::Triple],
+    namespace: &str,
+    max_inferred_triples: usize,
+) -> Result<MaterializationCertificate, OntologyPlanError> {
+    let cert = ReasoningAdapter::new()
+        .materialize_owl2_rl_with_proofs(
+            triples,
+            namespace,
+            max_inferred_triples,
+            ReasoningProfile::OwlRl,
+        )
+        .map_err(|e| OntologyPlanError::Reasoning(e.to_string()))?;
+    if cert.truncated {
+        return Err(OntologyPlanError::Reasoning(
+            "OWL-RL materialization truncated: closure incomplete".to_string(),
+        ));
+    }
+    Ok(cert)
 }
 
 fn shacl_summaries(
@@ -2273,6 +2292,33 @@ impl OntologyIndex {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn certified_closure_rejects_truncated_materialization() {
+        // rdfs:subClassOf chain yields inferences; tiny limit forces truncation.
+        let base = vec![
+            oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked("http://ex.org/a"),
+                oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
+                oxrdf::NamedNode::new_unchecked("http://ex.org/b"),
+            ),
+            oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked("http://ex.org/b"),
+                oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
+                oxrdf::NamedNode::new_unchecked("http://ex.org/c"),
+            ),
+            oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked("http://ex.org/c"),
+                oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
+                oxrdf::NamedNode::new_unchecked("http://ex.org/d"),
+            ),
+        ];
+        let err = certified_closure_with_limit(&base, "test/ns", 1).unwrap_err();
+        match err {
+            OntologyPlanError::Reasoning(msg) => assert!(msg.contains("truncated"), "{msg}"),
+            other => panic!("expected Reasoning truncation error, got {other:?}"),
+        }
+    }
 
     // --- Capability F review fixes: RED regressions -----------------------
 
@@ -3175,5 +3221,54 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
                 .any(|x| x.why.contains("source is required for a rule")),
             "legacy source check must not fire for this payload: {v:?}"
         );
+    }
+
+    #[test]
+    fn shacl_validate_custom_shape_e2e_dedups_same_field_different_reason() {
+        let mut idx = OntologyIndex::from_entries(Vec::new());
+        idx.load_shacl_shapes(
+            r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:CustomRuleDomainShape a sh:NodeShape ;
+    sh:targetClass ns:Rule ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required (second)" ] .
+"#,
+        )
+        .expect("shapes load");
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let v = idx.shacl_validate(&payload);
+        let domain_reasons: Vec<&str> = v
+            .iter()
+            .filter(|x| x.field == "domain")
+            .map(|x| x.why.as_str())
+            .collect();
+        // distinct same-field+different-why retained (AND-merge, not OR-collapse)
+        assert!(
+            domain_reasons
+                .iter()
+                .any(|w| *w == "custom domain required"),
+            "first reason missing: {domain_reasons:?}"
+        );
+        assert!(
+            domain_reasons
+                .iter()
+                .any(|w| *w == "custom domain required (second)"),
+            "second distinct reason missing: {domain_reasons:?}"
+        );
+        // no exact duplicate (same field+same why) doubled
+        let mut seen = std::collections::BTreeSet::new();
+        for r in &domain_reasons {
+            assert!(seen.insert((*r).to_string()), "duplicate field+why: {r}");
+        }
     }
 }
