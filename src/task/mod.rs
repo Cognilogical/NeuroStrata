@@ -5062,6 +5062,9 @@ fn caller_session_root(args: &Value) -> Option<std::path::PathBuf> {
     Some(resolve_session_root_dir(std::path::Path::new(explicit)))
 }
 
+/// Same per-reply whole-memory default as file-touch (`FILE_TOUCH_MAX_CHARS`).
+const TASK_GOLDEN_RULE_MAX_BYTES: usize = 6500;
+
 /// Auto-retrieve relevant governing rules, memories, code symbols, and 1-hop
 /// graph edges for a task, and format a ready-to-paste subagent prompt block.
 pub async fn build_task_graph_context(
@@ -5073,16 +5076,25 @@ pub async fn build_task_graph_context(
 ) -> (Value, String) {
     let golden_rules = collect_golden_rules(store, namespace, None).await;
     let mut golden_json = Vec::new();
-    let mut golden_lines = golden_prompt_lines(&golden_rules, 240);
+    let mut golden_lines: Vec<String> = Vec::new();
     let mut golden_snippet_len = 240usize;
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut golden_bytes: usize = 0;
 
     for r in &golden_rules {
-        seen_ids.insert(r.id.clone());
         // Whole, not a snippet: a session is sent a rule once, so a cut copy
         // would be the only one it gets.
         let presented =
             crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
+        let rule_bytes = presented.as_bytes().len();
+        let first = golden_json.is_empty();
+        if !first && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES {
+            // Defer whole rule; do not mark seen, do not record delivery keys.
+            continue;
+        }
+        // Fail-open: one oversized first rule is still shown whole.
+        golden_bytes = golden_bytes.saturating_add(rule_bytes);
+        seen_ids.insert(r.id.clone());
         let mut entry = json!({
             "id": r.id,
             "memory_type": r.payload.memory_type,
@@ -5092,6 +5104,15 @@ pub async fn build_task_graph_context(
         });
         crate::rdf::provenance::attach_presentation(&mut entry, &r.payload.metadata, "snippet");
         golden_json.push(entry);
+        let snippet: String = r.payload.content.chars().take(240).collect();
+        let line_presented =
+            crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
+        golden_lines.push(format!(
+            "  - [GOLDEN {}] `{}`: {}",
+            r.payload.memory_type,
+            r.id,
+            line_presented.replace('\n', " ")
+        ));
     }
 
     // Hybrid seed selection (R2.1): use the hybrid search path rather than raw
@@ -6628,9 +6649,9 @@ pub async fn task_create_with_delivery(
             }
             let full_rows = wants_metadata(&args);
             let full_context_snapshot = hits_json.clone();
-            let keys = reply_scope.as_ref().map(|rc| {
-                leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope)
-            });
+            let keys = reply_scope
+                .as_ref()
+                .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
             #[cfg(test)]
             if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
                 hook();
@@ -7887,9 +7908,9 @@ pub async fn task_claim_with_delivery(
     }
     let full_rows = wants_metadata(&args);
     let full_context_snapshot = hits_json.clone();
-    let keys = reply_scope.as_ref().map(|rc| {
-        leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope)
-    });
+    let keys = reply_scope
+        .as_ref()
+        .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
     #[cfg(test)]
     if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
         hook();

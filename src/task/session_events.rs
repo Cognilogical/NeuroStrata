@@ -1197,9 +1197,7 @@ mod tests {
             // does not.
             let fresh = DeliveredLedger::default();
             begin_recall_epoch(&ev, NS, &fresh);
-            let opened = fresh
-                .open_reply(&json!({"session_id": "s1"}), NS)
-                .unwrap();
+            let opened = fresh.open_reply(&json!({"session_id": "s1"}), NS).unwrap();
             let reported = ev.kind != Some(SessionEventKind::End);
             assert_eq!(opened.is_some(), reported, "{ev:?}");
         }
