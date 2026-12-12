@@ -2295,9 +2295,9 @@ mod tests {
 
     #[test]
     fn certified_closure_rejects_truncated_materialization() {
-        // Functional-property group larger than max_group_values triggers
-        // post-pass truncation (Ok(prefix,true), not an error). certified_closure
-        // must fail closed on truncated=true.
+        // A functional-property group of 5,000 values would drive ~12.5M
+        // prp-fp sameAs pairs inside the upstream reasoner. certified_closure
+        // must reject the cross product before that materialization runs.
         let mut base: Vec<oxrdf::Triple> = Vec::new();
         base.push(oxrdf::Triple::new(
             oxrdf::NamedNode::new_unchecked("http://ex.org/p"),
@@ -2313,8 +2313,10 @@ mod tests {
         }
         let err = certified_closure_with_limit(&base, "test/ns", 50_000).unwrap_err();
         match err {
-            OntologyPlanError::Reasoning(msg) => assert!(msg.contains("truncated"), "{msg}"),
-            other => panic!("expected Reasoning truncation error, got {other:?}"),
+            OntologyPlanError::Reasoning(msg) => {
+                assert!(msg.contains("inferred triple count"), "{msg}")
+            }
+            other => panic!("expected Reasoning cross-product rejection, got {other:?}"),
         }
     }
 

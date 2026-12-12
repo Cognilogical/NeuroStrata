@@ -2666,7 +2666,8 @@ mod ensure_ready_tests {
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .err().expect("out-of-range weight must be rejected");
+            .err()
+            .expect("out-of-range weight must be rejected");
         assert!(format!("{err}").contains("weight[0] out of range"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2680,7 +2681,8 @@ mod ensure_ready_tests {
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .err().expect("out-of-range bias must be rejected");
+            .err()
+            .expect("out-of-range bias must be rejected");
         assert!(format!("{err}").contains("bias out of range"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2694,7 +2696,8 @@ mod ensure_ready_tests {
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .err().expect("out-of-range temperature must be rejected");
+            .err()
+            .expect("out-of-range temperature must be rejected");
         assert!(
             format!("{err}").contains("temperature out of range"),
             "{err}"
@@ -2710,7 +2713,8 @@ mod ensure_ready_tests {
         let manifest = base_manifest(model); // no calibration_sha256
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .err().expect("missing calibration_sha256 must be rejected");
+            .err()
+            .expect("missing calibration_sha256 must be rejected");
         assert!(
             format!("{err}").contains("Manifest missing calibration_sha256 for calibration.json"),
             "{err}"
@@ -2728,7 +2732,8 @@ mod ensure_ready_tests {
         manifest["calibration_sha256"] = serde_json::Value::String("00".repeat(32));
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .err().expect("bad calibration hash must be rejected");
+            .err()
+            .expect("bad calibration hash must be rejected");
         assert!(
             format!("{err}").contains("Manifest SHA-256 mismatch for calibration.json"),
             "{err}"
@@ -2747,7 +2752,8 @@ mod ensure_ready_tests {
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .err().expect("manifest/calibration temperature mismatch must be rejected");
+            .err()
+            .expect("manifest/calibration temperature mismatch must be rejected");
         assert!(
             format!("{err}").contains("Manifest/calibration temperature mismatch"),
             "{err}"
