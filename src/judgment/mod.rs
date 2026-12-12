@@ -536,18 +536,10 @@ mod tests {
     }
 
     fn dummy_tokenizer() -> Arc<tokenizers::Tokenizer> {
-        let mut vocab = std::collections::HashMap::new();
-        vocab.insert("[UNK]".to_string(), 0u32);
-        vocab.insert("a".to_string(), 1u32);
-        let model = tokenizers::models::wordlevel::WordLevel::builder()
-            .vocab(vocab)
-            .unk_token("[UNK]".to_string())
-            .build()
-            .expect("wordlevel vocab");
-        let mut tok = tokenizers::Tokenizer::new(model);
-        tok.with_pre_tokenizer(Some(
-            tokenizers::pre_tokenizers::whitespace::Whitespace::default(),
-        ));
+        let tok = tokenizers::Tokenizer::from_bytes(
+            br#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[{"id":0,"content":"[UNK]","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"a":1},"unk_token":"[UNK]"}}"#,
+        )
+        .expect("tokenizer");
         Arc::new(tok)
     }
 
