@@ -1172,6 +1172,13 @@ mod tests {
             ledger.mark_delivered(&scope, &keys);
             begin_recall_epoch(&ev, NS, &ledger);
             assert_eq!(!ledger.is_delivered(&scope, "m1#abc"), resets, "{ev:?}");
+            // Any start or compaction marks the session as reported; an end
+            // does not.
+            let fresh = DeliveredLedger::default();
+            begin_recall_epoch(&ev, NS, &fresh);
+            let opened = fresh.open_reply(&json!({"session_id": "s1"}), NS);
+            let reported = ev.kind != Some(SessionEventKind::End);
+            assert_eq!(opened.is_some(), reported, "{ev:?}");
         }
         // Another session's report leaves this one's set alone.
         ledger.mark_delivered(&scope, &keys);

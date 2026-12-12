@@ -5319,12 +5319,15 @@ fn leave_out_delivered(
     for list in CONTEXT_MEMORY_LISTS {
         if let Some(rows) = context[list].as_array_mut() {
             rows.retain(|row| !held.contains(&field(row, "id").as_str()));
-            if full_rows {
-                // A full row also delivers what a short row shows.
-                keys.extend(
-                    rows.iter()
-                        .map(|row| delivery_key(&field(row, "id"), &short_row_text(row))),
-                );
+            for row in rows.iter() {
+                let id = field(row, "id");
+                // The text alone is what a file touch keys a memory on, so a
+                // rule sent whole here is not sent again there.
+                keys.push(delivery_key(&id, &field(row, "snippet")));
+                if full_rows {
+                    // A full row also delivers what a short row shows.
+                    keys.push(delivery_key(&id, &short_row_text(row)));
+                }
             }
         }
     }
@@ -29920,6 +29923,10 @@ exit 0
         assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
         let rule = &created["auto_retrieved_context"]["golden_rules"][0]["snippet"];
         assert_eq!(rule, &json!(long_rule("v1")), "a rule arrives whole");
+        // A file touch keys a memory on its text: it holds the rule too.
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        let touched = crate::context::delivered::delivery_key("rule-1", &long_rule("v1"));
+        assert!(ledger.is_delivered(&scope, &touched));
         let id = created["id"].as_str().unwrap();
         let claimed = once_call(&store, &ledger, Some(id), main.clone()).await;
         assert_eq!(sent_and_held(&claimed), (vec![], BOTH.to_vec()));
