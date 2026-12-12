@@ -342,7 +342,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_get_snapshot",
-                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting.",
+                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting. A caller-supplied non-blank session_id scopes once-per-context delivery; optional agent_id gives a subagent its own delivered set. The top-five body rows are sent once per context and backfilled with unseen ranked rows, omitted ids are named in a `### Already delivered (N): ...` line, and a blank or absent session_id stays stateless.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -350,6 +350,7 @@ async fn _with_watch(
                                 "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain slug(s) to surface in the domain strap, regardless of access_count." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
                                 "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent has its own context, so its own delivered set." },
                                 "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
                                 "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
                                 "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
@@ -1769,7 +1770,13 @@ async fn _with_watch(
                             result_text = handle_get_memory(arguments, store.clone()).await;
                         }
                         "neurostrata_get_snapshot" => {
-                            match handle_get_snapshot(arguments, store.clone()).await {
+                            match get_snapshot_with_delivery(
+                                arguments,
+                                store.clone(),
+                                delivered.clone(),
+                            )
+                            .await
+                            {
                                 Ok(text) => result_text = text,
                                 Err(msg) => {
                                     // Encoding failures must be JSON-RPC errors with
@@ -7294,13 +7301,41 @@ async fn handle_get_snapshot(
     arguments: Value,
     store: Arc<dyn VectorStore>,
 ) -> Result<String, String> {
-    get_snapshot_reading(arguments, store, SnapshotRead::Narrow).await
+    get_snapshot_with_delivery(
+        arguments,
+        store,
+        crate::context::delivered::DeliveredLedger::default(),
+    )
+    .await
+}
+
+async fn get_snapshot_with_delivery(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    delivered: crate::context::delivered::DeliveredLedger,
+) -> Result<String, String> {
+    get_snapshot_reading_with_delivery(arguments, store, SnapshotRead::Narrow, delivered).await
 }
 
 async fn get_snapshot_reading(
     arguments: Value,
     store: Arc<dyn VectorStore>,
     read: SnapshotRead,
+) -> Result<String, String> {
+    get_snapshot_reading_with_delivery(
+        arguments,
+        store,
+        read,
+        crate::context::delivered::DeliveredLedger::default(),
+    )
+    .await
+}
+
+async fn get_snapshot_reading_with_delivery(
+    arguments: Value,
+    store: Arc<dyn VectorStore>,
+    read: SnapshotRead,
+    delivered: crate::context::delivered::DeliveredLedger,
 ) -> Result<String, String> {
     let namespace = arguments
         .get("namespace")
@@ -7313,6 +7348,17 @@ async fn get_snapshot_reading(
     let namespace = namespace.as_str();
     let session_id =
         crate::task::caller_session_id(arguments.get("session_id").and_then(|v| v.as_str()));
+    let agent_id = arguments
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|a| !a.is_empty());
+    let delivery_scope = session_id
+        .as_deref()
+        .map(|sid| crate::context::delivered::SessionScope::new(namespace, sid, agent_id));
+    if let Some(scope) = &delivery_scope {
+        delivered.begin_epoch(scope, crate::context::delivered::EpochStart::Resume);
+    }
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments
@@ -7627,12 +7673,34 @@ async fn get_snapshot_reading(
         r
     };
     sort_snapshot_by_access_count(&mut all_memories);
+    // Remove community summaries from all_memories so they don't compete for top-5.
+    all_memories.retain(|r| r.payload.memory_type != "community_summary");
 
-    // The top-5 ids are captured BEFORE the strap so a row appears once.
-    let top5_ids: Vec<String> = all_memories.iter().take(5).map(|r| r.id.clone()).collect();
+    let delivery_items: Vec<crate::context::delivered::DeliveryItem> = all_memories
+        .iter()
+        .map(|r| crate::context::delivered::DeliveryItem {
+            id: r.id.clone(),
+            content: r.payload.content.clone(),
+        })
+        .collect();
+    let delivery_plan = crate::context::delivered::plan_once(
+        &delivered,
+        delivery_scope.as_ref(),
+        &delivery_items,
+        5,
+    );
+
+    // Exclude both shown and already-delivered omitted rows from the strap so
+    // a once-per-context row never reappears in the strap (spec §3.2 step 3).
+    let mut strap_exclude_ids: Vec<String> = delivery_plan
+        .show
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    strap_exclude_ids.extend(delivery_plan.omitted.iter().map(|item| item.id.clone()));
 
     // Build strap candidates off the pre-truncation list.
-    let selected = select_domain_strap(&all_memories, &top5_ids, mode, &requested_slugs);
+    let selected = select_domain_strap(&all_memories, &strap_exclude_ids, mode, &requested_slugs);
 
     let strap_entries: Vec<Value> = selected
         .iter()
@@ -8044,10 +8112,12 @@ async fn get_snapshot_reading(
             Vec::new()
         }
     };
-    // Remove community summaries from all_memories so they don't compete for top-5.
-    all_memories.retain(|r| r.payload.memory_type != "community_summary");
-
-    all_memories.truncate(5);
+    let show_ids: std::collections::HashSet<String> = delivery_plan
+        .show
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    all_memories.retain(|r| show_ids.contains(&r.id));
 
     let body = if all_memories.is_empty() {
         format!("No active memories found for namespace: {}", namespace)
@@ -8310,6 +8380,18 @@ async fn get_snapshot_reading(
         parts.push(pending_task_candidates);
     }
     parts.push(domain_strap.to_string());
+    if !delivery_plan.omitted.is_empty() {
+        let ids: Vec<String> = delivery_plan
+            .omitted
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
+        parts.push(format!(
+            "### Already delivered ({}): {}",
+            ids.len(),
+            ids.join(", ")
+        ));
+    }
     parts.push(body.to_string());
     let snapshot = parts.join("\n");
     let snapshot = match migration {
@@ -8317,15 +8399,17 @@ async fn get_snapshot_reading(
         None => snapshot,
     };
 
-    Ok(
-        match project_root
-            .as_deref()
-            .and_then(|root| crate::root_marker::root_hint(namespace, std::path::Path::new(root)))
-        {
-            Some(hint) => format!("{snapshot}\n{hint}"),
-            None => snapshot,
-        },
-    )
+    let out = match project_root
+        .as_deref()
+        .and_then(|root| crate::root_marker::root_hint(namespace, std::path::Path::new(root)))
+    {
+        Some(hint) => format!("{snapshot}\n{hint}"),
+        None => snapshot,
+    };
+    if let Some(scope) = &delivery_scope {
+        delivered.mark_delivered(scope, &delivery_plan.keys);
+    }
+    Ok(out)
 }
 
 async fn handle_ingest_directory(
@@ -25176,6 +25260,240 @@ mod tests {
         );
         let result = handle_get_snapshot(serde_json::json!({}), store).await;
         assert!(result.is_err(), "missing namespace should be err");
+    }
+
+    async fn store_with_six_ranked_rows(
+        namespace: &str,
+        pinned_first: bool,
+    ) -> (Arc<dyn VectorStore>, [String; 6]) {
+        let dir = std::env::temp_dir().join(format!("ns-snap-once-{}", uuid::Uuid::new_v4()));
+        let store: Arc<dyn VectorStore> = Arc::new(
+            crate::store::ladybug::LadybugStore::for_testing(&dir, 4).expect("open temp database"),
+        );
+        store.init(namespace).await.expect("create schema");
+        let ids = ["1", "2", "3", "4", "5", "6"].map(|s| s.to_string());
+        let counts = [10_i64, 9, 8, 7, 6, 5];
+        for (i, id) in ids.iter().enumerate() {
+            let mut p = payload(&format!("row-{}", id));
+            p.memory_type = "rule".to_string();
+            let mut meta = serde_json::json!({ "access_count": counts[i] });
+            if id == "6" {
+                meta["domain"] = serde_json::json!("demo");
+            }
+            if pinned_first && id == "1" {
+                meta["pinned"] = serde_json::json!(true);
+            }
+            p.metadata = meta;
+            let vector = StubEmbedder.embed(&p.content).await.unwrap();
+            store
+                .upsert(namespace, id, vector, p)
+                .await
+                .expect("seed row");
+        }
+        (store, ids)
+    }
+
+    fn body_after_already_delivered(text: &str) -> &str {
+        let marker = "### Already delivered";
+        match text.find(marker) {
+            Some(pos) => {
+                let rest = &text[pos..];
+                rest.split_once('\n').map(|(_, after)| after).unwrap_or("")
+            }
+            None => text,
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_once_omits_delivered_rows_and_backfills() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first snapshot");
+        for id in &ids[..5] {
+            assert!(
+                first.contains(&format!("\"id\": \"{}\"", id)),
+                "first should show {id}: {first}"
+            );
+        }
+        assert!(
+            !first.contains("Already delivered"),
+            "first has no already delivered: {first}"
+        );
+
+        let second = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("second snapshot");
+        assert!(
+            second.contains("\"id\": \"6\""),
+            "second should backfill id 6: {second}"
+        );
+        let line = second
+            .lines()
+            .find(|l| l.starts_with("### Already delivered (5):"))
+            .expect("already delivered line");
+        for id in &ids[..5] {
+            assert!(line.contains(id.as_str()), "line should name {id}: {line}");
+        }
+        let body = body_after_already_delivered(&second);
+        for id in &ids[..5] {
+            assert!(
+                !body.contains(&format!("\"id\": \"{}\"", id)),
+                "body must not contain delivered {id}: {second}"
+            );
+        }
+        assert!(!line.contains("\"id\": \"6\""), "id 6 not omitted: {line}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_once_is_independent_per_session_agent_and_epoch() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let base = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let _first = get_snapshot_with_delivery(base.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first");
+
+        let other_session = get_snapshot_with_delivery(
+            serde_json::json!({ "namespace": "probe", "session_id": "sess-b" }),
+            store.clone(),
+            delivered.clone(),
+        )
+        .await
+        .expect("other session");
+        for id in &ids[..5] {
+            assert!(
+                other_session.contains(&format!("\"id\": \"{}\"", id)),
+                "sess-b should see {id}: {other_session}"
+            );
+        }
+
+        let subagent = get_snapshot_with_delivery(
+            serde_json::json!({ "namespace": "probe", "session_id": "sess-a", "agent_id": "sub-1" }),
+            store.clone(),
+            delivered.clone(),
+        )
+        .await
+        .expect("subagent");
+        for id in &ids[..5] {
+            assert!(
+                subagent.contains(&format!("\"id\": \"{}\"", id)),
+                "subagent should see {id}: {subagent}"
+            );
+        }
+
+        let scope = crate::context::delivered::SessionScope::new("probe", "sess-a", None);
+        delivered.begin_epoch(&scope, crate::context::delivered::EpochStart::Clear);
+        let after_clear = get_snapshot_with_delivery(base, store, delivered)
+            .await
+            .expect("after clear");
+        for id in &ids[..5] {
+            assert!(
+                after_clear.contains(&format!("\"id\": \"{}\"", id)),
+                "cleared scope should see {id}: {after_clear}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_once_keeps_golden_rules_when_their_row_is_omitted() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", true).await;
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first");
+        assert!(
+            first.contains("\"id\": \"1\""),
+            "first shows golden row: {first}"
+        );
+
+        let second = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("second");
+        let line = second
+            .lines()
+            .find(|l| l.starts_with("### Already delivered ("))
+            .expect("already delivered line");
+        assert!(line.contains("1"), "golden row omitted from body: {line}");
+        let body = body_after_already_delivered(&second);
+        assert!(
+            !body.contains(&format!("\"id\": \"1\"")),
+            "golden row not in top body: {second}"
+        );
+        assert!(
+            second.contains("### Golden Rules"),
+            "golden rules section present: {second}"
+        );
+        assert!(
+            second.contains("row-1"),
+            "golden rule content still present: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_once_never_duplicates_a_backfilled_domain_row() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let _first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first");
+        let second = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("second");
+        let count = second.matches("\"id\": \"6\"").count();
+        assert_eq!(count, 1, "id 6 should appear exactly once: {second}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_once_omits_delivered_domain_rows_from_strap() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let mut p = payload("row-1");
+        p.memory_type = "rule".to_string();
+        p.metadata = serde_json::json!({ "access_count": 10, "domain": "demo" });
+        let vector = StubEmbedder.embed(&p.content).await.unwrap();
+        store
+            .upsert("probe", "1", vector, p)
+            .await
+            .expect("re-upsert row 1");
+
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let _first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first snapshot");
+        let second = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("second snapshot");
+        assert_eq!(
+            second.matches("\"id\": \"1\"").count(),
+            0,
+            "delivered row 1 must be absent from body and strap: {second}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_without_a_session_stays_stateless() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let args = serde_json::json!({ "namespace": "probe" });
+        let first = handle_get_snapshot(args.clone(), store.clone())
+            .await
+            .expect("first");
+        let second = handle_get_snapshot(args, store).await.expect("second");
+        assert_eq!(first, second, "stateless wrapper should be identical");
+        assert!(
+            !first.contains("Already delivered"),
+            "no already delivered: {first}"
+        );
+        for id in &ids[..5] {
+            assert!(
+                first.contains(&format!("\"id\": \"{}\"", id)),
+                "shows top5 {id}: {first}"
+            );
+        }
     }
 
     /// The same rows read back in a different order give the same snapshot:
