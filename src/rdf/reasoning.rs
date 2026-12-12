@@ -5490,8 +5490,10 @@ mod tests {
         // #648 P1-2 / #672 / #718 P1-2: e2e materialize→certify fail-closed.
         // A pathological graph that exhausts the global sameAs work budget must
         // fail closed as InferredLimitExceeded (no partial certificate returned).
+        // Keep base under the 50k base limit so the work-budget (not base-limit)
+        // is the exercised fail-closed path.
         let mut base: Vec<oxrdf::Triple> = Vec::new();
-        for i in 0..35_000usize {
+        for i in 0..15_000usize {
             let p = format!("http://ex.org/p{i}");
             let x = format!("http://ex.org/x{i}");
             let a = format!("http://ex.org/a{i}");
