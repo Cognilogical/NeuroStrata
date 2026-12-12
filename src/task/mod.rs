@@ -30880,6 +30880,210 @@ exit 0
         assert_eq!(calls[0]["trigger_id"], "T_SEED_EXPAND");
     }
 
+    #[tokio::test]
+    async fn build_task_graph_context_caps_golden_rules_to_budget_and_defers_unfit() {
+        let store = temp_store().await;
+        store.init("probe").await.expect("init probe");
+        // Three pinned rules; each ~3000 bytes so first two fit, third exceeds 6500.
+        let big = "R".repeat(3000);
+        for (id, n) in [("gr-a", 1u8), ("gr-b", 2u8), ("gr-c", 3u8)] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: format!("{n}:{big}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({"pinned": true, "access_count": 0}),
+                    },
+                )
+                .await
+                .expect("seed golden rule");
+        }
+        let payload = MemoryPayload {
+            content: "implement feature".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, _prompt) =
+            build_task_graph_context(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
+        let golden = ctx["golden_rules"].as_array().expect("golden_rules array");
+        assert!(!golden.is_empty(), "at least one rule shown");
+        assert!(golden.len() < 3, "one rule must be deferred: {golden:?}");
+        let mut total: usize = 0;
+        for g in golden {
+            let snippet = g["snippet"].as_str().expect("snippet str");
+            total += snippet.as_bytes().len();
+            // Whole content: every shown rule keeps its full decorated content.
+            let id = g["id"].as_str().unwrap();
+            let n = match id {
+                "gr-a" => "1",
+                "gr-b" => "2",
+                "gr-c" => "3",
+                _ => panic!("unexpected id {id}"),
+            };
+            let expected = format!("{n}:{big}");
+            assert_eq!(snippet, expected, "rule {id} must be whole");
+        }
+        assert!(total <= 6500, "total golden bytes {total} exceeds budget");
+        let ids: Vec<&str> = golden.iter().filter_map(|g| g["id"].as_str()).collect();
+        assert!(ids.len() < 3, "deferred rule omitted from context");
+    }
+
+    #[tokio::test]
+    async fn build_task_graph_context_oversized_first_golden_rule_is_shown_whole() {
+        let store = temp_store().await;
+        store.init("probe").await.expect("init probe");
+        let huge = "H".repeat(7000);
+        store
+            .upsert(
+                "probe",
+                "gr-huge",
+                vec![0.1f32; 4],
+                MemoryPayload {
+                    content: huge.clone(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true, "access_count": 0}),
+                },
+            )
+            .await
+            .expect("seed huge rule");
+        store
+            .upsert(
+                "probe",
+                "gr-small",
+                vec![0.1f32; 4],
+                MemoryPayload {
+                    content: "small rule".to_string(),
+                    user_id: "owner".to_string(),
+                    memory_type: "rule".to_string(),
+                    agent_name: None,
+                    location: String::new(),
+                    location_lines: String::new(),
+                    metadata: json!({"pinned": true, "access_count": 0}),
+                },
+            )
+            .await
+            .expect("seed small rule");
+        let payload = MemoryPayload {
+            content: "implement feature".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, _prompt) =
+            build_task_graph_context(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
+        let golden = ctx["golden_rules"].as_array().expect("golden_rules array");
+        let ids: Vec<&str> = golden.iter().filter_map(|g| g["id"].as_str()).collect();
+        assert!(
+            ids.contains(&"gr-huge"),
+            "oversized first rule shown: {ids:?}"
+        );
+        let huge_row = golden.iter().find(|g| g["id"] == "gr-huge").unwrap();
+        assert_eq!(
+            huge_row["snippet"].as_str().unwrap(),
+            huge,
+            "oversized first rule must be whole"
+        );
+        assert!(
+            !ids.contains(&"gr-small"),
+            "second rule deferred when first already over budget: {ids:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_task_graph_context_defers_unfit_golden_rule_to_later_call() {
+        let store = temp_store().await;
+        store.init("probe").await.expect("init probe");
+        let big = "D".repeat(3000);
+        for (id, n) in [("gr-a", 1u8), ("gr-b", 2u8), ("gr-c", 3u8)] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: format!("{n}:{big}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({"pinned": true, "access_count": 0}),
+                    },
+                )
+                .await
+                .expect("seed golden rule");
+        }
+        let payload = MemoryPayload {
+            content: "implement feature".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, _prompt) =
+            build_task_graph_context(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
+        let golden = ctx["golden_rules"].as_array().expect("golden_rules array");
+        let shown: Vec<String> = golden
+            .iter()
+            .filter_map(|g| g["id"].as_str().map(str::to_owned))
+            .collect();
+        assert!(shown.len() < 3, "some rule deferred: {shown:?}");
+
+        // Simulate handler delivery recording: only shown keys recorded.
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("probe", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let shown_keys: Vec<String> = golden
+            .iter()
+            .map(|g| {
+                crate::context::delivered::delivery_key(
+                    g["id"].as_str().unwrap(),
+                    g["snippet"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        ledger.record(
+            &scope,
+            Some(ledger.epoch(&scope)),
+            Some("r1"),
+            false,
+            &shown_keys,
+        );
+
+        // Deferred rule was not recorded, so it is not delivered (and remains
+        // eligible for a future handler call that consults the ledger).
+        for (id, n) in [("gr-a", 1u8), ("gr-b", 2u8), ("gr-c", 3u8)] {
+            let content = format!("{n}:{big}");
+            let key = crate::context::delivered::delivery_key(id, &content);
+            let was_shown = shown.iter().any(|s| s == id);
+            assert_eq!(
+                ledger.is_delivered(&scope, &key),
+                was_shown,
+                "only shown rules marked delivered; id={id}"
+            );
+        }
+    }
+
     // Task 13 P1-4: no edges -> no action; with edge -> T_SEED_EXPAND; ids do
     // not cross-resolve. P1-6: task metadata fires real R4 triggers.
     #[test]
@@ -30982,7 +31186,11 @@ exit 0
         let ctx = &reply["auto_retrieved_context"];
         let mut sent: Vec<&str> = CONTEXT_MEMORY_LISTS
             .iter()
-            .flat_map(|list| ctx[*list].as_array().unwrap())
+            .flat_map(|list| {
+                ctx[*list]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("missing {list} in reply: {reply}"))
+            })
             .filter_map(|row| row["id"].as_str())
             .collect();
         sent.sort_unstable();
@@ -31049,6 +31257,20 @@ exit 0
             .to_string();
         assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
 
+        // Force a real claim path (not idempotent "already claimed by this session").
+        let (mut task, vector) = load_task(&store, "OnceNs", &task_id).await.unwrap();
+        {
+            let obj = task_obj_mut(&mut task.payload);
+            obj.insert("status".to_string(), json!("open"));
+            obj.remove("assignee");
+            obj.remove("claimed_at");
+            obj.remove("claimed_by_session");
+            obj.remove("claim");
+        }
+        save_task(&store, "OnceNs", &task_id, vector, task.payload)
+            .await
+            .unwrap();
+
         let hook_ledger = ledger.clone();
         let hook_scope = scope.clone();
         set_task_delivery_after_plan_hook(move || {
@@ -31058,9 +31280,143 @@ exit 0
         let (sent, held) = sent_and_held(&stale);
         assert_eq!(sent, BOTH.to_vec(), "full context restored");
         assert!(held.is_empty(), "no already_delivered on stale epoch");
+    }
 
-        let fresh = once_call(&store, &ledger, Some(&task_id), main).await;
-        assert_eq!(sent_and_held(&fresh), (BOTH.to_vec(), vec![]));
+    async fn release_for_real_claim(store: &Arc<dyn VectorStore>, id: &str) {
+        let (mut task, vector) = load_task(store, "OnceNs", id).await.unwrap();
+        let obj = task_obj_mut(&mut task.payload);
+        obj.insert("status".to_string(), json!("open"));
+        obj.remove("assignee");
+        obj.remove("claimed_at");
+        obj.remove("claimed_by_session");
+        obj.remove("claim");
+        save_task(store, "OnceNs", id, vector, task.payload)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_claim_pending_reply_keys_invisible_until_settled() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let created = once_call(&store, &ledger, None, main.clone()).await;
+        let task_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
+
+        // A pending reply records keys as pending (reply may be lost).
+        // Start from a fresh ledger so the first claim actually sends keys.
+        let ledger2 = started_ledger();
+        let pending = once_call(
+            &store,
+            &ledger2,
+            Some(&task_id),
+            json!({"session_id":"s1","request_id":"r1","pending":true}),
+        )
+        .await;
+        assert_eq!(sent_and_held(&pending), (BOTH.to_vec(), vec![]));
+
+        // While pending (not settled), the keys are not settled-delivered;
+        // a retry without settle/forget resends them.
+        release_for_real_claim(&store, &task_id).await;
+        let retried = once_call(
+            &store,
+            &ledger2,
+            Some(&task_id),
+            json!({"session_id":"s1","request_id":"r2"}),
+        )
+        .await;
+        assert_eq!(
+            sent_and_held(&retried),
+            (BOTH.to_vec(), vec![]),
+            "pending keys are not settled; retry must resend"
+        );
+
+        // Settling the retry's request makes the next call omit.
+        release_for_real_claim(&store, &task_id).await;
+        let settled = once_call(
+            &store,
+            &ledger2,
+            Some(&task_id),
+            json!({"session_id":"s1","settled":["r2"],"request_id":"r3"}),
+        )
+        .await;
+        assert_eq!(sent_and_held(&settled), (vec![], BOTH.to_vec()));
+    }
+
+    #[tokio::test]
+    async fn task_claim_forget_request_after_lost_reply_resends() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let created = once_call(&store, &ledger, None, main.clone()).await;
+        let task_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
+
+        // Lost reply: pending request recorded.
+        let ledger2 = started_ledger();
+        release_for_real_claim(&store, &task_id).await;
+        let first = once_call(
+            &store,
+            &ledger2,
+            Some(&task_id),
+            json!({"session_id":"s1","request_id":"lost-1","pending":true}),
+        )
+        .await;
+        assert_eq!(sent_and_held(&first), (BOTH.to_vec(), vec![]));
+
+        // Forget gives the lost request's keys back; next call resends.
+        release_for_real_claim(&store, &task_id).await;
+        let resent = once_call(
+            &store,
+            &ledger2,
+            Some(&task_id),
+            json!({"session_id":"s1","forget_request":"lost-1","request_id":"retry-1"}),
+        )
+        .await;
+        assert_eq!(
+            sent_and_held(&resent),
+            (BOTH.to_vec(), vec![]),
+            "forgotten request must give keys back"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_claim_pending_without_request_id_is_refused() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let created = once_call(&store, &ledger, None, json!({"session_id":"s1"})).await;
+        let task_id = created["id"].as_str().unwrap().to_string();
+        release_for_real_claim(&store, &task_id).await;
+        let reply = once_call(
+            &store,
+            &ledger,
+            Some(&task_id),
+            json!({"session_id":"s1","pending":true}),
+        )
+        .await;
+        let msg = reply
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("expected error: {reply}"));
+        assert!(
+            msg.contains("pending requires request_id"),
+            "refusal message: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn task_create_legacy_args_still_omit_and_record_once() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let first = once_call(&store, &ledger, None, main.clone()).await;
+        assert_eq!(sent_and_held(&first), (BOTH.to_vec(), vec![]));
+        let second = once_call(&store, &ledger, None, main.clone()).await;
+        assert_eq!(sent_and_held(&second), (vec![], BOTH.to_vec()));
+        // A third legacy call (no request args) still omits.
+        let third = once_call(&store, &ledger, None, main).await;
+        assert_eq!(sent_and_held(&third), (vec![], BOTH.to_vec()));
     }
 
     #[tokio::test]

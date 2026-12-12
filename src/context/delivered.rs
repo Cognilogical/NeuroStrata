@@ -708,10 +708,7 @@ mod tests {
         let s = scope("s1", None);
         l.begin_session_epoch(&s, EpochStart::Resume);
         let err = l
-            .open_reply(
-                &serde_json::json!({"session_id":"s1","pending":true}),
-                "ns",
-            )
+            .open_reply(&serde_json::json!({"session_id":"s1","pending":true}), "ns")
             .unwrap_err();
         assert!(err.contains("pending requires request_id"));
     }
