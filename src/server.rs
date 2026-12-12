@@ -350,7 +350,7 @@ async fn _with_watch(
                                 "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain slug(s) to surface in the domain strap, regardless of access_count." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
                                 "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
-                                "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent has its own context, so its own delivered set." },
                                 "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
                                 "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
                                 "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
@@ -1770,7 +1770,13 @@ async fn _with_watch(
                             result_text = handle_get_memory(arguments, store.clone()).await;
                         }
                         "neurostrata_get_snapshot" => {
-                            match get_snapshot_with_delivery(arguments, store.clone(), delivered.clone()).await {
+                            match get_snapshot_with_delivery(
+                                arguments,
+                                store.clone(),
+                                delivered.clone(),
+                            )
+                            .await
+                            {
                                 Ok(text) => result_text = text,
                                 Err(msg) => {
                                     // Encoding failures must be JSON-RPC errors with
@@ -7347,9 +7353,9 @@ async fn get_snapshot_reading_with_delivery(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|a| !a.is_empty());
-    let delivery_scope = session_id.as_deref().map(|sid| {
-        crate::context::delivered::SessionScope::new(namespace, sid, agent_id)
-    });
+    let delivery_scope = session_id
+        .as_deref()
+        .map(|sid| crate::context::delivered::SessionScope::new(namespace, sid, agent_id));
     if let Some(scope) = &delivery_scope {
         delivered.begin_epoch(scope, crate::context::delivered::EpochStart::Resume);
     }
@@ -7684,15 +7690,17 @@ async fn get_snapshot_reading_with_delivery(
         5,
     );
 
-    // The top-5 ids are captured BEFORE the strap so a row appears once.
-    let top5_ids: Vec<String> = delivery_plan
+    // Exclude both shown and already-delivered omitted rows from the strap so
+    // a once-per-context row never reappears in the strap (spec §3.2 step 3).
+    let mut strap_exclude_ids: Vec<String> = delivery_plan
         .show
         .iter()
         .map(|item| item.id.clone())
         .collect();
+    strap_exclude_ids.extend(delivery_plan.omitted.iter().map(|item| item.id.clone()));
 
     // Build strap candidates off the pre-truncation list.
-    let selected = select_domain_strap(&all_memories, &top5_ids, mode, &requested_slugs);
+    let selected = select_domain_strap(&all_memories, &strap_exclude_ids, mode, &requested_slugs);
 
     let strap_entries: Vec<Value> = selected
         .iter()
@@ -25277,9 +25285,23 @@ mod tests {
             }
             p.metadata = meta;
             let vector = StubEmbedder.embed(&p.content).await.unwrap();
-            store.upsert(namespace, id, vector, p).await.expect("seed row");
+            store
+                .upsert(namespace, id, vector, p)
+                .await
+                .expect("seed row");
         }
         (store, ids)
+    }
+
+    fn body_after_already_delivered(text: &str) -> &str {
+        let marker = "### Already delivered";
+        match text.find(marker) {
+            Some(pos) => {
+                let rest = &text[pos..];
+                rest.split_once('\n').map(|(_, after)| after).unwrap_or("")
+            }
+            None => text,
+        }
     }
 
     #[tokio::test]
@@ -25315,10 +25337,7 @@ mod tests {
         for id in &ids[..5] {
             assert!(line.contains(id.as_str()), "line should name {id}: {line}");
         }
-        let body = second
-            .split("### Already delivered")
-            .next()
-            .unwrap_or(&second);
+        let body = body_after_already_delivered(&second);
         for id in &ids[..5] {
             assert!(
                 !body.contains(&format!("\"id\": \"{}\"", id)),
@@ -25386,7 +25405,10 @@ mod tests {
         let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
             .await
             .expect("first");
-        assert!(first.contains("\"id\": \"1\""), "first shows golden row: {first}");
+        assert!(
+            first.contains("\"id\": \"1\""),
+            "first shows golden row: {first}"
+        );
 
         let second = get_snapshot_with_delivery(args, store, delivered)
             .await
@@ -25396,10 +25418,7 @@ mod tests {
             .find(|l| l.starts_with("### Already delivered ("))
             .expect("already delivered line");
         assert!(line.contains("1"), "golden row omitted from body: {line}");
-        let body = second
-            .split("### Already delivered")
-            .next()
-            .unwrap_or(&second);
+        let body = body_after_already_delivered(&second);
         assert!(
             !body.contains(&format!("\"id\": \"1\"")),
             "golden row not in top body: {second}"
@@ -25408,7 +25427,10 @@ mod tests {
             second.contains("### Golden Rules"),
             "golden rules section present: {second}"
         );
-        assert!(second.contains("row-1"), "golden rule content still present: {second}");
+        assert!(
+            second.contains("row-1"),
+            "golden rule content still present: {second}"
+        );
     }
 
     #[tokio::test]
@@ -25427,15 +25449,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_once_omits_delivered_domain_rows_from_strap() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let mut p = payload("row-1");
+        p.memory_type = "rule".to_string();
+        p.metadata = serde_json::json!({ "access_count": 10, "domain": "demo" });
+        let vector = StubEmbedder.embed(&p.content).await.unwrap();
+        store
+            .upsert("probe", "1", vector, p)
+            .await
+            .expect("re-upsert row 1");
+
+        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let _first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first snapshot");
+        let second = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("second snapshot");
+        assert_eq!(
+            second.matches("\"id\": \"1\"").count(),
+            0,
+            "delivered row 1 must be absent from body and strap: {second}"
+        );
+    }
+
+    #[tokio::test]
     async fn snapshot_without_a_session_stays_stateless() {
         let (store, ids) = store_with_six_ranked_rows("probe", false).await;
         let args = serde_json::json!({ "namespace": "probe" });
         let first = handle_get_snapshot(args.clone(), store.clone())
             .await
             .expect("first");
-        let second = handle_get_snapshot(args, store)
-            .await
-            .expect("second");
+        let second = handle_get_snapshot(args, store).await.expect("second");
         assert_eq!(first, second, "stateless wrapper should be identical");
         assert!(
             !first.contains("Already delivered"),
