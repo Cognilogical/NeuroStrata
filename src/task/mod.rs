@@ -8087,6 +8087,13 @@ pub async fn handle_task_update(
         .filter(|h| h.len() > history_before)
         .and_then(|h| h.last())
         .cloned();
+    // task_update cannot change the description, and the caller almost
+    // always has it already (from the create or claim; task_get otherwise),
+    // so the echo leaves it out: it was most of the reply's size.
+    let mut summary = task_summary(&id, &task.payload, false);
+    if let Some(obj) = summary.as_object_mut() {
+        obj.remove("description");
+    }
     encode(&json!({
         "id": id,
         "namespace": namespace,
@@ -8094,7 +8101,7 @@ pub async fn handle_task_update(
         "transition": transition,
         "renamed": rename_note,
         "appended": appended,
-        "task": task_summary(&id, &task.payload, false),
+        "task": summary,
         "graph_queries_count": graph_queries_count,
         "graph_lookup_nudge": Value::Null,
         "ruling_nudge": ruling_nudge(&id, note.as_deref(), ruling_rows.as_deref()),
@@ -17477,6 +17484,51 @@ exit 0
         let parsed: Value = serde_json::from_str(&reply).expect("json reply");
         assert_eq!(parsed.get("graph_queries_count"), Some(&json!(0)));
         assert_eq!(parsed.get("graph_lookup_nudge"), Some(&Value::Null));
+    }
+
+    /// The update reply's task leaves out the description (the caller has
+    /// it, and an update cannot change it) and keeps every other field.
+    #[tokio::test]
+    async fn task_update_reply_leaves_out_the_description() {
+        let store = store_with_namespace("MyProj").await;
+        let reply = handle_task_create(
+            json!({
+                "namespace": "MyProj",
+                "title": "the work",
+                "description": "a long description the caller already has",
+                "priority": 1,
+                "labels": ["burn"],
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&reply).expect(&reply);
+        let id = created["id"].as_str().expect("id").to_string();
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "status": "in_progress",
+                "assignee": "agent",
+                "note": "started",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let parsed: Value = serde_json::from_str(&reply).expect(&reply);
+        let task = parsed["task"].as_object().expect("task object");
+        assert!(!task.contains_key("description"), "{reply}");
+        assert!(!reply.contains("a long description"), "{reply}");
+        assert_eq!(task["title"], "the work");
+        assert_eq!(task["status"], "in_progress");
+        assert_eq!(task["labels"], json!(["burn"]));
+        assert_eq!(task["priority"], json!(1));
+        assert!(task.contains_key("blocked_by"), "{reply}");
+        assert_eq!(task["assignee"], "agent");
+        assert!(task.contains_key("history_count"), "{reply}");
     }
 
     #[tokio::test]
