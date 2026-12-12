@@ -28340,6 +28340,14 @@ exit 0
         }
         let padded = listed(&store, json!({ "namespace": "MyProj", "query": " comma " })).await;
         assert_eq!(listed_ids(&padded), vec!["MyProj-bbbb"]);
+
+        // A blocker the query does not match still blocks.
+        let blocked = listed(
+            &store,
+            json!({ "namespace": "MyProj", "query": "comma", "ready": true }),
+        )
+        .await;
+        assert_eq!(blocked["count"], json!(0), "{blocked}");
     }
 
     /// Writes a task row with hand-set top-level metadata, so a test can
