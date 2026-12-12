@@ -146,7 +146,8 @@ struct ScopeState {
     requests: HashMap<String, (Request, Instant)>,
     last_used: Option<Instant>,
     /// A lifecycle report named this session, so the daemon hears when its
-    /// context is emptied. Kept across epochs, dropped with the scope.
+    /// context is emptied. Kept across epochs, dropped with the scope and
+    /// when the session ends.
     reported: bool,
 }
 
@@ -324,6 +325,7 @@ pub const SESSION_IDLE_EXPIRY: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Clone)]
 pub struct DeliveredLedger {
     inner: Arc<Mutex<Inner>>,
+    reply_turn: Arc<Mutex<()>>,
 }
 
 impl Default for DeliveredLedger {
@@ -359,6 +361,7 @@ impl DeliveredLedger {
                 scopes: HashMap::new(),
                 order: VecDeque::new(),
             })),
+            reply_turn: Arc::default(),
         }
     }
 
@@ -371,6 +374,12 @@ impl DeliveredLedger {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.prune();
         inner
+    }
+
+    /// Held by a reply from looking up what its scope holds until it has
+    /// recorded what it sends, so two calls at once do not both send it.
+    pub(crate) fn reply_turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.reply_turn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Startup, Clear and Compact open a new epoch and empty the set;
@@ -405,10 +414,20 @@ impl DeliveredLedger {
         epoch
     }
 
+    /// The session ended: until its next start or compaction report,
+    /// [`Self::open_reply`] leaves nothing out for it. A later session that
+    /// passes this id by mistake (a handoff note named it) then still gets
+    /// everything. The set is kept: a resumed session holds it.
+    pub fn end_session(&self, scope: &SessionScope) {
+        if let Some(state) = self.lock().scopes.get_mut(scope) {
+            state.reported = false;
+        }
+    }
+
     /// The scope a tool reply is planned in, and its epoch, from the call's
     /// `session_id`. `None` without a session id, with `stateless: true`,
     /// for a subagent (`agent_id`), or when no lifecycle report has named
-    /// the session: the reply then leaves nothing out and records nothing.
+    /// the session or it has ended: the reply then leaves nothing out and records nothing.
     /// Lifecycle reports name no agent, so a subagent's own compaction can
     /// go unheard.
     /// Call it when the request begins and pass the epoch to [`Self::record`]:

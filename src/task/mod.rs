@@ -8206,8 +8206,10 @@ pub async fn task_get_with_delivery(
     if let Err(e) = crate::domain::validate_id(&id) {
         return e.to_string();
     }
+    // Before the first store read, so a clear or compact during any of them
+    // ends this epoch. A scope folds case, so the raw name finds it.
+    let reply_scope = delivered.open_reply(&args, namespace);
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    let reply_scope = delivered.open_reply(&args, &namespace);
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
         return e.to_string();
     }
@@ -8244,6 +8246,7 @@ pub async fn task_get_with_delivery(
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     add_related_rulings(&mut reply, &store, &namespace, &id).await;
+    let _turn = delivered.reply_turn();
     let keys = reply_scope
         .as_ref()
         .map(|(scope, _)| leave_out_delivered_rulings(&mut reply, delivered, scope));
@@ -19807,6 +19810,16 @@ exit 0
         assert_eq!(ruling_notes(&reply), [twin["note"].as_str().unwrap()]);
 
         ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Compact);
+        assert_eq!(ruling_notes(&read(main.clone()).await).len(), 2);
+
+        // A clear while the call looks up its namespace: the reply goes to
+        // the old context, so the new one still gets the rulings.
+        let clearing: Arc<dyn VectorStore> = Arc::new(FaultStore {
+            clear_on_namespaces: Some((ledger.clone(), scope.clone())),
+            ..FaultStore::new(store.clone())
+        });
+        let args = json!({ "id": b, "namespace": "MyProj", "session_id": "s1" });
+        task_get_with_delivery(args, clearing, &ledger).await;
         assert_eq!(ruling_notes(&read(main).await).len(), 2);
     }
 
@@ -30517,6 +30530,11 @@ exit 0
         fail_list: bool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
+        /// Clears this session's context while the namespaces are read.
+        clear_on_namespaces: Option<(
+            crate::context::delivered::DeliveredLedger,
+            crate::context::delivered::SessionScope,
+        )>,
     }
 
     impl FaultStore {
@@ -30529,6 +30547,7 @@ exit 0
                 fail_list: false,
                 fail_get_id: None,
                 fail_namespaces: false,
+                clear_on_namespaces: None,
             }
         }
     }
@@ -30617,6 +30636,9 @@ exit 0
         async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
             if self.fail_namespaces {
                 anyhow::bail!("injected namespace list failure");
+            }
+            if let Some((ledger, scope)) = &self.clear_on_namespaces {
+                ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
             }
             self.inner.list_namespaces().await
         }
