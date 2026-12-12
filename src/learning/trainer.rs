@@ -701,10 +701,11 @@ impl Trainer {
                     "builtin_proxy_fixture"
                 },
             });
-            std::fs::write(
-                cand_dir.join("calibration.json"),
-                serde_json::to_string_pretty(&calibration)?,
-            )?;
+            let calibration_json = serde_json::to_string_pretty(&calibration)?;
+            std::fs::write(cand_dir.join("calibration.json"), &calibration_json)?;
+            let mut cal_hasher = Sha256::new();
+            cal_hasher.update(calibration_json.as_bytes());
+            let calibration_sha256 = hex::encode(cal_hasher.finalize());
 
             let manifest = serde_json::json!({
                 "embedder_id": "laya",
@@ -713,6 +714,7 @@ impl Trainer {
                 "temperature": fitted_temp,
                 "pair_count": effective_examples.len(),
                 "model_sha256": model_sha256,
+                "calibration_sha256": calibration_sha256,
                 "is_stub": false,
                 "trainer": "builtin_logistic_regression_v1",
                 "feature_schema": LAYA_PAIR_FEATURE_SCHEMA_V1,
@@ -1358,6 +1360,18 @@ mod tests {
         }));
         t.train_candidate(&"v1.0.0".to_string()).await.unwrap();
         let cand_dir = tmp_dir.path().join("candidates/v1.0.0");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cand_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        let cal_bytes = std::fs::read(cand_dir.join("calibration.json")).unwrap();
+        use sha2::{Digest, Sha256};
+        let mut cal_hasher = Sha256::new();
+        cal_hasher.update(&cal_bytes);
+        assert_eq!(
+            manifest["calibration_sha256"].as_str().unwrap(),
+            hex::encode(cal_hasher.finalize()),
+            "manifest must hash the calibration.json it ships"
+        );
         let provider =
             LayaOnnxProvider::load(&cand_dir, Arc::new(tokio::sync::Semaphore::new(1))).unwrap();
         assert_eq!(provider.state(), crate::judgment::RuntimeState::Ready);
