@@ -228,7 +228,13 @@ fn utc(now: i64) -> String {
 /// namespace, not that the caller may act on an arbitrary session id.
 /// The file must carry a daemon-issued attestation bound to namespace/session/root;
 /// missing, malformed, or mismatched attestation fails closed (#746).
-pub(super) fn session_evidenced_in_root(root: &Path, session: &str) -> bool {
+/// `expected_namespace` is the mutation's resolved namespace; a file-supplied
+/// namespace is never trusted for verification (prevents cross-namespace replay).
+pub(super) fn session_evidenced_in_root(
+    root: &Path,
+    expected_namespace: &str,
+    session: &str,
+) -> bool {
     let Some(obj) = std::fs::read_to_string(root.join(".NeuroStrata").join("active_session.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -236,7 +242,10 @@ pub(super) fn session_evidenced_in_root(root: &Path, session: &str) -> bool {
     else {
         return false;
     };
-    let namespace = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
+    let file_namespace = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
+    if expected_namespace.is_empty() || file_namespace != expected_namespace {
+        return false;
+    }
     let canonical_root = super::session_attestation_canonical_root(root);
     let top_matches = obj.get("session_id").and_then(Value::as_str) == Some(session);
     let in_sessions = obj
@@ -261,16 +270,18 @@ pub(super) fn session_evidenced_in_root(root: &Path, session: &str) -> bool {
     let Some(presented) = presented else {
         return false;
     };
-    if namespace.is_empty() {
-        return false;
-    }
-    super::verify_session_attestation(namespace, session, &canonical_root, presented)
+    super::verify_session_attestation(expected_namespace, session, &canonical_root, presented)
 }
 
 /// True when the reporting folder's session file names `session` but lacks a
-/// valid daemon attestation. A planted/legacy file must fail closed; absence of
-/// any file is different (cross-worktree case may fall back to held-claim).
-fn session_named_but_unattested_in_root(root: &Path, session: &str) -> bool {
+/// valid daemon attestation for the resolved namespace. A planted/legacy or
+/// cross-namespace file must fail closed; absence of any file is different
+/// (cross-worktree case may fall back to held-claim).
+fn session_named_but_unattested_in_root(
+    root: &Path,
+    expected_namespace: &str,
+    session: &str,
+) -> bool {
     let Some(obj) = std::fs::read_to_string(root.join(".NeuroStrata").join("active_session.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -286,7 +297,7 @@ fn session_named_but_unattested_in_root(root: &Path, session: &str) -> bool {
     if !top_matches && !in_sessions {
         return false;
     }
-    !session_evidenced_in_root(root, session)
+    !session_evidenced_in_root(root, expected_namespace, session)
 }
 
 /// A session may end/compact only when the reporting folder evidences it or
@@ -303,16 +314,17 @@ async fn session_authorized_for_mutation(
     principal: &str,
     now: i64,
 ) -> Result<bool, String> {
-    if session_evidenced_in_root(root, session) {
+    if session_evidenced_in_root(root, namespace, session) {
         return Ok(true);
     }
     let p = principal.trim();
     let privileged = p == "admin" || p == "owner";
-    // A planted/legacy session file that names this session but is not
-    // daemon-attested must fail closed for anonymous callers (#746). Only the
-    // no-file cross-worktree case may fall back to the held-claim DB path.
-    // Admin/owner may still act through the held-claim path.
-    if session_named_but_unattested_in_root(root, session) && !privileged {
+    // A planted/legacy or cross-namespace session file that names this session
+    // but is not daemon-attested for the resolved namespace must fail closed
+    // for anonymous callers (#746). Only the no-file cross-worktree case may
+    // fall back to the held-claim DB path. Admin/owner may still act through
+    // the held-claim path.
+    if session_named_but_unattested_in_root(root, namespace, session) && !privileged {
         return Ok(false);
     }
     // Propagate scan failures so the caller returns a retryable store error
@@ -415,7 +427,7 @@ pub(crate) async fn handle_session_event_at(
         if p != "admin"
             && p != "owner"
             && p != session
-            && !session_evidenced_in_root(&root, session)
+            && !session_evidenced_in_root(&root, &namespace, session)
         {
             return reply(vec![], Some("caller is not authorized to end this session"));
         }
@@ -1278,7 +1290,6 @@ mod tests {
     struct Fixture {
         store: Arc<dyn VectorStore>,
         repo: tempfile::TempDir,
-        _guard: std::sync::MutexGuard<'static, ()>,
     }
 
     impl Fixture {
@@ -1331,11 +1342,10 @@ mod tests {
         let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
         crate::registry::cache_project_root(&store, Some(&emb), NS, &repo.path().to_string_lossy())
             .await;
-        Fixture {
-            store,
-            repo,
-            _guard: guard,
-        }
+        // Release before returning: holding this non-reentrant guard across
+        // fixtures deadlocks when a test creates more than one (re-entrancy).
+        drop(guard);
+        Fixture { store, repo }
     }
 
     /// An in-progress task whose claim `holder` (session, agent) took at
@@ -2658,7 +2668,19 @@ mod tests {
                 std::fs::create_dir_all(parent).unwrap();
             }
             std::fs::write(&path, "test-daemon-token-746a").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
         });
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = crate::daemon::token_path();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "test daemon token must be owner-only");
+        }
     }
 
     fn write_attested_session_file(root: &str, namespace: &str, session: &str) {
@@ -2791,8 +2813,8 @@ mod tests {
         let root_s = repo.path().to_string_lossy().into_owned();
         write_attested_session_file(&root_s, NS, "ses-real");
         let root = Path::new(&root_s);
-        assert!(super::session_evidenced_in_root(root, "ses-real"));
-        assert!(!super::session_evidenced_in_root(root, "ses-other"));
+        assert!(super::session_evidenced_in_root(root, NS, "ses-real"));
+        assert!(!super::session_evidenced_in_root(root, NS, "ses-other"));
         let ns_dir = root.join(".NeuroStrata");
         let canonical_root = super::super::session_attestation_canonical_root(root);
         let att = super::super::session_attestation(NS, "ses-real", &canonical_root).unwrap();
@@ -2802,14 +2824,27 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        assert!(!super::session_evidenced_in_root(root, "ses-victim"));
+        assert!(!super::session_evidenced_in_root(root, NS, "ses-victim"));
+        // File claims a different namespace with an attestation minted for NS;
+        // verification must use the trusted expected namespace, not the file's.
         std::fs::write(
             ns_dir.join("active_session.json"),
             json!({ "namespace": "Other", "session_id": "ses-real", "session_attestation": att })
                 .to_string(),
         )
         .unwrap();
-        assert!(!super::session_evidenced_in_root(root, "ses-real"));
+        assert!(!super::session_evidenced_in_root(root, NS, "ses-real"));
+        // Cross-namespace replay: file and attestation both for "Other", but the
+        // trusted expected namespace is NS — must fail closed.
+        let att_other_ns =
+            super::super::session_attestation("Other", "ses-real", &canonical_root).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": "Other", "session_id": "ses-real", "session_attestation": att_other_ns })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(!super::session_evidenced_in_root(root, NS, "ses-real"));
         let repo2 = git_repo();
         let other_root_s = repo2.path().to_string_lossy().into_owned();
         let other_root = super::super::session_attestation_canonical_root(Path::new(&other_root_s));
@@ -2820,7 +2855,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        assert!(!super::session_evidenced_in_root(root, "ses-real"));
+        assert!(!super::session_evidenced_in_root(root, NS, "ses-real"));
     }
 
     /// #746 A2: admin/owner paths with attestation and held-claim fallback.

@@ -2712,12 +2712,13 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+    // Truncating the length xor to u8 would alias differences of 256 bytes.
+    let mut diff = u8::from(a.len() != b.len());
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        diff |= av ^ bv;
     }
     diff == 0
 }
@@ -25503,6 +25504,11 @@ exit 0
                 std::fs::create_dir_all(parent).unwrap();
             }
             std::fs::write(&path, "test-daemon-token-746a").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
         });
         let path = crate::daemon::token_path();
         let bytes = std::fs::read(&path).unwrap();
@@ -25511,6 +25517,12 @@ exit 0
             "test daemon token must be readable at {}",
             path.display()
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "test daemon token must be owner-only");
+        }
     }
 
     #[test]
@@ -25606,16 +25618,26 @@ exit 0
         assert_eq!(att.len(), 64);
         assert!(super::session_events::session_evidenced_in_root(
             dir.path(),
+            "MyProj",
             "ses-attested"
         ));
-        // Legacy/unattested file is rejected.
+        // Legacy/unattested file is rejected (remove both top-level and per-session).
         let mut legacy = file.clone();
         if let Some(obj) = legacy.as_object_mut() {
             obj.remove("session_attestation");
+            if let Some(sessions) = obj.get_mut("sessions").and_then(Value::as_object_mut) {
+                if let Some(entry) = sessions
+                    .get_mut("ses-attested")
+                    .and_then(Value::as_object_mut)
+                {
+                    entry.remove("attestation");
+                }
+            }
         }
         std::fs::write(&session_path, legacy.to_string()).unwrap();
         assert!(!super::session_events::session_evidenced_in_root(
             dir.path(),
+            "MyProj",
             "ses-attested"
         ));
     }
