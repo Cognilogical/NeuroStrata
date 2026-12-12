@@ -4872,6 +4872,63 @@ mod tests {
     }
 
     #[test]
+    fn rollback_stash_restore_refuses_an_occupied_dest() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-occupied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let prev = stage.join("stash-0");
+        std::fs::write(&prev, b"only-copy-wal").unwrap();
+        let dest = root.join("restored.wal");
+        std::fs::write(&dest, b"foreign-wal").unwrap();
+
+        assert!(
+            !restore_stashed_companion_if_empty(&prev, &dest),
+            "an occupied destination must refuse the stash restore"
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"foreign-wal",
+            "foreign companion must survive byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(&prev).unwrap(),
+            b"only-copy-wal",
+            "stash must stay intact for manual recovery"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_stash_restore_restores_an_empty_dest() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let prev = stage.join("stash-0");
+        std::fs::write(&prev, b"only-copy-wal").unwrap();
+        let dest = root.join("restored.wal");
+
+        assert!(
+            restore_stashed_companion_if_empty(&prev, &dest),
+            "an empty destination must receive the stashed companion"
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"only-copy-wal",
+            "sole-copy companion must be restored"
+        );
+        assert!(!prev.exists(), "restored stash must no longer exist");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_mistyped_subcommand_is_an_error_not_an_execution() {
         let parsed = Cli::try_parse_from(["neurostrata-mcp", "lsit"]);
         assert!(
@@ -9248,6 +9305,18 @@ fn remove_installed_member_if_ours(dest: &std::path::Path, identity: Option<&std
     }
 }
 
+/// Restore a stashed companion during rollback only into an empty slot. A
+/// foreign file swapped into the destination after install is never
+/// overwritten: the stash stays in the stage dir for manual recovery, and
+/// the caller keeps that dir instead of deleting it (#746).
+fn restore_stashed_companion_if_empty(prev: &std::path::Path, dest: &std::path::Path) -> bool {
+    // symlink_metadata, not exists: a dangling symlink is an occupied slot.
+    if std::fs::symlink_metadata(dest).is_ok() {
+        return false;
+    }
+    std::fs::rename(prev, dest).is_ok()
+}
+
 /// Copy a snapshot's files into place for a restore: the store file, its
 /// WAL under the role the snapshot recorded, the checkpoint shadow and its
 /// pinned marker, and the store-state sidecar. Extracted from the Restore arm
@@ -9557,11 +9626,17 @@ fn copy_snapshot_into_place_verified(
         for member in staged.iter().take(committed) {
             remove_installed_member_if_ours(&member.dest, member.verified.as_ref().map(|(_, m)| m));
         }
-        // Restore stashed companions, if any.
+        // Restore stashed companions, if any. A foreign replacement at a
+        // companion path wins: keep its stash and the stage dir that holds it.
+        let mut all_restored = true;
         for (prev, dest) in &stashed {
-            let _ = std::fs::rename(prev, dest);
+            if !restore_stashed_companion_if_empty(prev, dest) {
+                all_restored = false;
+            }
         }
-        let _ = std::fs::remove_dir_all(&stage_dir);
+        if all_restored {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+        }
     };
 
     for (index, member) in staged.iter().enumerate() {
