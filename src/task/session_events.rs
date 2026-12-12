@@ -559,6 +559,21 @@ fn handoff_parts(note: &str) -> Option<(&str, &str, &str)> {
     })
 }
 
+/// Whether a lifecycle report wrote this note: a session's end or compaction
+/// ([`Handoff::note`]), or its replacement ([`hand_over_session`]). Session
+/// start shows the former on its own, through [`handoffs_for`].
+pub(super) fn is_lifecycle_note(note: &str) -> bool {
+    let replaced = || {
+        let (old, rest) = note
+            .strip_prefix("session ")?
+            .strip_suffix(')')?
+            .split_once(" replaced by ")?;
+        let (new, _reason) = rest.split_once(" (")?;
+        Some(!old.contains(' ') && !new.contains(' '))
+    };
+    handoff_parts(note).is_some() || replaced() == Some(true)
+}
+
 /// The history entry in which `session` wrote this very handoff (`note`
 /// untimed), wherever it sits: an interleaved note by anyone must not
 /// defeat replay dedupe (P3-2).
@@ -1922,6 +1937,38 @@ mod tests {
         let c = claim_of(&f.store, "t-2").await;
         assert_eq!(c.holder.session_id, "ses-x", "after the grace it stays");
         assert_eq!(c.ended.unwrap().reason, EndReason::SessionEnded);
+    }
+
+    /// The notes a clear writes by itself do not hide the one an agent left:
+    /// the new session's file still shows it.
+    #[tokio::test]
+    async fn session_handoff_after_clear_is_the_agents_note() {
+        let f = fixture().await;
+        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+        let (task, vector) = load_task(&f.store, NS, "t-1").await.unwrap();
+        let ctx = note_ctx(&task, "ses-a", "Next: run the parser tests".into());
+        let noted = annotate(&task, &ctx);
+        save_task(&f.store, NS, "t-1", vector, noted.payload)
+            .await
+            .unwrap();
+        send(&f, event("end", "ses-a", &f.root()), NOW).await;
+        let mut start = event("start", "ses-c", &f.root());
+        start["replaces"] = json!("ses-a");
+        send(&f, start, NOW + 1).await;
+
+        assert_eq!(notes(&task_of(&f.store, "t-1").await).len(), 3);
+        let path = f
+            .repo
+            .path()
+            .join(".NeuroStrata")
+            .join("active_session.json");
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(file["session_id"], json!("ses-c"), "{file}");
+        assert_eq!(
+            file["handoff_note"],
+            json!("Next: run the parser tests"),
+            "{file}"
+        );
     }
 
     /// The handover, not a fallback, is how a session after `/clear` gets
