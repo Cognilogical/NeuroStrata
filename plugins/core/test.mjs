@@ -172,6 +172,7 @@ import {
   cachedSubagentPromptByTask,
   PREFETCH_MAX_CHARS,
   sessionContextHandler,
+  recordSessionParent,
   sessionOwnParent,
   readActiveTaskId,
   sessionCompactionHandler,
@@ -1728,7 +1729,7 @@ describe('file touch through context_plan', () => {
     return mock
   }
 
-  it('an older daemon still recalls the first file', async () => {
+  it('an older daemon falls back to recalling every requested file', async () => {
     const root = mkdtempSync(join(tmpdir(), 'ns-core-old-'))
     mkdirSync(join(root, '.NeuroStrata'))
     const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
@@ -1740,10 +1741,17 @@ describe('file touch through context_plan', () => {
       )
       assert.deepEqual(
         recalls.map((r) => [r.path, r.snippets.length]),
-        [['src/foo.ts', 1]]
+        [
+          ['src/foo.ts', 1],
+          ['src/bar.ts', 1]
+        ]
       )
       assert.equal(counters.contextPlanArgs.length, 1)
-      assert.equal(counters.memoriesForFile, 3, '2 planned + 1 looked up')
+      assert.equal(
+        counters.memoriesForFile,
+        4,
+        '1 context_plan + 2 per-file fallback lookups'
+      )
     } finally {
       server.close()
       resetModuleState()
@@ -1881,7 +1889,7 @@ describe('file touch through context_plan', () => {
     }
   })
 
-  it('an older daemon looks up the first file with the whole budget', async () => {
+  it('an older daemon looks up every requested file with the whole budget', async () => {
     const budgets = []
     const roots = []
     const server = http.createServer((req, res) => {
@@ -1930,11 +1938,15 @@ describe('file touch through context_plan', () => {
       const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
         projectRoot: '/work/tree-b'
       })
-      assert.deepEqual(budgets, [PREFETCH_MAX_CHARS])
-      assert.deepEqual(roots, ['/work/tree-b'], 'names the caller worktree')
+      assert.deepEqual(budgets, Array(8).fill(PREFETCH_MAX_CHARS))
+      assert.deepEqual(
+        roots,
+        Array(8).fill('/work/tree-b'),
+        'names the caller worktree'
+      )
       assert.deepEqual(
         recalls.map((r) => r.path),
-        ['src/f0.ts']
+        files
       )
     } finally {
       server.close()
@@ -1948,7 +1960,7 @@ describe('file touch through context_plan', () => {
       const touch = () =>
         prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], { sessionId: 's1' })
       const [first] = await touch()
-      confirmPrefetchDelivery('pref-ns', [first])
+      await confirmPrefetchDelivery('pref-ns', [first])
       for (let i = 0; i < 20; i++) await touch()
       // The one-file wrapper (Hermes, OpenClaw) confirms what it returns.
       const shown = await prefetchMemoriesForFile('pref-ns', 'src/foo.ts', {
@@ -2081,7 +2093,7 @@ describe('file touch through context_plan', () => {
         sessionId: 's1'
       })
       assert.equal(counters.contextPlanArgs[0].pending, undefined)
-      confirmPrefetchDelivery('pref-ns', [read])
+      await confirmPrefetchDelivery('pref-ns', [read])
       const [again] = await prefetchMemoriesForFiles(
         'pref-ns',
         ['src/foo.ts'],
@@ -2101,14 +2113,38 @@ describe('file touch through context_plan', () => {
         { sessionId: 's2' }
       )
       assert.ok(concurrent.snippets.length > 0, 'the read still gets the rule')
-      confirmPrefetchDelivery('pref-ns', [concurrent])
-      // The edit is allowed: settled with the next touch, then held.
-      confirmPrefetchDelivery('pref-ns', [edit])
+      await confirmPrefetchDelivery('pref-ns', [concurrent])
+      // The edit is allowed: settled immediately on daemon (V9), then held.
+      const beforeSettle = counters.contextPlanArgs.length
+      await confirmPrefetchDelivery('pref-ns', [edit])
+      const settleCall = counters.contextPlanArgs[beforeSettle]
+      assert.deepEqual(settleCall.settled, [edit.request])
+      assert.deepEqual(settleCall.files, [])
       const [next] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
         sessionId: 's2'
       })
-      assert.deepEqual(counters.contextPlanArgs.at(-1).settled, [edit.request])
       assert.deepEqual(next.snippets, [])
+    } finally {
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('settles a confirmed pending touch immediately via daemon (V9)', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      const [edit] = await prefetchMemoriesForFiles('pref-ns', ['src/foo.ts'], {
+        sessionId: 's1',
+        pending: true
+      })
+      const before = counters.contextPlanArgs.length
+      await confirmPrefetchDelivery('pref-ns', [edit])
+      const settle = counters.contextPlanArgs[before]
+      assert.ok(settle, 'settle call sent')
+      assert.deepEqual(settle.files, [])
+      assert.equal(settle.session_id, 's1')
+      assert.deepEqual(settle.settled, [edit.request])
+      assert.equal(counters.contextPlanArgs.length, before + 1)
     } finally {
       server.close()
       resetModuleState()
@@ -2743,6 +2779,66 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
       await h['execute.before']({ tool: 'read', input: { path: 'lib.rs' } })
       await h['execute.after'](afterRead('lib.rs'))
       assert.equal(counters.contextPlanArgs.length, 1)
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('passes agentId for subagent-scoped file touch (before/after paths use same session identity)', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-agent-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true })
+      // An OpenCode subagent runs as a child session: the daemon reads the
+      // pair (top-level session + subagent) from one file-touch call.
+      recordSessionParent('ses-child', 'ses-parent')
+      await h['execute.before']({
+        tool: 'read',
+        input: { path: 'lib.rs' },
+        sessionID: 'ses-child'
+      })
+      const before = counters.contextPlanArgs.at(-1)
+      assert.equal(before.agent_id, 'ses-child')
+      // The after hook forwards the harness-reported agent id the same way.
+      await h['execute.after']({
+        ...afterRead('other.rs'),
+        agent_id: 'agent-x'
+      })
+      assert.equal(counters.contextPlanArgs.at(-1).agent_id, 'agent-x')
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('awaits the settle before the before-handler returns', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-settle-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true, strict: true })
+      const out = await h['execute.before']({
+        tool: 'write',
+        input: { path: 'lib.rs', content: 'x' },
+        sessionID: 'ses-settle'
+      })
+      const settle = counters.contextPlanArgs.find(
+        (args) => Array.isArray(args.settled) && args.settled.length > 0
+      )
+      assert.ok(
+        settle,
+        'the settle call must reach the daemon before the handler returns'
+      )
+      assert.deepEqual(settle.files, [])
+      assert.equal(settle.session_id, 'ses-settle')
+      assert.equal(
+        counters.contextPlanArgs.indexOf(settle),
+        counters.contextPlanArgs.length - 1,
+        'settle is the last daemon call of the touch'
+      )
+      assert.ok(out?.additionalContext, 'the recall block is still returned')
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })
