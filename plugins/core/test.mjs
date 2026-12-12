@@ -263,6 +263,7 @@ function createMockDaemonServer({
 } = {}) {
   const counters = {
     memoriesForFile: 0,
+    memoriesForFileLookups: 0,
     taskList: 0,
     guardValidate: 0,
     taskCandidates: 0,
@@ -319,6 +320,8 @@ function createMockDaemonServer({
               name === 'neurostrata_context_plan'
                 ? (args.files ?? [])
                 : [args.path].filter((p) => typeof p === 'string')
+            if (name === 'neurostrata_memories_for_file')
+              counters.memoriesForFileLookups++
             counters.memoriesForFile += paths.length
             counters.memoriesForFilePaths.push(...paths)
             const bodyFor = (path) => ({
@@ -1934,14 +1937,14 @@ describe('file touch through context_plan', () => {
         tool: { hook: async () => {} },
         hooks: {}
       })
-      const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
+      const files = Array.from({ length: 6 }, (_, i) => `src/f${i}.ts`)
       const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
         projectRoot: '/work/tree-b'
       })
-      assert.deepEqual(budgets, Array(8).fill(PREFETCH_MAX_CHARS))
+      assert.deepEqual(budgets, Array(6).fill(PREFETCH_MAX_CHARS))
       assert.deepEqual(
         roots,
-        Array(8).fill('/work/tree-b'),
+        Array(6).fill('/work/tree-b'),
         'names the caller worktree'
       )
       assert.deepEqual(
@@ -1951,6 +1954,45 @@ describe('file touch through context_plan', () => {
     } finally {
       server.close()
       resetModuleState()
+    }
+  })
+
+  it('an older daemon looks up at most 6 files and names the rest', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ns-core-cap-'))
+    mkdirSync(join(root, '.NeuroStrata'))
+    const { server, counters } = await touchDaemon({ oldPlanner: true }, root)
+    try {
+      // The daemon's file-touch cap (FILE_TOUCH_MAX_FILES).
+      const fallbackCap = 6
+      const files = Array.from({ length: 8 }, (_, i) => `src/f${i}.ts`)
+      const recalls = await prefetchMemoriesForFiles('pref-ns', files, {
+        sessionId: 's-old'
+      })
+      assert.equal(
+        counters.memoriesForFileLookups,
+        fallbackCap,
+        'the fallback keeps the daemon file-touch cap'
+      )
+      assert.deepEqual(
+        counters.memoriesForFilePaths.slice(files.length),
+        files.slice(0, fallbackCap)
+      )
+      // Every requested file is still shown; the ones past the cap are
+      // named rather than silently dropped.
+      assert.deepEqual(
+        recalls.map((r) => r.path),
+        files
+      )
+      assert.deepEqual(
+        recalls.slice(0, fallbackCap).map((r) => r.snippets.length),
+        Array(fallbackCap).fill(1)
+      )
+      assert.ok(recalls[6].snippets[0].includes('Not looked up for src/f6.ts'))
+      assert.ok(recalls[7].snippets[0].includes('Not looked up for src/f7.ts'))
+    } finally {
+      server.close()
+      resetModuleState()
+      rmSync(root, { recursive: true, force: true })
     }
   })
 
@@ -2786,7 +2828,7 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
     }
   })
 
-  it('passes agentId for subagent-scoped file touch (before/after paths use same session identity)', async () => {
+  it('sends the canonical session and the subagent as agent_id (before/after paths)', async () => {
     const { server, url, counters } = await createMockDaemonServer()
     const root = mkdtempSync(join(tmpdir(), 'ns-oc-agent-'))
     try {
@@ -2800,13 +2842,17 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
         sessionID: 'ses-child'
       })
       const before = counters.contextPlanArgs.at(-1)
+      assert.equal(before.session_id, 'ses-parent')
       assert.equal(before.agent_id, 'ses-child')
-      // The after hook forwards the harness-reported agent id the same way.
+      // The after hook canonicalizes the session the same way.
+      recordSessionParent('ses-child2', 'ses-parent2')
       await h['execute.after']({
         ...afterRead('other.rs'),
-        agent_id: 'agent-x'
+        sessionID: 'ses-child2'
       })
-      assert.equal(counters.contextPlanArgs.at(-1).agent_id, 'agent-x')
+      const after = counters.contextPlanArgs.at(-1)
+      assert.equal(after.session_id, 'ses-parent2')
+      assert.equal(after.agent_id, 'ses-child2')
     } finally {
       server.close()
       rmSync(root, { recursive: true, force: true })

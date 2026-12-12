@@ -7324,6 +7324,13 @@ export function inspectCodeModeExecution(code: string): CodeModeInspection {
  */
 export const PREFETCH_MAX_CHARS = 6500
 
+/**
+ * The daemon answers at most 6 files per file_touch (FILE_TOUCH_MAX_FILES).
+ * An older daemon's per-file fallback keeps the same cap and names the rest,
+ * so no file disappears silently.
+ */
+export const LEGACY_FILE_TOUCH_MAX_FILES = 6
+
 /** One file's governing memories as a plain memories_for_file lookup. */
 function memoriesForFileText(
   namespace: string,
@@ -7787,7 +7794,7 @@ export async function prefetchMemoriesForFiles(
     // is looked up as a plain memories_for_file call, as before.
     if (!Array.isArray(body.files)) {
       const entries: Record<string, unknown>[] = []
-      for (const path of files) {
+      for (const path of files.slice(0, LEGACY_FILE_TOUCH_MAX_FILES)) {
         let entry: Record<string, unknown> = { path }
         try {
           const text = await memoriesForFileText(
@@ -7801,6 +7808,12 @@ export async function prefetchMemoriesForFiles(
           // Shown as a file with nothing found.
         }
         entries.push(entry)
+      }
+      for (const path of files.slice(LEGACY_FILE_TOUCH_MAX_FILES)) {
+        entries.push({
+          path,
+          not_looked_up: `the daemon answers at most ${LEGACY_FILE_TOUCH_MAX_FILES} files per touch`
+        })
       }
       body.files = entries
     }
@@ -7848,9 +7861,15 @@ export async function prefetchMemoriesForFiles(
     const snippets = parseRawFileRecallEntries(JSON.stringify(entry), path).map(
       (e) => e.snippet
     )
-    // A lookup that failed is named: it is not a file with nothing found.
+    // A lookup that failed or was skipped is named: it is not a file with
+    // nothing found.
+    const notLookedUp = asString(entry.not_looked_up)
     const error = asString(entry.error)
-    if (error)
+    if (notLookedUp)
+      snippets.push(
+        `[NeuroStrata] Not looked up for ${path}: ${notLookedUp}. Call neurostrata_memories_for_file for it.`
+      )
+    else if (error)
       snippets.push(
         `[NeuroStrata] Governing-memory lookup failed for ${path}: ${error.slice(0, 200)}. Call neurostrata_memories_for_file for it.`
       )
@@ -9396,10 +9415,15 @@ const executeAfterHandler = async (
             asString((event as Record<string, unknown>)?.agent_id) ??
             asString((event as Record<string, unknown>)?.agentId) ??
             (sessionId ? callerSession(sessionId).agentId : undefined)
+          // The daemon scopes a subagent's context by (top-level session,
+          // agent): a parent lifecycle reset must clear its child's ledger.
+          const prefetchSessionId = sessionId
+            ? callerSession(sessionId).sessionId
+            : sessionId
           snippets = await prefetchMemoriesForFile(config.namespace, fp, {
             recordLedgerDir: config.projectRoot,
             resolved,
-            sessionId,
+            sessionId: prefetchSessionId,
             ...(agentId ? { agentId } : {})
           })
           // Only mark the path as seen once the prefetch has actually run;
@@ -9623,12 +9647,17 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
     )
     const sessionId = hostSessionId ?? activeSessionId
     const agentId = sessionId ? callerSession(sessionId).agentId : undefined
+    // The daemon scopes a subagent's context by (top-level session, agent): a
+    // parent lifecycle reset must clear its child's ledger.
+    const prefetchSessionId = sessionId
+      ? callerSession(sessionId).sessionId
+      : sessionId
     recalls = await prefetchMemoriesForFiles(config.namespace, files, {
       recordLedgerDir: config.projectRoot,
       projectRoot: config.projectRoot,
       // The guard may yet deny a mutating call.
       pending: isMutatingTool(toolName),
-      sessionId,
+      sessionId: prefetchSessionId,
       ...(agentId ? { agentId } : {})
     })
   }

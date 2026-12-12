@@ -847,6 +847,12 @@ export declare function inspectCodeModeExecution(code: string): CodeModeInspecti
  * 2,770 characters in the recall baseline.
  */
 export declare const PREFETCH_MAX_CHARS = 6500;
+/**
+ * The daemon answers at most 6 files per file_touch (FILE_TOUCH_MAX_FILES).
+ * An older daemon's per-file fallback keeps the same cap and names the rest,
+ * so no file disappears silently.
+ */
+export declare const LEGACY_FILE_TOUCH_MAX_FILES = 6;
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
