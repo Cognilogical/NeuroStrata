@@ -40,10 +40,14 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+function subagentId(event) {
+  return asString(event?.agent_id) ?? asString(event?.agentId)
+}
+
 // Subagent hooks share the parent's session id; core keeps them from taking
 // the only copy of a changed Golden Rule.
 function isSubagent(event) {
-  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+  return !!subagentId(event)
 }
 
 // The whole ancestor walk shares one deadline (#672 PR #631 P3-12/P3-19):
@@ -226,7 +230,7 @@ async function postToolUseReply(projectDir, event) {
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
     advanceTurn: false,
-    agentId: asString(event.agent_id ?? event.agentId)
+    agentId: subagentId(event)
   })
   const text = await mod.workingSetInjection(scope, cycle, {
     subagent: isSubagent(event)

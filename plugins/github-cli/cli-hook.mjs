@@ -39,10 +39,14 @@ function asString(value) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+function subagentId(event) {
+  return asString(event?.agent_id) ?? asString(event?.agentId)
+}
+
 // Subagent hooks share the parent's session id; core keeps them from taking
 // the only copy of a changed Golden Rule.
 function isSubagent(event) {
-  return !!(asString(event?.agent_id) ?? asString(event?.agentId))
+  return !!subagentId(event)
 }
 
 function eventName(event) {
@@ -172,7 +176,7 @@ async function postToolUseReply(projectDir, event) {
     outputIsText: rawText !== undefined,
     isError: !successful,
     advanceTurn: false,
-    agentId: asString(event.agent_id ?? event.agentId)
+    agentId: subagentId(event)
   })
   if (successful && cycle.replacementText !== null) {
     output.modifiedResult = {
