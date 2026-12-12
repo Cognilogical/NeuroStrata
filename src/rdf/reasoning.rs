@@ -2612,7 +2612,15 @@ fn same_as_post_pass(
             let entry = by_subject
                 .entry(key)
                 .or_insert_with(|| (t.subject.clone(), Vec::new()));
-            if !entry.1.iter().any(|v| v == &y) {
+            let mut seen = false;
+            for v in &entry.1 {
+                charge_same_as_work(work)?;
+                if v == &y {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
                 entry.1.push(y);
             }
         }
@@ -2670,7 +2678,15 @@ fn same_as_post_pass(
             let entry = by_object
                 .entry(key)
                 .or_insert_with(|| (t.object.clone(), Vec::new()));
-            if !entry.1.iter().any(|v| v == &t.subject) {
+            let mut seen = false;
+            for v in &entry.1 {
+                charge_same_as_work(work)?;
+                if v == &t.subject {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
                 entry.1.push(t.subject.clone());
             }
         }
@@ -5471,10 +5487,9 @@ mod tests {
 
     #[test]
     fn same_as_global_work_budget_fails_closed_across_fixpoint_rounds() {
-        // #648 P1-2 / #672: one post-pass call is under the global work budget,
-        // but a second call that re-pays the same scans/pair generation on the
-        // same shared counter (as the fixpoint does across rounds) must fail
-        // closed (InferredLimitExceeded), never loop unboundedly.
+        // #648 P1-2 / #672 / #718 P1-2: e2e materialize→certify fail-closed.
+        // A pathological graph that exhausts the global sameAs work budget must
+        // fail closed as InferredLimitExceeded (no partial certificate returned).
         let mut base: Vec<oxrdf::Triple> = Vec::new();
         for i in 0..35_000usize {
             let p = format!("http://ex.org/p{i}");
@@ -5485,22 +5500,37 @@ mod tests {
             base.push(ex_tb(&x, &p, &a));
             base.push(ex_tb(&x, &p, &b));
         }
-        let graph = AuditGraph::new_with_base(base.clone(), base.clone());
-        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
-        let mut work = 0usize;
-        let (_out, _truncated) =
-            same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
-                .expect("first pass is under global work budget");
-        assert!(
-            work > 0 && work <= MAX_SAME_AS_WORK_OPS,
-            "first round should consume work but stay under budget: {work}"
-        );
-        let err = same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
-            .expect_err("second pass must fail closed when shared global budget is exhausted");
+        let err = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 500_000, ReasoningProfile::OwlRl)
+            .expect_err("exhausted global work budget must fail closed through materialize");
         match err {
             ReasoningMaterializeError::InferredLimitExceeded { max, actual } => {
                 assert_eq!(max, MAX_SAME_AS_WORK_OPS);
                 assert!(actual > MAX_SAME_AS_WORK_OPS);
+            }
+            other => panic!("expected InferredLimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_as_dedup_scan_charges_work_budget() {
+        // #707 P1-2: dedup membership scans must charge global work budget.
+        let base = vec![
+            ex_tb("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+        ];
+        let graph = AuditGraph::new_with_base(base.clone(), base.clone());
+        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+        // Leave almost no budget: per-triple charges + dedup comparisons must exceed it.
+        let mut work = MAX_SAME_AS_WORK_OPS - 5;
+        let err = same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
+            .expect_err("dedup scan work must be charged and fail closed at budget");
+        match err {
+            ReasoningMaterializeError::InferredLimitExceeded { max, .. } => {
+                assert_eq!(max, MAX_SAME_AS_WORK_OPS);
             }
             other => panic!("expected InferredLimitExceeded, got {other:?}"),
         }
