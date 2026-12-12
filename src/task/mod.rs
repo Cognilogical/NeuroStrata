@@ -1426,6 +1426,11 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         "task_type": field("task_type"),
         "assignee": holder.assignee,
         "session_id": Value::Null,
+        "session_token": holder
+            .session_id
+            .map(claim::opaque_session_token)
+            .map(Value::String)
+            .unwrap_or(Value::Null),
         "branch": holder.branch,
         "worktree": holder.worktree,
         "labels": field("labels"),
@@ -21986,6 +21991,11 @@ exit 0
             read["task"]["session_id"].is_null(),
             "task summary session_id must be redacted: {read}"
         );
+        let token = read["task"]["session_token"]
+            .as_str()
+            .expect("session_token must be present for session-aware selection");
+        assert_eq!(token, crate::task::claim::opaque_session_token("ses_a"));
+        assert_ne!(token, "ses_a", "session_token must not be raw session id");
         assert_eq!(read["claim"]["live"], true, "{read}");
         assert!(read["claim"]["claimed_at"].is_string(), "{read}");
         assert!(read["claim"]["seen_at"].is_string(), "{read}");

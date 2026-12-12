@@ -784,6 +784,19 @@ pub fn touch(task: &mut Map<String, Value>, session: &str, now: i64, at: &str) -
     true
 }
 
+/// Deterministic opaque token for a session id. Lets callers compare session
+/// identity without exposing the raw id in task responses.
+pub fn opaque_session_token(session_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("neurostrata:session:v1:{session_id}").as_bytes());
+    let hex = digest
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    format!("sid:{hex}")
+}
+
 fn redacted_holder_view(h: &Holder) -> Value {
     json!({ "agent_id": h.agent_id })
 }
