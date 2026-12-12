@@ -3086,7 +3086,11 @@ fn persist_session_file_dropping_stale(
     // so a planted file cannot authorize End/Compact (#746). Absent when the
     // daemon token cannot be read (never a placeholder).
     let canonical_root = session_attestation_canonical_root(project_root);
-    if let Some(sid) = active.get("session_id").and_then(Value::as_str).map(str::to_string) {
+    if let Some(sid) = active
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
         if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
             active.insert("session_attestation".to_string(), json!(att));
         } else {
@@ -25548,10 +25552,7 @@ exit 0
         let root = "/tmp/ns-attest-root";
         let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
         assert!(!super::verify_session_attestation(
-            "OtherNs",
-            "ses-a",
-            root,
-            &a
+            "OtherNs", "ses-a", root, &a
         ));
         assert!(!super::verify_session_attestation(
             "NeuroStrata",
