@@ -683,13 +683,16 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each whole with task_id, title, task_status (a done task's ruling is kept and marked done) and at. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each whole with task_id, title, task_status (a done task's ruling is kept and marked done) and at. With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, task_status, at}; this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "id": { "type": "string", "description": "The task id, e.g. 'myproj-x7q2'." },
                                 "namespace": { "type": "string", "description": "The exact project name." },
-                                "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." }
+                                "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
+                                "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
+                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." }
                             },
                             "required": ["id", "namespace"]
                         }
@@ -1927,8 +1930,12 @@ async fn _with_watch(
                             .await;
                         }
                         "neurostrata_task_get" => {
-                            result_text =
-                                crate::task::handle_task_get(arguments, store.clone()).await;
+                            result_text = crate::task::task_get_with_delivery(
+                                arguments,
+                                store.clone(),
+                                &delivered,
+                            )
+                            .await;
                         }
                         "neurostrata_task_list" => {
                             result_text =
