@@ -8384,6 +8384,10 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
     task_get_with_delivery(args, store, &Default::default()).await
 }
 
+/// `neurostrata_task_list`: one short row per task. A row leaves out the
+/// description (about 40% of a long listing) unless `include_description`
+/// asks for it; `query` still matches it, so a row can match on text it does
+/// not show. `neurostrata_task_get` returns one task's description.
 pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> String {
     let namespace = match required_str(&args, "namespace") {
         Ok(v) => v,
@@ -8407,6 +8411,14 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
         },
     };
     let assignee_filter = arg_str(&args, "assignee").map(|s| s.to_string());
+    // A blank query is no filter, as in neurostrata_context_plan.
+    let query = arg_str(&args, "query")
+        .map(|q| q.trim().to_lowercase())
+        .filter(|q| !q.is_empty());
+    let include_description = args
+        .get("include_description")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let include_done = args
         .get("include_done")
         .and_then(|v| v.as_bool())
@@ -8424,13 +8436,14 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     // The block is a hybrid search and a graph expansion per in-progress
-    // task. A caller that only asks which task is active (the plugins'
-    // pre-edit hook, on every mutating tool call) opts out; with many tasks
-    // in progress the default listing outlasts the hook's time limit.
+    // task, and it repeats the Golden Rules on every row, so only a caller
+    // that needs the brief (a plugin building a subagent's prompt) asks for
+    // it. With many tasks in progress, building it outlasts a hook's time
+    // limit.
     let include_prompt_injection = args
         .get("include_prompt_injection")
         .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+        .unwrap_or(false);
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
@@ -8459,6 +8472,20 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     if let Some(who) = &assignee_filter {
         tasks.retain(|m| {
             claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
+        });
+    }
+    if let Some(query) = &query {
+        tasks.retain(|m| {
+            let description = m
+                .payload
+                .metadata
+                .get("task")
+                .and_then(|t| t.get("description"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            [m.id.as_str(), m.payload.content.as_str(), description]
+                .iter()
+                .any(|text| text.to_lowercase().contains(query.as_str()))
         });
     }
     if !include_retired {
@@ -8492,6 +8519,9 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
             let mut summary = task_summary(&m.id, &m.payload, include_history);
             if let Some(obj) = summary.as_object_mut() {
                 obj.insert("ready".to_string(), json!(ready));
+                if !include_description {
+                    obj.remove("description");
+                }
             }
             label_history_row(&mut summary, &m.payload, retired);
             summary
@@ -8537,11 +8567,14 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
         }
     }
 
-    encode(&json!({
+    // Compact, unlike the other task replies: a listing is many rows, and
+    // indentation was about a seventh of a long one.
+    json!({
         "namespace": namespace,
         "count": summaries.len(),
         "tasks": summaries,
-    }))
+    })
+    .to_string()
 }
 
 // ── tool: neurostrata_task_complete ────────────────────────────────────────
@@ -10603,7 +10636,9 @@ and committed in this session or filed as a tracked task via
 ## 1. Zero-Action Start (mandatory)
 Pre-flight every session with `neurostrata_get_snapshot` (`namespace: "{ns}"`).
 No code or file edits until a task exists AND is claimed by this session:
-1. `neurostrata_task_list` with `ready: true` to pick up existing work, or
+1. `neurostrata_task_list` with `ready: true` to pick up existing work
+   (`query` finds a task by text; rows leave out the description, which
+   `neurostrata_task_get` returns), or
 2. `neurostrata_task_create` (namespace, title) then `neurostrata_task_claim`
    (id, namespace, assignee, session_id).
 Never use TodoWrite, TaskCreate, `bd`, or markdown TODO lists: tasks live in
@@ -10623,7 +10658,7 @@ Every 3–5 mutation steps, pause and append a state summary on the task via
 `neurostrata_task_update` (`note` appends to history). Maintain a running
 conversational transcript via `neurostrata_append_log`. The task record IS
 Tier-3 task memory -- recover a session with `neurostrata_task_list` +
-`neurostrata_get_memory`, not log archaeology.
+`neurostrata_task_get`, not log archaeology.
 
 ## 4. Memory, Knowledge Base & Automatic Graph-First Propagation
 NeuroStrata is a general-purpose, project-oriented memory, knowledge-base, and
@@ -10634,6 +10669,7 @@ used only when anchoring to specific files or code symbols; correct outdated
 records via `neurostrata_supersede_memory`; never bulk-delete).
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
+- **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `include_prompt_injection: true`.
 - **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`), installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`, and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`.
 
 ## 5. Task vs procedure (do not confuse)
@@ -17920,7 +17956,7 @@ exit 0
 
         let list_before: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -17945,7 +17981,7 @@ exit 0
 
         let list_after: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -28105,6 +28141,215 @@ exit 0
         assert_eq!(parsed["tasks"][0]["id"], json!(done_id));
     }
 
+    async fn listed(store: &Arc<dyn VectorStore>, args: Value) -> Value {
+        let reply = handle_task_list(args, store.clone()).await;
+        serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{e}: {reply}"))
+    }
+
+    fn listed_ids(list: &Value) -> Vec<&str> {
+        list["tasks"]
+            .as_array()
+            .expect("tasks array")
+            .iter()
+            .map(|t| t["id"].as_str().expect("id"))
+            .collect()
+    }
+
+    /// A row leaves out its description unless asked and keeps every other
+    /// field; neurostrata_task_get still returns it.
+    #[tokio::test]
+    async fn task_list_rows_leave_out_the_description_unless_asked() {
+        let store = store_with_namespace("MyProj").await;
+        let description = "Line one of the description.\nLine two, kept whole.";
+        let reply = handle_task_create(
+            json!({
+                "namespace": "MyProj",
+                "title": "the work",
+                "description": description,
+                "priority": 1,
+                "labels": ["burn"],
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let created: Value = serde_json::from_str(&reply).expect(&reply);
+        let id = created["id"].as_str().expect("id").to_string();
+        handle_task_claim(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "assignee": "agent-a",
+                "session_id": "ses_short"
+            }),
+            store.clone(),
+        )
+        .await;
+
+        let short = listed(&store, json!({ "namespace": "MyProj" })).await;
+        let row = short["tasks"][0].as_object().expect("one row");
+        assert!(!row.contains_key("description"), "{short}");
+        assert_eq!(row["id"], json!(id));
+        assert_eq!(row["title"], "the work");
+        assert_eq!(row["status"], "in_progress");
+        assert_eq!(row["priority"], json!(1));
+        assert_eq!(row["assignee"], "agent-a");
+        assert_eq!(row["session_id"], "ses_short");
+        assert_eq!(row["labels"], json!(["burn"]));
+        assert_eq!(row["ready"], json!(false));
+        for field in [
+            "task_type",
+            "branch",
+            "worktree",
+            "blocked_by",
+            "resolution",
+            "close_reason",
+            "created_at",
+            "updated_at",
+            "history_count",
+        ] {
+            assert!(row.contains_key(field), "{field} missing: {short}");
+        }
+
+        let full = listed(
+            &store,
+            json!({ "namespace": "MyProj", "include_description": true }),
+        )
+        .await;
+        assert_eq!(full["tasks"][0]["description"], json!(description));
+
+        let one = handle_task_get(json!({ "namespace": "MyProj", "id": id }), store.clone()).await;
+        let one: Value = serde_json::from_str(&one).expect("json reply");
+        assert_eq!(one["task"]["description"], json!(description));
+    }
+
+    /// `include_description`, `include_history` and
+    /// `include_prompt_injection` each add their own field and nothing else.
+    #[tokio::test]
+    async fn task_list_opt_in_fields_work_together() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 1).await;
+        claim(&store, &id).await;
+
+        let history = listed(
+            &store,
+            json!({ "namespace": "MyProj", "include_history": true }),
+        )
+        .await;
+        let row = &history["tasks"][0];
+        assert!(row["history"].is_array(), "{history}");
+        assert!(row.get("description").is_none(), "{history}");
+        assert!(row.get("subagent_prompt_injection").is_none(), "{history}");
+
+        let all = listed(
+            &store,
+            json!({
+                "namespace": "MyProj",
+                "include_history": true,
+                "include_description": true,
+                "include_prompt_injection": true
+            }),
+        )
+        .await;
+        let row = all["tasks"][0].as_object().expect("one row");
+        assert!(row["history"].is_array(), "{all}");
+        assert!(row.contains_key("description"), "{all}");
+        assert!(row["subagent_prompt_injection"].is_string(), "{all}");
+    }
+
+    #[tokio::test]
+    async fn task_list_reply_is_compact_json() {
+        let store = store_with_namespace("MyProj").await;
+        create_task(&store, "MyProj", "the work", 1).await;
+        let reply = handle_task_list(json!({ "namespace": "MyProj" }), store.clone()).await;
+        let parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        assert_eq!(parsed["count"], json!(1));
+        assert_eq!(reply, parsed.to_string(), "no indentation");
+    }
+
+    /// `query` is a case-insensitive text match over id, title and
+    /// description, also when the row does not show the description, and it
+    /// narrows the other filters instead of replacing them.
+    #[tokio::test]
+    async fn task_list_query_matches_id_title_and_description() {
+        let store = store_with_namespace("MyProj").await;
+        for (id, title, task) in [
+            (
+                "MyProj-aaaa",
+                "Tune the Parser",
+                json!({ "status": "open", "priority": 1 }),
+            ),
+            (
+                "MyProj-bbbb",
+                "second piece of work",
+                json!({ "status": "open", "priority": 2, "blocked_by": ["MyProj-aaaa"],
+                    "description": "The PARSER drops a trailing comma." }),
+            ),
+            (
+                "MyProj-cccc",
+                "third piece of work",
+                json!({ "status": "in_progress", "priority": 3, "assignee": "agent-a",
+                    "description": "Nothing to do with it." }),
+            ),
+            (
+                "MyProj-dddd",
+                "an old parser fix",
+                json!({ "status": "done", "priority": 4 }),
+            ),
+        ] {
+            upsert_task_row(&store, "MyProj", id, title, task, json!({})).await;
+        }
+
+        // Title and description, whatever the case; done stays hidden.
+        let hits = listed(&store, json!({ "namespace": "MyProj", "query": "pArSeR" })).await;
+        assert_eq!(listed_ids(&hits), vec!["MyProj-aaaa", "MyProj-bbbb"]);
+        assert_eq!(hits["count"], json!(2));
+        assert!(
+            hits["tasks"][1].get("description").is_none(),
+            "matched on a description the row leaves out: {hits}"
+        );
+
+        let by_id = listed(&store, json!({ "namespace": "MyProj", "query": "CCCC" })).await;
+        assert_eq!(listed_ids(&by_id), vec!["MyProj-cccc"]);
+
+        let none = listed(&store, json!({ "namespace": "MyProj", "query": "lexer" })).await;
+        assert_eq!(none["count"], json!(0));
+
+        // Combined with the other filters.
+        for (filter, expected) in [
+            (json!({ "ready": true }), vec!["MyProj-aaaa"]),
+            (json!({ "status": "done" }), vec!["MyProj-dddd"]),
+            (json!({ "status": "in_progress" }), vec![]),
+            (
+                json!({ "include_done": true }),
+                vec!["MyProj-aaaa", "MyProj-bbbb", "MyProj-dddd"],
+            ),
+        ] {
+            let mut args = json!({ "namespace": "MyProj", "query": "parser" });
+            for (key, value) in filter.as_object().unwrap() {
+                args[key.as_str()] = value.clone();
+            }
+            let list = listed(&store, args).await;
+            assert_eq!(listed_ids(&list), expected, "{filter}");
+        }
+
+        // A blank query is no filter; padding around one is ignored.
+        for blank in ["", "   "] {
+            let list = listed(&store, json!({ "namespace": "MyProj", "query": blank })).await;
+            assert_eq!(list["count"], json!(3), "{list}");
+        }
+        let padded = listed(&store, json!({ "namespace": "MyProj", "query": " comma " })).await;
+        assert_eq!(listed_ids(&padded), vec!["MyProj-bbbb"]);
+
+        // A blocker the query does not match still blocks.
+        let blocked = listed(
+            &store,
+            json!({ "namespace": "MyProj", "query": "comma", "ready": true }),
+        )
+        .await;
+        assert_eq!(blocked["count"], json!(0), "{blocked}");
+    }
+
     /// Writes a task row with hand-set top-level metadata, so a test can
     /// plant a retired row the task tools would never create.
     async fn upsert_task_row(
@@ -29450,13 +29695,12 @@ exit 0
         );
     }
 
-    /// A caller that only asks which task is active (the plugins' pre-edit
-    /// hook, on every mutating tool call) passes
-    /// `include_prompt_injection: false` and gets the rows without the
-    /// per-task block, so the listing does not search once per in-progress
-    /// task. Without the argument the block is still built.
+    /// A listing leaves out the per-task block unless the caller passes
+    /// `include_prompt_injection: true` (a plugin building a subagent's
+    /// prompt), so it does not search once per in-progress task; an explicit
+    /// `false` (the plugins' pre-edit hook) does the same.
     #[tokio::test]
-    async fn task_list_leaves_out_the_prompt_block_when_asked() {
+    async fn task_list_leaves_out_the_prompt_block_unless_asked() {
         let store = store_with_namespace("MyProj").await;
         let task_id = create_task(&store, "MyProj", "Fix production unwrap", 1).await;
         handle_task_claim(
@@ -29505,7 +29749,7 @@ exit 0
 
         let full: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 counting.clone(),
             )
             .await,
@@ -29513,13 +29757,32 @@ exit 0
         .unwrap();
         assert!(
             searches.load(std::sync::atomic::Ordering::SeqCst) > 0,
-            "the default listing searches to build the block"
+            "a listing that asks for the block searches to build it"
         );
         assert!(
             full["tasks"][0]["subagent_prompt_injection"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("### NeuroStrata Task & Graph Context")),
-            "the default listing still carries the block: {full}"
+            "a listing that asks for the block carries it: {full}"
+        );
+
+        let before = searches.load(std::sync::atomic::Ordering::SeqCst);
+        let plain: Value = serde_json::from_str(
+            &handle_task_list(
+                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                counting.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(
+            searches.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "the default listing runs no search"
+        );
+        assert!(
+            plain["tasks"][0].get("subagent_prompt_injection").is_none(),
+            "the default listing leaves the block out: {plain}"
         );
     }
 
@@ -29570,7 +29833,7 @@ exit 0
         // 3. handle_task_list must include the rule id/snippet in the prompt.
         let list_before: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -29607,7 +29870,7 @@ exit 0
         // 5. handle_task_list again: the archived rule must no longer appear.
         let list_after: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,
@@ -30481,7 +30744,7 @@ exit 0
         .await;
         let list: Value = serde_json::from_str(
             &handle_task_list(
-                json!({ "namespace": "MyProj", "status": "in_progress" }),
+                json!({ "namespace": "MyProj", "status": "in_progress", "include_prompt_injection": true }),
                 store.clone(),
             )
             .await,

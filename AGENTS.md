@@ -6,7 +6,7 @@ This document compiles all the operational mandates, workflows, and behavioral c
 
 - **Zero-Action Start:** The agent MUST NOT start writing code, modifying files, or executing a task until a task exists and is claimed by this session. `neurostrata_get_snapshot` says it first: "Zero-Action Start: claim or create a task before editing."
 - **Workflow:**
-  1. Check for existing work: `neurostrata_task_list` with `ready: true` (open tasks whose blockers are all done) or filters for `status`/`assignee`.
+  1. Check for existing work: `neurostrata_task_list` with `ready: true` (open tasks whose blockers are all done) or filters for `status`/`assignee`. Rows leave out the description; `query` finds a task by text in its id, title or description, and `neurostrata_task_get` reads one task.
   2. If the user's request matches an existing task, claim it: `neurostrata_task_claim` (`id`, `namespace`, `assignee`, `session_id`).
   3. If the request is new, create it FIRST: `neurostrata_task_create` (`namespace`, `title`, optionally description/priority/labels/parent_id/blocked_by), then claim it.
 - **Claim exclusivity:** A task claimed by another live session (its holder's last call, or for a claim made before claims were recorded the task's last update, under 60 minutes ago) cannot be claimed again — duplicate work fails loudly at claim time. A stale claim is released and taken over automatically; re-claiming from the same session (or a subagent of it) is idempotent.
@@ -68,6 +68,7 @@ A statement of future/deferred work is a TASK, not a note:
 - **Auto-Retrieved Task Context:** `neurostrata_task_create` and `neurostrata_task_claim` automatically run a hybrid vector + 1-hop graph search on the task's title/description and return `auto_retrieved_context` and a ready-to-paste `subagent_prompt_injection` block.
 - **Graph-First Lookup Reflex:** Before using blind `grep`/`glob` or editing a file, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` to inspect `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.Every lookup increments `task.graph_queries_count` and records into `.NeuroStrata/session_queries.json`.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window and no memory of `neurostrata_get_snapshot`. On session init, write the Graph-First rule into your active plan, and whenever you spawn ANY subagent (`subagent` / `Task`), paste the `subagent_prompt_injection` block from `neurostrata_task_claim` into the subagent's prompt and instruct it to query NeuroStrata before blind file searches.
+- **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `include_prompt_injection: true`.
 
 ## 3b. SynapticMesh (inter-instance memory — honesty rules)
 
