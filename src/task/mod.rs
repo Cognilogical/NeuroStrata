@@ -29936,10 +29936,13 @@ exit 0
             created["subagent_prompt_injection"]
         );
 
-        // A subagent has its own context.
+        // A subagent gets everything each time: its own compaction may never
+        // be reported.
         let sub = json!({"session_id": "s1", "agent_id": "sub-1"});
-        let reply = once_call(&store, &ledger, None, sub).await;
-        assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+        for _ in 0..2 {
+            let reply = once_call(&store, &ledger, None, sub.clone()).await;
+            assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+        }
 
         // A reworded rule is sent again, the unchanged fact is not.
         let pinned = json!({"pinned": true});
