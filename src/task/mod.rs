@@ -5284,6 +5284,10 @@ fn trimmed_graph_context(context: &Value) -> Value {
     out
 }
 
+/// Sent beside `already_delivered`: a context can be emptied, or a reply lost,
+/// without the daemon hearing of it.
+const ALREADY_DELIVERED_NOTE: &str = "Memories in already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_get_memory.";
+
 /// Leaves out of a claim's or create's graph `context` each memory the
 /// session's context already holds, names their ids in `already_delivered`,
 /// and returns the ledger keys to record once the reply is built.
@@ -5333,6 +5337,7 @@ fn leave_out_delivered(
     }
     if !held.is_empty() {
         context["already_delivered"] = json!(held);
+        context["already_delivered_note"] = json!(ALREADY_DELIVERED_NOTE);
     }
     keys
 }
@@ -29909,6 +29914,9 @@ exit 0
         let held = ctx["already_delivered"].as_array().into_iter().flatten();
         let mut held: Vec<&str> = held.filter_map(Value::as_str).collect();
         held.sort_unstable();
+        // The way to read a left-out memory comes only with left-out ids.
+        let note = ctx["already_delivered_note"].as_str().unwrap_or_default();
+        assert_eq!(note.contains("neurostrata_get_memory"), !held.is_empty());
         (sent, held)
     }
 
