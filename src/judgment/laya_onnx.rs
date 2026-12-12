@@ -1840,26 +1840,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(bytes))
+    }
+
     fn test_bundle(
         dir: &Path,
-        manifest: serde_json::Value,
+        mut manifest: serde_json::Value,
         model: &[u8],
         calibration: Option<serde_json::Value>,
     ) {
         std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("model.onnx"), model).unwrap();
+        if let Some(c) = calibration {
+            let cal_bytes = serde_json::to_vec(&c).unwrap();
+            if manifest.get("calibration_sha256").is_none() {
+                manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(&cal_bytes));
+            }
+            std::fs::write(dir.join("calibration.json"), cal_bytes).unwrap();
+        }
         std::fs::write(
             dir.join("manifest.json"),
             serde_json::to_string(&manifest).unwrap(),
         )
         .unwrap();
-        std::fs::write(dir.join("model.onnx"), model).unwrap();
-        if let Some(c) = calibration {
-            std::fs::write(
-                dir.join("calibration.json"),
-                serde_json::to_string(&c).unwrap(),
-            )
-            .unwrap();
-        }
     }
 
     /// Minimal WordLevel tokenizer: whitespace split, one known word, `<unk>`
@@ -1951,28 +1956,31 @@ mod tests {
 
         // Absent temperature/feature_schema take the documented defaults.
         write(serde_json::json!({"weights": weights(), "bias": 0.0}));
-        let cal = load_calibration(&dir).expect("absent optional fields use defaults");
-        assert_eq!(cal.temperature, 1.0);
-        assert_eq!(cal.feature_schema, "laya_pair_v1");
+        let cal = load_calibration(&dir)
+            .expect("absent optional fields use defaults")
+            .expect("calibration present");
+        assert_eq!(cal.cal.temperature, 1.0);
+        assert_eq!(cal.cal.feature_schema, "laya_pair_v1");
+        assert!(!cal.temperature_explicit);
 
-        // Wrong-typed temperature used to be silently repaired to 1.0.
+        // Wrong-typed temperature is refused (fail closed).
         write(serde_json::json!({"weights": weights(), "bias": 0.0, "temperature": "1.0"}));
         assert!(
-            load_calibration(&dir).is_none(),
+            load_calibration(&dir).is_err(),
             "string temperature refused"
         );
-        // Wrong-typed feature_schema used to become the current schema name.
+        // Wrong-typed feature_schema is refused.
         write(serde_json::json!({"weights": weights(), "bias": 0.0, "feature_schema": 3}));
-        assert!(load_calibration(&dir).is_none(), "numeric schema refused");
+        assert!(load_calibration(&dir).is_err(), "numeric schema refused");
         // Unknown schema is not interpretable.
         write(serde_json::json!({"weights": weights(), "bias": 0.0, "feature_schema": "other"}));
-        assert!(load_calibration(&dir).is_none(), "unknown schema refused");
+        assert!(load_calibration(&dir).is_err(), "unknown schema refused");
         // Non-positive temperature is not a calibration.
         write(serde_json::json!({"weights": weights(), "bias": 0.0, "temperature": 0.0}));
-        assert!(load_calibration(&dir).is_none(), "zero temperature refused");
+        assert!(load_calibration(&dir).is_err(), "zero temperature refused");
         // Wrong weight width is refused.
         write(serde_json::json!({"weights": [1.0, 2.0], "bias": 0.0}));
-        assert!(load_calibration(&dir).is_none(), "wrong width refused");
+        assert!(load_calibration(&dir).is_err(), "wrong width refused");
 
         // Nested layout is accepted and its fields win.
         write(serde_json::json!({
@@ -1983,9 +1991,12 @@ mod tests {
                 "feature_schema": "laya_pair_v1"
             }
         }));
-        let cal = load_calibration(&dir).expect("nested layout accepted");
-        assert_eq!(cal.temperature, 2.0);
-        assert_eq!(cal.bias, 0.5);
+        let cal = load_calibration(&dir)
+            .expect("nested layout accepted")
+            .expect("calibration present");
+        assert_eq!(cal.cal.temperature, 2.0);
+        assert_eq!(cal.cal.bias, 0.5);
+        assert!(cal.temperature_explicit);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2655,7 +2666,7 @@ mod ensure_ready_tests {
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .expect_err("out-of-range weight must be rejected");
+            .err().expect("out-of-range weight must be rejected");
         assert!(format!("{err}").contains("weight[0] out of range"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2669,7 +2680,7 @@ mod ensure_ready_tests {
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .expect_err("out-of-range bias must be rejected");
+            .err().expect("out-of-range bias must be rejected");
         assert!(format!("{err}").contains("bias out of range"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2683,7 +2694,7 @@ mod ensure_ready_tests {
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .expect_err("out-of-range temperature must be rejected");
+            .err().expect("out-of-range temperature must be rejected");
         assert!(
             format!("{err}").contains("temperature out of range"),
             "{err}"
@@ -2699,7 +2710,7 @@ mod ensure_ready_tests {
         let manifest = base_manifest(model); // no calibration_sha256
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .expect_err("missing calibration_sha256 must be rejected");
+            .err().expect("missing calibration_sha256 must be rejected");
         assert!(
             format!("{err}").contains("Manifest missing calibration_sha256 for calibration.json"),
             "{err}"
@@ -2717,7 +2728,7 @@ mod ensure_ready_tests {
         manifest["calibration_sha256"] = serde_json::Value::String("00".repeat(32));
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .expect_err("bad calibration hash must be rejected");
+            .err().expect("bad calibration hash must be rejected");
         assert!(
             format!("{err}").contains("Manifest SHA-256 mismatch for calibration.json"),
             "{err}"
@@ -2736,7 +2747,7 @@ mod ensure_ready_tests {
         manifest["calibration_sha256"] = serde_json::Value::String(sha256_hex(cal.as_bytes()));
         write_laya_bundle(&dir, manifest, model, Some(cal));
         let err = LayaOnnxProvider::load(&dir, std::sync::Arc::new(tokio::sync::Semaphore::new(1)))
-            .expect_err("manifest/calibration temperature mismatch must be rejected");
+            .err().expect("manifest/calibration temperature mismatch must be rejected");
         assert!(
             format!("{err}").contains("Manifest/calibration temperature mismatch"),
             "{err}"
