@@ -6678,6 +6678,8 @@ pub async fn task_create_with_delivery(
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
             }));
+            // No await from here on: the turn covers planning and recording.
+            let _turn = delivered.reply_turn();
             if !stale_epoch {
                 if let Some((rc, keys)) = reply_scope.zip(keys) {
                     delivered.record(
@@ -31429,6 +31431,31 @@ exit 0
         // A third legacy call (no request args) still omits.
         let third = once_call(&store, &ledger, None, main).await;
         assert_eq!(sent_and_held(&third), (vec![], BOTH.to_vec()));
+    }
+
+    #[tokio::test]
+    async fn task_create_serializes_recording_with_reply_turn() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        // Hold the turn so create cannot plan/record until we release it.
+        let held = ledger.reply_turn();
+        let store2 = store.clone();
+        let ledger2 = ledger.clone();
+        let main2 = main.clone();
+        let mut handle = tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !handle.is_finished(),
+            "create must wait for reply_turn before recording/planning"
+        );
+        drop(held);
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("create should finish after turn released")
+            .expect("join");
+        assert!(reply.get("error").is_none(), "create failed: {reply}");
+        assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
     }
 
     #[tokio::test]

@@ -701,7 +701,11 @@ async fn _with_watch(
                                 "include_history": { "type": "boolean", "description": "Return every note in the task's history instead of the latest five." },
                                 "session_id": { "type": "string", "description": "Optional caller session id: related rulings this session's context already holds are left out. Without it, everything is sent." },
                                 "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets the full reply." },
-                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." }
+                                "stateless": { "type": "boolean", "description": "Leave nothing out and record nothing as delivered." },
+                                "request_id": { "type": "string", "description": "Optional caller-chosen request id for this reply. Pair with pending:true to hold delivery keys until settled; resend/give back after a lost reply with forget_request. Omit for default once-per-context delivery." },
+                                "pending": { "type": "boolean", "description": "When true, record delivery keys as pending for request_id so a lost reply can be given back with forget_request or finalized with settled. Requires non-blank request_id." },
+                                "settled": { "type": "array", "items": { "type": "string" }, "description": "Request ids whose pending delivery keys are now confirmed delivered; applied before planning." },
+                                "forget_request": { "description": "Request id(s) whose recorded delivery keys should be given back before planning (e.g. after a lost MCP response).", "oneOf": [ { "type": "string" }, { "type": "array", "items": { "type": "string" } } ] }
                             },
                             "required": ["id", "namespace"]
                         }
@@ -7382,7 +7386,7 @@ async fn get_snapshot_reading_with_delivery(
     }
     // Before the first store read, so a clear or compact during any of them
     // ends this epoch. A scope folds case, so the raw name finds it.
-    let reply_scope = delivered.open_reply(&arguments, namespace);
+    let reply_lease = delivered.open_reply(&arguments, namespace)?;
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
     let session_id =
@@ -7718,7 +7722,7 @@ async fn get_snapshot_reading_with_delivery(
         .collect();
     let delivery_plan = crate::context::delivered::plan_once(
         &delivered,
-        reply_scope.as_ref().map(|(scope, _)| scope),
+        reply_lease.as_ref().map(|c| &c.scope),
         &delivery_items,
         5,
     );
@@ -8439,8 +8443,14 @@ async fn get_snapshot_reading_with_delivery(
         Some(hint) => format!("{snapshot}\n{hint}"),
         None => snapshot,
     };
-    if let Some((scope, epoch)) = &reply_scope {
-        delivered.record(scope, Some(*epoch), None, false, &delivery_plan.keys);
+    if let Some(lease) = &reply_lease {
+        delivered.record(
+            &lease.scope,
+            Some(lease.epoch),
+            lease.request.as_deref(),
+            lease.pending,
+            &delivery_plan.keys,
+        );
     }
     Ok(out)
 }
