@@ -4723,10 +4723,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dead_stage_reclaim_restores_the_only_copy_of_a_stashed_companion() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-reclaim-stash-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-reclaim-stash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -4736,7 +4734,10 @@ mod tests {
         std::fs::write(stage.join("stash-0"), b"only-copy-wal").unwrap();
 
         let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
-        assert!(reclaimed, "dead stage with sole-copy stash must be reclaimed");
+        assert!(
+            reclaimed,
+            "dead stage with sole-copy stash must be reclaimed"
+        );
         assert!(!stage.exists(), "stage dir must be removed after recovery");
         let wal = {
             let mut os = root.join("restored").as_os_str().to_os_string();
@@ -4823,10 +4824,8 @@ mod tests {
 
     #[test]
     fn rollback_helper_removes_an_unchanged_installed_member() {
-        let root = std::env::temp_dir().join(format!(
-            "mcp-restore-rollback-ours-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-rollback-ours-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 
@@ -8981,7 +8980,9 @@ fn restore_stage_target_name(stage_dir: &std::path::Path) -> Option<std::ffi::Os
     #[cfg(not(unix))]
     {
         // Fallback: best-effort UTF-8; non-Unix does not use the reclaim path.
-        Some(std::ffi::OsString::from(String::from_utf8_lossy(target).into_owned()))
+        Some(std::ffi::OsString::from(
+            String::from_utf8_lossy(target).into_owned(),
+        ))
     }
 }
 
@@ -9234,10 +9235,7 @@ fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -
 /// Remove a committed member during rollback only when the dest still has the
 /// same inode identity as the staged file this restore installed. A foreign or
 /// replaced file is left untouched.
-fn remove_installed_member_if_ours(
-    dest: &std::path::Path,
-    identity: Option<&std::fs::Metadata>,
-) {
+fn remove_installed_member_if_ours(dest: &std::path::Path, identity: Option<&std::fs::Metadata>) {
     let ours = identity
         .map(|id| {
             std::fs::symlink_metadata(dest)
@@ -9557,10 +9555,7 @@ fn copy_snapshot_into_place_verified(
     let rollback = |committed: usize| {
         // Remove any target files created by a partial commit.
         for member in staged.iter().take(committed) {
-            remove_installed_member_if_ours(
-                &member.dest,
-                member.verified.as_ref().map(|(_, m)| m),
-            );
+            remove_installed_member_if_ours(&member.dest, member.verified.as_ref().map(|(_, m)| m));
         }
         // Restore stashed companions, if any.
         for (prev, dest) in &stashed {
