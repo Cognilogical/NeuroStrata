@@ -4,7 +4,7 @@
 **Date:** 2026-12-12  
 **Task:** `neurostrata-c4fk` (umbrella `neurostrata-x0mo`, namespace `NeuroStrata`)  
 **Branch / base:** `issue-746-pr-c` off `d3513cc5` (= official `origin/main`)  
-**Worktree:** `<feature-worktree>` (`/var/tmp/ns-746c` local name; no literal maintainer paths in tracked doc content beyond this parenthetical is avoided — use `<feature-worktree>` in commands below)
+**Worktree:** `<feature-worktree>`
 
 ## Purpose
 

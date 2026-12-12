@@ -9636,9 +9636,9 @@ const executeBeforeHandler = async (input: any): Promise<any> => {
   const block = formatFileTouchRecallBlocks(recalls) || undefined
   // The call runs: its recall is delivered, and the after-handler need not
   // look these files up again.
-  const delivered = () => {
+  const delivered = async () => {
     if (beforeHandledTouches.size > 256) beforeHandledTouches.clear()
-    confirmPrefetchDelivery(config.namespace, recalls)
+    await confirmPrefetchDelivery(config.namespace, recalls)
     for (const r of recalls)
       if (r.path) beforeHandledTouches.add(`${config.namespace}:${r.path}`)
   }
@@ -10148,7 +10148,7 @@ export async function handleHookEvent(
       if (!shellExempt)
         bumpMutationsSinceNote(session_id, active_task_id, worktree)
     }
-    confirmPrefetchDelivery(config.namespace, recalls)
+    await confirmPrefetchDelivery(config.namespace, recalls)
     return {
       ...(recallBlock ? { systemMessage: recallBlock } : {}),
       hookSpecificOutput: {

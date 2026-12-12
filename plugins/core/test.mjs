@@ -2814,6 +2814,38 @@ describe('OpenCode handlers join a relative tool path onto the ctx folder', () =
     }
   })
 
+  it('awaits the settle before the before-handler returns', async () => {
+    const { server, url, counters } = await createMockDaemonServer()
+    const root = mkdtempSync(join(tmpdir(), 'ns-oc-settle-'))
+    try {
+      const h = await startOpenCode(url, root, { v2: true, strict: true })
+      const out = await h['execute.before']({
+        tool: 'write',
+        input: { path: 'lib.rs', content: 'x' },
+        sessionID: 'ses-settle'
+      })
+      const settle = counters.contextPlanArgs.find(
+        (args) => Array.isArray(args.settled) && args.settled.length > 0
+      )
+      assert.ok(
+        settle,
+        'the settle call must reach the daemon before the handler returns'
+      )
+      assert.deepEqual(settle.files, [])
+      assert.equal(settle.session_id, 'ses-settle')
+      assert.equal(
+        counters.contextPlanArgs.indexOf(settle),
+        counters.contextPlanArgs.length - 1,
+        'settle is the last daemon call of the touch'
+      )
+      assert.ok(out?.additionalContext, 'the recall block is still returned')
+    } finally {
+      server.close()
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('execute.after labels sub/lib.rs by the resolved_path', async () => {
     const root = mkdtempSync(join(tmpdir(), 'ns-oc-label-'))
     const { server, url } = await createMockDaemonServer({ root })

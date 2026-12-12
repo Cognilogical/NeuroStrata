@@ -10,7 +10,7 @@
 ## Constraints (binding)
 
 - TDD RED/GREEN per finding. No stubs, no `#[ignore]`, no weakened assertions, no deferrals.
-- One cargo at a time if any Rust is touched (none expected); use `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/ns-746c-target`. No `--all-targets`. No `scripts/check-staged-quality.sh`.
+- One cargo at a time if any Rust is touched (none expected); use `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<feature-worktree>-target`. No `--all-targets`. No `scripts/check-staged-quality.sh`.
 - Plugin tests use repo existing command: `cd <feature-worktree>/plugins/core && node --test test.mjs` (package.json `test`).
 - Doc gate: touching `src/server.rs`/`src/daemon.rs` requires `docs/features-api/mcp-and-http-api.md` same commit; touching `src/main.rs` requires CLI reference. **Avoid touching Rust.** No `src/formal_kernel.rs` / Lean change.
 - Commits `--no-verify`, each message contains `Refs #746`. Push with `NEUROSTRATA_SKIP_GATE=1`. PR off `d3513cc5` targeting official `main`, no forks, owner merges. checker-free PASS, CI green, zero unresolved threads, gate-receipt at head.
