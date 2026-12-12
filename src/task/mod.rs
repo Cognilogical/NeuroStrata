@@ -5089,7 +5089,9 @@ pub async fn build_task_graph_context(
         let rule_bytes = presented.as_bytes().len();
         let first = golden_json.is_empty();
         if !first && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES {
-            // Defer whole rule; do not mark seen, do not record delivery keys.
+            // Defer whole rule: exclude from this call's hit set (no partial leak)
+            // but do NOT record delivery keys so a later call can send it whole.
+            seen_ids.insert(r.id.clone());
             continue;
         }
         // Fail-open: one oversized first rule is still shown whole.
@@ -5549,6 +5551,16 @@ pub(crate) static TASK_DELIVERY_AFTER_PLAN_HOOK: std::sync::Mutex<
 #[cfg(test)]
 pub(crate) fn set_task_delivery_after_plan_hook(f: impl FnOnce() + Send + 'static) {
     *TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap() = Some(Box::new(f));
+}
+
+#[cfg(test)]
+pub(crate) static TASK_CLAIM_AFTER_DECISIONS_HOOK: std::sync::Mutex<
+    Option<Box<dyn FnOnce() + Send>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_task_claim_after_decisions_hook(f: impl FnOnce() + Send + 'static) {
+    *TASK_CLAIM_AFTER_DECISIONS_HOOK.lock().unwrap() = Some(Box::new(f));
 }
 
 fn leave_out_delivered(
@@ -6649,6 +6661,9 @@ pub async fn task_create_with_delivery(
             }
             let full_rows = wants_metadata(&args);
             let full_context_snapshot = hits_json.clone();
+            // No await from planning through record: hold turn so overlapping replies
+            // cannot plan against the same undelivered keys.
+            let _turn = delivered.reply_turn();
             let keys = reply_scope
                 .as_ref()
                 .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
@@ -6678,8 +6693,6 @@ pub async fn task_create_with_delivery(
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
             }));
-            // No await from here on: the turn covers planning and recording.
-            let _turn = delivered.reply_turn();
             if !stale_epoch {
                 if let Some((rc, keys)) = reply_scope.zip(keys) {
                     delivered.record(
@@ -7910,27 +7923,6 @@ pub async fn task_claim_with_delivery(
     }
     let full_rows = wants_metadata(&args);
     let full_context_snapshot = hits_json.clone();
-    let keys = reply_scope
-        .as_ref()
-        .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
-    #[cfg(test)]
-    if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
-        hook();
-    }
-    let stale_epoch = reply_scope
-        .as_ref()
-        .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
-    let hits_for_reply = if stale_epoch {
-        if full_rows {
-            full_context_snapshot.clone()
-        } else {
-            trimmed_graph_context(&full_context_snapshot)
-        }
-    } else if full_rows {
-        hits_json
-    } else {
-        trimmed_graph_context(&hits_json)
-    };
     // A fresh claim is the crash-recovery read: it carries the whole history.
     let mut reply = json!({
         "id": id,
@@ -7940,7 +7932,6 @@ pub async fn task_claim_with_delivery(
         "transition": { "from": from.as_str(), "to": "in_progress" },
         "task": task_summary(&id, &task.payload, true),
         "claim": claim::view_of(task.payload.metadata.get("task"), now),
-        "auto_retrieved_context": hits_for_reply,
         "subagent_prompt_injection": subagent_prompt,
     });
     drop(_claim_guard);
@@ -7952,8 +7943,39 @@ pub async fn task_claim_with_delivery(
     {
         reply["root_hint"] = json!(hint);
     }
-    // No await from here on: the turn covers planning and recording.
+    #[cfg(test)]
+    if let Some(hook) = TASK_CLAIM_AFTER_DECISIONS_HOOK.lock().unwrap().take() {
+        hook();
+    }
+    // Recheck after awaits: a clear/compact during them must restore full context.
+    let mut stale_epoch = reply_scope
+        .as_ref()
+        .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    // No await from planning through record: hold turn so overlapping replies
+    // cannot plan against the same undelivered keys.
     let _turn = delivered.reply_turn();
+    let keys = reply_scope
+        .as_ref()
+        .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
+    #[cfg(test)]
+    if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
+        hook();
+    }
+    stale_epoch = stale_epoch
+        || reply_scope
+            .as_ref()
+            .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    reply["auto_retrieved_context"] = if stale_epoch {
+        if full_rows {
+            full_context_snapshot
+        } else {
+            trimmed_graph_context(&full_context_snapshot)
+        }
+    } else if full_rows {
+        hits_json
+    } else {
+        trimmed_graph_context(&hits_json)
+    };
     let reply = encode(&reply);
     if !stale_epoch {
         if let Some((rc, keys)) = reply_scope.zip(keys) {
@@ -8654,19 +8676,25 @@ pub async fn task_get_with_delivery(
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     add_related_rulings(&mut reply, &store, &namespace, &id).await;
+    // Recheck after awaits: a clear/compact during them must not record into a stale epoch.
+    let stale_epoch = reply_scope
+        .as_ref()
+        .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
     let _turn = delivered.reply_turn();
     let keys = reply_scope
         .as_ref()
         .map(|rc| leave_out_delivered_rulings(&mut reply, delivered, &rc.scope));
     let reply = encode(&reply);
-    if let Some((rc, keys)) = reply_scope.zip(keys) {
-        delivered.record(
-            &rc.scope,
-            Some(rc.epoch),
-            rc.request.as_deref(),
-            rc.pending,
-            &keys,
-        );
+    if !stale_epoch {
+        if let Some((rc, keys)) = reply_scope.zip(keys) {
+            delivered.record(
+                &rc.scope,
+                Some(rc.epoch),
+                rc.request.as_deref(),
+                rc.pending,
+                &keys,
+            );
+        }
     }
     reply
 }
@@ -30954,6 +30982,63 @@ exit 0
     }
 
     #[tokio::test]
+    async fn build_task_graph_context_defers_oversized_golden_rule_without_partial_hit_leak() {
+        let store = temp_store().await;
+        store.init("probe").await.expect("init probe");
+        // Two pinned rules; first fits, second exceeds budget but would also be
+        // returned by vector search. The deferred rule must not leak into `items`
+        // as a partial 140-char hit, and must not be recorded as delivered.
+        let big = "R".repeat(4000);
+        for (id, n) in [("gr-a", 1u8), ("gr-b", 2u8)] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: format!("{n}:{big}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({"pinned": true, "access_count": 0}),
+                    },
+                )
+                .await
+                .expect("seed golden rule");
+        }
+        let payload = MemoryPayload {
+            content: "implement feature".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, prompt) =
+            build_task_graph_context(&store, "probe", "task-1", &[0.1f32; 4], &payload).await;
+        let golden = ctx["golden_rules"].as_array().expect("golden_rules array");
+        let golden_ids: Vec<&str> = golden.iter().filter_map(|g| g["id"].as_str()).collect();
+        assert_eq!(
+            golden_ids,
+            vec!["gr-a"],
+            "only fitting rule shown: {golden_ids:?}"
+        );
+        let items = ctx["items"].as_array().expect("items array");
+        let item_ids: Vec<&str> = items.iter().filter_map(|g| g["id"].as_str()).collect();
+        assert!(
+            !item_ids.contains(&"gr-b"),
+            "deferred golden rule must not leak as partial hit: {item_ids:?}"
+        );
+        assert!(
+            !prompt.contains("gr-b"),
+            "deferred golden rule must not appear in prompt: {prompt}"
+        );
+    }
+
+    #[tokio::test]
     async fn build_task_graph_context_oversized_first_golden_rule_is_shown_whole() {
         let store = temp_store().await;
         store.init("probe").await.expect("init probe");
@@ -31310,6 +31395,36 @@ exit 0
     }
 
     #[tokio::test]
+    async fn task_claim_restores_full_context_when_epoch_changes_during_decision_awaits() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        let main = json!({"session_id": "s1"});
+        let created = once_call(&store, &ledger, None, main.clone()).await;
+        let task_id = created["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("create reply missing id: {created}"))
+            .to_string();
+        assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
+
+        release_for_real_claim(&store, &task_id).await;
+
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_claim_after_decisions_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let stale = once_call(&store, &ledger, Some(&task_id), main.clone()).await;
+        let (sent, held) = sent_and_held(&stale);
+        assert_eq!(sent, BOTH.to_vec(), "full context restored after awaits");
+        assert!(held.is_empty(), "no already_delivered on stale epoch");
+        assert!(
+            !ledger.is_delivered(&scope, "fact-1#bogus"),
+            "stale reply must not record into new epoch"
+        );
+    }
+
+    #[tokio::test]
     async fn task_claim_pending_reply_keys_invisible_until_settled() {
         let store = once_store().await;
         let ledger = started_ledger();
@@ -31434,6 +31549,56 @@ exit 0
     }
 
     #[tokio::test]
+    async fn task_claim_holds_reply_turn_across_planning() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let created = once_call(&store, &ledger, None, main.clone()).await;
+        let task_id = created["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("create reply missing id: {created}"))
+            .to_string();
+        release_for_real_claim(&store, &task_id).await;
+
+        set_task_delivery_after_plan_hook(|| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+        let store1 = store.clone();
+        let ledger1 = ledger.clone();
+        let main1 = main.clone();
+        let id1 = task_id.clone();
+        let mut first =
+            tokio::spawn(async move { once_call(&store1, &ledger1, Some(&id1), main1).await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let store2 = store.clone();
+        let ledger2 = ledger.clone();
+        let main2 = main.clone();
+        let mut second =
+            tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !second.is_finished(),
+            "overlapping reply must wait while reply_turn is held across planning"
+        );
+        let first_reply = tokio::time::timeout(std::time::Duration::from_secs(5), &mut first)
+            .await
+            .expect("first claim should finish")
+            .expect("join");
+        assert!(
+            first_reply.get("error").is_none(),
+            "first claim failed: {first_reply}"
+        );
+        let second_reply = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("second create should finish")
+            .expect("join");
+        assert!(
+            second_reply.get("error").is_none(),
+            "second create failed: {second_reply}"
+        );
+    }
+
+    #[tokio::test]
     async fn task_create_serializes_recording_with_reply_turn() {
         let store = once_store().await;
         let ledger = started_ledger();
@@ -31443,7 +31608,8 @@ exit 0
         let store2 = store.clone();
         let ledger2 = ledger.clone();
         let main2 = main.clone();
-        let mut handle = tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
+        let mut handle =
+            tokio::spawn(async move { once_call(&store2, &ledger2, None, main2).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(
             !handle.is_finished(),
