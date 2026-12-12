@@ -2893,9 +2893,9 @@ fn persist_session_file_dropping_stale(
 }
 
 /// The single rendered prompt used for BOTH the budget measurement and the
-/// final output, so a prompt that measures under 3,500 chars cannot grow past
-/// it in the copy that is actually emitted. Golden Rule ids/never dropped:
-/// shedding only tightens their snippet after hits/bridges/taxonomy are gone.
+/// final output, so what is measured is what is emitted. 3,500 chars is a
+/// target: code and doc rows, then bridges, then taxonomy give way to it. Golden
+/// Rules and other memory rows never do, so they can take the prompt past it.
 fn render_subagent_prompt(
     namespace: &str,
     task_id: &str,
@@ -2928,14 +2928,14 @@ fn render_subagent_prompt(
     )
 }
 
-/// Rebuild the Golden Rule prompt lines at a shorter snippet length. Every
-/// rule keeps its id and its line — only the snippet shrinks (240 -> 60 min).
-fn golden_prompt_lines(golden_rules: &[SearchResult], snippet_len: usize) -> Vec<String> {
+/// The Golden Rule prompt lines, each rule whole: the block is pasted into a
+/// blank subagent, which has no other copy of the rules.
+fn golden_prompt_lines(golden_rules: &[SearchResult]) -> Vec<String> {
     golden_rules
         .iter()
         .map(|r| {
-            let snippet: String = r.payload.content.chars().take(snippet_len).collect();
-            let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
+            let presented =
+                crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
             format!(
                 "  - [GOLDEN {}] `{}`: {}",
                 r.payload.memory_type,
@@ -4896,8 +4896,7 @@ pub async fn build_task_graph_context(
 ) -> (Value, String) {
     let golden_rules = collect_golden_rules(store, namespace, None).await;
     let mut golden_json = Vec::new();
-    let mut golden_lines = golden_prompt_lines(&golden_rules, 240);
-    let mut golden_snippet_len = 240usize;
+    let golden_lines = golden_prompt_lines(&golden_rules);
     let mut seen_ids: HashSet<String> = HashSet::new();
 
     for r in &golden_rules {
@@ -5007,7 +5006,12 @@ pub async fn build_task_graph_context(
             break;
         }
     }
-    let mut kept_hits = hit_lines.clone();
+    let mut kept_hits = hit_lines;
+    // Parallel to `kept_hits`: only code and doc rows may give way to the size.
+    let mut kept_is_structural: Vec<bool> = hits_json
+        .iter()
+        .map(|h| is_structural_memory(h.get("memory_type").and_then(|v| v.as_str()).unwrap_or("")))
+        .collect();
     // Partition the retrieved items into reserved normative memories and structural anchors.
     let normative_memories: Vec<Value> = hits_json
         .iter()
@@ -5190,7 +5194,10 @@ pub async fn build_task_graph_context(
         .unwrap_or_default();
 
     // Full-prompt budget enforcement (Task 13 P1-9): one renderer for both
-    // measuring and output. Cap the Goal line, then shed in R2.4 order.
+    // measuring and output. Cap the Goal line, then shed in R2.4 order: code
+    // and doc rows (last-ranked first), bridges, taxonomy. Golden Rules are
+    // never shed nor cut, and the at most five other memory rows are never
+    // shed, so together they can take the prompt past 3,500 chars.
     let goal: String = payload.content.chars().take(240).collect();
     loop {
         let candidate = render_subagent_prompt(
@@ -5205,20 +5212,18 @@ pub async fn build_task_graph_context(
         if candidate.chars().count() <= 3500 {
             break;
         }
-        if !kept_hits.is_empty() {
-            kept_hits.pop();
+        if let Some(last) = kept_is_structural.iter().rposition(|s| *s) {
+            kept_is_structural.remove(last);
+            kept_hits.remove(last);
         } else if !bridges_prompt.is_empty() {
             bridges_prompt = String::new();
         } else if !taxonomy_prompt.is_empty() {
             taxonomy_prompt = String::new();
-        } else if golden_snippet_len > 60 {
-            golden_snippet_len = std::cmp::max(60, golden_snippet_len.saturating_sub(30));
-            golden_lines = golden_prompt_lines(&golden_rules, golden_snippet_len);
         } else {
             break;
         }
     }
-    let mut subagent_prompt = render_subagent_prompt(
+    let subagent_prompt = render_subagent_prompt(
         namespace,
         task_id,
         &goal,
@@ -5226,17 +5231,6 @@ pub async fn build_task_graph_context(
         &kept_hits,
         &bridges_prompt,
         &taxonomy_prompt,
-    );
-    // Review IMPORTANT-3: an extreme Golden Rule load can still exceed 3,500
-    // after every shed stage. Golden Rule ids/lines are emitted first in the
-    // hits block, so a char-boundary-safe prefix cap keeps as many as fit and
-    // never splits a UTF-8 scalar. The assert below stays as a postcondition.
-    if subagent_prompt.chars().count() > 3500 {
-        subagent_prompt = subagent_prompt.chars().take(3500).collect();
-    }
-    assert!(
-        subagent_prompt.chars().count() <= 3500,
-        "rendered subagent prompt exceeded the 3,500-char bound"
     );
     (auto_retrieved_context, subagent_prompt)
 }
@@ -29809,6 +29803,56 @@ exit 0
             prompt.contains("mem-rule-m1"),
             "prompt references M1: {prompt}"
         );
+
+        // Over the size target the bridges and the project background go too;
+        // the rule row stays.
+        let seed = |id: &str, kind: &str, content: String, metadata: Value| {
+            let (store, id) = (store.clone(), id.to_string());
+            let row = MemoryPayload {
+                content,
+                user_id: "owner".to_string(),
+                memory_type: kind.to_string(),
+                agent_name: None,
+                location: String::new(),
+                location_lines: String::new(),
+                metadata,
+            };
+            async move {
+                store
+                    .upsert("probe", &id, vec![0.0f32; 4], row)
+                    .await
+                    .expect("seed row");
+            }
+        };
+        let thesis = json!({"thesis_version": 1, "valid_from": 0, "thesis": {
+            "primary_domain": "testing",
+            "mission": "keep rules whole",
+            "direction": "small blocks",
+            "core_pillars": ["rules"],
+        }});
+        seed(
+            "thesis-probe",
+            "thesis",
+            "what we build".to_string(),
+            thesis,
+        )
+        .await;
+        let background = "### Project Thesis & Domain Expertise";
+        let (_ctx, prompt) =
+            build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+        assert!(prompt.contains(TASK_BLOCK_BRIDGES_HEADER), "{prompt}");
+        assert!(prompt.contains(background), "{prompt}");
+
+        let pinned = json!({"pinned": true});
+        seed("golden", "rule", "g".repeat(4000), pinned).await;
+        let (ctx, prompt) =
+            build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+        assert!(!prompt.contains(TASK_BLOCK_BRIDGES_HEADER), "{prompt}");
+        assert!(!prompt.contains(background), "{prompt}");
+        assert!(prompt.contains(&"g".repeat(4000)), "{prompt}");
+        assert!(prompt.contains("- [rule] `mem-rule-m1`"), "{prompt}");
+        assert!(!ctx["conceptual_bridges"].as_array().unwrap().is_empty());
+        assert!(!ctx["project_thesis"].is_null(), "{ctx}");
     }
 
     #[tokio::test]
@@ -30292,10 +30336,11 @@ exit 0
         assert!(!golden.is_empty(), "golden_rules must remain present");
     }
 
-    // Task 13 P1-9: a 2,500-char goal + many golden rules still renders under
-    // 3,500 chars with every Golden Rule id preserved.
+    // Task 13 P1-9: a 2,500-char goal + many golden rules: the goal is cut,
+    // every Golden Rule arrives whole (the block goes to a blank subagent),
+    // and the rules alone may take the prompt past 3,500 chars.
     #[tokio::test]
-    async fn subagent_prompt_bounded_with_long_goal_and_many_golden_rules() {
+    async fn subagent_prompt_cuts_a_long_goal_but_no_golden_rule() {
         let store = temp_store().await;
         store.init("probe").await.expect("init probe");
         let mut ids = Vec::new();
@@ -30329,32 +30374,36 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (_ctx, prompt) =
+        let (ctx, prompt) =
             build_task_graph_context(&store, "probe", "task-bound", &[0.5f32; 4], &payload).await;
-        assert!(
-            prompt.chars().count() <= 3500,
-            "prompt too long: {}",
-            prompt.chars().count()
-        );
-        for id in &ids {
-            assert!(prompt.contains(id), "golden rule id {id} was dropped");
+        assert!(!prompt.contains(&"G".repeat(241)), "the goal is cut");
+        for (i, id) in ids.iter().enumerate() {
+            let whole = format!("rule {i}: {}", "g".repeat(200));
+            assert!(
+                prompt.contains(&format!("`{id}`: {whole}")),
+                "golden rule {id} was cut or dropped"
+            );
+        }
+        // The stateless context carries them whole as well.
+        for row in ctx["golden_rules"].as_array().expect("golden_rules") {
+            let snippet = row["snippet"].as_str().unwrap();
+            assert!(snippet.ends_with(&"g".repeat(200)), "{snippet}");
         }
     }
 
-    // Review IMPORTANT-3: a pathological golden-rule load that still exceeds
-    // 3,500 after every shed stage must hard-cap gracefully (no assert panic),
-    // keeping the early Golden Rule ids and a valid UTF-8 boundary.
+    // Rules over 3,500 chars on their own: every rule still arrives whole, and
+    // the fact row stays.
     #[tokio::test]
-    async fn subagent_prompt_hard_caps_with_pathological_golden_rules() {
+    async fn subagent_prompt_past_its_target_keeps_every_rule_and_fact() {
         let store = temp_store().await;
-        store.init("probe").await.expect("init probe");
+        store.init("OnceNs").await.expect("init probe");
         let mut ids = Vec::new();
         for i in 0..28 {
             let id = format!("pathological-golden-{i}");
             ids.push(id.clone());
             store
                 .upsert(
-                    "probe",
+                    "OnceNs",
                     &id,
                     vec![0.5f32; 4],
                     MemoryPayload {
@@ -30370,6 +30419,7 @@ exit 0
                 .await
                 .expect("seed golden");
         }
+        seed_once(&store, "other-1", "fact", "a fact that stays", json!({})).await;
         let payload = MemoryPayload {
             content: "G".repeat(300),
             user_id: "owner".to_string(),
@@ -30379,20 +30429,114 @@ exit 0
             location_lines: String::new(),
             metadata: json!({}),
         };
-        let (_ctx, prompt) =
-            build_task_graph_context(&store, "probe", "task-pathological", &[0.5f32; 4], &payload)
-                .await;
-        assert!(
-            prompt.chars().count() <= 3500,
-            "hard cap failed: {}",
-            prompt.chars().count()
-        );
-        for id in ids.iter().take(4) {
-            assert!(prompt.contains(id), "early golden rule id {id} was dropped");
+        let (ctx, prompt) = build_task_graph_context(
+            &store,
+            "OnceNs",
+            "task-pathological",
+            &[0.5f32; 4],
+            &payload,
+        )
+        .await;
+        for (i, id) in ids.iter().enumerate() {
+            let whole = format!("rule {i}: {}", "p".repeat(600));
+            assert!(
+                prompt.contains(&format!("`{id}`: {whole}")),
+                "golden rule {id} was cut or dropped"
+            );
         }
-        // A truncated tail must still be valid UTF-8 (String guarantees this),
-        // and the bound must be exactly respected, not merely approximated.
-        assert_eq!(prompt.chars().count(), prompt.chars().take(3500).count());
+        let items = ctx["items"].as_array().unwrap();
+        assert!(items.iter().any(|row| row["id"] == "other-1"), "{ctx}");
+        assert!(prompt.contains("a fact that stays"), "{prompt}");
+    }
+
+    /// Over the target, code and doc rows go one at a time, last-ranked first;
+    /// rule and fact rows stay whatever their rank.
+    #[tokio::test]
+    async fn subagent_prompt_drops_code_and_doc_rows_never_rules_or_facts() {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init");
+        for (id, kind) in [
+            ("row-1", "code_ast"),
+            ("row-2", "fact"),
+            ("row-3", "doc_section"),
+            ("row-4", "rule"),
+        ] {
+            seed_once(&store, id, kind, &format!("text of {id}"), json!({})).await;
+        }
+        let task = MemoryPayload {
+            content: "once fixture work".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        // The block with a Golden Rule of `len` chars, and the code and doc
+        // rows in rank order.
+        let build = |len: usize| {
+            let (store, task) = (store.clone(), task.clone());
+            async move {
+                let pinned = json!({"pinned": true});
+                seed_once(&store, "golden", "rule", &"g".repeat(len), pinned).await;
+                let (ctx, prompt) =
+                    build_task_graph_context(&store, "OnceNs", "task-1", &[0.5f32; 4], &task).await;
+                let items = ctx["items"].as_array().unwrap();
+                assert_eq!(items.len(), 4, "{ctx}");
+                let ranked: Vec<String> = items
+                    .iter()
+                    .filter(|row| row["memory_type"] != "fact" && row["memory_type"] != "rule")
+                    .map(|row| row["id"].as_str().unwrap().to_string())
+                    .collect();
+                assert!(prompt.contains(&"g".repeat(len)), "{prompt}");
+                for id in ["row-2", "row-4"] {
+                    assert!(prompt.contains(&format!("text of {id}")), "{prompt}");
+                }
+                (ranked, prompt)
+            }
+        };
+
+        let (ranked, prompt) = build(10).await;
+        let size = prompt.chars().count();
+        assert!(size < 3500, "{prompt}");
+        for id in &ranked {
+            assert!(prompt.contains(&format!("text of {id}")), "{prompt}");
+        }
+
+        // One char over the target: one row goes, the last-ranked one.
+        let (ranked, prompt) = build(10 + 3501 - size).await;
+        assert!(prompt.contains(&format!("text of {}", ranked[0])));
+        assert!(!prompt.contains(&format!("text of {}", ranked[1])));
+        assert!(prompt.chars().count() <= 3500, "{prompt}");
+
+        // Far over it, both go and the rule and fact rows still stay.
+        let (ranked, prompt) = build(4000).await;
+        for id in &ranked {
+            assert!(!prompt.contains(&format!("text of {id}")), "{prompt}");
+        }
+    }
+
+    /// The block a claim returns carries every Golden Rule whole, also when
+    /// the claiming session already holds the rules: a subagent holds none.
+    #[tokio::test]
+    async fn the_prompt_injection_always_carries_every_rule() {
+        let store = once_store().await;
+        let pinned = json!({"pinned": true});
+        let two_lines = format!("{}\nsecond line", long_rule("v2"));
+        seed_once(&store, "rule-2", "rule", &two_lines, pinned).await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let stateless = json!({"session_id": "s2", "stateless": true});
+        for claimer in [main.clone(), stateless] {
+            let created = once_call(&store, &ledger, None, main.clone()).await;
+            let id = created["id"].as_str().unwrap();
+            let claimed = once_call(&store, &ledger, Some(id), claimer).await;
+            let block = claimed["subagent_prompt_injection"].as_str().unwrap();
+            for (id, text) in [("rule-1", long_rule("v1")), ("rule-2", two_lines.clone())] {
+                let line = format!("`{id}`: {}\n", text.replace('\n', " "));
+                assert!(block.contains(&line), "{block}");
+            }
+        }
     }
 
     // ── Capability C: task views + task_validate production surfaces ──────
