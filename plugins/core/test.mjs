@@ -12595,7 +12595,10 @@ describe("task claims carry the harness's own session id", () => {
         { namespace: 'NeuroStrata', title: 't' },
         'claude-ses-1'
       )
-      assert.equal(create.hookSpecificOutput.updatedInput.session_id, undefined)
+      assert.equal(
+        create.hookSpecificOutput.updatedInput.session_id,
+        'claude-ses-1'
+      )
       const noSession = await preToolUse(
         'mcp__neurostrata__neurostrata_task_claim',
         claimArgs()
@@ -12639,13 +12642,22 @@ describe("task claims carry the harness's own session id", () => {
           tool
         )
       }
-      // A tool that is not stamped keeps its arguments as they are.
       const create = await subagent(
         'mcp__neurostrata__neurostrata_task_create',
         { namespace: 'NeuroStrata', title: 't' },
         'agent-x'
       )
-      assert.equal(create.hookSpecificOutput.updatedInput.agent_id, undefined)
+      assert.equal(create.hookSpecificOutput.updatedInput.agent_id, 'agent-x')
+      // A tool that is not stamped keeps its arguments as they are.
+      const unstamped = await subagent(
+        'mcp__neurostrata__neurostrata_add_memory',
+        { namespace: 'NeuroStrata', content: 't' },
+        'agent-x'
+      )
+      assert.equal(
+        unstamped.hookSpecificOutput.updatedInput?.agent_id,
+        undefined
+      )
     } finally {
       resetClientForTesting()
     }

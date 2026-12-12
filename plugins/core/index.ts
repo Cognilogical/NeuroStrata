@@ -1960,6 +1960,7 @@ const SESSION_SCOPED_TOOLS = [
  */
 const SESSION_STAMPED_TOOLS = [
   'neurostrata_task_claim',
+  'neurostrata_task_create',
   'neurostrata_task_update',
   'neurostrata_task_complete',
   'neurostrata_task_get',

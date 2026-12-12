@@ -142,8 +142,8 @@ impl SessionEvent {
 /// or a compaction. Everything delivered before is then sent again. A
 /// `resume` start, a start without a reason (a new session id has nothing
 /// delivered yet) and an end keep it. Every start or compaction also marks
-/// the session as reported, so a `task_get` may leave out what it
-/// holds, until an end report. Applied before the report's folder is checked: it empties the
+/// the session as reported, so claims, creates and a `task_get` may leave
+/// out what it holds, until an end report. Applied before the report's folder is checked: it empties the
 /// session's set and never marks a memory as delivered.
 /// `namespace` is the report's namespace as the store resolves it, the
 /// form a file touch keys its session by.

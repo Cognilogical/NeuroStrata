@@ -4902,8 +4902,10 @@ pub async fn build_task_graph_context(
 
     for r in &golden_rules {
         seen_ids.insert(r.id.clone());
-        let snippet: String = r.payload.content.chars().take(240).collect();
-        let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
+        // Whole, not a snippet: a session is sent a rule once, so a cut copy
+        // would be the only one it gets.
+        let presented =
+            crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
         let mut entry = json!({
             "id": r.id,
             "memory_type": r.payload.memory_type,
@@ -5256,6 +5258,50 @@ const CONTEXT_MEMORY_LISTS: [&str; 4] = [
 /// create or on the claim that takes the task.
 const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet. One memory's whole text: neurostrata_get_memory with id and namespace (this task's namespace; a golden rule not found there is in global). Every row's details: pass include_metadata: true to neurostrata_task_create, or to the neurostrata_task_claim call that takes the task (a repeat claim by the same session returns no context)";
 
+/// One memory row as [`trimmed_graph_context`] sends it.
+fn slim_row(row: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in [
+        "id",
+        "memory_type",
+        "location",
+        "snippet",
+        "deprecation_banner",
+        "not_definition",
+    ] {
+        if let Some(v) = row.get(key) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+    let metadata = row.get("metadata");
+    if let Some(symbol) = metadata
+        .and_then(|m| m.get("symbol"))
+        .filter(|v| v.is_string())
+    {
+        out.insert("symbol".to_string(), symbol.clone());
+    }
+    let refs: Vec<Value> = metadata
+        .and_then(|m| m.get("refs"))
+        .and_then(Value::as_array)
+        .map(|refs| {
+            // Only file and symbol, and only a ref that has both: a ref
+            // can also carry lines and a source_context, which are
+            // details, not the name.
+            refs.iter()
+                .filter(|r| {
+                    r.get("file").is_some_and(Value::is_string)
+                        && r.get("symbol").is_some_and(Value::is_string)
+                })
+                .map(|r| json!({ "file": r.get("file"), "symbol": r.get("symbol") }))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !refs.is_empty() {
+        out.insert("refs".to_string(), Value::Array(refs));
+    }
+    Value::Object(out)
+}
+
 /// The context `task_claim` and `task_create` answer with by default: the
 /// same keys, each memory row cut to id, type, location and snippet (plus a
 /// deprecation or not-definition banner when the row has one), and, when
@@ -5268,54 +5314,12 @@ const TRIMMED_CONTEXT_NOTE: &str = "rows are trimmed to a snippet. One memory's 
 /// context. The prompt block returned as `subagent_prompt_injection` is the
 /// same either way.
 fn trimmed_graph_context(context: &Value) -> Value {
-    fn slim(row: &Value) -> Value {
-        let mut out = serde_json::Map::new();
-        for key in [
-            "id",
-            "memory_type",
-            "location",
-            "snippet",
-            "deprecation_banner",
-            "not_definition",
-        ] {
-            if let Some(v) = row.get(key) {
-                out.insert(key.to_string(), v.clone());
-            }
-        }
-        let metadata = row.get("metadata");
-        if let Some(symbol) = metadata
-            .and_then(|m| m.get("symbol"))
-            .filter(|v| v.is_string())
-        {
-            out.insert("symbol".to_string(), symbol.clone());
-        }
-        let refs: Vec<Value> = metadata
-            .and_then(|m| m.get("refs"))
-            .and_then(Value::as_array)
-            .map(|refs| {
-                // Only file and symbol, and only a ref that has both: a ref
-                // can also carry lines and a source_context, which are
-                // details, not the name.
-                refs.iter()
-                    .filter(|r| {
-                        r.get("file").is_some_and(Value::is_string)
-                            && r.get("symbol").is_some_and(Value::is_string)
-                    })
-                    .map(|r| json!({ "file": r.get("file"), "symbol": r.get("symbol") }))
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !refs.is_empty() {
-            out.insert("refs".to_string(), Value::Array(refs));
-        }
-        Value::Object(out)
-    }
     let mut out = context.clone();
     if let Some(obj) = out.as_object_mut() {
         let mut trimmed = false;
         for key in CONTEXT_MEMORY_LISTS {
             if let Some(rows) = obj.get(key).and_then(Value::as_array) {
-                let slimmed: Vec<Value> = rows.iter().map(slim).collect();
+                let slimmed: Vec<Value> = rows.iter().map(slim_row).collect();
                 trimmed |= slimmed != *rows;
                 obj.insert(key.to_string(), Value::Array(slimmed));
             }
@@ -5326,6 +5330,79 @@ fn trimmed_graph_context(context: &Value) -> Value {
         }
     }
     out
+}
+
+/// Sent beside `already_delivered`: a context can be emptied, or a reply lost,
+/// without the daemon hearing of it.
+const ALREADY_DELIVERED_NOTE: &str = "Memories in already_delivered were sent earlier in this session. If you can't see one in your context, read it with neurostrata_get_memory.";
+
+/// Leaves out of a claim's or create's graph `context` each memory the
+/// session's context already holds, names their ids in `already_delivered`,
+/// and returns the ledger keys to record once the reply is built.
+///
+/// A row counts as held when the same row was sent: a short one by every
+/// field it shows, a full one (`include_metadata: true`) by its metadata too,
+/// so a short row sent earlier does not hold it back.
+fn leave_out_delivered(
+    context: &mut Value,
+    full_rows: bool,
+    ledger: &crate::context::delivered::DeliveredLedger,
+    scope: &crate::context::delivered::SessionScope,
+) -> Vec<String> {
+    use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
+    let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
+    // The other two memory lists repeat rows of `items`.
+    let items: Vec<DeliveryItem> = ["golden_rules", "items"]
+        .iter()
+        .filter_map(|list| context[*list].as_array())
+        .flatten()
+        .map(|row| DeliveryItem {
+            id: field(row, "id"),
+            content: if full_rows {
+                full_row_text(row)
+            } else {
+                short_row_text(row)
+            },
+        })
+        .collect();
+    let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
+    let held: Vec<&str> = plan.omitted.iter().map(|item| item.id.as_str()).collect();
+    let mut keys = plan.keys;
+    for list in CONTEXT_MEMORY_LISTS {
+        if let Some(rows) = context[list].as_array_mut() {
+            rows.retain(|row| !held.contains(&field(row, "id").as_str()));
+            for row in rows.iter() {
+                let id = field(row, "id");
+                // The text alone is what a file touch keys a memory on, so a
+                // rule sent whole here is not sent again there.
+                keys.push(delivery_key(&id, &field(row, "snippet")));
+                if full_rows {
+                    // A full row also delivers what a short row shows.
+                    keys.push(delivery_key(&id, &short_row_text(row)));
+                }
+            }
+        }
+    }
+    if !held.is_empty() {
+        context["already_delivered"] = json!(held);
+        context["already_delivered_note"] = json!(ALREADY_DELIVERED_NOTE);
+    }
+    keys
+}
+
+/// What a short row is keyed on: every field it shows.
+fn short_row_text(row: &Value) -> String {
+    crate::did::canonicalize_json_value(&slim_row(row)).to_string()
+}
+
+/// What a full row is keyed on: the short row and its metadata, whatever the
+/// key order, without `access_count`, which every read changes.
+fn full_row_text(row: &Value) -> String {
+    let mut metadata = row["metadata"].clone();
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.remove("access_count");
+    }
+    crate::did::canonicalize_json_value(&json!([slim_row(row), metadata])).to_string()
 }
 
 /// Full rows only when the caller passes `include_metadata: true`.
@@ -6159,10 +6236,20 @@ pub async fn record_tool_receipt(
 
 // ── tool: neurostrata_task_create ──────────────────────────────────────────
 
+#[cfg(test)]
 pub async fn handle_task_create(
     args: Value,
     emb: Arc<dyn Embedder>,
     store: Arc<dyn VectorStore>,
+) -> String {
+    task_create_with_delivery(args, emb, store, &Default::default()).await
+}
+
+pub async fn task_create_with_delivery(
+    args: Value,
+    emb: Arc<dyn Embedder>,
+    store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
 ) -> String {
     let namespace = match required_str(&args, "namespace") {
         Ok(n) => n,
@@ -6200,6 +6287,7 @@ pub async fn handle_task_create(
         }
     };
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    let reply_scope = delivered.open_reply(&args, &namespace);
     if let Some(parent) = &parent_id {
         if let Err(e) = crate::domain::validate_id_for_namespace(parent, &namespace) {
             return e.to_string();
@@ -6320,7 +6408,7 @@ pub async fn handle_task_create(
     {
         Ok((id, mut payload)) => {
             let vector = emb.embed(&payload.content).await.unwrap_or_default();
-            let (hits_json, subagent_prompt) =
+            let (mut hits_json, subagent_prompt) =
                 build_task_graph_context(&store, &namespace, &id, &vector, &payload).await;
             // Re-read the freshest row under the task claim lock so a
             // concurrent create/update cannot be overwritten mid-context-build.
@@ -6343,19 +6431,27 @@ pub async fn handle_task_create(
                     json!(subagent_prompt),
                 );
             }
-            let hits_json = if wants_metadata(&args) {
+            let full_rows = wants_metadata(&args);
+            let keys = reply_scope
+                .as_ref()
+                .map(|(scope, _)| leave_out_delivered(&mut hits_json, full_rows, delivered, scope));
+            let hits_json = if full_rows {
                 hits_json
             } else {
                 trimmed_graph_context(&hits_json)
             };
-            encode(&json!({
+            let reply = encode(&json!({
                 "id": id,
                 "namespace": namespace,
                 "task": task_summary(&id, &payload, false),
                 "auto_retrieved_context": hits_json,
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
-            }))
+            }));
+            if let Some(((scope, epoch), keys)) = reply_scope.zip(keys) {
+                delivered.record(&scope, Some(epoch), None, false, &keys);
+            }
+            reply
         }
         Err(e) => e,
     }
@@ -7247,7 +7343,16 @@ pub(crate) fn caller_session_id(supplied: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(test)]
 pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> String {
+    task_claim_with_delivery(args, store, &Default::default()).await
+}
+
+pub async fn task_claim_with_delivery(
+    args: Value,
+    store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+) -> String {
     let id = match required_str(&args, "id") {
         Ok(v) => v.to_string(),
         Err(e) => return e,
@@ -7280,6 +7385,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
         return rejection;
     }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    let reply_scope = delivered.open_reply(&args, &namespace);
     // A qualified task id names its owner; a foreign prefix must not load or
     // claim a row through this namespace.
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
@@ -7467,7 +7573,7 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     // BEFORE the single save, while _claim_guard is still held, so a
     // concurrent claim cannot observe a row without the injection.
 
-    let (hits_json, subagent_prompt) =
+    let (mut hits_json, subagent_prompt) =
         build_task_graph_context(&store, &namespace, &id, &vector, &task.payload).await;
     {
         let obj = task_obj_mut(&mut task.payload);
@@ -7554,7 +7660,11 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
             dirty_tree_hash: binding.dirty_tree_hash,
         });
     }
-    let hits_json = if wants_metadata(&args) {
+    let full_rows = wants_metadata(&args);
+    let keys = reply_scope
+        .as_ref()
+        .map(|(scope, _)| leave_out_delivered(&mut hits_json, full_rows, delivered, scope));
+    let hits_json = if full_rows {
         hits_json
     } else {
         trimmed_graph_context(&hits_json)
@@ -7580,7 +7690,11 @@ pub async fn handle_task_claim(args: Value, store: Arc<dyn VectorStore>) -> Stri
     {
         reply["root_hint"] = json!(hint);
     }
-    encode(&reply)
+    let reply = encode(&reply);
+    if let Some(((scope, epoch), keys)) = reply_scope.zip(keys) {
+        delivered.record(&scope, Some(epoch), None, false, &keys);
+    }
+    reply
 }
 
 // ── tool: neurostrata_task_update ──────────────────────────────────────────
@@ -29863,6 +29977,235 @@ exit 0
         assert_eq!(routes[1].args["operation"], "advise");
     }
 
+    // ── a claim or create sends each memory once per context (#743) ───────
+
+    fn long_rule(version: &str) -> String {
+        format!("{version}: {}end", "keep every reply plain. ".repeat(20))
+    }
+
+    async fn seed_once(
+        store: &Arc<dyn VectorStore>,
+        id: &str,
+        kind: &str,
+        text: &str,
+        meta: Value,
+    ) {
+        let p = MemoryPayload {
+            content: text.to_string(),
+            user_id: "owner".to_string(),
+            memory_type: kind.to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: meta,
+        };
+        store
+            .upsert("OnceNs", id, vec![0.5f32; 4], p)
+            .await
+            .expect("seed memory");
+    }
+
+    /// A store with one Golden Rule longer than a snippet and one fact.
+    async fn once_store() -> Arc<dyn VectorStore> {
+        let store = temp_store().await;
+        store.init("OnceNs").await.expect("init");
+        let pinned = json!({"pinned": true});
+        seed_once(&store, "rule-1", "rule", &long_rule("v1"), pinned).await;
+        seed_once(&store, "fact-1", "fact", "once fixture work", json!({})).await;
+        store
+    }
+
+    /// A ledger that heard session `s1` start.
+    fn started_ledger() -> crate::context::delivered::DeliveredLedger {
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        ledger
+    }
+
+    /// Creates a task, or claims `claim` when given; returns the whole reply.
+    async fn once_call(
+        store: &Arc<dyn VectorStore>,
+        ledger: &crate::context::delivered::DeliveredLedger,
+        claim: Option<&str>,
+        extra: Value,
+    ) -> Value {
+        let mut args = json!({"namespace": "OnceNs"});
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        let reply = if let Some(id) = claim {
+            args["id"] = json!(id);
+            args["assignee"] = json!("agent");
+            task_claim_with_delivery(args, store.clone(), ledger).await
+        } else {
+            args["title"] = json!("once fixture work");
+            task_create_with_delivery(args, emb(), store.clone(), ledger).await
+        };
+        serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+    }
+
+    /// The seeded memories a reply sent, and those it named as held.
+    fn sent_and_held(reply: &Value) -> (Vec<&str>, Vec<&str>) {
+        let ctx = &reply["auto_retrieved_context"];
+        let mut sent: Vec<&str> = CONTEXT_MEMORY_LISTS
+            .iter()
+            .flat_map(|list| ctx[*list].as_array().unwrap())
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        sent.sort_unstable();
+        sent.dedup();
+        let held = ctx["already_delivered"].as_array().into_iter().flatten();
+        let mut held: Vec<&str> = held.filter_map(Value::as_str).collect();
+        held.sort_unstable();
+        // The way to read a left-out memory comes only with left-out ids.
+        let note = ctx["already_delivered_note"].as_str().unwrap_or_default();
+        assert_eq!(note.contains("neurostrata_get_memory"), !held.is_empty());
+        (sent, held)
+    }
+
+    /// The row a reply sent for memory `id`.
+    fn sent_row<'a>(reply: &'a Value, id: &str) -> &'a Value {
+        let ctx = &reply["auto_retrieved_context"];
+        CONTEXT_MEMORY_LISTS
+            .iter()
+            .flat_map(|list| ctx[*list].as_array().unwrap())
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("{id} was not sent: {reply}"))
+    }
+
+    const BOTH: [&str; 2] = ["fact-1", "rule-1"];
+
+    #[tokio::test]
+    async fn a_claim_leaves_out_what_the_create_sent() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let created = once_call(&store, &ledger, None, main.clone()).await;
+        assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
+        let rule = &created["auto_retrieved_context"]["golden_rules"][0]["snippet"];
+        assert_eq!(rule, &json!(long_rule("v1")), "a rule arrives whole");
+        // A file touch keys a memory on its text: it holds the rule too.
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        let touched = crate::context::delivered::delivery_key("rule-1", &long_rule("v1"));
+        assert!(ledger.is_delivered(&scope, &touched));
+        let id = created["id"].as_str().unwrap();
+        let claimed = once_call(&store, &ledger, Some(id), main.clone()).await;
+        assert_eq!(sent_and_held(&claimed), (vec![], BOTH.to_vec()));
+        // The block for a subagent, which holds nothing, stays complete.
+        assert_eq!(
+            claimed["subagent_prompt_injection"],
+            created["subagent_prompt_injection"]
+        );
+
+        // A subagent gets everything each time: its own compaction may never
+        // be reported.
+        let sub = json!({"session_id": "s1", "agent_id": "sub-1"});
+        for _ in 0..2 {
+            let reply = once_call(&store, &ledger, None, sub.clone()).await;
+            assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+        }
+
+        // A reworded rule is sent again, the unchanged fact is not.
+        let pinned = json!({"pinned": true});
+        seed_once(&store, "rule-1", "rule", &long_rule("v2"), pinned).await;
+        let reply = once_call(&store, &ledger, None, main.clone()).await;
+        assert_eq!(sent_and_held(&reply), (vec!["rule-1"], vec!["fact-1"]));
+
+        // After a compact the context is empty.
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Compact);
+        let reply = once_call(&store, &ledger, None, main).await;
+        assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_reported_session_sends_everything() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let stateless = json!({"session_id": "s1", "stateless": true});
+        // No start, clear or compact was ever reported for `label`.
+        let label = json!({"session_id": "label"});
+        for args in [
+            json!({}),
+            json!({}),
+            stateless,
+            label.clone(),
+            label,
+            json!({"session_id": "s1"}),
+        ] {
+            let reply = once_call(&store, &ledger, None, args).await;
+            assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+            let ctx = &reply["auto_retrieved_context"];
+            assert!(ctx.get("already_delivered").is_none(), "{ctx}");
+        }
+    }
+
+    /// A row is sent again when a field the agent reads changed, the text
+    /// unchanged.
+    #[tokio::test]
+    async fn a_deprecated_or_moved_memory_is_sent_again() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        once_call(&store, &ledger, None, main.clone()).await;
+        let read = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
+        let (vector, mut row) = read;
+        row.location = "src/moved.rs".to_string();
+        let moved = row.clone();
+        row.metadata["refs"] = json!([{"file": "src/moved.rs", "symbol": "run"}]);
+        let renamed = row.clone();
+        row.metadata["deprecation"] = json!({"status": "deprecated", "reason": "replaced"});
+        for (changed, field, shows) in [
+            (moved, "location", "src/moved.rs"),
+            (renamed, "refs", "run"),
+            (row, "deprecation_banner", "replaced"),
+        ] {
+            store
+                .upsert("OnceNs", "fact-1", vector.clone(), changed)
+                .await
+                .unwrap();
+            let reply = once_call(&store, &ledger, None, main.clone()).await;
+            assert_eq!(sent_and_held(&reply), (vec!["fact-1"], vec!["rule-1"]));
+            let sent = sent_row(&reply, "fact-1");
+            assert!(sent[field].to_string().contains(shows), "{field}: {sent}");
+            let reply = once_call(&store, &ledger, None, main.clone()).await;
+            assert_eq!(sent_and_held(&reply), (vec![], BOTH.to_vec()));
+        }
+    }
+
+    /// A short row does not hold back the full one; a full row is sent again
+    /// when its metadata changed, and not because it was read.
+    #[tokio::test]
+    async fn a_full_row_is_sent_once_per_metadata() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let short = json!({"session_id": "s1"});
+        let full = json!({"session_id": "s1", "include_metadata": true});
+        once_call(&store, &ledger, None, short.clone()).await;
+        let reply = once_call(&store, &ledger, None, full.clone()).await;
+        assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
+        let rows = &reply["auto_retrieved_context"]["golden_rules"];
+        assert_eq!(rows[0]["metadata"]["pinned"], json!(true), "{rows}");
+
+        for id in BOTH {
+            store.increment_access_count("OnceNs", id).await.unwrap();
+        }
+        let reply = once_call(&store, &ledger, None, full.clone()).await;
+        assert_eq!(sent_and_held(&reply), (vec![], BOTH.to_vec()));
+
+        let (vector, mut row) = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
+        row.metadata["scope"] = json!("moved");
+        store.upsert("OnceNs", "fact-1", vector, row).await.unwrap();
+        let reply = once_call(&store, &ledger, None, full).await;
+        assert_eq!(sent_and_held(&reply), (vec!["fact-1"], vec!["rule-1"]));
+        let sent = sent_row(&reply, "fact-1");
+        assert_eq!(sent["metadata"]["scope"], json!("moved"), "{sent}");
+        // A short row repeats what the full one said.
+        let reply = once_call(&store, &ledger, None, short).await;
+        assert_eq!(sent_and_held(&reply), (vec![], BOTH.to_vec()));
+    }
+
     #[tokio::test]
     async fn golden_rules_survive_graph_expansion_budget() {
         let store = temp_store().await;
@@ -30530,11 +30873,6 @@ exit 0
         fail_list: bool,
         fail_get_id: Option<String>,
         fail_namespaces: bool,
-        /// Clears this session's context while the namespaces are read.
-        clear_on_namespaces: Option<(
-            crate::context::delivered::DeliveredLedger,
-            crate::context::delivered::SessionScope,
-        )>,
     }
 
     impl FaultStore {
@@ -30547,7 +30885,6 @@ exit 0
                 fail_list: false,
                 fail_get_id: None,
                 fail_namespaces: false,
-                clear_on_namespaces: None,
             }
         }
     }
@@ -30636,9 +30973,6 @@ exit 0
         async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
             if self.fail_namespaces {
                 anyhow::bail!("injected namespace list failure");
-            }
-            if let Some((ledger, scope)) = &self.clear_on_namespaces {
-                ledger.begin_session_epoch(scope, crate::context::delivered::EpochStart::Clear);
             }
             self.inner.list_namespaces().await
         }
