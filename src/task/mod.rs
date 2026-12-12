@@ -1836,17 +1836,42 @@ pub async fn collect_golden_rules(
     namespace: &str,
     local_memories: Option<&[SearchResult]>,
 ) -> Vec<SearchResult> {
+    let global_rows: Vec<SearchResult> = match local_memories {
+        Some(slice) if namespace == "global" => slice.to_vec(),
+        _ => store.list("global", None, None).await.unwrap_or_default(),
+    };
+    let proj_rows: Vec<SearchResult> = match local_memories {
+        _ if namespace == "global" => Vec::new(),
+        Some(slice) => slice.to_vec(),
+        // Only pinned rows qualify here, so ask the store for those.
+        None => store.list_pinned(namespace).await.unwrap_or_default(),
+    };
+    golden_rules_among(global_rows, proj_rows)
+}
+
+/// [`collect_golden_rules`] for a caller that must not take a failed read for
+/// "no rules": the first failed read's error.
+async fn try_collect_golden_rules(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+) -> anyhow::Result<Vec<SearchResult>> {
+    let global_rows = store.list("global", None, None).await?;
+    let proj_rows = if namespace == "global" {
+        Vec::new()
+    } else {
+        store.list_pinned(namespace).await?
+    };
+    Ok(golden_rules_among(global_rows, proj_rows))
+}
+
+/// The Golden Rules among the global rows and a project namespace's rows,
+/// pinned first, each id and each text once.
+fn golden_rules_among(
+    global_rows: Vec<SearchResult>,
+    proj_rows: Vec<SearchResult>,
+) -> Vec<SearchResult> {
     let mut out: Vec<SearchResult> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
-
-    let global_rows: Vec<SearchResult> = if namespace == "global" {
-        match local_memories {
-            Some(slice) => slice.to_vec(),
-            None => store.list("global", None, None).await.unwrap_or_default(),
-        }
-    } else {
-        store.list("global", None, None).await.unwrap_or_default()
-    };
 
     for r in global_rows {
         if !is_active_golden_candidate(&r) {
@@ -1861,19 +1886,12 @@ pub async fn collect_golden_rules(
         }
     }
 
-    if namespace != "global" {
-        let proj_rows: Vec<SearchResult> = match local_memories {
-            Some(slice) => slice.to_vec(),
-            // Only pinned rows qualify here, so ask the store for those.
-            None => store.list_pinned(namespace).await.unwrap_or_default(),
-        };
-        for r in proj_rows {
-            if !is_active_golden_candidate(&r) {
-                continue;
-            }
-            if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
-                out.push(r);
-            }
+    for r in proj_rows {
+        if !is_active_golden_candidate(&r) {
+            continue;
+        }
+        if is_pinned_memory(&r.payload.metadata) && seen_ids.insert(r.id.clone()) {
+            out.push(r);
         }
     }
 
@@ -3974,7 +3992,15 @@ async fn in_progress_task(
     let payload = match store.get(namespace, id).await {
         Ok(Some((_, payload))) => payload,
         Ok(None) => return Ok(None),
-        Err(_) => return Err(()),
+        Err(err) => {
+            tracing::warn!(
+                operation = "in_progress_task",
+                task_id = %id,
+                error = %err,
+                "could not read the task; keeping what the session file says about it"
+            );
+            return Err(());
+        }
     };
     let now = chrono::Utc::now().timestamp();
     let expired = payload
@@ -4467,7 +4493,21 @@ async fn refresh_handoff_after_note(
     if roots.is_empty() {
         return;
     }
-    let golden = collect_golden_rules(store, namespace, None).await;
+    // The file's rules are replaced with these, so a failed read must not
+    // pass for an empty list. The note is saved on the task either way, and
+    // the next claim or snapshot here writes it to the file.
+    let golden = match try_collect_golden_rules(store, namespace).await {
+        Ok(golden) => golden,
+        Err(err) => {
+            tracing::warn!(
+                operation = "refresh_handoff_after_note",
+                task_id = %task.id,
+                error = %err,
+                "could not read the Golden Rules; leaving the session file as it is"
+            );
+            return;
+        }
+    };
     for root in roots {
         // Not passed as `claimed`: the refresh re-reads under the lock which
         // task the file names, so a claim that landed meanwhile keeps its place.
@@ -22254,6 +22294,55 @@ exit 0
             "{file}"
         );
         assert_eq!(file["session_id"], json!("s1"), "{file}");
+    }
+
+    /// A failed rule read while a note is saved must not look like a project
+    /// without rules: the next session start would show none.
+    #[tokio::test]
+    async fn session_handoff_refresh_keeps_the_rules_when_they_cannot_be_read() {
+        let _env_guard = crate::daemon::project_root_env_test_lock();
+        let store = store_with_namespace("MyProj").await;
+        let rule = "Run the parser tests before a push.";
+        let payload = MemoryPayload {
+            content: rule.to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({ "pinned": true }),
+        };
+        let vector = StubEmbedder.embed(rule).await.unwrap();
+        let rule_id = uuid::Uuid::new_v4().to_string();
+        store
+            .upsert("MyProj", &rule_id, vector, payload)
+            .await
+            .expect("seed the pinned rule");
+        let root = git_checkout();
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_from(&store, &id, "s1", root.path()).await;
+        let before = stored_session(root.path());
+        assert!(
+            before["golden_rules"].to_string().contains(rule),
+            "{before}"
+        );
+
+        let mut faulty = FaultStore::new(store.clone());
+        faulty.fail_list = true;
+        let faulty: Arc<dyn VectorStore> = Arc::new(faulty);
+        note_on(&faulty, &id, "s1", "Next: write the parser").await;
+        let file = stored_session(root.path());
+        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
+
+        // The note is on the task, so the next refresh shows it.
+        claim_from(&store, &id, "s1", root.path()).await;
+        let file = stored_session(root.path());
+        assert_eq!(
+            file["handoff_note"],
+            json!("Next: write the parser"),
+            "{file}"
+        );
+        assert_eq!(file["golden_rules"], before["golden_rules"], "{file}");
     }
 
     /// Two sessions share one folder: the file's handoff is the one of the
