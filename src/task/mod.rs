@@ -3087,10 +3087,22 @@ fn persist_session_file_dropping_stale(
     // so a planted file cannot authorize End/Compact (#746). Absent when the
     // daemon token cannot be read (never a placeholder).
     let canonical_root = session_attestation_canonical_root(project_root);
+    // Only attest session IDs that are authoritative for this write: the
+    // active task's holder comes from trusted claim state; file-supplied extras
+    // are never signed (a planted session ID must not gain a valid attestation).
+    let authoritative_session: Option<String> = active_task.and_then(|(_, payload)| {
+        let task_obj = payload.metadata.get("task");
+        claim::holder_of(task_obj).map(str::to_owned)
+    });
     if let Some(sid) = active
         .get("session_id")
         .and_then(Value::as_str)
         .map(str::to_string)
+        .filter(|sid| {
+            authoritative_session
+                .as_deref()
+                .is_some_and(|auth| auth == sid.as_str())
+        })
     {
         if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
             active.insert("session_attestation".to_string(), json!(att));
@@ -3103,6 +3115,15 @@ fn persist_session_file_dropping_stale(
     if let Some(sessions) = active.get_mut("sessions").and_then(Value::as_object_mut) {
         let session_ids: Vec<String> = sessions.keys().cloned().collect();
         for sid in session_ids {
+            let authoritative = authoritative_session
+                .as_deref()
+                .is_some_and(|auth| auth == sid.as_str());
+            if !authoritative {
+                if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
+                    entry.remove("attestation");
+                }
+                continue;
+            }
             if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
                 if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
                     entry.insert("attestation".to_string(), json!(att));
@@ -25556,6 +25577,100 @@ exit 0
             root,
             &bad
         ));
+    }
+
+    #[test]
+    fn persist_session_file_does_not_attest_planted_foreign_session_id() {
+        ensure_test_daemon_token();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        // Attacker plants a victim session ID in the local session file.
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-victim",
+                "sessions": {
+                    "ses-victim": {
+                        "task_id": "neurostrata-victim",
+                        "status": "in_progress",
+                        "updated_at": 1,
+                        "attestation": "forged"
+                    }
+                },
+                "session_attestation": "forged-top-level"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let active = MemoryPayload {
+            content: "real task".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses-legit",
+                    "updated_at": "2026-06-01T00:00:00Z"
+                }
+            }),
+        };
+        persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-real", &active)),
+            &[],
+            None,
+            &session_home_dirs(),
+        );
+
+        let stored = stored_session(root.path());
+        // Planted foreign session must not receive a daemon attestation.
+        let victim = &stored["sessions"]["ses-victim"];
+        assert!(
+            victim.get("attestation").is_none(),
+            "planted foreign session must not be attested: {victim}"
+        );
+        // Top-level must bind only the authoritative session, never the planted one.
+        assert_eq!(
+            stored.get("session_id").and_then(|v| v.as_str()),
+            Some("ses-legit"),
+            "top-level session should be the authoritative holder: {stored}"
+        );
+        let top_att = stored
+            .get("session_attestation")
+            .and_then(|v| v.as_str())
+            .expect("authoritative top-level session should be attested");
+        assert!(super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-legit",
+            &super::session_attestation_canonical_root(root.path()),
+            top_att
+        ));
+
+        // Authoritative session is evidenced; planted foreign session is not.
+        assert!(
+            super::session_events::session_evidenced_in_root(
+                root.path(),
+                "NeuroStrata",
+                "ses-legit",
+            ),
+            "authoritative holder session must be evidenced"
+        );
+        assert!(
+            !super::session_events::session_evidenced_in_root(
+                root.path(),
+                "NeuroStrata",
+                "ses-victim",
+            ),
+            "planted foreign session must not be evidenced"
+        );
     }
 
     #[test]
