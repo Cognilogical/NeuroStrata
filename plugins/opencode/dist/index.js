@@ -5950,6 +5950,12 @@ export function inspectCodeModeExecution(code) {
  * 2,770 characters in the recall baseline.
  */
 export const PREFETCH_MAX_CHARS = 6500;
+/**
+ * The daemon answers at most 6 files per file_touch (FILE_TOUCH_MAX_FILES).
+ * An older daemon's per-file fallback keeps the same cap and names the rest,
+ * so no file disappears silently.
+ */
+export const LEGACY_FILE_TOUCH_MAX_FILES = 6;
 /** One file's governing memories as a plain memories_for_file lookup. */
 function memoriesForFileText(namespace, path, maxChars = PREFETCH_MAX_CHARS, projectRoot) {
     if (!mcpClient)
@@ -6032,6 +6038,23 @@ async function giveBackRequests(namespace, session, requests) {
     }
     catch {
         appendBounded(failedGiveBacks, giveBackKey(namespace, session), requests);
+    }
+}
+/** Settles `requests` on daemon; on failure queues for next touch. */
+async function settleRequests(namespace, session, requests) {
+    if (!mcpClient || requests.length === 0 || !session.session_id)
+        return;
+    try {
+        await mcpClient.callTool('neurostrata_context_plan', {
+            namespace,
+            trigger: 'file_touch',
+            files: [],
+            ...session,
+            settled: requests
+        });
+    }
+    catch {
+        appendBounded(settledPending, giveBackKey(namespace, session), requests);
     }
 }
 /**
@@ -6304,31 +6327,37 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
             failedGiveBacks.delete(retryKey);
         if (settled.length > 0)
             settledPending.delete(retryKey);
-        // A daemon older than file_touch answers as the old planner: the first
-        // file is looked up as a plain memories_for_file call, as before.
+        // A daemon older than file_touch answers as the old planner: each file
+        // is looked up as a plain memories_for_file call, as before.
         if (!Array.isArray(body.files)) {
-            const path = files[0];
-            let entry = { path };
-            try {
-                const text = await memoriesForFileText(namespace, path, PREFETCH_MAX_CHARS, projectRoot);
-                entry = { ...asRecord(JSON.parse(text)), path };
+            const entries = [];
+            for (const path of files.slice(0, LEGACY_FILE_TOUCH_MAX_FILES)) {
+                let entry = { path };
+                try {
+                    const text = await memoriesForFileText(namespace, path, PREFETCH_MAX_CHARS, projectRoot);
+                    entry = { ...asRecord(JSON.parse(text)), path };
+                }
+                catch {
+                    // Shown as a file with nothing found.
+                }
+                entries.push(entry);
             }
-            catch {
-                // Shown as a file with nothing found.
+            for (const path of files.slice(LEGACY_FILE_TOUCH_MAX_FILES)) {
+                entries.push({
+                    path,
+                    not_looked_up: `the daemon answers at most ${LEGACY_FILE_TOUCH_MAX_FILES} files per touch`
+                });
             }
-            body.files = [entry];
+            body.files = entries;
         }
     }
     catch {
         // A stateless call recorded nothing to give back.
         if (!sessionId || !mcpClient)
             return [];
-        // Awaited, briefly: a CLI hook process may exit right after. One that
-        // fails is kept and resent with this session's next file touch.
-        await Promise.race([
-            giveBackRequests(namespace, session, [...retry, requestId]),
-            new Promise((resolve) => setTimeout(resolve, 1000).unref())
-        ]);
+        // Give back directly (daemon owns pending state). On failure it is
+        // queued and resent with this session's next file touch.
+        await giveBackRequests(namespace, session, [...retry, requestId]);
         return [];
     }
     const out = [];
@@ -6364,9 +6393,13 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
                 ...(pending ? { pending: true } : {})
             });
         const snippets = parseRawFileRecallEntries(JSON.stringify(entry), path).map((e) => e.snippet);
-        // A lookup that failed is named: it is not a file with nothing found.
+        // A lookup that failed or was skipped is named: it is not a file with
+        // nothing found.
+        const notLookedUp = asString(entry.not_looked_up);
         const error = asString(entry.error);
-        if (error)
+        if (notLookedUp)
+            snippets.push(`[NeuroStrata] Not looked up for ${path}: ${notLookedUp}. Call neurostrata_memories_for_file for it.`);
+        else if (error)
             snippets.push(`[NeuroStrata] Governing-memory lookup failed for ${path}: ${error.slice(0, 200)}. Call neurostrata_memories_for_file for it.`);
         out.push({
             path,
@@ -6390,7 +6423,7 @@ export async function prefetchMemoriesForFiles(namespace, filePaths, opts) {
 export async function prefetchMemoriesForFile(namespace, filePath, opts) {
     const [recall] = await prefetchMemoriesForFiles(namespace, [filePath], opts);
     if (recall)
-        confirmPrefetchDelivery(namespace, [recall]);
+        await confirmPrefetchDelivery(namespace, [recall]);
     if (recall && opts?.resolved && recall.label !== recall.path)
         opts.resolved.path = recall.label;
     return recall?.snippets ?? [];
@@ -6420,15 +6453,20 @@ function takePending(namespace, recalls) {
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled with the
- * session's next touch.
+ * re-inject them. A pending touch the guard allowed is settled on daemon
+ * (local map only as fallback when daemon call fails).
  */
-export function confirmPrefetchDelivery(namespace, recalls) {
-    for (const t of takePending(namespace, recalls))
-        if (t.pending)
-            appendBounded(settledPending, giveBackKey(namespace, t.session), [
-                t.request
-            ]);
+export async function confirmPrefetchDelivery(namespace, recalls) {
+    const bySession = new Map();
+    for (const t of takePending(namespace, recalls)) {
+        if (!t.pending)
+            continue;
+        const k = giveBackKey(namespace, t.session);
+        const entry = bySession.get(k) ?? [t.session, []];
+        entry[1].push(t.request);
+        bySession.set(k, entry);
+    }
+    await Promise.all([...bySession.values()].map(([session, requests]) => settleRequests(namespace, session, [...new Set(requests)])));
 }
 /**
  * Give back what recalls recorded as sent when they were never delivered
@@ -7633,10 +7671,19 @@ const executeAfterHandler = async (output, secondArg) => {
             else if (!seen.has(dedupKey)) {
                 let snippets = [];
                 try {
+                    const agentId = asString(event?.agent_id) ??
+                        asString(event?.agentId) ??
+                        (sessionId ? callerSession(sessionId).agentId : undefined);
+                    // The daemon scopes a subagent's context by (top-level session,
+                    // agent): a parent lifecycle reset must clear its child's ledger.
+                    const prefetchSessionId = sessionId
+                        ? callerSession(sessionId).sessionId
+                        : sessionId;
                     snippets = await prefetchMemoriesForFile(config.namespace, fp, {
                         recordLedgerDir: config.projectRoot,
                         resolved,
-                        sessionId
+                        sessionId: prefetchSessionId,
+                        ...(agentId ? { agentId } : {})
                     });
                     // Only mark the path as seen once the prefetch has actually run;
                     // a failed/empty prefetch leaves the path unmarked so a retry
@@ -7819,22 +7866,30 @@ const executeBeforeHandler = async (input) => {
     let recalls = [];
     if (isFileTouchTool(toolName)) {
         const files = extractFilePaths(args, altArgs, input?.input).map((f) => absoluteToolPath(f, agentDirFromCtx(pluginCtx)));
+        const sessionId = hostSessionId ?? activeSessionId;
+        const agentId = sessionId ? callerSession(sessionId).agentId : undefined;
+        // The daemon scopes a subagent's context by (top-level session, agent): a
+        // parent lifecycle reset must clear its child's ledger.
+        const prefetchSessionId = sessionId
+            ? callerSession(sessionId).sessionId
+            : sessionId;
         recalls = await prefetchMemoriesForFiles(config.namespace, files, {
             recordLedgerDir: config.projectRoot,
             projectRoot: config.projectRoot,
             // The guard may yet deny a mutating call.
             pending: isMutatingTool(toolName),
-            sessionId: hostSessionId ?? activeSessionId
+            sessionId: prefetchSessionId,
+            ...(agentId ? { agentId } : {})
         });
     }
     const snippets = recalls.flatMap((r) => r.snippets);
     const block = formatFileTouchRecallBlocks(recalls) || undefined;
     // The call runs: its recall is delivered, and the after-handler need not
     // look these files up again.
-    const delivered = () => {
+    const delivered = async () => {
         if (beforeHandledTouches.size > 256)
             beforeHandledTouches.clear();
-        confirmPrefetchDelivery(config.namespace, recalls);
+        await confirmPrefetchDelivery(config.namespace, recalls);
         for (const r of recalls)
             if (r.path)
                 beforeHandledTouches.add(`${config.namespace}:${r.path}`);
@@ -7846,7 +7901,7 @@ const executeBeforeHandler = async (input) => {
     // Non-mutating file-touch with recalled snippets -> return the recall block.
     if (block && !isMutatingTool(toolName)) {
         enqueuePendingRecall(block, asRecord(input), args);
-        delivered();
+        await delivered();
         return { additionalContext: block, neurostrataContext: block, snippets };
     }
     // Mutating tool guard (fail closed). A provably read-only / verification
@@ -7922,7 +7977,7 @@ const executeBeforeHandler = async (input) => {
         if (!shellExempt)
             bumpMutationsSinceNote(session_id, active_task_id, worktree);
     }
-    delivered();
+    await delivered();
     if (block) {
         enqueuePendingRecall(block, asRecord(input), args);
         return { additionalContext: block, neurostrataContext: block, snippets };
@@ -8139,9 +8194,17 @@ export async function handleHookEvent(event) {
         // lookup, so nothing is recorded as sent.
         if (isFileTouchTool(toolNameRaw) && event.recall_dropped !== true) {
             const files = extractFilePaths(toolInput, undefined, toolInputRaw).map((f) => absoluteToolPath(f, asString(event.cwd) ?? process.cwd()));
+            // The daemon scopes a subagent's context by (top-level session, agent):
+            // a parent lifecycle reset must clear its child's ledger. Canonicalize
+            // only the prefetch args; touchSession stays raw for session-event
+            // stamping/guard paths that must keep raw ids.
+            const canonicalTouch = eventSessionId
+                ? callerSession(eventSessionId, touchSession.agentId)
+                : { sessionId: undefined, agentId: touchSession.agentId };
             // The guard may yet deny a mutating call.
             recalls = await prefetchMemoriesForFiles(config.namespace, files, {
-                ...touchSession,
+                sessionId: canonicalTouch.sessionId,
+                ...(canonicalTouch.agentId ? { agentId: canonicalTouch.agentId } : {}),
                 pending: isMutatingTool(toolNameRaw)
             });
         }
@@ -8240,7 +8303,7 @@ export async function handleHookEvent(event) {
             if (!shellExempt)
                 bumpMutationsSinceNote(session_id, active_task_id, worktree);
         }
-        confirmPrefetchDelivery(config.namespace, recalls);
+        await confirmPrefetchDelivery(config.namespace, recalls);
         return {
             ...(recallBlock ? { systemMessage: recallBlock } : {}),
             hookSpecificOutput: {
