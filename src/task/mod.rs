@@ -21639,7 +21639,12 @@ exit 0
         assert_eq!(lease["history"], json!([]), "{task}");
         assert_eq!(task["session_id"], "ses_a");
         assert_eq!(task["assignee"], "agent-a");
-        assert_eq!(reply["claim"]["holder"]["session_id"], "ses_a", "{reply}");
+        assert!(
+            reply["claim"]["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {reply}"
+        );
+        assert_eq!(reply["claim"]["holder"]["agent_id"], Value::Null, "{reply}");
+        assert_eq!(reply["claim"]["assignee"], "agent-a", "{reply}");
         assert_eq!(reply["claim"]["live"], true, "{reply}");
     }
 
@@ -22004,7 +22009,12 @@ exit 0
         .await;
         let reply: Value = serde_json::from_str(&claim_as(&store, &id, "ses_a").await).unwrap();
         assert_eq!(reply["note"], "already claimed by this session", "{reply}");
-        assert_eq!(reply["claim"]["holder"]["session_id"], "ses_a", "{reply}");
+        assert!(
+            reply["claim"]["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {reply}"
+        );
+        assert_eq!(reply["claim"]["holder"]["agent_id"], Value::Null, "{reply}");
+        assert_eq!(reply["claim"]["assignee"], "agent-ses_a", "{reply}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["claim"]["seen_at"], recent, "renewed too soon: {task}");
 
@@ -22044,7 +22054,16 @@ exit 0
             repeat["note"], "already claimed by this session",
             "{repeat}"
         );
-        assert_eq!(repeat["claim"]["holder"]["session_id"], "ses_a", "{repeat}");
+        assert!(
+            repeat["claim"]["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {repeat}"
+        );
+        assert_eq!(
+            repeat["claim"]["holder"]["agent_id"],
+            Value::Null,
+            "{repeat}"
+        );
+        assert_eq!(repeat["claim"]["assignee"], "agent-a", "{repeat}");
         assert_eq!(stored_task(&store, &id).await, before);
 
         let refused = claim_as(&store, &id, "ses_b").await;
@@ -22105,10 +22124,16 @@ exit 0
             repeat["note"], "already claimed by this session",
             "{repeat}"
         );
-        assert_eq!(repeat["claim"]["holder"]["session_id"], "ses_c", "{repeat}");
-        assert_eq!(
-            repeat["claim"]["history"][0]["holder"]["session_id"],
-            "ses_a"
+        assert!(
+            repeat["claim"]["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {repeat}"
+        );
+        assert_eq!(repeat["claim"]["assignee"], "agent-c", "{repeat}");
+        assert!(
+            repeat["claim"]["history"][0]["holder"]
+                .get("session_id")
+                .is_none(),
+            "the reply must not disclose a history holder's session id: {repeat}"
         );
     }
 
@@ -22152,7 +22177,11 @@ exit 0
         })
         .await;
         let read = read_task(&store, &id).await;
-        assert_eq!(read["claim"]["holder"]["session_id"], "ses_a", "{read}");
+        assert!(
+            read["claim"]["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {read}"
+        );
+        assert_eq!(read["claim"]["holder"]["agent_id"], Value::Null, "{read}");
         assert_eq!(read["claim"]["live"], false, "{read}");
     }
 
@@ -22223,10 +22252,14 @@ exit 0
         assert_eq!(task["session_id"], "unknown", "{takeover} {task}");
         let read = read_task(&store, &id).await;
         let lease = &read["claim"];
-        assert_eq!(lease["holder"]["session_id"], "unknown", "{read}");
-        assert_eq!(
-            lease["history"][0]["holder"]["session_id"], "ses_a",
-            "{read}"
+        assert!(
+            lease["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {read}"
+        );
+        assert_eq!(lease["assignee"], "agent-unknown", "{read}");
+        assert!(
+            lease["history"][0]["holder"].get("session_id").is_none(),
+            "the reply must not disclose a history holder's session id: {read}"
         );
         assert_eq!(lease["history"][0]["ended"]["reason"], "stale", "{read}");
 
@@ -25905,6 +25938,7 @@ exit 0
             &store,
             &id,
             json!({
+                "session_id": "ses_a",
                 "memory": {
                     "content": "governs the old module",
                     "memory_type": "rule",
@@ -25951,6 +25985,7 @@ exit 0
             &store,
             &id,
             json!({
+                "session_id": "ses_a",
                 "memory": {
                     "content": "governs the foreign old module",
                     "memory_type": "rule",
@@ -25978,6 +26013,7 @@ exit 0
             &store,
             &id,
             json!({
+                "session_id": "ses_a",
                 "memory": {
                     "content": "governs a row that does not exist",
                     "memory_type": "rule",
@@ -29990,7 +30026,10 @@ exit 0
         let row = &lean["tasks"][0];
         assert_eq!(row["id"], json!(task_id), "{lean}");
         assert_eq!(row["status"], json!("in_progress"), "{lean}");
-        assert_eq!(row["session_id"], json!("ses_lean"), "{lean}");
+        assert!(
+            row["session_id"].is_null(),
+            "the listing must not disclose the holder's session id: {lean}"
+        );
         assert!(
             row.get("subagent_prompt_injection").is_none(),
             "the lean listing must not build the block: {lean}"
