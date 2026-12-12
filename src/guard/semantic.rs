@@ -730,7 +730,10 @@ mod tests {
                     attempts += 1;
                     match evaluator.increment_hit_count("rule-concurrent").await {
                         Ok(()) => return Ok::<(), anyhow::Error>(()),
-                        Err(err) if attempts < 16 && crate::store::ladybug::is_store_busy(&err) => {
+                        Err(err)
+                            if attempts < 16
+                                && crate::store::ladybug::is_store_busy_pre_dispatch(&err) =>
+                        {
                             let backoff_ms =
                                 u64::from((attempts * 10).min(100)) + u64::from(slot) * 3;
                             tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
