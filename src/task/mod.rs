@@ -2662,6 +2662,95 @@ fn session_entry_task_ids(entry: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn session_attestation_key() -> Option<Vec<u8>> {
+    let path = crate::daemon::token_path();
+    let bytes = std::fs::read(&path).ok()?;
+    let trimmed = String::from_utf8_lossy(&bytes).trim().as_bytes().to_vec();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn session_attestation_message(namespace: &str, session: &str, canonical_root: &str) -> Vec<u8> {
+    let mut msg = b"ns.session_attestation.v1\0".to_vec();
+    msg.extend_from_slice(namespace.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(session.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(canonical_root.as_bytes());
+    msg
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut k = key.to_vec();
+    if k.len() > 64 {
+        let mut h = Sha256::new();
+        h.update(&k);
+        k = h.finalize().to_vec();
+    }
+    k.resize(64, 0u8);
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for (i, b) in k.iter().enumerate() {
+        ipad[i] ^= *b;
+        opad[i] ^= *b;
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(super) fn session_attestation_canonical_root(root: &std::path::Path) -> String {
+    std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .to_string()
+}
+
+pub(super) fn session_attestation(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+) -> Option<String> {
+    let key = session_attestation_key()?;
+    let msg = session_attestation_message(namespace, session, canonical_root);
+    Some(hex::encode(hmac_sha256(&key, &msg)))
+}
+
+pub(super) fn verify_session_attestation(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    presented: &str,
+) -> bool {
+    let Some(expected) = session_attestation(namespace, session, canonical_root) else {
+        return false;
+    };
+    constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
+}
+
 /// The session-file write. `stale_session_claims` are `(session, task)`
 /// entries a snapshot found no longer held; each is dropped while it still
 /// names that task. `stale_observed_at` is the wall-millis moment the
@@ -2992,6 +3081,32 @@ fn persist_session_file_dropping_stale(
         }
     }
     active.insert("golden_rules".to_string(), json!(golden_strings));
+
+    // Daemon-issued attestation: binds this session file to namespace/session/root
+    // so a planted file cannot authorize End/Compact (#746). Absent when the
+    // daemon token cannot be read (never a placeholder).
+    let canonical_root = session_attestation_canonical_root(project_root);
+    if let Some(sid) = active.get("session_id").and_then(Value::as_str).map(str::to_string) {
+        if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
+            active.insert("session_attestation".to_string(), json!(att));
+        } else {
+            active.remove("session_attestation");
+        }
+    } else {
+        active.remove("session_attestation");
+    }
+    if let Some(sessions) = active.get_mut("sessions").and_then(Value::as_object_mut) {
+        let session_ids: Vec<String> = sessions.keys().cloned().collect();
+        for sid in session_ids {
+            if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
+                if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
+                    entry.insert("attestation".to_string(), json!(att));
+                }
+            } else if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
+                entry.remove("attestation");
+            }
+        }
+    }
 
     if let Ok(serialized) = serde_json::to_string_pretty(&Value::Object(active)) {
         if let Err(err) = harness_plugins::write_atomically(&session_path, &serialized) {
@@ -25374,6 +25489,134 @@ exit 0
             !ns_dir.join("active_session.json.lock").exists(),
             "no lock may be created for a refused session file"
         );
+    }
+
+    fn ensure_test_daemon_token() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let path = crate::daemon::token_path();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, "test-daemon-token-746a").unwrap();
+        });
+        let path = crate::daemon::token_path();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&bytes).trim().is_empty(),
+            "test daemon token must be readable at {}",
+            path.display()
+        );
+    }
+
+    #[test]
+    fn session_attestation_is_stable_and_hex_encoded() {
+        ensure_test_daemon_token();
+        let root = "/tmp/ns-attest-root";
+        let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
+        let b = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(a, a.to_lowercase());
+    }
+
+    #[test]
+    fn verify_session_attestation_accepts_only_exact_match() {
+        ensure_test_daemon_token();
+        let root = "/tmp/ns-attest-root";
+        let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
+        assert!(super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-a",
+            root,
+            &a
+        ));
+        let mut bad = a.clone();
+        bad.replace_range(0..1, if &a[0..1] == "a" { "b" } else { "a" });
+        assert!(!super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-a",
+            root,
+            &bad
+        ));
+    }
+
+    #[test]
+    fn verify_session_attestation_rejects_other_session_namespace_or_root() {
+        ensure_test_daemon_token();
+        let root = "/tmp/ns-attest-root";
+        let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
+        assert!(!super::verify_session_attestation(
+            "OtherNs",
+            "ses-a",
+            root,
+            &a
+        ));
+        assert!(!super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-b",
+            root,
+            &a
+        ));
+        assert!(!super::verify_session_attestation(
+            "NeuroStrata",
+            "ses-a",
+            "/tmp/other-root",
+            &a
+        ));
+    }
+
+    #[test]
+    fn persist_session_file_writes_verifiable_attestation() {
+        ensure_test_daemon_token();
+        let dir = tempfile::tempdir().unwrap();
+        let payload = MemoryPayload {
+            content: "the work".to_string(),
+            user_id: "kenton".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "task": {
+                    "status": "in_progress",
+                    "session_id": "ses-attested",
+                    "updated_at": 1_700_000_000_000i64
+                }
+            }),
+        };
+        super::persist_session_file_dropping_stale(
+            dir.path(),
+            "MyProj",
+            &[],
+            Some(("t-1", &payload)),
+            &[],
+            None,
+            &[],
+        );
+        let session_path = dir.path().join(".NeuroStrata").join("active_session.json");
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap()).unwrap();
+        let att = file
+            .get("session_attestation")
+            .and_then(Value::as_str)
+            .expect("top-level attestation must be written");
+        assert_eq!(att.len(), 64);
+        assert!(super::session_events::session_evidenced_in_root(
+            dir.path(),
+            "ses-attested"
+        ));
+        // Legacy/unattested file is rejected.
+        let mut legacy = file.clone();
+        if let Some(obj) = legacy.as_object_mut() {
+            obj.remove("session_attestation");
+        }
+        std::fs::write(&session_path, legacy.to_string()).unwrap();
+        assert!(!super::session_events::session_evidenced_in_root(
+            dir.path(),
+            "ses-attested"
+        ));
     }
 
     /// Writing a task always overwrites or drops the claim fields the

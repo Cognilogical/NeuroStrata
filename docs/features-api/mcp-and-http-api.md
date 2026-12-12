@@ -97,6 +97,8 @@ When a task is completed, or `neurostrata_task_update` moves it out of `in_progr
 
 A stale session file left behind by a crashed or released session is not trusted on a fresh claim: `neurostrata_get_snapshot` refreshes the in-progress block from the authoritative task row before it is announced, so task fields for a task that has since ended are cleared rather than replayed into the next session's context.
 
+Session End/Compact folder evidence is daemon-attested: `.NeuroStrata/active_session.json` carries a domain-separated HMAC-SHA256 `session_attestation` bound to namespace, session, and canonical project root, computed from the local daemon token. Anonymous End/Compact requests require a verified attestation for the named session; a missing, malformed, or mismatched attestation fails closed (legacy unattested files are rejected until the next daemon session-file write refreshes them). Admin/owner may still act through a real held-claim path.
+
 ## Code Intelligence & SCIP Call-Graph Tools
 
 - `neurostrata_Export_scip` — export SCIP code graph data.

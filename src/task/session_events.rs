@@ -226,7 +226,9 @@ fn utc(now: i64) -> String {
 /// the only proof a lifecycle report carries that the session actually ran
 /// here: the folder-authorization gate proves the folder belongs to the
 /// namespace, not that the caller may act on an arbitrary session id.
-fn session_evidenced_in_root(root: &Path, session: &str) -> bool {
+/// The file must carry a daemon-issued attestation bound to namespace/session/root;
+/// missing, malformed, or mismatched attestation fails closed (#746).
+pub(super) fn session_evidenced_in_root(root: &Path, session: &str) -> bool {
     let Some(obj) = std::fs::read_to_string(root.join(".NeuroStrata").join("active_session.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -234,12 +236,60 @@ fn session_evidenced_in_root(root: &Path, session: &str) -> bool {
     else {
         return false;
     };
-    if obj.get("session_id").and_then(Value::as_str) == Some(session) {
-        return true;
-    }
-    obj.get("sessions")
+    let namespace = obj
+        .get("namespace")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let canonical_root = super::session_attestation_canonical_root(root);
+    let top_matches = obj.get("session_id").and_then(Value::as_str) == Some(session);
+    let in_sessions = obj
+        .get("sessions")
         .and_then(Value::as_object)
-        .is_some_and(|m| m.contains_key(session))
+        .is_some_and(|m| m.contains_key(session));
+    if !top_matches && !in_sessions {
+        return false;
+    }
+    // Prefer per-session attestation when present; fall back to top-level.
+    let presented = if in_sessions {
+        obj.get("sessions")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(session))
+            .and_then(Value::as_object)
+            .and_then(|e| e.get("attestation"))
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("session_attestation").and_then(Value::as_str))
+    } else {
+        obj.get("session_attestation").and_then(Value::as_str)
+    };
+    let Some(presented) = presented else {
+        return false;
+    };
+    if namespace.is_empty() {
+        return false;
+    }
+    super::verify_session_attestation(namespace, session, &canonical_root, presented)
+}
+
+/// True when the reporting folder's session file names `session` but lacks a
+/// valid daemon attestation. A planted/legacy file must fail closed; absence of
+/// any file is different (cross-worktree case may fall back to held-claim).
+fn session_named_but_unattested_in_root(root: &Path, session: &str) -> bool {
+    let Some(obj) = std::fs::read_to_string(root.join(".NeuroStrata").join("active_session.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+    else {
+        return false;
+    };
+    let top_matches = obj.get("session_id").and_then(Value::as_str) == Some(session);
+    let in_sessions = obj
+        .get("sessions")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(session));
+    if !top_matches && !in_sessions {
+        return false;
+    }
+    !session_evidenced_in_root(root, session)
 }
 
 /// A session may end/compact only when the reporting folder evidences it or
@@ -253,10 +303,20 @@ async fn session_authorized_for_mutation(
     namespace: &str,
     root: &Path,
     session: &str,
+    principal: &str,
     now: i64,
 ) -> Result<bool, String> {
     if session_evidenced_in_root(root, session) {
         return Ok(true);
+    }
+    let p = principal.trim();
+    let privileged = p == "admin" || p == "owner";
+    // A planted/legacy session file that names this session but is not
+    // daemon-attested must fail closed for anonymous callers (#746). Only the
+    // no-file cross-worktree case may fall back to the held-claim DB path.
+    // Admin/owner may still act through the held-claim path.
+    if session_named_but_unattested_in_root(root, session) && !privileged {
+        return Ok(false);
     }
     // Propagate scan failures so the caller returns a retryable store error
     // (503) instead of a skipped 200 that would discard the report.
@@ -335,7 +395,9 @@ pub(crate) async fn handle_session_event_at(
     let excerpt = ev.excerpt.as_deref().map(|e| cut(e, EXCERPT_MAX_CHARS));
     let mut did = Outcome::default();
     if matches!(kind, SessionEventKind::End | SessionEventKind::Compact) {
-        match session_authorized_for_mutation(&store, &namespace, &root, session, now).await {
+        match session_authorized_for_mutation(&store, &namespace, &root, session, principal, now)
+            .await
+        {
             Ok(true) => {}
             Ok(false) => return reply(vec![], Some("session not evidenced in reporting folder")),
             Err(e) => {
@@ -2591,16 +2653,40 @@ mod tests {
     /// #723 P1: a plugin presents its opaque harness session id with the
     /// daemon bearer (anonymous), so an end the reporting folder evidences
     /// is bound to that session's identity, not the caller's principal.
+    fn ensure_test_daemon_token() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let path = crate::daemon::token_path();
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, "test-daemon-token-746a").unwrap();
+        });
+    }
+
+    fn write_attested_session_file(root: &str, namespace: &str, session: &str) {
+        ensure_test_daemon_token();
+        let ns_dir = Path::new(root).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical_root = super::super::session_attestation_canonical_root(Path::new(root));
+        let att = super::super::session_attestation(namespace, session, &canonical_root)
+            .expect("test daemon token must exist");
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": namespace,
+                "session_id": session,
+                "session_attestation": att,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn end_session_authorized_by_folder_evidence_with_anonymous_principal() {
         let f = fixture().await;
-        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
-        std::fs::create_dir_all(&ns_dir).unwrap();
-        std::fs::write(
-            ns_dir.join("active_session.json"),
-            json!({ "namespace": NS, "session_id": "ses-anon" }).to_string(),
-        )
-        .unwrap();
+        write_attested_session_file(&f.root(), NS, "ses-anon");
         let body = event("end", "ses-anon", &f.root());
         let reply = handle_session_event_at(
             SessionEvent::from_json(&body),
@@ -2615,6 +2701,231 @@ mod tests {
             json!("caller is not authorized to end this session"),
             "an evidenced session end must not be refused: {reply}"
         );
+    }
+
+    /// #746 A2: planted unattested session file must not authorize ending a victim's live claim.
+    #[tokio::test]
+    async fn end_refuses_planted_session_file_without_attestation() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-victim" }).to_string(),
+        )
+        .unwrap();
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-victim").await;
+        assert!(c.ended.is_none(), "victim claim must remain live: {c:?}");
+    }
+
+    /// #746 A2: legitimate plugin path - daemon-written attested file allows anonymous end.
+    #[tokio::test]
+    async fn end_allows_attested_session_file_for_anonymous_principal() {
+        let f = fixture().await;
+        seed(&f.store, "t-anon", ("ses-anon", None), &f.root(), NOW).await;
+        write_attested_session_file(&f.root(), NS, "ses-anon");
+        let body = event("end", "ses-anon", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        let c = claim_of(&f.store, "t-anon").await;
+        assert!(c.ended.is_some(), "attested anonymous end must end claim: {c:?}");
+    }
+
+    /// #746 A2: legacy unattested file fails closed even when victim has a held claim.
+    #[tokio::test]
+    async fn end_refuses_legacy_unattested_file_even_with_held_claim() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-victim", "task_id": "t-victim" }).to_string(),
+        )
+        .unwrap();
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-victim").await;
+        assert!(c.ended.is_none(), "victim claim must remain live: {c:?}");
+    }
+
+    /// #746 A2: attestation is bound to session, namespace, and root.
+    #[tokio::test]
+    async fn attestation_is_bound_to_session_namespace_and_root() {
+        let f = fixture().await;
+        write_attested_session_file(&f.root(), NS, "ses-real");
+        let root_s = f.root();
+        let root = Path::new(&root_s);
+        assert!(super::session_evidenced_in_root(root, "ses-real"));
+        assert!(!super::session_evidenced_in_root(root, "ses-other"));
+        let ns_dir = root.join(".NeuroStrata");
+        let canonical_root = super::super::session_attestation_canonical_root(root);
+        let att = super::super::session_attestation(NS, "ses-real", &canonical_root).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-victim", "session_attestation": att })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(!super::session_evidenced_in_root(root, "ses-victim"));
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": "Other", "session_id": "ses-real", "session_attestation": att })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(!super::session_evidenced_in_root(root, "ses-real"));
+        let f2 = fixture().await;
+        let other_root_s = f2.root();
+        let other_root = super::super::session_attestation_canonical_root(Path::new(&other_root_s));
+        let att_other =
+            super::super::session_attestation(NS, "ses-real", &other_root).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-real", "session_attestation": att_other })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(!super::session_evidenced_in_root(root, "ses-real"));
+    }
+
+    /// #746 A2: admin/owner paths with attestation and held-claim fallback.
+    #[tokio::test]
+    async fn admin_and_owner_session_event_paths() {
+        let f = fixture().await;
+        seed(&f.store, "t-admin", ("ses-victim", None), &f.root(), NOW).await;
+        // Admin with valid attestation succeeds.
+        write_attested_session_file(&f.root(), NS, "ses-victim");
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "admin",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
+
+        // Admin with planted unattested file follows held-claim path.
+        let f2 = fixture().await;
+        seed(&f2.store, "t-admin2", ("ses-victim2", None), &f2.root(), NOW).await;
+        let ns_dir = Path::new(&f2.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-victim2" }).to_string(),
+        )
+        .unwrap();
+        let body2 = event("end", "ses-victim2", &f2.root());
+        let reply2 = handle_session_event_at(
+            SessionEvent::from_json(&body2),
+            f2.store.clone(),
+            "owner",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply2["ok"], json!(true), "{reply2}");
+        assert_eq!(reply2["skipped"], json!(null), "{reply2}");
+        assert!(claim_of(&f2.store, "t-admin2").await.ended.is_some());
+
+        // Non-admin non-session non-evidenced is refused.
+        let f3 = fixture().await;
+        seed(&f3.store, "t-v", ("ses-v", None), &f3.root(), NOW).await;
+        let body3 = event("end", "ses-v", &f3.root());
+        let reply3 = handle_session_event_at(
+            SessionEvent::from_json(&body3),
+            f3.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply3["ok"], json!(true), "{reply3}");
+        assert_eq!(
+            reply3["skipped"],
+            json!("caller is not authorized to end this session"),
+            "{reply3}"
+        );
+        assert!(claim_of(&f3.store, "t-v").await.ended.is_none());
+    }
+
+    /// #746 A2: compact requires attestation too (mutation gate).
+    #[tokio::test]
+    async fn compact_requires_attestation() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-victim" }).to_string(),
+        )
+        .unwrap();
+        let mut body = event("compact", "ses-victim", &f.root());
+        body["reason"] = json!("compacted");
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "compact must refuse unattested file: {reply}"
+        );
+        let c = claim_of(&f.store, "t-victim").await;
+        assert!(c.ended.is_none(), "victim claim must remain live: {c:?}");
+
+        write_attested_session_file(&f.root(), NS, "ses-victim");
+        let mut body2 = event("compact", "ses-victim", &f.root());
+        body2["reason"] = json!("compacted");
+        let reply2 = handle_session_event_at(
+            SessionEvent::from_json(&body2),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply2["ok"], json!(true), "{reply2}");
+        assert_eq!(reply2["skipped"], json!(null), "{reply2}");
     }
 
     /// #723 P1: an unrelated session id is still refused for a
