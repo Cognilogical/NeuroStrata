@@ -29912,6 +29912,16 @@ exit 0
         (sent, held)
     }
 
+    /// The row a reply sent for memory `id`.
+    fn sent_row<'a>(reply: &'a Value, id: &str) -> &'a Value {
+        let ctx = &reply["auto_retrieved_context"];
+        CONTEXT_MEMORY_LISTS
+            .iter()
+            .flat_map(|list| ctx[*list].as_array().unwrap())
+            .find(|row| row["id"] == id)
+            .unwrap_or_else(|| panic!("{id} was not sent: {reply}"))
+    }
+
     const BOTH: [&str; 2] = ["fact-1", "rule-1"];
 
     #[tokio::test]
@@ -29994,13 +30004,19 @@ exit 0
         row.metadata["refs"] = json!([{"file": "src/moved.rs", "symbol": "run"}]);
         let renamed = row.clone();
         row.metadata["deprecation"] = json!({"status": "deprecated", "reason": "replaced"});
-        for changed in [moved, renamed, row] {
+        for (changed, field, shows) in [
+            (moved, "location", "src/moved.rs"),
+            (renamed, "refs", "run"),
+            (row, "deprecation_banner", "replaced"),
+        ] {
             store
                 .upsert("OnceNs", "fact-1", vector.clone(), changed)
                 .await
                 .unwrap();
             let reply = once_call(&store, &ledger, None, main.clone()).await;
             assert_eq!(sent_and_held(&reply), (vec!["fact-1"], vec!["rule-1"]));
+            let sent = sent_row(&reply, "fact-1");
+            assert!(sent[field].to_string().contains(shows), "{field}: {sent}");
             let reply = once_call(&store, &ledger, None, main.clone()).await;
             assert_eq!(sent_and_held(&reply), (vec![], BOTH.to_vec()));
         }
@@ -30031,6 +30047,8 @@ exit 0
         store.upsert("OnceNs", "fact-1", vector, row).await.unwrap();
         let reply = once_call(&store, &ledger, None, full).await;
         assert_eq!(sent_and_held(&reply), (vec!["fact-1"], vec!["rule-1"]));
+        let sent = sent_row(&reply, "fact-1");
+        assert_eq!(sent["metadata"]["scope"], json!("moved"), "{sent}");
         // A short row repeats what the full one said.
         let reply = once_call(&store, &ledger, None, short).await;
         assert_eq!(sent_and_held(&reply), (vec![], BOTH.to_vec()));

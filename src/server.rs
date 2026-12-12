@@ -33956,6 +33956,37 @@ mod context_plan_tests {
         assert!(content.starts_with("[DEPRECATED"), "{banner}");
     }
 
+    /// A Golden Rule a task_create sent whole is not sent again when the
+    /// agent touches a file it governs.
+    #[tokio::test]
+    async fn file_touch_leaves_out_a_rule_the_create_sent() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let (vector, mut row) = store.get("ns", "rule:a").await.expect("get").expect("row");
+        row.metadata["pinned"] = json!(true);
+        store
+            .upsert("ns", "rule:a", vector, row)
+            .await
+            .expect("pin");
+        ledger.begin_session_epoch(&touch_scope("s1"), EpochStart::Startup);
+        let created = crate::task::task_create_with_delivery(
+            json!({"namespace": "ns", "title": "touch one file", "session_id": "s1"}),
+            Arc::new(LocalStubEmbedder),
+            store.clone(),
+            &ledger,
+        )
+        .await;
+        let created: Value = serde_json::from_str(&created).expect("create json");
+        let rules = &created["auto_retrieved_context"]["golden_rules"];
+        assert_eq!(rules[0]["id"], "rule:a", "{created}");
+        let s1 = json!({"session_id": "s1"});
+        let held = touch(&store, &ledger, &["src/one.rs"], s1).await;
+        assert!(touched_ids(&held, 0, "memories").is_empty(), "{held}");
+        assert_eq!(held["already_delivered"], json!(["rule:a"]), "{held}");
+        let other = json!({"session_id": "s2"});
+        let fresh = touch(&store, &ledger, &["src/one.rs"], other).await;
+        assert_ids(&fresh, "memories", &["rule:a"]);
+    }
+
     /// With a session each memory goes out once per epoch: a second touch
     /// names it in already_delivered; clear, compact and startup send it
     /// again, resume does not; another session and a subagent have their
