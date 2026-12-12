@@ -342,7 +342,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_get_snapshot",
-                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting. A caller-supplied non-blank session_id scopes once-per-context delivery; optional agent_id gives a subagent its own delivered set. The top-five body rows are sent once per context and backfilled with unseen ranked rows, omitted ids are named in a `### Already delivered (N): ...` line, and a blank or absent session_id stays stateless.",
+                        "description": "Get a pre-computed cognitive snapshot of the most important active rules, facts, procedures, and tasks for a project (whether a pure conversational knowledge base, domain ontology, document workspace, or codebase). Use this immediately upon starting a new task to ground yourself in the project's knowledge and constraints before acting. With session_id, the top-five body rows are sent once per context and backfilled with unseen ranked rows; omitted ids are named in a `### Already delivered (N): ...` line, and neurostrata_get_memory returns one whole. A subagent (agent_id), a session whose start was not reported, and a call with no session_id or with stateless: true get everything.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -350,7 +350,8 @@ async fn _with_watch(
                                 "domain": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Optional domain slug(s) to surface in the domain strap, regardless of access_count." },
                                 "project_root": { "type": "string", "description": "Optional absolute path to the project root. Used for git-hook hygiene and cached in the registry row." },
                                 "session_id": { "type": "string", "description": "Optional caller session id. When provided, active-task selection prefers this session's own claim before worktree fallback." },
-                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent has its own context, so its own delivered set." },
+                                "agent_id": { "type": "string", "description": "Optional id of the subagent making the call; a subagent always gets everything." },
+                                "stateless": { "type": "boolean", "description": "session_id only picks the active task; nothing is left out or recorded as delivered." },
                                 "include_archived": { "type": "boolean", "description": "Include archived/tombstoned rows in the snapshot (audit escape hatch)." },
                                 "query": { "type": "string", "description": "Optional query string. When provided, procedures whose trigger matches the query are surfaced." },
                                 "task_id": { "type": "string", "description": "Optional task id. When provided, procedures whose trigger matches the task are surfaced." }
@@ -7360,21 +7361,13 @@ async fn get_snapshot_reading_with_delivery(
     if let Err(e) = check_namespace_arg(namespace) {
         return Err(e);
     }
+    // Before the first store read, so a clear or compact during any of them
+    // ends this epoch. A scope folds case, so the raw name finds it.
+    let reply_scope = delivered.open_reply(&arguments, namespace);
     let namespace = resolve_namespace(&store, namespace).await;
     let namespace = namespace.as_str();
     let session_id =
         crate::task::caller_session_id(arguments.get("session_id").and_then(|v| v.as_str()));
-    let agent_id = arguments
-        .get("agent_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|a| !a.is_empty());
-    let delivery_scope = session_id
-        .as_deref()
-        .map(|sid| crate::context::delivered::SessionScope::new(namespace, sid, agent_id));
-    if let Some(scope) = &delivery_scope {
-        delivered.begin_epoch(scope, crate::context::delivered::EpochStart::Resume);
-    }
 
     // project_root: prefer explicit arg, fall back to cached registry value.
     let project_root_arg = arguments
@@ -7696,12 +7689,17 @@ async fn get_snapshot_reading_with_delivery(
         .iter()
         .map(|r| crate::context::delivered::DeliveryItem {
             id: r.id.clone(),
-            content: r.payload.content.clone(),
+            // As the body shows it: a new deprecation or boundary banner
+            // makes it a different text, so the row is sent again.
+            content: crate::rdf::provenance::decorate_content(
+                &r.payload.content,
+                &r.payload.metadata,
+            ),
         })
         .collect();
     let delivery_plan = crate::context::delivered::plan_once(
         &delivered,
-        delivery_scope.as_ref(),
+        reply_scope.as_ref().map(|(scope, _)| scope),
         &delivery_items,
         5,
     );
@@ -8422,8 +8420,8 @@ async fn get_snapshot_reading_with_delivery(
         Some(hint) => format!("{snapshot}\n{hint}"),
         None => snapshot,
     };
-    if let Some(scope) = &delivery_scope {
-        delivered.mark_delivered(scope, &delivery_plan.keys);
+    if let Some((scope, epoch)) = &reply_scope {
+        delivered.record(scope, Some(*epoch), None, false, &delivery_plan.keys);
     }
     Ok(out)
 }
@@ -25320,10 +25318,73 @@ mod tests {
         }
     }
 
+    /// A ledger that has heard a start for the sessions these tests use.
+    fn reported_ledger() -> crate::context::delivered::DeliveredLedger {
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        for session in ["sess-a", "sess-b"] {
+            ledger.begin_session_epoch(
+                &crate::context::delivered::SessionScope::new("probe", session, None),
+                crate::context::delivered::EpochStart::Startup,
+            );
+        }
+        ledger
+    }
+
+    /// `stateless: true`, a subagent, and a session no start was reported
+    /// for get everything each time, and record nothing.
+    #[tokio::test]
+    async fn snapshot_sends_everything_to_a_caller_whose_context_is_unknown() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        for extra in [
+            serde_json::json!({ "session_id": "sess-a", "stateless": true }),
+            serde_json::json!({ "session_id": "sess-a", "agent_id": "sub-1" }),
+            serde_json::json!({ "session_id": "sess-unreported" }),
+        ] {
+            let mut args = extra.clone();
+            args["namespace"] = serde_json::json!("probe");
+            for _ in 0..2 {
+                let text =
+                    get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+                        .await
+                        .expect("snapshot");
+                assert!(!text.contains("### Already delivered"), "{extra}: {text}");
+                assert!(text.contains("\"id\": \"1\""), "{extra}: {text}");
+            }
+        }
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        let text = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("snapshot");
+        assert!(!text.contains("### Already delivered"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn snapshot_resends_a_delivered_row_that_gained_a_warning() {
+        let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
+        get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
+            .await
+            .expect("first");
+        let (vector, mut row) = store.get("probe", "1").await.unwrap().unwrap();
+        row.metadata["not_definition"] = serde_json::json!("the new limit");
+        store.upsert("probe", "1", vector, row).await.unwrap();
+        let second = get_snapshot_with_delivery(args, store, delivered)
+            .await
+            .expect("second");
+        assert!(
+            second.contains("### Already delivered (4): 2, 3, 4, 5"),
+            "{second}"
+        );
+        let body = body_after_already_delivered(&second);
+        assert!(body.contains("NOT DEFINITION: the new limit"), "{second}");
+    }
+
     #[tokio::test]
     async fn snapshot_once_omits_delivered_rows_and_backfills() {
         let (store, ids) = store_with_six_ranked_rows("probe", false).await;
-        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let delivered = reported_ledger();
         let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
         let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
             .await
@@ -25366,7 +25427,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_once_is_independent_per_session_agent_and_epoch() {
         let (store, ids) = store_with_six_ranked_rows("probe", false).await;
-        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let delivered = reported_ledger();
         let base = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
         let _first = get_snapshot_with_delivery(base.clone(), store.clone(), delivered.clone())
             .await
@@ -25416,7 +25477,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_once_keeps_golden_rules_when_their_row_is_omitted() {
         let (store, _ids) = store_with_six_ranked_rows("probe", true).await;
-        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let delivered = reported_ledger();
         let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
         let first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
             .await
@@ -25452,7 +25513,7 @@ mod tests {
     #[tokio::test]
     async fn snapshot_once_never_duplicates_a_backfilled_domain_row() {
         let (store, _ids) = store_with_six_ranked_rows("probe", false).await;
-        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let delivered = reported_ledger();
         let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
         let _first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
             .await
@@ -25476,7 +25537,7 @@ mod tests {
             .await
             .expect("re-upsert row 1");
 
-        let delivered = crate::context::delivered::DeliveredLedger::default();
+        let delivered = reported_ledger();
         let args = serde_json::json!({ "namespace": "probe", "session_id": "sess-a" });
         let _first = get_snapshot_with_delivery(args.clone(), store.clone(), delivered.clone())
             .await
@@ -34769,6 +34830,27 @@ mod snapshot_narrow_read_tests {
         }
     }
 
+    /// A clear while the snapshot reads the store: the reply goes to the old
+    /// context, so the new one still gets every row.
+    #[tokio::test]
+    async fn a_clear_during_the_call_records_nothing() {
+        use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
+        let store = counting_store_with(6, true).await;
+        let (ledger, scope) = (
+            DeliveredLedger::default(),
+            SessionScope::new(NS, "s1", None),
+        );
+        ledger.begin_session_epoch(&scope, EpochStart::Startup);
+        *store.clear_on_namespaces.lock().unwrap() = Some((ledger.clone(), scope));
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            let args = json!({ "namespace": NS, "session_id": "s1" });
+            let reply = get_snapshot_with_delivery(args, store.clone(), ledger.clone()).await;
+            replies.push(reply.unwrap().contains("### Already delivered"));
+        }
+        assert_eq!(replies, [false, false, true]);
+    }
+
     /// A store that counts whole-namespace listings of `probe`, and can fail
     /// them or the unqualified-ids read. `as_any` answers with the inner
     /// LadybugStore, so the handler takes its LadybugStore branches (taxonomy,
@@ -34782,6 +34864,13 @@ mod snapshot_narrow_read_tests {
         /// sets, so the doctor's generation bracket never settles.
         flip_generations: std::sync::atomic::AtomicBool,
         generation_reads: AtomicUsize,
+        /// Clears this session's context at the next namespace listing.
+        clear_on_namespaces: std::sync::Mutex<
+            Option<(
+                crate::context::delivered::DeliveredLedger,
+                crate::context::delivered::SessionScope,
+            )>,
+        >,
     }
     impl crate::traits::AsAny for CountingStore {
         fn as_any(&self) -> &dyn std::any::Any {
@@ -34885,6 +34974,9 @@ mod snapshot_narrow_read_tests {
             self.inner.relocate(id, from, to).await
         }
         async fn list_namespaces(&self) -> anyhow::Result<Vec<String>> {
+            if let Some((ledger, scope)) = self.clear_on_namespaces.lock().unwrap().take() {
+                ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Clear);
+            }
             self.inner.list_namespaces().await
         }
         async fn export_graph(
@@ -34919,6 +35011,7 @@ mod snapshot_narrow_read_tests {
             fail_unqualified: std::sync::atomic::AtomicBool::new(false),
             flip_generations: std::sync::atomic::AtomicBool::new(false),
             generation_reads: AtomicUsize::new(0),
+            clear_on_namespaces: std::sync::Mutex::new(None),
         })
     }
 
