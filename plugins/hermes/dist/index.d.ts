@@ -847,6 +847,12 @@ export declare function inspectCodeModeExecution(code: string): CodeModeInspecti
  * 2,770 characters in the recall baseline.
  */
 export declare const PREFETCH_MAX_CHARS = 6500;
+/**
+ * The daemon answers at most 6 files per file_touch (FILE_TOUCH_MAX_FILES).
+ * An older daemon's per-file fallback keeps the same cap and names the rest,
+ * so no file disappears silently.
+ */
+export declare const LEGACY_FILE_TOUCH_MAX_FILES = 6;
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
@@ -898,10 +904,10 @@ type RecallRef = Pick<FileRecall, 'path' | 'request'>;
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled with the
- * session's next touch.
+ * re-inject them. A pending touch the guard allowed is settled on daemon
+ * (local map only as fallback when daemon call fails).
  */
-export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): void;
+export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): Promise<void>;
 /**
  * Give back what recalls recorded as sent when they were never delivered
  * (the guard denied the edit), so the allowed retry still sees the
