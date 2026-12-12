@@ -586,21 +586,27 @@ test('working-set GC postToolUse normalizes camelCase and replaces textResultFor
   try {
     writeGithubWorkingSetParent(root)
     const raw = `HEAD${'x'.repeat(4000)}TAIL`
-    const { reply, stdout } = runGithubReply(
-      {
-        sessionId: 'ses-github-gc',
-        toolCallId: 'tool-github-1',
-        toolName: 'read',
-        toolArgs: { path: 'src/a.ts' },
-        toolResult: { resultType: 'success', textResultForLlm: raw }
-      },
-      'postToolUse',
-      root
-    )
-    assert.deepEqual(Object.keys(reply).sort(), [
-      'additionalContext',
-      'modifiedResult'
-    ])
+    const read = (toolCallId, extra = {}) =>
+      runGithubReply(
+        {
+          sessionId: 'ses-github-gc',
+          toolCallId,
+          toolName: 'read',
+          toolArgs: { path: 'src/a.ts' },
+          toolResult: { resultType: 'success', textResultForLlm: raw },
+          ...extra
+        },
+        'postToolUse',
+        root
+      )
+    // A subagent's read is not the main agent's, and a first read is whole.
+    const sub = read('tool-github-sub', { agentId: 'sub-1' }).reply
+    const first = read('tool-github-0').reply
+    for (const whole of [sub, first])
+      assert.equal(whole.modifiedResult, undefined)
+    assert.match(first.additionalContext, /task:task-github-gc/)
+    const { reply, stdout } = read('tool-github-1')
+    assert.deepEqual(Object.keys(reply), ['modifiedResult'])
     assert.deepEqual(Object.keys(reply.modifiedResult).sort(), [
       'resultType',
       'textResultForLlm'
@@ -611,11 +617,10 @@ test('working-set GC postToolUse normalizes camelCase and replaces textResultFor
       /\[NeuroStrata GC Stub ->/
     )
     assert.ok(!stdout.includes(raw))
-    assert.match(reply.additionalContext, /task:task-github-gc/)
     const state = JSON.parse(
       readFileSync(join(root, '.NeuroStrata', 'active_session.json'), 'utf8')
     ).working_set
-    assert.equal(state.tool_output_digests.length, 1)
+    assert.equal(state.tool_output_digests.length, 2)
     assert.equal(state.turn_seq, 0)
   } finally {
     resetModuleState()

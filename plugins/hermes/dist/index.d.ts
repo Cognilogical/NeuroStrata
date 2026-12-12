@@ -487,7 +487,6 @@ export declare const WORKING_SET_MAX_TOOL_DIGESTS = 128;
 export declare const WORKING_SET_MAX_EVENT_IDS = 128;
 export declare const WORKING_SET_MAX_INJECTION_KEYS = 128;
 export declare const WORKING_SET_MAX_ACTIVE_SESSION_BYTES = 1048576;
-export declare const TOOL_GC_INLINE_THRESHOLD_BYTES = 3072;
 export declare const TOOL_GC_HEAD_BYTES = 512;
 export declare const TOOL_GC_TAIL_BYTES = 512;
 export declare const TOOL_GC_STUB_MAX_BYTES = 512;
@@ -653,7 +652,12 @@ export declare function computeWorkingSetQuantizedFrontier(totalMessages: number
 export declare function evaluateWorkingSetStrideFold(input: WorkingSetStrideInput): WorkingSetStrideAction;
 /** Load and strictly validate the reconstructible local L1 cache. */
 export declare function loadWorkingSet(scopeInput: WorkingSetScope): Promise<WorkingSetState>;
-/** Merge only working_set into a valid parent session file, best effort. */
+/**
+ * Merge only working_set into a valid parent session file, best effort. The
+ * record of delivered tool results always comes from the file: only
+ * dehydrateRepeatedReadOutput and forgetDeliveredReads change it, so a cycle
+ * that loaded its state earlier cannot undo a parallel call's record.
+ */
 export declare function persistWorkingSet(scopeInput: WorkingSetScope, stateInput: WorkingSetState): Promise<void>;
 export declare const READ_FILE_TOOLS: Set<string>;
 export declare const MUTATING_FILE_TOOLS: Set<string>;
@@ -677,18 +681,29 @@ export declare function sweepWorkingSet(stateInput: WorkingSetState): WorkingSet
 export declare function recordWorkingSetEdges(stateInput: WorkingSetState, edges: Array<Partial<WorkingSetEdge> & Pick<WorkingSetEdge, 'from' | 'to' | 'kind'>>): WorkingSetState;
 /** Advance one deterministic turn, mark touches, and retry fitting page faults. */
 export declare function advanceWorkingSetTurn(stateInput: WorkingSetState, namespace: string, sessionId: string, projectRoot: string, touched: WorkingSetTouch[], expand: WorkingSetExpansion): Promise<WorkingSetState>;
-/** Pure size-based dehydration; duplicate history belongs to the scoped helper. */
-export declare function dehydrateToolOutput(rawText: string, toolName: string, filePath: string | null, governingIds: string[]): {
-    text: string;
-    dehydrated: boolean;
-    digest?: ToolOutputDigest;
-};
-/** Scoped duplicate-aware read dehydration with digest/stub pair persistence. */
-export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[]): Promise<{
+/** The call that produced a tool result. */
+export interface ToolRequest {
+    input: unknown;
+    /** Set for a subagent: it shares its parent's session id, not its context. */
+    agentId?: string;
+}
+/**
+ * Record one read result and shorten it only when this context already got
+ * the same result of the same call whole. Read, decision and write happen
+ * under the session file lock; a result that could not be recorded goes out
+ * whole.
+ */
+export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope, rawText: string, toolName: string, filePath: string | null, governingIds: string[], request?: ToolRequest): Promise<{
     text: string;
     dehydrated: boolean;
     digest?: ToolOutputDigest;
 }>;
+/**
+ * Forget which read results a session got: its context was started over or
+ * cut, so it may no longer hold them. False when the record could not be
+ * cleared.
+ */
+export declare function forgetDeliveredReads(projectRoot: string, sessionId: string): boolean;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
 export declare function renderWorkingSetFrame(state: WorkingSetState, activeSession: Record<string, unknown>, options?: {
     omitGoldenRules?: boolean;
@@ -703,8 +718,6 @@ export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, acti
     text: string;
     usedBytes: number;
     fingerprint: string;
-    goldenFingerprint: string;
-    manifestOnly: boolean;
 };
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
 export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {
@@ -726,9 +739,9 @@ export declare function projectWorkingSetMessages(messages: unknown[], state: Wo
     quantizedFrontier: number;
     foldedCount: number;
 };
-/** Append the immutable-prefix system part, or replace the one added before. */
+/** Replace or append the immutable-prefix system part in place. */
 export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string, marker?: string): boolean;
-/** Put the one volatile delta last, without touching the host's messages. */
+/** Attach or update the volatile delta on the tail without touching prefix. */
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;
 /** Upsert one mutable frame using context[], content, then additionalContext. */
 export declare function upsertWorkingSetFrame(sink: unknown, frame: string): boolean;
@@ -782,9 +795,11 @@ export declare function runWorkingSetToolCycle(input: {
     toolInput: unknown;
     rawText: string | null;
     outputIsText: boolean;
+    /** The runner holds only part of the result: it cannot be compared. */
+    partialText?: boolean;
     isError: boolean;
     advanceTurn: boolean;
-    subagent?: boolean;
+    agentId?: string;
 }): Promise<{
     replacementText: string | null;
     frame: string;
@@ -816,21 +831,8 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     sessionStart?: boolean;
     subagent?: boolean;
 }): Promise<string>;
-/**
- * Write only the injection fingerprints inside the session file lock, so a
- * parallel hook's roots and touches survive.
- */
-export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
-/**
- * Whether a hook event comes from a subagent. A subagent shares its parent's
- * session id, so a missed signal lets it take the only copy of a changed rule
- * and the main agent never sees it. Every field the hosts are known to send is
- * consulted; a false positive only costs the main agent one resend, while a
- * false negative loses a rule.
- */
-export declare function isSubagentEvent(event: any): boolean;
 export declare function isCodeExecTool(name: string): boolean;
 /**
  * True only for shell tools whose payload is provably read-only/verification.
@@ -863,12 +865,6 @@ export declare function inspectCodeModeExecution(code: string): CodeModeInspecti
  * 2,770 characters in the recall baseline.
  */
 export declare const PREFETCH_MAX_CHARS = 6500;
-/**
- * The daemon answers at most 6 files per file_touch (FILE_TOUCH_MAX_FILES).
- * An older daemon's per-file fallback keeps the same cap and names the rest,
- * so no file disappears silently.
- */
-export declare const LEGACY_FILE_TOUCH_MAX_FILES = 6;
 export interface FileMemoryHit {
     id: string;
     valid_from: string;
@@ -920,10 +916,10 @@ type RecallRef = Pick<FileRecall, 'path' | 'request'>;
 /**
  * Mark recalls as delivered: their memories were handed to the caller, so
  * the dedup state stays and a later touch of the same file does not
- * re-inject them. A pending touch the guard allowed is settled on daemon
- * (local map only as fallback when daemon call fails).
+ * re-inject them. A pending touch the guard allowed is settled with the
+ * session's next touch.
  */
-export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): Promise<void>;
+export declare function confirmPrefetchDelivery(namespace: string, recalls: RecallRef[]): void;
 /**
  * Give back what recalls recorded as sent when they were never delivered
  * (the guard denied the edit), so the allowed retry still sees the
@@ -997,18 +993,6 @@ export declare function getTrackingState(worktree?: string | null): {
 export declare const DAEMON_MEMORY_ADVICE_MARKER = "NEUROSTRATA_ADVICE[daemon_memory]";
 /** Undelivered file-touch entries the plugin still holds. */
 export declare function pendingPrefetchCountForTesting(): number;
-/** Undelivered entries held for one session (symbol bucket for sessionless). */
-export declare function pendingPrefetchCountForSessionForTesting(sessionId: string | null): number;
-/** New touches refused because every session held only its last entry. */
-export declare function pendingPrefetchRefusalCountForTesting(): number;
-/** The pool's bounds, so tests derive from them instead of hardcoding. */
-export declare function pendingPrefetchLimitsForTesting(): {
-    perSession: number;
-    total: number;
-};
-/** Test-only: seeds an oversize prestate through the same index the live
- *  pool uses, so the next insert must restore the invariant. */
-export declare function seedOversizePendingPrefetchForTesting(sessionId: string, count: number): void;
 export declare function resetAdvisoryStateForTesting(): void;
 /** Drain the live client's pending advisory (if any). Returns-and-clears. */
 export declare function flushPendingDaemonAdvisory(): string | null;
@@ -1024,6 +1008,11 @@ export interface SessionEpochState {
     epoch: number;
     baselineInjectedEpoch: number;
     seenFiles: Set<string>;
+    /** Reads recorded before this process saw the session are forgotten. */
+    readsForgotten: boolean;
+    /** Length and folded part of the last model request's message list. */
+    messageCount: number;
+    foldedMessages: number;
 }
 /** Current epoch for a session (starts at 0, incremented by compaction). */
 export declare function currentSessionEpoch(sessionId: string | null | undefined): number;
@@ -1034,10 +1023,9 @@ export declare function resetSessionEpoch(sessionId: string | null | undefined):
 export declare function resetAllSessionEpochs(): void;
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root. An event with `system` and `messages` lists (OpenCode)
- * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
- * call, because the host rebuilds both lists for each model call. Any other
- * event gets the frame only when it changed.
+ * from the project root; when an active task exists and its baseline has not
+ * been injected this epoch, injects `[NeuroStrata Active Context] ...` once.
+ * Same-epoch repeat calls leave the event untouched.
  */
 export declare function sessionContextHandler(event: any, config: ResolvedConfig): Promise<void>;
 /** `session.hook("prompt")` handler: activate anchors before the model call. */

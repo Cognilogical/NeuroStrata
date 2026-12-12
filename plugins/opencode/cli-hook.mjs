@@ -135,9 +135,14 @@ function resultEventId(event, toolName) {
   )
 }
 
+function boundedText(text) {
+  const rawText = truncateHookOutput(text)
+  return { rawText, outputIsText: true, partialText: rawText !== text }
+}
+
 function textResult(value) {
   if (typeof value === 'string') {
-    return { rawText: truncateHookOutput(value), outputIsText: true }
+    return boundedText(value)
   }
   if (
     value &&
@@ -149,10 +154,7 @@ function textResult(value) {
     ) &&
     value.content.some((part) => part.text !== '')
   ) {
-    return {
-      rawText: truncateHookOutput(value.content.map((part) => part.text).join('\n')),
-      outputIsText: true
-    }
+    return boundedText(value.content.map((part) => part.text).join('\n'))
   }
   // J-22: empty content[] and all-empty text parts are not successful text
   // output: the model would see a blank tool result as if it had one.
@@ -191,13 +193,15 @@ async function postToolUseReply(projectDir, event) {
     toolInput: event.tool_input ?? event.toolInput ?? {},
     rawText: result.rawText,
     outputIsText: result.outputIsText,
+    partialText: result.partialText,
     isError:
       event.is_error === true ||
       event.isError === true ||
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
     advanceTurn: false,
-    subagent: isSubagent(event)
+    subagent: isSubagent(event),
+    agentId: asString(event.agent_id ?? event.agentId)
   })
   if (cycle.replacementText !== null) {
     output.hookSpecificOutput.updatedToolOutput = cycle.replacementText

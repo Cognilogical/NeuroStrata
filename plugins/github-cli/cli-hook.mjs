@@ -174,7 +174,8 @@ async function postToolUseReply(projectDir, event) {
     outputIsText: rawText !== undefined,
     isError: !successful,
     advanceTurn: false,
-    subagent: isSubagent(event)
+    subagent: isSubagent(event),
+    agentId: asString(event.agent_id ?? event.agentId)
   })
   if (successful && cycle.replacementText !== null) {
     output.modifiedResult = {
