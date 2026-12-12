@@ -145,6 +145,9 @@ struct ScopeState {
     delivered: HashMap<String, HashSet<Option<String>>>,
     requests: HashMap<String, (Request, Instant)>,
     last_used: Option<Instant>,
+    /// A lifecycle report named this session, so the daemon hears when its
+    /// context is emptied. Kept across epochs, dropped with the scope.
+    reported: bool,
 }
 
 impl ScopeState {
@@ -379,7 +382,9 @@ impl DeliveredLedger {
 
     /// [`Self::begin_epoch`] for `scope` and every other scope of its
     /// session (its subagents): a lifecycle report names no agent, and a
-    /// subagent context reset in step costs only a second copy.
+    /// subagent context reset in step costs only a second copy. Only a
+    /// lifecycle report calls it: it marks the session as reported, which
+    /// [`Self::open_reply`] asks for.
     pub fn begin_session_epoch(&self, scope: &SessionScope, start: EpochStart) -> u64 {
         let mut inner = self.lock();
         let siblings: Vec<SessionScope> = inner
@@ -395,7 +400,38 @@ impl DeliveredLedger {
         for s in &siblings {
             inner.begin(s, start);
         }
-        inner.begin(scope, start)
+        let epoch = inner.begin(scope, start);
+        inner.touch(scope).reported = true;
+        epoch
+    }
+
+    /// The scope a tool reply is planned in, and its epoch, from the call's
+    /// `session_id`. `None` without a session id, with `stateless: true`,
+    /// for a subagent (`agent_id`), or when no lifecycle report has named
+    /// the session: the reply then leaves nothing out and records nothing.
+    /// Lifecycle reports name no agent, so a subagent's own compaction can
+    /// go unheard.
+    /// Call it when the request begins and pass the epoch to [`Self::record`]:
+    /// a clear or compact in between then records nothing.
+    pub fn open_reply(
+        &self,
+        args: &serde_json::Value,
+        namespace: &str,
+    ) -> Option<(SessionScope, u64)> {
+        use crate::task::{arg_str, caller_session_id};
+        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
+            return None;
+        }
+        let session = caller_session_id(arg_str(args, "session_id"))?;
+        if caller_session_id(arg_str(args, "agent_id")).is_some() {
+            return None;
+        }
+        let scope = SessionScope::new(namespace, &session, None);
+        if !self.lock().scopes.get(&scope).is_some_and(|s| s.reported) {
+            return None;
+        }
+        let epoch = self.begin_epoch(&scope, EpochStart::Resume);
+        Some((scope, epoch))
     }
 
     pub fn epoch(&self, scope: &SessionScope) -> u64 {
@@ -568,6 +604,32 @@ mod tests {
         let l = DeliveredLedger::new(8);
         l.mark_delivered(&scope("s1", None), &keys("m1#a"));
         assert!(!l.is_delivered(&scope("s2", None), "m1#a"));
+    }
+
+    #[test]
+    fn open_reply_needs_a_reported_main_session() {
+        let l = DeliveredLedger::new(2);
+        let open = |args: serde_json::Value| l.open_reply(&args, "ns");
+        // A file touch or a snapshot opens a scope but reports nothing.
+        l.begin_epoch(&scope("s1", None), EpochStart::Resume);
+        assert!(open(serde_json::json!({"session_id": "s1"})).is_none());
+        l.begin_session_epoch(&scope("s1", None), EpochStart::Resume);
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({"session_id": "  "}),
+            serde_json::json!({"session_id": "s1", "stateless": true}),
+            serde_json::json!({"session_id": "s1", "agent_id": "a1"}),
+        ] {
+            assert!(open(args).is_none());
+        }
+        let (main, epoch) = open(serde_json::json!({"session_id": " s1 "})).unwrap();
+        assert_eq!((&main, epoch), (&scope("s1", None), 1));
+        // A clear keeps the report; an evicted scope loses it.
+        l.begin_epoch(&main, EpochStart::Clear);
+        assert!(open(serde_json::json!({"session_id": "s1"})).is_some());
+        l.begin_epoch(&scope("s2", None), EpochStart::Resume);
+        l.begin_epoch(&scope("s3", None), EpochStart::Resume);
+        assert!(open(serde_json::json!({"session_id": "s1"})).is_none());
     }
 
     #[test]

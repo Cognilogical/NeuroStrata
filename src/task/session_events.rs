@@ -141,8 +141,10 @@ impl SessionEvent {
 /// its context was emptied: a start after `startup`, `clear` or `compact`,
 /// or a compaction. Everything delivered before is then sent again. A
 /// `resume` start, a start without a reason (a new session id has nothing
-/// delivered yet) and an end keep it. Applied before the report's folder
-/// is checked: it only causes a resend, never suppresses recall.
+/// delivered yet) and an end keep it. Every start or compaction also marks
+/// the session as reported, so claims and creates may leave out what it
+/// holds. Applied before the report's folder is checked: it empties the
+/// session's set and never marks a memory as delivered.
 /// `namespace` is the report's namespace as the store resolves it, the
 /// form a file touch keys its session by.
 pub fn begin_recall_epoch(
@@ -153,10 +155,11 @@ pub fn begin_recall_epoch(
     use crate::context::delivered::{EpochStart, SessionScope};
     let start = match ev.kind {
         Some(SessionEventKind::Compact) => EpochStart::Compact,
-        Some(SessionEventKind::Start) => match ev.reason.as_deref().and_then(EpochStart::parse) {
-            Some(start) if start != EpochStart::Resume => start,
-            _ => return,
-        },
+        Some(SessionEventKind::Start) => ev
+            .reason
+            .as_deref()
+            .and_then(EpochStart::parse)
+            .unwrap_or(EpochStart::Resume),
         _ => return,
     };
     let Some(session_id) = &ev.session_id else {
@@ -1169,6 +1172,13 @@ mod tests {
             ledger.mark_delivered(&scope, &keys);
             begin_recall_epoch(&ev, NS, &ledger);
             assert_eq!(!ledger.is_delivered(&scope, "m1#abc"), resets, "{ev:?}");
+            // Any start or compaction marks the session as reported; an end
+            // does not.
+            let fresh = DeliveredLedger::default();
+            begin_recall_epoch(&ev, NS, &fresh);
+            let opened = fresh.open_reply(&json!({"session_id": "s1"}), NS);
+            let reported = ev.kind != Some(SessionEventKind::End);
+            assert_eq!(opened.is_some(), reported, "{ev:?}");
         }
         // Another session's report leaves this one's set alone.
         ledger.mark_delivered(&scope, &keys);
