@@ -68,6 +68,6 @@ The checkpoint budget is **enforced, not advisory**: the guard state machine (`s
 
 ## Auto-Retrieved Graph Context & Subagent Prompt Injection
 
-Creating or claiming a task triggers `build_task_graph_context` (`src/task/mod.rs`) — a hybrid vector + 1-hop graph search across governing rules, facts, procedures, and AST nodes relevant to the goal. The result is returned as a ready-to-paste block (`subagent_prompt_injection`) containing the task ID, governing rules, and call/import neighbors.
+Creating or claiming a task triggers `build_task_graph_context` (`src/task/mod.rs`) — a hybrid vector + 1-hop graph search across governing rules, facts, procedures, and AST nodes relevant to the goal. The result is returned as a ready-to-paste block (`subagent_prompt_injection`) containing the task ID, governing rules, and call/import neighbors. Golden Rules are always whole in it. Above 3,500 characters it drops code and document rows first, then cross-domain bridges, then the project background. Golden Rules and the other memory rows (at most five, each shortened) always stay, so the block can be longer than that.
 
 Each spawned subagent plugin (OpenCode, Claude Code, Hermes, Codex CLI, GitHub Copilot CLI, OpenClaw) prepends this block automatically. A blank-brain subagent never spawns — context arrives before the prompt text begins. This is the brokerless team sync equivalent at the individual-subagent level: the graph does not care whether you share code over SSH or docker, the same context comes to every worker.
