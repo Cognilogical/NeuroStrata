@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Feature worktree path is given by the dispatcher; substitute `<feature-worktree>` with that absolute path in every command. Never commit a local absolute path into tracked docs (doc_gate rejects `/home/kenton` and `/tmp/opencode`).
+- Feature worktree path is given by the dispatcher; substitute `<feature-worktree>` with that absolute path in every command. Never commit a local absolute path into tracked docs: doc_gate rejects maintainer machine paths.
 - Build limit: `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<disk-backed-dir> cargo test --bin neurostrata-mcp <filter>`. One cargo process at a time.
 - No `scripts/check-staged-quality.sh`, no `--all-targets`, no `#[ignore]`, no skipped tests, no weakened assertions, no stubs/TODO/deferrals.
 - Commits use `--no-verify`; push uses `NEUROSTRATA_SKIP_GATE=1`.
