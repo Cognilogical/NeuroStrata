@@ -4720,6 +4720,288 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_restores_the_only_copy_of_a_stashed_companion() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-reclaim-stash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy-wal").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(
+            reclaimed,
+            "dead stage with sole-copy stash must be reclaimed"
+        );
+        assert!(!stage.exists(), "stage dir must be removed after recovery");
+        let wal = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(".wal");
+            std::path::PathBuf::from(os)
+        };
+        assert_eq!(
+            std::fs::read(&wal).unwrap(),
+            b"only-copy-wal",
+            "the only copy of the stashed companion must be restored to its dest"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_refuses_when_companion_dest_is_occupied() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-stash-occupied-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-0"), b"only-copy-wal").unwrap();
+
+        let wal = {
+            let mut os = root.join("restored").as_os_str().to_os_string();
+            os.push(".wal");
+            std::path::PathBuf::from(os)
+        };
+        std::fs::write(&wal, b"newer-wal").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(
+            !reclaimed,
+            "must not reclaim when a companion dest already exists"
+        );
+        assert!(stage.exists(), "stage dir must remain for manual recovery");
+        assert_eq!(
+            std::fs::read(stage.join("stash-0")).unwrap(),
+            b"only-copy-wal",
+            "stash bytes must remain intact"
+        );
+        assert_eq!(
+            std::fs::read(&wal).unwrap(),
+            b"newer-wal",
+            "existing dest must not be overwritten"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dead_stage_reclaim_refuses_an_unknown_stash_index() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-reclaim-stash-badidx-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join(".restored.restore-0-deadbeef");
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("creator-pid"), b"0").unwrap();
+        std::fs::write(stage.join("stash-99"), b"unknown").unwrap();
+
+        let reclaimed = reclaim_dead_stage_dir(&stage).expect("reclaim should not error");
+        assert!(
+            !reclaimed,
+            "must not reclaim when stash index is out of range"
+        );
+        assert!(stage.exists(), "stage dir must remain intact");
+        assert_eq!(
+            std::fs::read(stage.join("stash-99")).unwrap(),
+            b"unknown",
+            "unknown stash must not be deleted"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_helper_removes_an_unchanged_installed_member() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-rollback-ours-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let dest = root.join("dest");
+        std::fs::write(&dest, b"ours").unwrap();
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        remove_installed_member_if_ours(&dest, Some(&meta));
+        assert!(
+            !dest.exists(),
+            "unchanged installed member must be removed on rollback"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_helper_preserves_a_foreign_replacement() {
+        let root = std::env::temp_dir().join(format!(
+            "mcp-restore-rollback-foreign-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let installed = root.join("installed");
+        std::fs::write(&installed, b"installed").unwrap();
+        let meta = std::fs::symlink_metadata(&installed).unwrap();
+
+        let dest = root.join("dest");
+        std::fs::write(&dest, b"foreign").unwrap();
+        // ensure dest is a different inode than the installed identity
+        let dest_meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(
+            !same_staged_identity(&meta, &dest_meta),
+            "test setup must produce a different inode for the foreign replacement"
+        );
+
+        remove_installed_member_if_ours(&dest, Some(&meta));
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"foreign",
+            "foreign replacement must be preserved byte-identical"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_stash_restore_refuses_an_occupied_dest() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-occupied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let prev = stage.join("stash-0");
+        std::fs::write(&prev, b"only-copy-wal").unwrap();
+        let dest = root.join("restored.wal");
+        std::fs::write(&dest, b"foreign-wal").unwrap();
+
+        assert!(
+            !restore_stashed_companion_if_empty(&prev, &dest),
+            "an occupied destination must refuse the stash restore"
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"foreign-wal",
+            "foreign companion must survive byte-identical"
+        );
+        assert_eq!(
+            std::fs::read(&prev).unwrap(),
+            b"only-copy-wal",
+            "stash must stay intact for manual recovery"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_stash_restore_restores_an_empty_dest() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let prev = stage.join("stash-0");
+        std::fs::write(&prev, b"only-copy-wal").unwrap();
+        let dest = root.join("restored.wal");
+
+        assert!(
+            restore_stashed_companion_if_empty(&prev, &dest),
+            "an empty destination must receive the stashed companion"
+        );
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            b"only-copy-wal",
+            "sole-copy companion must be restored"
+        );
+        assert!(!prev.exists(), "restored stash must no longer exist");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stash_restore_multi_keeps_stage_when_one_dest_is_occupied() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+
+        let prev0 = stage.join("stash-0");
+        std::fs::write(&prev0, b"zero-only-copy").unwrap();
+        let prev1 = stage.join("stash-1");
+        std::fs::write(&prev1, b"one-only-copy").unwrap();
+        let dest0 = root.join("dest0");
+        std::fs::write(&dest0, b"foreign").unwrap();
+        let dest1 = root.join("dest1");
+
+        let stashed = vec![
+            (prev0.clone(), dest0.clone()),
+            (prev1.clone(), dest1.clone()),
+        ];
+        assert!(
+            !restore_stashed_companions(&stashed, &stage),
+            "an occupied stash dest must leave the stage intact"
+        );
+        assert_eq!(
+            std::fs::read(&dest0).unwrap(),
+            b"foreign",
+            "foreign companion must not be overwritten"
+        );
+        assert_eq!(
+            std::fs::read(&dest1).unwrap(),
+            b"one-only-copy",
+            "the unblocked stash must still be restored"
+        );
+        assert_eq!(
+            std::fs::read(&prev0).unwrap(),
+            b"zero-only-copy",
+            "blocked stash must survive in the kept stage dir"
+        );
+        assert!(
+            stage.exists(),
+            "stage dir must be kept with the blocked stash"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stash_restore_multi_drops_stage_when_all_dests_are_empty() {
+        let root =
+            std::env::temp_dir().join(format!("mcp-restore-stash-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+
+        let prev0 = stage.join("stash-0");
+        std::fs::write(&prev0, b"zero").unwrap();
+        let prev1 = stage.join("stash-1");
+        std::fs::write(&prev1, b"one").unwrap();
+        let dest0 = root.join("dest0");
+        let dest1 = root.join("dest1");
+
+        let stashed = vec![(prev0, dest0.clone()), (prev1, dest1.clone())];
+        assert!(
+            restore_stashed_companions(&stashed, &stage),
+            "all-empty destinations must restore every stash"
+        );
+        assert_eq!(std::fs::read(&dest0).unwrap(), b"zero");
+        assert_eq!(std::fs::read(&dest1).unwrap(), b"one");
+        assert!(!stage.exists(), "fully restored stage dir must be dropped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_mistyped_subcommand_is_an_error_not_an_execution() {
         let parsed = Cli::try_parse_from(["neurostrata-mcp", "lsit"]);
@@ -8780,6 +9062,16 @@ fn stage_snapshot_member(from: &std::path::Path, stage: &std::path::Path) -> std
 /// never removed.
 const RESTORE_STAGE_MARKER: &str = "creator-pid";
 
+/// Companion suffixes stashed/restored as a group. Index is the stash slot
+/// (`stash-<index>`) used by the stage-dir scheme; order must stay stable.
+const RESTORE_COMPANION_SUFFIXES: [&str; 5] = [
+    ".wal",
+    ".wal.checkpoint",
+    ".store-state.json",
+    ".shadow",
+    ".pinned.tmp",
+];
+
 /// Prefix shared by every staging directory for a target: `.<name>.restore-`.
 /// A sweep matches on it, so a dead restore's leftover is findable even though
 /// the rest of the name (pid + random nonce) is not predictable.
@@ -8788,6 +9080,41 @@ fn restore_stage_prefix(target_name: &std::ffi::OsStr) -> std::ffi::OsString {
     prefix.push(target_name);
     prefix.push(".restore-");
     prefix
+}
+
+/// Recover the target file name from a stage dir named
+/// `.<target>.restore-<pid>-<nonce>`. Uses encoded bytes so non-UTF-8 target
+/// names survive (J-6).
+fn restore_stage_target_name(stage_dir: &std::path::Path) -> Option<std::ffi::OsString> {
+    let name = stage_dir.file_name()?;
+    let bytes = name.as_encoded_bytes();
+    if !bytes.starts_with(b".") {
+        return None;
+    }
+    let needle = b".restore-";
+    let rel = bytes[1..]
+        .windows(needle.len())
+        .rposition(|w| w == needle)
+        .map(|p| p + 1)?;
+    if rel <= 1 {
+        return None;
+    }
+    let target = &bytes[1..rel];
+    if target.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(std::ffi::OsStr::from_bytes(target).to_os_string())
+    }
+    #[cfg(not(unix))]
+    {
+        // Fallback: best-effort UTF-8; non-Unix does not use the reclaim path.
+        Some(std::ffi::OsString::from(
+            String::from_utf8_lossy(target).into_owned(),
+        ))
+    }
 }
 
 /// Whether `pid` names a live process. On Linux `/proc/<pid>` is
@@ -8842,19 +9169,65 @@ fn reclaim_dead_stage_dir(stage_dir: &std::path::Path) -> std::io::Result<bool> 
     if pid == std::process::id() || process_is_alive(pid) {
         return Ok(false);
     }
+    let mut stash_indices: Vec<usize> = Vec::new();
     for entry in std::fs::read_dir(stage_dir)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            return Ok(false);
-        }
         let name = entry.file_name();
-        let ours = name == std::ffi::OsStr::new(RESTORE_STAGE_MARKER)
-            || name.to_string_lossy().starts_with("member-")
-            || name.to_string_lossy().starts_with("stash-");
-        if !ours {
+        let ftype = entry.file_type()?;
+        if name == std::ffi::OsStr::new(RESTORE_STAGE_MARKER) {
+            if !ftype.is_file() {
+                return Ok(false);
+            }
+            continue;
+        }
+        let name_lossy = name.to_string_lossy();
+        if let Some(rest) = name_lossy.strip_prefix("member-") {
+            if !ftype.is_file() || rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+                return Ok(false);
+            }
+            continue;
+        }
+        if let Some(rest) = name_lossy.strip_prefix("stash-") {
+            if !(ftype.is_file() || ftype.is_symlink()) {
+                return Ok(false);
+            }
+            let Ok(index) = rest.parse::<usize>() else {
+                return Ok(false);
+            };
+            if index >= RESTORE_COMPANION_SUFFIXES.len() || stash_indices.contains(&index) {
+                return Ok(false);
+            }
+            stash_indices.push(index);
+            continue;
+        }
+        return Ok(false);
+    }
+
+    if !stash_indices.is_empty() {
+        let Some(target_name) = restore_stage_target_name(stage_dir) else {
             return Ok(false);
+        };
+        let Some(parent) = stage_dir.parent() else {
+            return Ok(false);
+        };
+        let target = parent.join(&target_name);
+        stash_indices.sort_unstable();
+        for index in &stash_indices {
+            let mut dest_os = target.as_os_str().to_os_string();
+            dest_os.push(RESTORE_COMPANION_SUFFIXES[*index]);
+            let dest = std::path::PathBuf::from(dest_os);
+            match std::fs::symlink_metadata(&dest) {
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Ok(false),
+            }
+            let stash = stage_dir.join(format!("stash-{index}"));
+            if std::fs::rename(&stash, &dest).is_err() {
+                return Ok(false);
+            }
         }
     }
+
     std::fs::remove_dir_all(stage_dir)?;
     Ok(true)
 }
@@ -8988,6 +9361,53 @@ fn same_staged_identity(before: &std::fs::Metadata, after: &std::fs::Metadata) -
     {
         before.len() == after.len() && before.modified().ok() == after.modified().ok()
     }
+}
+
+/// Remove a committed member during rollback only when the dest still has the
+/// same inode identity as the staged file this restore installed. A foreign or
+/// replaced file is left untouched.
+fn remove_installed_member_if_ours(dest: &std::path::Path, identity: Option<&std::fs::Metadata>) {
+    let ours = identity
+        .map(|id| {
+            std::fs::symlink_metadata(dest)
+                .map(|now| same_staged_identity(id, &now))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if ours {
+        let _ = std::fs::remove_file(dest);
+    }
+}
+
+/// Restore a stashed companion during rollback only into an empty slot. A
+/// foreign file swapped into the destination after install is never
+/// overwritten: the stash stays in the stage dir for manual recovery, and
+/// the caller keeps that dir instead of deleting it (#746).
+fn restore_stashed_companion_if_empty(prev: &std::path::Path, dest: &std::path::Path) -> bool {
+    // symlink_metadata, not exists: a dangling symlink is an occupied slot.
+    if std::fs::symlink_metadata(dest).is_ok() {
+        return false;
+    }
+    std::fs::rename(prev, dest).is_ok()
+}
+
+/// Put every stashed companion back into an empty slot, then drop the stage
+/// dir only when none was left behind. A stash that cannot be restored stays
+/// in the stage dir with its creator marker for the next reclaim (#746).
+fn restore_stashed_companions(
+    stashed: &[(std::path::PathBuf, std::path::PathBuf)],
+    stage_dir: &std::path::Path,
+) -> bool {
+    let mut all_restored = true;
+    for (prev, dest) in stashed {
+        if !restore_stashed_companion_if_empty(prev, dest) {
+            all_restored = false;
+        }
+    }
+    if all_restored {
+        let _ = std::fs::remove_dir_all(stage_dir);
+    }
+    all_restored
 }
 
 /// Copy a snapshot's files into place for a restore: the store file, its
@@ -9132,18 +9552,10 @@ fn copy_snapshot_into_place_verified(
     // Every companion name the target could hold, whether or not this
     // snapshot produces it: stale siblings of the wrong role, or from an
     // older store, must not survive the commit.
-    let companion_suffixes = [
-        ".wal",
-        ".wal.checkpoint",
-        ".store-state.json",
-        ".shadow",
-        ".pinned.tmp",
-    ];
-
     // Step A0: refuse a directory at any companion path BEFORE touching
     // anything. remove_file/rename cannot succeed there, so the commit would
     // fail partway and leave the target half-committed.
-    for suffix in companion_suffixes {
+    for suffix in RESTORE_COMPANION_SUFFIXES {
         let path = appended(target, suffix);
         if path.is_dir() {
             return Err(anyhow::anyhow!(
@@ -9279,7 +9691,7 @@ fn copy_snapshot_into_place_verified(
     // rollback, and a crash leaves it where the next restore's sweep can
     // reclaim it (J-2).
     let mut stashed: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    for (index, suffix) in companion_suffixes.iter().enumerate() {
+    for (index, suffix) in RESTORE_COMPANION_SUFFIXES.iter().enumerate() {
         let path = appended(target, suffix);
         // symlink_metadata, not exists: a dangling symlink companion is an
         // entry to move aside too, and rename moves the link, not its target.
@@ -9288,10 +9700,7 @@ fn copy_snapshot_into_place_verified(
         }
         let prev = stage_dir.join(format!("stash-{index}"));
         if let Err(e) = std::fs::rename(&path, &prev) {
-            for (prev_path, dest) in &stashed {
-                let _ = std::fs::rename(prev_path, dest);
-            }
-            let _ = std::fs::remove_dir_all(&stage_dir);
+            restore_stashed_companions(&stashed, &stage_dir);
             return Err(anyhow::anyhow!(
                 "could not move the existing {} out of the way: {}",
                 suffix,
@@ -9305,13 +9714,11 @@ fn copy_snapshot_into_place_verified(
     let rollback = |committed: usize| {
         // Remove any target files created by a partial commit.
         for member in staged.iter().take(committed) {
-            let _ = std::fs::remove_file(&member.dest);
+            remove_installed_member_if_ours(&member.dest, member.verified.as_ref().map(|(_, m)| m));
         }
-        // Restore stashed companions, if any.
-        for (prev, dest) in &stashed {
-            let _ = std::fs::rename(prev, dest);
-        }
-        let _ = std::fs::remove_dir_all(&stage_dir);
+        // Restore stashed companions, if any. A foreign replacement at a
+        // companion path wins: keep its stash and the stage dir that holds it.
+        restore_stashed_companions(&stashed, &stage_dir);
     };
 
     for (index, member) in staged.iter().enumerate() {
