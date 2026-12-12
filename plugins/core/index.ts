@@ -1962,6 +1962,7 @@ const SESSION_STAMPED_TOOLS = [
   'neurostrata_task_claim',
   'neurostrata_task_update',
   'neurostrata_task_complete',
+  'neurostrata_task_get',
   'neurostrata_get_snapshot',
   'neurostrata_memories_for_file',
   'neurostrata_related',

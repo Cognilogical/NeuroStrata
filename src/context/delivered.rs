@@ -398,6 +398,27 @@ impl DeliveredLedger {
         inner.begin(scope, start)
     }
 
+    /// The scope a tool reply is planned in, and its epoch, from the call's
+    /// `session_id` and `agent_id`. `None` without a session id or with
+    /// `stateless: true`: the reply leaves nothing out and records nothing.
+    /// Call it when the request begins and pass the epoch to [`Self::record`]:
+    /// a clear or compact in between then records nothing.
+    pub fn open_reply(
+        &self,
+        args: &serde_json::Value,
+        namespace: &str,
+    ) -> Option<(SessionScope, u64)> {
+        use crate::task::{arg_str, caller_session_id};
+        if args.get("stateless").and_then(serde_json::Value::as_bool) == Some(true) {
+            return None;
+        }
+        let session = caller_session_id(arg_str(args, "session_id"))?;
+        let agent = caller_session_id(arg_str(args, "agent_id"));
+        let scope = SessionScope::new(namespace, &session, agent.as_deref());
+        let epoch = self.begin_epoch(&scope, EpochStart::Resume);
+        Some((scope, epoch))
+    }
+
     pub fn epoch(&self, scope: &SessionScope) -> u64 {
         self.lock().scopes.get(scope).map_or(0, |s| s.epoch)
     }
@@ -568,6 +589,23 @@ mod tests {
         let l = DeliveredLedger::new(8);
         l.mark_delivered(&scope("s1", None), &keys("m1#a"));
         assert!(!l.is_delivered(&scope("s2", None), "m1#a"));
+    }
+
+    #[test]
+    fn open_reply_needs_a_session_and_keeps_a_subagent_apart() {
+        let l = DeliveredLedger::new(8);
+        let open = |args: serde_json::Value| l.open_reply(&args, "ns");
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({"session_id": "  "}),
+            serde_json::json!({"session_id": "s1", "stateless": true}),
+        ] {
+            assert!(open(args).is_none());
+        }
+        let (main, epoch) = open(serde_json::json!({"session_id": " s1 "})).unwrap();
+        assert_eq!((&main, epoch), (&scope("s1", None), 1));
+        let (sub, _) = open(serde_json::json!({"session_id": "s1", "agent_id": "a1"})).unwrap();
+        assert_eq!(sub, scope("s1", Some("a1")));
     }
 
     #[test]

@@ -40,7 +40,7 @@ static TASK_RECEIPTS: std::sync::LazyLock<std::sync::Mutex<crate::receipts::stor
 
 // ── small helpers shared by every handler ──────────────────────────────────
 
-fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str())
 }
 
@@ -2232,6 +2232,48 @@ async fn add_related_rulings(
             );
         }
     }
+}
+
+/// Leaves out of a task_get `reply` each related ruling the session's context
+/// already holds, names them in `related_rulings_already_delivered`
+/// (`{task_id, at}`), and returns the ledger keys to record once the reply is
+/// built. A ruling counts as held by the note text the agent reads.
+fn leave_out_delivered_rulings(
+    reply: &mut Value,
+    ledger: &crate::context::delivered::DeliveredLedger,
+    scope: &crate::context::delivered::SessionScope,
+) -> Vec<String> {
+    use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
+    let Some(rulings) = reply["related_rulings"].as_array().cloned() else {
+        return Vec::new();
+    };
+    let items: Vec<DeliveryItem> = rulings
+        .iter()
+        .map(|r| {
+            let field = |key: &str| r[key].as_str().unwrap_or_default();
+            // The text is part of the id: a task can have two notes with the
+            // same timestamp.
+            let at = format!("ruling:{}@{}", field("task_id"), field("at"));
+            DeliveryItem {
+                id: delivery_key(&at, field("note")),
+                content: field("note").to_string(),
+            }
+        })
+        .collect();
+    let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
+    if !plan.omitted.is_empty() {
+        let held: HashSet<&str> = plan.omitted.iter().map(|item| item.id.as_str()).collect();
+        let (left_out, sent): (Vec<_>, Vec<_>) = rulings
+            .iter()
+            .zip(&items)
+            .partition(|(_, item)| held.contains(item.id.as_str()));
+        reply["related_rulings"] = sent.into_iter().map(|(r, _)| r.clone()).collect();
+        reply["related_rulings_already_delivered"] = left_out
+            .into_iter()
+            .map(|(r, _)| json!({ "task_id": r["task_id"], "at": r["at"] }))
+            .collect();
+    }
+    plan.keys
 }
 
 /// The active task's payload with the entries of its cached
@@ -8137,7 +8179,11 @@ const TASK_GET_RECENT_NOTES: usize = 5;
 /// the latest notes and `history_count`; `include_history: true` returns every
 /// note. A retired or archived row is still returned, labelled as
 /// [`label_history_row`] says.
-pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String {
+pub async fn task_get_with_delivery(
+    args: Value,
+    store: Arc<dyn VectorStore>,
+    delivered: &crate::context::delivered::DeliveredLedger,
+) -> String {
     let id = match required_str(&args, "id") {
         Ok(v) => v.to_string(),
         Err(e) => return e,
@@ -8155,6 +8201,7 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
         return e.to_string();
     }
     let namespace = crate::server::resolve_namespace(&store, namespace).await;
+    let reply_scope = delivered.open_reply(&args, &namespace);
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
         return e.to_string();
     }
@@ -8191,7 +8238,19 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
     let mut reply = json!({ "id": id, "namespace": namespace, "task": summary, "claim": lease });
     add_task_decisions(&mut reply, &store, &namespace, &id).await;
     add_related_rulings(&mut reply, &store, &namespace, &id).await;
-    encode(&reply)
+    let keys = reply_scope
+        .as_ref()
+        .map(|(scope, _)| leave_out_delivered_rulings(&mut reply, delivered, scope));
+    let reply = encode(&reply);
+    if let Some(((scope, epoch), keys)) = reply_scope.zip(keys) {
+        delivered.record(&scope, Some(epoch), None, false, &keys);
+    }
+    reply
+}
+
+#[cfg(test)]
+pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String {
+    task_get_with_delivery(args, store, &Default::default()).await
 }
 
 pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> String {
@@ -19678,6 +19737,59 @@ exit 0
     }
 
     const SLOW_CI_RULING: &str = "Owner: go upstream without waiting for fork CI; builds are slow";
+
+    /// A session reads a related ruling once; a call without a session or a
+    /// stateless one, a subagent and the context after a compact get it whole.
+    #[tokio::test]
+    async fn task_get_sends_a_related_ruling_once_per_context() {
+        let store = store_with_namespace("MyProj").await;
+        let label = json!({ "labels": ["y"] });
+        let a = create_related_task(&store, "task a", label.clone()).await;
+        let b = create_related_task(&store, "task b", label).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let read = |extra: Value| {
+            let (store, ledger) = (store.clone(), ledger.clone());
+            let mut args = json!({ "id": b, "namespace": "MyProj" });
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            async move {
+                let reply = task_get_with_delivery(args, store, &ledger).await;
+                serde_json::from_str::<Value>(&reply).expect(&reply)
+            }
+        };
+        let main = json!({ "session_id": "s1" });
+        for whole in [
+            json!({}),
+            json!({ "session_id": "s1", "stateless": true }),
+            main.clone(),
+            json!({ "session_id": "s1", "agent_id": "sub-1" }),
+        ] {
+            let reply = read(whole).await;
+            assert_eq!(ruling_notes(&reply), [SLOW_CI_RULING], "{reply}");
+            assert!(reply.get("related_rulings_already_delivered").is_none());
+        }
+        let again = read(main.clone()).await;
+        assert!(ruling_notes(&again).is_empty(), "{again}");
+        let held = &again["related_rulings_already_delivered"];
+        assert_eq!(held[0]["task_id"], json!(a), "{again}");
+        assert!(held[0]["at"].is_string(), "{again}");
+
+        // Another note with the same timestamp is another ruling.
+        let (vector, mut row) = store.get("MyProj", &a).await.unwrap().unwrap();
+        let history = row.metadata["task"]["history"].as_array_mut().unwrap();
+        let mut twin = history.last().unwrap().clone();
+        twin["note"] = json!("Owner: decided to keep the old wire format");
+        history.push(twin.clone());
+        store.upsert("MyProj", &a, vector, row).await.unwrap();
+        let reply = read(main.clone()).await;
+        assert_eq!(ruling_notes(&reply), [twin["note"].as_str().unwrap()]);
+
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Compact);
+        assert_eq!(ruling_notes(&read(main).await).len(), 2);
+    }
 
     async fn create_related_task(
         store: &Arc<dyn VectorStore>,

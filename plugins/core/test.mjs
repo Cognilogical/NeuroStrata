@@ -12574,6 +12574,7 @@ describe("task claims carry the harness's own session id", () => {
       )
       for (const stamped of [
         'mcp__neurostrata__neurostrata_task_complete',
+        'mcp__neurostrata__neurostrata_task_get',
         'mcp__neurostrata__neurostrata_memories_for_file',
         'mcp__neurostrata__neurostrata_search_memory',
         'mcp__neurostrata__neurostrata_sparql_query'
