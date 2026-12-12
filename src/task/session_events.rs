@@ -236,10 +236,7 @@ pub(super) fn session_evidenced_in_root(root: &Path, session: &str) -> bool {
     else {
         return false;
     };
-    let namespace = obj
-        .get("namespace")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let namespace = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
     let canonical_root = super::session_attestation_canonical_root(root);
     let top_matches = obj.get("session_id").and_then(Value::as_str) == Some(session);
     let in_sessions = obj
@@ -2750,7 +2747,10 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(reply["skipped"], json!(null), "{reply}");
         let c = claim_of(&f.store, "t-anon").await;
-        assert!(c.ended.is_some(), "attested anonymous end must end claim: {c:?}");
+        assert!(
+            c.ended.is_some(),
+            "attested anonymous end must end claim: {c:?}"
+        );
     }
 
     /// #746 A2: legacy unattested file fails closed even when victim has a held claim.
@@ -2762,7 +2762,8 @@ mod tests {
         std::fs::create_dir_all(&ns_dir).unwrap();
         std::fs::write(
             ns_dir.join("active_session.json"),
-            json!({ "namespace": NS, "session_id": "ses-victim", "task_id": "t-victim" }).to_string(),
+            json!({ "namespace": NS, "session_id": "ses-victim", "task_id": "t-victim" })
+                .to_string(),
         )
         .unwrap();
         let body = event("end", "ses-victim", &f.root());
@@ -2786,9 +2787,9 @@ mod tests {
     /// #746 A2: attestation is bound to session, namespace, and root.
     #[tokio::test]
     async fn attestation_is_bound_to_session_namespace_and_root() {
-        let f = fixture().await;
-        write_attested_session_file(&f.root(), NS, "ses-real");
-        let root_s = f.root();
+        let repo = git_repo();
+        let root_s = repo.path().to_string_lossy().into_owned();
+        write_attested_session_file(&root_s, NS, "ses-real");
         let root = Path::new(&root_s);
         assert!(super::session_evidenced_in_root(root, "ses-real"));
         assert!(!super::session_evidenced_in_root(root, "ses-other"));
@@ -2809,11 +2810,10 @@ mod tests {
         )
         .unwrap();
         assert!(!super::session_evidenced_in_root(root, "ses-real"));
-        let f2 = fixture().await;
-        let other_root_s = f2.root();
+        let repo2 = git_repo();
+        let other_root_s = repo2.path().to_string_lossy().into_owned();
         let other_root = super::super::session_attestation_canonical_root(Path::new(&other_root_s));
-        let att_other =
-            super::super::session_attestation(NS, "ses-real", &other_root).unwrap();
+        let att_other = super::super::session_attestation(NS, "ses-real", &other_root).unwrap();
         std::fs::write(
             ns_dir.join("active_session.json"),
             json!({ "namespace": NS, "session_id": "ses-real", "session_attestation": att_other })
@@ -2826,62 +2826,75 @@ mod tests {
     /// #746 A2: admin/owner paths with attestation and held-claim fallback.
     #[tokio::test]
     async fn admin_and_owner_session_event_paths() {
-        let f = fixture().await;
-        seed(&f.store, "t-admin", ("ses-victim", None), &f.root(), NOW).await;
         // Admin with valid attestation succeeds.
-        write_attested_session_file(&f.root(), NS, "ses-victim");
-        let body = event("end", "ses-victim", &f.root());
-        let reply = handle_session_event_at(
-            SessionEvent::from_json(&body),
-            f.store.clone(),
-            "admin",
-            NOW,
-        )
-        .await;
-        assert_eq!(reply["ok"], json!(true), "{reply}");
-        assert_eq!(reply["skipped"], json!(null), "{reply}");
-        assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
+        {
+            let f = fixture().await;
+            seed(&f.store, "t-admin", ("ses-victim", None), &f.root(), NOW).await;
+            write_attested_session_file(&f.root(), NS, "ses-victim");
+            let body = event("end", "ses-victim", &f.root());
+            let reply = handle_session_event_at(
+                SessionEvent::from_json(&body),
+                f.store.clone(),
+                "admin",
+                NOW,
+            )
+            .await;
+            assert_eq!(reply["ok"], json!(true), "{reply}");
+            assert_eq!(reply["skipped"], json!(null), "{reply}");
+            assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
+        }
 
         // Admin with planted unattested file follows held-claim path.
-        let f2 = fixture().await;
-        seed(&f2.store, "t-admin2", ("ses-victim2", None), &f2.root(), NOW).await;
-        let ns_dir = Path::new(&f2.root()).join(".NeuroStrata");
-        std::fs::create_dir_all(&ns_dir).unwrap();
-        std::fs::write(
-            ns_dir.join("active_session.json"),
-            json!({ "namespace": NS, "session_id": "ses-victim2" }).to_string(),
-        )
-        .unwrap();
-        let body2 = event("end", "ses-victim2", &f2.root());
-        let reply2 = handle_session_event_at(
-            SessionEvent::from_json(&body2),
-            f2.store.clone(),
-            "owner",
-            NOW,
-        )
-        .await;
-        assert_eq!(reply2["ok"], json!(true), "{reply2}");
-        assert_eq!(reply2["skipped"], json!(null), "{reply2}");
-        assert!(claim_of(&f2.store, "t-admin2").await.ended.is_some());
+        {
+            let f2 = fixture().await;
+            seed(
+                &f2.store,
+                "t-admin2",
+                ("ses-victim2", None),
+                &f2.root(),
+                NOW,
+            )
+            .await;
+            let ns_dir = Path::new(&f2.root()).join(".NeuroStrata");
+            std::fs::create_dir_all(&ns_dir).unwrap();
+            std::fs::write(
+                ns_dir.join("active_session.json"),
+                json!({ "namespace": NS, "session_id": "ses-victim2" }).to_string(),
+            )
+            .unwrap();
+            let body2 = event("end", "ses-victim2", &f2.root());
+            let reply2 = handle_session_event_at(
+                SessionEvent::from_json(&body2),
+                f2.store.clone(),
+                "owner",
+                NOW,
+            )
+            .await;
+            assert_eq!(reply2["ok"], json!(true), "{reply2}");
+            assert_eq!(reply2["skipped"], json!(null), "{reply2}");
+            assert!(claim_of(&f2.store, "t-admin2").await.ended.is_some());
+        }
 
         // Non-admin non-session non-evidenced is refused.
-        let f3 = fixture().await;
-        seed(&f3.store, "t-v", ("ses-v", None), &f3.root(), NOW).await;
-        let body3 = event("end", "ses-v", &f3.root());
-        let reply3 = handle_session_event_at(
-            SessionEvent::from_json(&body3),
-            f3.store.clone(),
-            "anonymous",
-            NOW,
-        )
-        .await;
-        assert_eq!(reply3["ok"], json!(true), "{reply3}");
-        assert_eq!(
-            reply3["skipped"],
-            json!("caller is not authorized to end this session"),
-            "{reply3}"
-        );
-        assert!(claim_of(&f3.store, "t-v").await.ended.is_none());
+        {
+            let f3 = fixture().await;
+            seed(&f3.store, "t-v", ("ses-v", None), &f3.root(), NOW).await;
+            let body3 = event("end", "ses-v", &f3.root());
+            let reply3 = handle_session_event_at(
+                SessionEvent::from_json(&body3),
+                f3.store.clone(),
+                "anonymous",
+                NOW,
+            )
+            .await;
+            assert_eq!(reply3["ok"], json!(true), "{reply3}");
+            assert_eq!(
+                reply3["skipped"],
+                json!("caller is not authorized to end this session"),
+                "{reply3}"
+            );
+            assert!(claim_of(&f3.store, "t-v").await.ended.is_none());
+        }
     }
 
     /// #746 A2: compact requires attestation too (mutation gate).
