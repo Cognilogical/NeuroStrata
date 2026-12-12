@@ -57,6 +57,58 @@ pub fn delivery_key(id: &str, content: &str) -> String {
     format!("{id}#{}", &digest[..12])
 }
 
+/// One item the planner may show once per context epoch.
+pub struct DeliveryItem {
+    pub id: String,
+    pub content: String,
+}
+
+/// The result of planning once-only delivery.
+pub struct OnceOnlyPlan<'a> {
+    pub show: Vec<&'a DeliveryItem>,
+    pub omitted: Vec<&'a DeliveryItem>,
+    pub keys: Vec<String>,
+}
+
+/// Plans which items to show once per context epoch.
+///
+/// Pure: no ledger writes. Preserves input order, dedupes by id, and
+/// backfills delivered rows from later unseen rows up to `limit`.
+/// `scope: None` is stateless (no ledger reads, no omitted/keys).
+pub fn plan_once<'a>(
+    ledger: &DeliveredLedger,
+    scope: Option<&SessionScope>,
+    items: &'a [DeliveryItem],
+    limit: usize,
+) -> OnceOnlyPlan<'a> {
+    let mut show: Vec<&'a DeliveryItem> = Vec::new();
+    let mut omitted: Vec<&'a DeliveryItem> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for item in items {
+        if show.len() >= limit {
+            break;
+        }
+        if !seen_ids.insert(item.id.clone()) {
+            continue;
+        }
+        if let Some(scope) = scope {
+            let key = delivery_key(&item.id, &item.content);
+            if ledger.is_delivered(scope, &key) {
+                omitted.push(item);
+                continue;
+            }
+            keys.push(key);
+            show.push(item);
+        } else {
+            show.push(item);
+        }
+    }
+
+    OnceOnlyPlan { show, omitted, keys }
+}
+
 /// A pending request's keys (a call the guard may still deny) do not keep
 /// other requests from sending them until the caller settles it, or at the
 /// latest this long after it recorded them: a request that left a rule out
@@ -752,5 +804,127 @@ mod tests {
         assert!(!l.is_delivered(&s, "r#b"));
         l.settle(&s, "edit");
         assert!(l.is_delivered(&s, "r#b"));
+    }
+
+    #[test]
+    fn plan_once_keeps_input_order_backfills_and_names_only_omitted() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let items = vec![
+            DeliveryItem {
+                id: "a".into(),
+                content: "ca".into(),
+            },
+            DeliveryItem {
+                id: "b".into(),
+                content: "cb".into(),
+            },
+            DeliveryItem {
+                id: "c".into(),
+                content: "cc".into(),
+            },
+            DeliveryItem {
+                id: "d".into(),
+                content: "cd".into(),
+            },
+        ];
+        l.mark_delivered(&s, &[delivery_key("a", "ca"), delivery_key("b", "cb")]);
+        let plan = plan_once(&l, Some(&s), &items, 3);
+        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
+        let omitted_ids: Vec<&str> = plan.omitted.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(show_ids, ["c", "d"]);
+        assert_eq!(omitted_ids, ["a", "b"]);
+        let expected_keys: Vec<String> = plan
+            .show
+            .iter()
+            .map(|i| delivery_key(&i.id, &i.content))
+            .collect();
+        assert_eq!(plan.keys, expected_keys);
+        // fourth item beyond limit is neither shown nor omitted
+        let plan2 = plan_once(&l, Some(&s), &items, 1);
+        let show2: Vec<&str> = plan2.show.iter().map(|i| i.id.as_str()).collect();
+        let omitted2: Vec<&str> = plan2.omitted.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(show2, ["c"]);
+        assert_eq!(omitted2, ["a", "b"]);
+        assert!(!show2.contains(&"d"));
+        assert!(!omitted2.contains(&"d"));
+    }
+
+    #[test]
+    fn plan_once_shows_a_duplicate_id_once() {
+        let (l, s) = (DeliveredLedger::new(8), scope("s1", None));
+        let items = vec![
+            DeliveryItem {
+                id: "a".into(),
+                content: "ca".into(),
+            },
+            DeliveryItem {
+                id: "a".into(),
+                content: "ca".into(),
+            },
+        ];
+        let plan = plan_once(&l, Some(&s), &items, 5);
+        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(show_ids, ["a"]);
+    }
+
+    #[test]
+    fn plan_once_is_stateless_without_a_scope() {
+        let l = DeliveredLedger::new(8);
+        let items = vec![
+            DeliveryItem {
+                id: "a".into(),
+                content: "ca".into(),
+            },
+            DeliveryItem {
+                id: "b".into(),
+                content: "cb".into(),
+            },
+            DeliveryItem {
+                id: "c".into(),
+                content: "cc".into(),
+            },
+        ];
+        let plan = plan_once(&l, None, &items, 2);
+        let show_ids: Vec<&str> = plan.show.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(show_ids, ["a", "b"]);
+        assert!(plan.omitted.is_empty());
+        assert!(plan.keys.is_empty());
+        assert!(!l.is_delivered(&scope("s1", None), &delivery_key("a", "ca")));
+        assert!(!l.is_delivered(&scope("s1", None), &delivery_key("b", "cb")));
+    }
+
+    #[test]
+    fn plan_once_scopes_by_session_agent_and_namespace() {
+        let l = DeliveredLedger::new(8);
+        let s = scope("s1", None);
+        let items = vec![DeliveryItem {
+            id: "a".into(),
+            content: "ca".into(),
+        }];
+        l.mark_delivered(&s, &[delivery_key("a", "ca")]);
+        let plan_same = plan_once(&l, Some(&s), &items, 5);
+        assert!(plan_same.show.is_empty());
+        assert_eq!(plan_same.omitted.len(), 1);
+
+        let plan_sibling_session = plan_once(&l, Some(&scope("s2", None)), &items, 5);
+        let show_sibling: Vec<&str> = plan_sibling_session
+            .show
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(show_sibling, ["a"]);
+
+        let plan_sibling_agent = plan_once(&l, Some(&scope("s1", Some("agent2"))), &items, 5);
+        let show_agent: Vec<&str> = plan_sibling_agent
+            .show
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(show_agent, ["a"]);
+
+        let other_ns = SessionScope::new("other", "s1", None);
+        let plan_other_ns = plan_once(&l, Some(&other_ns), &items, 5);
+        let show_ns: Vec<&str> = plan_other_ns.show.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(show_ns, ["a"]);
     }
 }
