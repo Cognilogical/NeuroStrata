@@ -10883,6 +10883,33 @@ describe('file reads arrive whole; only an exact repeat is shortened', () => {
       assert.equal(await deliver(scope), RAW)
     }))
 
+  it('stays whole when the session start could not clear the record', () =>
+    withScope(async (scope, root) => {
+      await deliver(scope)
+      // A folder in the lock's place makes every write fail at once.
+      const lock = join(root, '.NeuroStrata/active_session.json.lock')
+      const cycle = await runWorkingSetContextCycle(scope)
+      mkdirSync(lock)
+      await workingSetInjection(scope, cycle, { sessionStart: true })
+      rmSync(lock, { recursive: true })
+      assert.equal(await deliver(scope), RAW)
+      assert.ok((await deliver(scope)).includes(ALREADY_SENT))
+      assert.deepEqual(readdirSync(join(root, '.NeuroStrata')), [
+        'active_session.json'
+      ])
+    }))
+
+  it('keeps no record for a session whose file another session took over', () =>
+    withScope(async (scope) => {
+      const other = { ...scope, sessionId: 'session-other' }
+      await deliver(scope)
+      const stale = await loadWorkingSet(scope)
+      assert.equal(await deliver(other), RAW)
+      await persistWorkingSet(scope, stale)
+      assert.equal(await deliver(scope), RAW)
+      assert.equal(await deliver(other), RAW)
+    }))
+
   /** The OpenCode hooks of one plugin process. */
   const openCode = async (root) => {
     const hooks = {}

@@ -979,7 +979,9 @@ valid stub fits, the output stays unchanged and no digest is committed.
 session start (startup, resume, clear, compaction), at PreCompact and session
 end, and in OpenCode when the plugin process first sees a session, when the
 message list did not grow since the last model request, and when the folded part
-of the history changes.
+of the history changes. If the session file cannot be written at that moment, an
+empty `.NeuroStrata/reads-reset-<12hex of session id>` file makes the session's
+next read clear the record first.
 
 ### 10.3 Recall Blocks
 
@@ -1515,8 +1517,7 @@ The core suite verifies:
 - rendered UTF-8 frame length never exceeds `4096`;
 - unchanged fingerprints cause no event mutation or hook context;
 - changed fingerprints replace exactly one mutable prior frame;
-- a small first read records duplicate history while staying inline; its next
-  read produces a deterministic stub;
+- a small read is recorded and stays whole, also when it is repeated;
 - a first read is whole at any size, and an exact repeat produces a deterministic stub;
 - mutating output, errors, unknown shapes, and non-text parts remain unchanged;
 - corrupt state, scope mismatch, missing session ID, and write failure never

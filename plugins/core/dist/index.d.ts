@@ -700,8 +700,9 @@ export declare function dehydrateRepeatedReadOutput(scopeInput: WorkingSetScope,
 }>;
 /**
  * Forget which read results a session got: its context was started over or
- * cut, so it may no longer hold them. False when the record could not be
- * cleared.
+ * cut, so it may no longer hold them. When the session file cannot be
+ * written, a marker makes the session's next read clear the record instead.
+ * False when neither could be written.
  */
 export declare function forgetDeliveredReads(projectRoot: string, sessionId: string): boolean;
 /** Render one bounded, marker-safe frame; state nodes are never demoted here. */
