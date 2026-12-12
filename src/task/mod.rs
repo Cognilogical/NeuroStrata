@@ -2240,8 +2240,9 @@ const RULINGS_ALREADY_DELIVERED_NOTE: &str = "Rulings in related_rulings_already
 
 /// Leaves out of a task_get `reply` each related ruling the session's context
 /// already holds, names them in `related_rulings_already_delivered`
-/// (`{task_id, task_status, at}`), and returns the ledger keys to record once the reply is
-/// built. A ruling counts as held by the note text the agent reads.
+/// (`{task_id, title, task_status, at}`; current title and task_status refreshed
+/// each time), and returns the ledger keys to record once the reply is built. A
+/// ruling counts as held by the note text the agent reads.
 fn leave_out_delivered_rulings(
     reply: &mut Value,
     ledger: &crate::context::delivered::DeliveredLedger,
@@ -2274,8 +2275,15 @@ fn leave_out_delivered_rulings(
         reply["related_rulings"] = sent.into_iter().map(|(r, _)| r.clone()).collect();
         reply["related_rulings_already_delivered"] = left_out
             .into_iter()
-            // The status is sent each time: it can change after the ruling was.
-            .map(|(r, _)| json!({ "task_id": r["task_id"], "task_status": r["task_status"], "at": r["at"] }))
+            // Title and status are sent each time: both can change after the ruling was.
+            .map(|(r, _)| {
+                json!({
+                    "task_id": r["task_id"],
+                    "title": r["title"],
+                    "task_status": r["task_status"],
+                    "at": r["at"]
+                })
+            })
             .collect();
         reply["related_rulings_already_delivered_note"] = json!(RULINGS_ALREADY_DELIVERED_NOTE);
     }
@@ -19943,6 +19951,103 @@ exit 0
         let args = json!({ "id": b, "namespace": "MyProj", "session_id": "s1" });
         task_get_with_delivery(args, clearing, &ledger).await;
         assert_eq!(ruling_notes(&read(main).await).len(), 2);
+    }
+
+    /// A ruling omitted as already-delivered refreshes its current title/status in
+    /// the marker but does not resend the note (delivery key is unchanged).
+    #[tokio::test]
+    async fn task_get_refreshes_delivered_ruling_marker_title_without_resending() {
+        let store = store_with_namespace("MyProj").await;
+        let label = json!({ "labels": ["y"] });
+        let a = create_related_task(&store, "original title", label.clone()).await;
+        let b = create_related_task(&store, "reader", label).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = crate::context::delivered::SessionScope::new("MyProj", "s1", None);
+        ledger.begin_session_epoch(&scope, crate::context::delivered::EpochStart::Startup);
+        let read = |ledger: crate::context::delivered::DeliveredLedger,
+                    store: Arc<dyn VectorStore>| {
+            let b = b.clone();
+            async move {
+                let reply = task_get_with_delivery(
+                    json!({ "id": b, "namespace": "MyProj", "session_id": "s1" }),
+                    store,
+                    &ledger,
+                )
+                .await;
+                serde_json::from_str::<Value>(&reply).expect(&reply)
+            }
+        };
+
+        // First delivery: full ruling present.
+        let first = read(ledger.clone(), store.clone()).await;
+        assert_eq!(ruling_notes(&first), [SLOW_CI_RULING], "{first}");
+        assert_eq!(
+            first["related_rulings"][0]["title"],
+            json!("original title")
+        );
+        assert!(
+            first.get("related_rulings_already_delivered").is_none(),
+            "{first}"
+        );
+
+        // Rename source task (rename surface); delivery key must not change.
+        let rename = handle_task_update(
+            json!({
+                "id": a,
+                "namespace": "MyProj",
+                "title": "renamed title",
+                "session_id": "ses_a"
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!rename.starts_with("ERROR"), "{rename}");
+
+        // Same context: ruling is omitted (not resent) but marker carries current title.
+        let again = read(ledger.clone(), store.clone()).await;
+        assert!(
+            ruling_notes(&again).is_empty(),
+            "note must not be resent: {again}"
+        );
+        let held = &again["related_rulings_already_delivered"];
+        assert_eq!(held[0]["task_id"], json!(a), "{again}");
+        assert_eq!(held[0]["title"], json!("renamed title"), "{again}");
+        assert_eq!(held[0]["task_status"], json!("open"), "{again}");
+        assert!(held[0]["at"].is_string(), "{again}");
+        let note = again["related_rulings_already_delivered_note"].as_str();
+        assert!(note.unwrap().contains("include_history: true"), "{again}");
+    }
+
+    /// A non-repeated ruling (new context) is delivered in full, including title.
+    #[tokio::test]
+    async fn task_get_delivers_non_repeated_ruling_with_title() {
+        let store = store_with_namespace("MyProj").await;
+        let label = json!({ "labels": ["y"] });
+        let a = create_related_task(&store, "titled ruling source", label.clone()).await;
+        let b = create_related_task(&store, "reader", label).await;
+        add_dated_note(&store, &a, SLOW_CI_RULING, 1).await;
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        // No session scope recorded for this session => nothing omitted.
+        let reply: Value = serde_json::from_str(
+            &task_get_with_delivery(
+                json!({ "id": b, "namespace": "MyProj", "session_id": "fresh" }),
+                store,
+                &ledger,
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(ruling_notes(&reply), [SLOW_CI_RULING], "{reply}");
+        assert_eq!(
+            reply["related_rulings"][0]["title"],
+            json!("titled ruling source")
+        );
+        assert!(
+            reply.get("related_rulings_already_delivered").is_none(),
+            "{reply}"
+        );
     }
 
     async fn create_related_task(
