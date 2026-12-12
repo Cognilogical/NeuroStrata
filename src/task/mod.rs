@@ -5520,6 +5520,16 @@ const ALREADY_DELIVERED_NOTE: &str = "Memories in already_delivered were sent ea
 /// A row counts as held when the same row was sent: a short one by every
 /// field it shows, a full one (`include_metadata: true`) by its metadata too,
 /// so a short row sent earlier does not hold it back.
+#[cfg(test)]
+pub(crate) static TASK_DELIVERY_AFTER_PLAN_HOOK: std::sync::Mutex<
+    Option<Box<dyn FnOnce() + Send>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_task_delivery_after_plan_hook(f: impl FnOnce() + Send + 'static) {
+    *TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap() = Some(Box::new(f));
+}
+
 fn leave_out_delivered(
     context: &mut Value,
     full_rows: bool,
@@ -6617,10 +6627,24 @@ pub async fn task_create_with_delivery(
                 );
             }
             let full_rows = wants_metadata(&args);
+            let full_context_snapshot = hits_json.clone();
             let keys = reply_scope.as_ref().map(|rc| {
                 leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope)
             });
-            let hits_json = if full_rows {
+            #[cfg(test)]
+            if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
+                hook();
+            }
+            let stale_epoch = reply_scope
+                .as_ref()
+                .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+            let hits_for_reply = if stale_epoch {
+                if full_rows {
+                    full_context_snapshot.clone()
+                } else {
+                    trimmed_graph_context(&full_context_snapshot)
+                }
+            } else if full_rows {
                 hits_json
             } else {
                 trimmed_graph_context(&hits_json)
@@ -6629,12 +6653,20 @@ pub async fn task_create_with_delivery(
                 "id": id,
                 "namespace": namespace,
                 "task": task_summary(&id, &payload, false),
-                "auto_retrieved_context": hits_json,
+                "auto_retrieved_context": hits_for_reply,
                 "subagent_prompt_injection": subagent_prompt,
                 "redactions": redactions_json(&redactions),
             }));
-            if let Some((rc, keys)) = reply_scope.zip(keys) {
-                delivered.record(&rc.scope, Some(rc.epoch), rc.request.as_deref(), rc.pending, &keys);
+            if !stale_epoch {
+                if let Some((rc, keys)) = reply_scope.zip(keys) {
+                    delivered.record(
+                        &rc.scope,
+                        Some(rc.epoch),
+                        rc.request.as_deref(),
+                        rc.pending,
+                        &keys,
+                    );
+                }
             }
             reply
         }
@@ -7853,6 +7885,29 @@ pub async fn task_claim_with_delivery(
             dirty_tree_hash: binding.dirty_tree_hash,
         });
     }
+    let full_rows = wants_metadata(&args);
+    let full_context_snapshot = hits_json.clone();
+    let keys = reply_scope.as_ref().map(|rc| {
+        leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope)
+    });
+    #[cfg(test)]
+    if let Some(hook) = TASK_DELIVERY_AFTER_PLAN_HOOK.lock().unwrap().take() {
+        hook();
+    }
+    let stale_epoch = reply_scope
+        .as_ref()
+        .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    let hits_for_reply = if stale_epoch {
+        if full_rows {
+            full_context_snapshot.clone()
+        } else {
+            trimmed_graph_context(&full_context_snapshot)
+        }
+    } else if full_rows {
+        hits_json
+    } else {
+        trimmed_graph_context(&hits_json)
+    };
     // A fresh claim is the crash-recovery read: it carries the whole history.
     let mut reply = json!({
         "id": id,
@@ -7862,7 +7917,7 @@ pub async fn task_claim_with_delivery(
         "transition": { "from": from.as_str(), "to": "in_progress" },
         "task": task_summary(&id, &task.payload, true),
         "claim": claim::view_of(task.payload.metadata.get("task"), now),
-        "auto_retrieved_context": null,
+        "auto_retrieved_context": hits_for_reply,
         "subagent_prompt_injection": subagent_prompt,
     });
     drop(_claim_guard);
@@ -7876,19 +7931,17 @@ pub async fn task_claim_with_delivery(
     }
     // No await from here on: the turn covers planning and recording.
     let _turn = delivered.reply_turn();
-    let full_rows = wants_metadata(&args);
-    let keys = reply_scope.as_ref().map(|rc| {
-        leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope)
-    });
-    let hits_json = if full_rows {
-        hits_json
-    } else {
-        trimmed_graph_context(&hits_json)
-    };
-    reply["auto_retrieved_context"] = hits_json;
     let reply = encode(&reply);
-    if let Some((rc, keys)) = reply_scope.zip(keys) {
-        delivered.record(&rc.scope, Some(rc.epoch), rc.request.as_deref(), rc.pending, &keys);
+    if !stale_epoch {
+        if let Some((rc, keys)) = reply_scope.zip(keys) {
+            delivered.record(
+                &rc.scope,
+                Some(rc.epoch),
+                rc.request.as_deref(),
+                rc.pending,
+                &keys,
+            );
+        }
     }
     reply
 }
@@ -30933,6 +30986,61 @@ exit 0
     }
 
     const BOTH: [&str; 2] = ["fact-1", "rule-1"];
+
+    #[tokio::test]
+    async fn task_create_restores_full_context_when_epoch_changes_before_finalize() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        let main = json!({"session_id": "s1"});
+        let created = once_call(&store, &ledger, None, main.clone()).await;
+        assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
+
+        // Next create would omit the held rows; a mid-reply epoch change must
+        // restore the full context and record nothing for the stale epoch.
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_after_plan_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let stale = once_call(&store, &ledger, None, main.clone()).await;
+        let (sent, held) = sent_and_held(&stale);
+        assert_eq!(sent, BOTH.to_vec(), "full context restored");
+        assert!(held.is_empty(), "no already_delivered on stale epoch");
+        // New epoch means nothing is delivered for this scope now; the stale
+        // reply must not have recorded into the new epoch either.
+        assert!(!ledger.is_delivered(&scope, "fact-1#bogus"));
+        // A fresh call in the new epoch should deliver again.
+        let fresh = once_call(&store, &ledger, None, main).await;
+        assert_eq!(sent_and_held(&fresh), (BOTH.to_vec(), vec![]));
+    }
+
+    #[tokio::test]
+    async fn task_claim_restores_full_context_when_epoch_changes_before_finalize() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        let main = json!({"session_id": "s1"});
+        let created = once_call(&store, &ledger, None, main.clone()).await;
+        let task_id = created["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("create reply missing id: {created}"))
+            .to_string();
+        assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
+
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_after_plan_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let stale = once_call(&store, &ledger, Some(&task_id), main.clone()).await;
+        let (sent, held) = sent_and_held(&stale);
+        assert_eq!(sent, BOTH.to_vec(), "full context restored");
+        assert!(held.is_empty(), "no already_delivered on stale epoch");
+
+        let fresh = once_call(&store, &ledger, Some(&task_id), main).await;
+        assert_eq!(sent_and_held(&fresh), (BOTH.to_vec(), vec![]));
+    }
 
     #[tokio::test]
     async fn a_claim_leaves_out_what_the_create_sent() {
