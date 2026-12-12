@@ -29804,8 +29804,8 @@ exit 0
             "prompt references M1: {prompt}"
         );
 
-        // Over the size target the bridges and the project background go too;
-        // the rule row stays.
+        // Over the size target the code rows go, then the bridges, then the
+        // project background; the rule row stays.
         let seed = |id: &str, kind: &str, content: String, metadata: Value| {
             let (store, id) = (store.clone(), id.to_string());
             let row = MemoryPayload {
@@ -29838,19 +29838,46 @@ exit 0
         )
         .await;
         let background = "### Project Thesis & Domain Expertise";
+        let code_row = "  - [code_ast] `";
+        let pinned = json!({"pinned": true});
+        seed("golden", "rule", "g".repeat(10), pinned.clone()).await;
         let (_ctx, prompt) =
             build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
-        assert!(prompt.contains(TASK_BLOCK_BRIDGES_HEADER), "{prompt}");
-        assert!(prompt.contains(background), "{prompt}");
+        for part in [code_row, TASK_BLOCK_BRIDGES_HEADER, background] {
+            assert!(prompt.contains(part), "{prompt}");
+        }
+        let size = prompt.chars().count();
+        assert!(size < 3500, "{prompt}");
+        let code: usize = prompt
+            .lines()
+            .filter(|line| line.starts_with(code_row))
+            .map(|line| line.chars().count() + 1)
+            .sum();
 
-        let pinned = json!({"pinned": true});
-        seed("golden", "rule", "g".repeat(4000), pinned).await;
-        let (ctx, prompt) =
-            build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
-        assert!(!prompt.contains(TASK_BLOCK_BRIDGES_HEADER), "{prompt}");
-        assert!(!prompt.contains(background), "{prompt}");
-        assert!(prompt.contains(&"g".repeat(4000)), "{prompt}");
-        assert!(prompt.contains("- [rule] `mem-rule-m1`"), "{prompt}");
+        // The rule length at which the block without code rows just fits.
+        let fits = 10 + 3500 - (size - code);
+        let mut ctx = Value::Null;
+        for (len, bridges_stay, background_stays) in [
+            (fits, true, true),
+            (fits + 1, false, true),
+            (4000, false, false),
+        ] {
+            seed("golden", "rule", "g".repeat(len), pinned.clone()).await;
+            let (built, prompt) =
+                build_task_graph_context(&store, "probe", "task-1", &[0.0f32; 4], &payload).await;
+            assert!(!prompt.contains(code_row), "{prompt}");
+            assert_eq!(
+                (
+                    prompt.contains(TASK_BLOCK_BRIDGES_HEADER),
+                    prompt.contains(background)
+                ),
+                (bridges_stay, background_stays),
+                "rule of {len} chars: {prompt}"
+            );
+            assert!(prompt.contains(&"g".repeat(len)), "{prompt}");
+            assert!(prompt.contains("- [rule] `mem-rule-m1`"), "{prompt}");
+            ctx = built;
+        }
         assert!(!ctx["conceptual_bridges"].as_array().unwrap().is_empty());
         assert!(!ctx["project_thesis"].is_null(), "{ctx}");
     }
