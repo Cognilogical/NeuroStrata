@@ -1006,9 +1006,10 @@ export declare function resetSessionEpoch(sessionId: string | null | undefined):
 export declare function resetAllSessionEpochs(): void;
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root; when an active task exists and its baseline has not
- * been injected this epoch, injects `[NeuroStrata Active Context] ...` once.
- * Same-epoch repeat calls leave the event untouched.
+ * from the project root. An event with `system` and `messages` lists (OpenCode)
+ * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
+ * call, because the host rebuilds both lists for each model call. Any other
+ * event gets the frame only when it changed.
  */
 export declare function sessionContextHandler(event: any, config: ResolvedConfig): Promise<void>;
 /** `session.hook("prompt")` handler: activate anchors before the model call. */

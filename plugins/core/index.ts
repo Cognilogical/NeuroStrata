@@ -5952,7 +5952,7 @@ export function upsertWorkingSetSystemPrefix(
   if (!Array.isArray(system)) return false
   let index = -1
   for (let i = 0; i < system.length; i++) {
-    if (wsPartText(system[i]).includes(marker)) {
+    if (wsPartText(system[i]).startsWith(marker)) {
       index = i
       break
     }
@@ -5978,7 +5978,13 @@ export function upsertWorkingSetMessageTailDelta(
   if (!Array.isArray(messages)) return false
   let index = -1
   for (let i = 0; i < messages.length; i++) {
-    if (wsMessageText(messages[i]).includes(WORKING_SET_FRAME_OPEN)) {
+    // Only a message that is nothing but a frame: one that quotes a frame is
+    // the user's or the agent's own text.
+    const text = wsMessageText(messages[i])
+    if (
+      text.startsWith(WORKING_SET_FRAME_OPEN) &&
+      text.trimEnd().endsWith(WORKING_SET_FRAME_CLOSE)
+    ) {
       index = i
       break
     }
@@ -8921,9 +8927,10 @@ export function resetAllSessionEpochs(): void {
 
 /**
  * `session.hook("context")` handler. Reads `.NeuroStrata/active_session.json`
- * from the project root; when an active task exists and its baseline has not
- * been injected this epoch, injects `[NeuroStrata Active Context] ...` once.
- * Same-epoch repeat calls leave the event untouched.
+ * from the project root. An event with `system` and `messages` lists (OpenCode)
+ * gets the Golden Rules and the `[NeuroStrata Active Context]` frame on every
+ * call, because the host rebuilds both lists for each model call. Any other
+ * event gets the frame only when it changed.
  */
 export async function sessionContextHandler(
   event: any,
@@ -8949,17 +8956,24 @@ export async function sessionContextHandler(
 
   try {
     const cycle = await runWorkingSetContextCycle(scope)
-    if (!cycle.changed) return
     if (Array.isArray(event.system) && Array.isArray(event.messages)) {
+      // OpenCode builds both lists anew for each model call, so the rules and
+      // the frame go into every call. An unchanged call folds no messages.
       const state = await loadWorkingSet(scope)
       const tier0 = renderWorkingSetTier0Prefix(state, active)
       const delta = renderWorkingSetDeltaFrame(state, active, {
         omitImmortalRules: true
       })
       upsertWorkingSetSystemPrefix(event.system, tier0.text)
-      event.messages = projectWorkingSetMessages(event.messages, state).messages
+      if (cycle.changed)
+        event.messages = projectWorkingSetMessages(
+          event.messages,
+          state
+        ).messages
       upsertWorkingSetMessageTailDelta(event.messages, delta.text)
+      if (!cycle.changed) return
     } else {
+      if (!cycle.changed) return
       if (
         !Array.isArray(event.context) &&
         typeof event.content !== 'string' &&
@@ -9852,8 +9866,8 @@ export async function initialize(ctx: any): Promise<void> {
   await registerHook('execute.after', executeAfterHandler)
   await registerHook('execute.before', executeBeforeHandler)
 
-  // OpenCode V2 session hooks: context injects the active-task baseline once per
-  // epoch; compaction bumps the epoch so the next context hook re-injects it.
+  // OpenCode V2 session hooks: context adds the rules and the frame to every
+  // model call; compaction starts a new epoch.
   if (typeof ctx?.session?.hook === 'function') {
     ctx.session.hook('context', (event: any) =>
       sessionContextHandler(event, config)

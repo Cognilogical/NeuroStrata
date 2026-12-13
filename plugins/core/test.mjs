@@ -10439,6 +10439,67 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
+  it('gives OpenCode the rules and the frame on every model call', async () => {
+    const root = canonicalTempDir('ns-core-ws-opencode-every-call-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope), {
+        golden_rules: ['keep this rule in view']
+      })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      // OpenCode builds both lists anew for each call: nothing a plugin added
+      // to the call before is still there.
+      const call = async (history) => {
+        const event = {
+          sessionID: scope.sessionId,
+          system: [{ type: 'text', text: 'host system' }],
+          messages: history.map((text) => OpenCodeMessage.user(text))
+        }
+        await sessionContextHandler(event, config)
+        return event
+      }
+      const texts = (parts) => parts.map((part) => part.text)
+      const messageTexts = (event) =>
+        event.messages.map((message) => message.content[0].text)
+
+      const first = await call(['one'])
+      assert.equal(first.system.length, 2)
+      assert.ok(first.system[1].text.includes('keep this rule in view'))
+
+      // Nothing changed: the same rules and frame again, once each.
+      const second = await call(['one', 'two'])
+      assert.deepEqual(texts(second.system), texts(first.system))
+      assert.deepEqual(messageTexts(second), [
+        'one',
+        'two',
+        messageTexts(first)[1]
+      ])
+      assertOpenCodeMessages(second.messages)
+
+      // A long unchanged call keeps its whole history.
+      const history = Array.from({ length: 30 }, (_, i) => `message ${i}`)
+      const long = await call(history)
+      assert.deepEqual(texts(long.system), texts(first.system))
+      assert.deepEqual(messageTexts(long).slice(0, -1), history)
+
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.golden_rules = ['the rule was replaced']
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+      for (const event of [await call(['one']), await call(['one'])]) {
+        assert.equal(event.system.length, 2)
+        assert.ok(event.system[1].text.includes('the rule was replaced'))
+        assert.ok(!event.system[1].text.includes('keep this rule in view'))
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
   it('folds old OpenCode v2 messages into messages of the same shape', async () => {
     const root = canonicalTempDir('ns-core-ws-opencode-fold-')
     try {
@@ -12456,6 +12517,26 @@ describe('Task 5: quantized stride window projection', () => {
     assert.equal(messages.length, 2)
     assert.equal(core.upsertWorkingSetMessageTailDelta(messages, delta), false)
     assert.equal(messages.length, 2)
+  })
+
+  it('leaves host text that quotes a NeuroStrata block alone', async () => {
+    const core = await import('./dist/index.js')
+    const tier0 =
+      '[NeuroStrata Golden Rules — IMMORTAL PREFIX]\n[NeuroStrata End Immortal Prefix]\n'
+    const delta = `${WORKING_SET_FRAME_OPEN} delta\n${WORKING_SET_FRAME_CLOSE}\n`
+    const quotedRules = { type: 'text', text: `AGENTS.md says: ${tier0}` }
+    const system = [quotedRules]
+    core.upsertWorkingSetSystemPrefix(system, tier0)
+    assert.deepEqual(system, [quotedRules, { type: 'text', text: tier0 }])
+    const before = { role: 'user', content: `what is this? ${delta}` }
+    const after = { role: 'user', content: `${delta}what is this?` }
+    const messages = [before, after]
+    core.upsertWorkingSetMessageTailDelta(messages, delta)
+    assert.deepEqual(messages, [
+      before,
+      after,
+      { role: 'user', content: delta }
+    ])
   })
 })
 

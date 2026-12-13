@@ -1109,7 +1109,9 @@ in-memory last-injected fingerprint map keyed by project ID, namespace, session,
 and epoch. `last_injected_fingerprint` persists the same fact across processes.
 
 When `event` carries `Array.isArray(event.system)` and
-`Array.isArray(event.messages)` (OpenCode V2 `SessionContextHook`):
+`Array.isArray(event.messages)` (OpenCode V2 `SessionContextHook`), the host has
+built both lists anew for this model call. Steps 1 and 3 therefore run on every
+call; step 2 runs only when the frame fingerprint changed:
 
 1. **Tier 0 System Prefix**: `upsertWorkingSetSystemPrefix(event.system, tier0.text)`
    replaces any existing `[NeuroStrata Golden Rules — IMMORTAL PREFIX]` part in
