@@ -473,13 +473,20 @@ try {
     # max macro from windows.h breaks it (C2589). CI sets the same flag. Keep
     # the value exactly '-DNOMINMAX' when the caller has no flags: the cc crate
     # rebuilds the C++ whenever CXXFLAGS changes.
-    if ($env:CXXFLAGS -notmatch '(^|\s)[-/]DNOMINMAX(=|\s|$)') {
+    if ($env:CXXFLAGS -cnotmatch '(^|\s)[-/]DNOMINMAX(=|\s|$)') {
         $env:CXXFLAGS = "$env:CXXFLAGS -DNOMINMAX".Trim()
     }
     & $cargo --config "build.rustc-wrapper=''" @cargoArgList
     $exitCode = $LASTEXITCODE
 } finally {
-    foreach ($v in $savedEnvironment) { [Environment]::SetEnvironmentVariable($v.Name, $v.Value) }
+    # Remove what was unset: PowerShell 7.5+ would store $null as an empty variable.
+    foreach ($v in $savedEnvironment) {
+        if ($null -eq $v.Value) {
+            Remove-Item "Env:$($v.Name)" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($v.Name, $v.Value)
+        }
+    }
     Pop-Location
 }
 
