@@ -457,8 +457,8 @@ Step ('cargo ' + ($cargoArgList -join ' '))
 Write-Host '    A cold build compiles lbug''s C++ engine from source. Expect several minutes.' -ForegroundColor DarkGray
 Write-Host ''
 
-# Removed for the build only; restored after so the caller's shell keeps them.
-$savedWrappers = 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER' |
+# Changed for the build only; restored after so the caller's shell keeps them.
+$savedEnvironment = 'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'CXXFLAGS' |
     ForEach-Object { @{ Name = $_; Value = [Environment]::GetEnvironmentVariable($_) } }
 Push-Location $repoRoot
 try {
@@ -468,10 +468,18 @@ try {
     # so Cargo would fall back to the wrapper in the config file. An inherited
     # RUSTC_WRAPPER still outranks --config, so remove it first.
     Remove-Item Env:RUSTC_WRAPPER, Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction SilentlyContinue
+
+    # lbug 0.23.1's lbug_rs.cpp calls numeric_limits<uint64_t>::max(), and the
+    # max macro from windows.h breaks it (C2589). CI sets the same flag. Keep
+    # the value exactly '-DNOMINMAX' when the caller has no flags: the cc crate
+    # rebuilds the C++ whenever CXXFLAGS changes.
+    if ($env:CXXFLAGS -notmatch '(^|\s)[-/]DNOMINMAX(=|\s|$)') {
+        $env:CXXFLAGS = "$env:CXXFLAGS -DNOMINMAX".Trim()
+    }
     & $cargo --config "build.rustc-wrapper=''" @cargoArgList
     $exitCode = $LASTEXITCODE
 } finally {
-    foreach ($w in $savedWrappers) { [Environment]::SetEnvironmentVariable($w.Name, $w.Value) }
+    foreach ($v in $savedEnvironment) { [Environment]::SetEnvironmentVariable($v.Name, $v.Value) }
     Pop-Location
 }
 
