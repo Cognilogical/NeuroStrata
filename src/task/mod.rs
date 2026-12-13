@@ -8159,13 +8159,19 @@ pub(crate) async fn claim_into(
             };
             // The history records who took the claim and why.
             if decision == KernelClaimDecision::ExplicitTakeover {
-                claim::end_claim(
+                let outcome = claim::end_claim(
                     &mut c,
                     claim::EndReason::TakenOver,
                     &at,
                     Some(holder.clone()),
                     takeover.map(|t| t.reason.to_string()),
                 );
+                if outcome == claim::EndOutcome::Suppressed {
+                    tracing::debug!(
+                        task = %task.id,
+                        "takeover end suppressed by cycle guard; reconciled claim kept"
+                    );
+                }
             }
             claim::replace_holder(&mut c, holder, &at, reason);
             c.legacy = false;

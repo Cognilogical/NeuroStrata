@@ -953,7 +953,14 @@ async fn note_session_tasks(
             // A claim read from the old fields becomes a claim object here,
             // so its end is recorded where the next session reads it.
             held.legacy = false;
-            claim::end_claim(&mut held, EndReason::SessionEnded, &at, None, None);
+            let outcome = claim::end_claim(&mut held, EndReason::SessionEnded, &at, None, None);
+            if outcome == claim::EndOutcome::Suppressed {
+                tracing::debug!(
+                    session,
+                    task = %task.id,
+                    "handoff end suppressed by cycle guard; existing end kept"
+                );
+            }
             claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
         }
         keep_legacy_lease(&task, &mut noted);
@@ -3885,7 +3892,7 @@ mod tests {
             corrupt_downgraded: false,
         };
         if let Some(at) = ended_at {
-            claim::end_claim(&mut c, EndReason::SessionEnded, &utc(at), None, None);
+            let _ = claim::end_claim(&mut c, EndReason::SessionEnded, &utc(at), None, None);
         }
         claim::write_claim(&mut task, &c, None);
         task.insert("history".into(), json!([{ "session": session, "at": utc(now - 5), "note": format!("handoff (end, {}): status in_progress.", utc(now - 5)) }]));

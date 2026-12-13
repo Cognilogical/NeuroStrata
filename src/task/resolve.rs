@@ -523,7 +523,7 @@ mod tests {
         if ended {
             let obj = row.payload.metadata["task"].as_object_mut().unwrap();
             let mut c = claim::read_claim(&Value::Object(obj.clone())).unwrap();
-            claim::end_claim(&mut c, claim::EndReason::SessionEnded, seen_at, None, None);
+            let _ = claim::end_claim(&mut c, claim::EndReason::SessionEnded, seen_at, None, None);
             claim::write_claim(obj, &c, None);
         }
         let vector = crate::guard::testkit::StubEmbedder
@@ -672,7 +672,7 @@ mod tests {
         let mut ended = claimed("task-old", "ses-a", None, "2026-01-01T00:00:00Z");
         let obj = ended.payload.metadata["task"].as_object_mut().unwrap();
         let mut c = claim::read_claim(&Value::Object(obj.clone())).unwrap();
-        claim::end_claim(
+        let _ = claim::end_claim(
             &mut c,
             claim::EndReason::SessionEnded,
             "2026-01-01T00:01:00Z",
