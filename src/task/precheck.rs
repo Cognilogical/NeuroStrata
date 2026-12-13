@@ -262,5 +262,12 @@ mod tests {
             normalize_and_precheck_namespace(store, "ns").await.is_ok(),
             "stable snapshot pair must pass after ABA is detected and retried"
         );
+        // Discriminating: old set-only code would accept on the first pair and
+        // leave 2 scripted snapshots unconsumed. Row-pinned snapshot must retry.
+        assert_eq!(
+            mock.active_generation_snapshot_seq_remaining(),
+            0,
+            "ABA pair must be rejected then retried (all 4 snapshots consumed)"
+        );
     }
 }

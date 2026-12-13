@@ -118,6 +118,15 @@ impl MockStore {
             .expect("mock store lock") = seq.into();
     }
 
+    /// Remaining scripted snapshot answers (0 means the full scripted ABA
+    /// sequence was consumed).
+    pub fn active_generation_snapshot_seq_remaining(&self) -> usize {
+        self.active_generation_snapshot_sequence
+            .lock()
+            .expect("mock store lock")
+            .len()
+    }
+
     /// The number of `list_namespaces` calls this store has served.
     pub fn list_namespaces_calls(&self) -> usize {
         self.list_namespaces_calls.load(Ordering::SeqCst)
