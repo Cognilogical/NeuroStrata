@@ -466,6 +466,12 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
                 emit_i64(&mut triples, "stale_after", i);
             } else if let Some(u) = sa.as_u64() {
                 triples.push(format!("ns:focus ns:stale_after \"{}\"^^xsd:integer .", u));
+            } else if let Some(n) = sa.as_f64() {
+                // Preserve finite f64 rather than silently dropping it (#731).
+                // Non-finite values are rejected by omitting projection (fail closed).
+                if n.is_finite() {
+                    emit_f64(&mut triples, "stale_after", n);
+                }
             }
         }
         if let Some(nd) = meta.get("not_definition") {
@@ -481,23 +487,26 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         if let Some(s) = meta.get("enforcement").and_then(|v| v.as_str()) {
             emit_str(&mut triples, "enforcement", s);
         }
-        // Presence, not usability: a present-but-unusable source must fail the
-        // non-blank check, never the required check. Projecting a placeholder
-        // keeps RuleShape's sh:minCount from misreading null, blank, or
-        // non-string sources as absent. Emit when the key is present (even if
-        // unusable) so W3C minCount distinguishes present-but-invalid from
-        // missing; the legacy check owns the non-blank/non-empty-object
-        // semantic.
+        // Provenance must be real, not fabricated (#707 D-P2-1 / #731).
+        // A present-but-unusable source (null/blank/wrong type/empty container)
+        // is omitted so W3C SHACL minCount rejects it; the legacy has_source
+        // check rejects it too. Non-empty object sources are preserved as their
+        // JSON representation (real provenance) rather than a placeholder.
         if let Some(src_val) = meta.get("source") {
-            let src = src_val
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "structured-source".to_string());
-            emit_str(&mut triples, "source", &src);
-        } else if crate::traits::has_source(&payload.metadata) {
-            emit_str(&mut triples, "source", "structured-source");
+            if let Some(s) = src_val.as_str().filter(|s| !s.trim().is_empty()) {
+                emit_str(&mut triples, "source", s);
+            } else if let Some(obj) = src_val.as_object() {
+                if !obj.is_empty() {
+                    let serialized = serde_json::to_string(src_val).unwrap_or_default();
+                    if !serialized.is_empty() {
+                        emit_str(&mut triples, "source", &serialized);
+                    }
+                }
+                // empty object: unusable provenance, omit (fail closed).
+            }
+            // null/blank string/number/bool/array: unusable provenance, omit.
         }
+        // missing source key: omit (fail closed). Never fabricate "structured-source".
         if let Some(i) = meta.get("performance_count").and_then(|v| v.as_i64()) {
             emit_i64(&mut triples, "performance_count", i);
         }
@@ -1423,10 +1432,8 @@ mod tests {
 
     #[test]
     fn rule_source_null_is_present_but_unusable() {
-        // A key that is PRESENT but null is not the same as an absent key:
-        // the absent case says "required", the present-but-unusable case says
-        // "must be non-blank". Which message comes back tells the caller
-        // whether to supply a source or to fix the one it already supplied.
+        // #707 D-P2-1: null source is unusable provenance and must be rejected.
+        // We must NOT fabricate a "structured-source" placeholder to satisfy W3C.
         let payload = MemoryPayload {
             content: "x".to_string(),
             user_id: "u".to_string(),
@@ -1436,17 +1443,19 @@ mod tests {
             location_lines: "".to_string(),
             metadata: serde_json::json!({ "source": null }),
         };
-        let v = validate_memory(&payload);
+        let ttl = project_memory_payload_to_turtle(&payload);
         assert!(
-            v.iter()
-                .any(|vi| vi.field == "metadata.source" && vi.why.contains("must be non-blank")),
-            "a null source is present but unusable: {:?}",
-            v
+            !ttl.contains("structured-source"),
+            "null source must not fabricate placeholder: {ttl}"
         );
         assert!(
-            !v.iter()
-                .any(|vi| vi.field == "metadata.source" && vi.why.contains("source is required")),
-            "a present source is not a missing source: {:?}",
+            !ttl.contains("ns:source"),
+            "null source must be omitted: {ttl}"
+        );
+        let v = validate_memory(&payload);
+        assert!(
+            v.iter().any(|vi| vi.field == "metadata.source"),
+            "a null source must be rejected: {:?}",
             v
         );
     }
@@ -1657,6 +1666,79 @@ ns:CriticalityShape a sh:NodeShape ;
         };
         let ttl = project_memory_payload_to_turtle(&fact);
         assert!(ttl.contains("ns:focus a ns:Fact"), "{ttl}");
+    }
+
+    #[test]
+    fn projection_does_not_fabricate_source_placeholder_for_unusable_source() {
+        // #707 D-P2-1: present-but-unusable provenance must not be projected as
+        // the fabricated "structured-source" placeholder; W3C SHACL must reject.
+        let blank = MemoryPayload {
+            content: "r".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({"source": "   "}),
+        };
+        let ttl = project_memory_payload_to_turtle(&blank);
+        assert!(
+            !ttl.contains("structured-source"),
+            "fabricated placeholder must not be emitted: {ttl}"
+        );
+        assert!(
+            !ttl.contains("ns:source"),
+            "unusable source must be omitted: {ttl}"
+        );
+        let v = validate_memory(&blank);
+        assert!(
+            v.iter().any(|x| x.field == "metadata.source"),
+            "blank source must be rejected: {v:?}"
+        );
+
+        let missing = MemoryPayload {
+            metadata: json!({"enforcement": "ENFORCED"}),
+            ..blank.clone()
+        };
+        let ttl_missing = project_memory_payload_to_turtle(&missing);
+        assert!(
+            !ttl_missing.contains("structured-source"),
+            "missing source must not fabricate placeholder: {ttl_missing}"
+        );
+        let v_missing = validate_memory(&missing);
+        assert!(
+            v_missing.iter().any(|x| x.field == "metadata.source"),
+            "missing source must be rejected: {v_missing:?}"
+        );
+    }
+
+    #[test]
+    fn projection_preserves_finite_stale_after_f64() {
+        // #731: f64 stale_after must not be silently dropped.
+        let payload = MemoryPayload {
+            content: "f".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({"stale_after": 1.5}),
+        };
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("ns:stale_after") && ttl.contains("1.5"),
+            "finite f64 stale_after must be projected: {ttl}"
+        );
+
+        let nan_payload = MemoryPayload {
+            metadata: json!({"stale_after": f64::NAN}),
+            ..payload
+        };
+        let ttl_nan = project_memory_payload_to_turtle(&nan_payload);
+        assert!(
+            !ttl_nan.contains("ns:stale_after"),
+            "non-finite stale_after must be omitted (fail closed): {ttl_nan}"
+        );
     }
 
     #[test]

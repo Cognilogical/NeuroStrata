@@ -2294,6 +2294,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn certified_closure_rejects_explicit_truncation_flag() {
+        // #718 P1-1 residual: consumer must fail closed on cert.truncated, not
+        // only on preflight cap errors.
+        let base = vec![
+            oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked("http://ex.org/A"),
+                oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
+                oxrdf::NamedNode::new_unchecked("http://ex.org/B"),
+            ),
+            oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked("http://ex.org/B"),
+                oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
+                oxrdf::NamedNode::new_unchecked("http://ex.org/C"),
+            ),
+        ];
+        // max_inferred_triples=0 forces truncation when any inference exists.
+        let err = certified_closure_with_limit(&base, "test/ns", 0).unwrap_err();
+        match err {
+            OntologyPlanError::Reasoning(msg) => {
+                assert!(
+                    msg.contains("truncated") || msg.contains("inferred triple count"),
+                    "must fail closed on truncation/cap: {msg}"
+                )
+            }
+            other => panic!("expected fail-closed truncation/cap rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn certified_closure_rejects_truncated_materialization() {
         // A functional-property group of 5,000 values would drive ~12.5M
         // prp-fp sameAs pairs inside the upstream reasoner. certified_closure
@@ -3224,6 +3253,37 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
             !v.iter()
                 .any(|x| x.why.contains("source is required for a rule")),
             "legacy source check must not fire for this payload: {v:?}"
+        );
+    }
+
+    #[test]
+    fn validate_strict_post_image_gates_on_custom_w3c_shape() {
+        // #707 P1-3: production-wiring test — custom shapes must gate the strict
+        // post-image path (the actual write gate), not only shacl_validate().
+        let mut idx = OntologyIndex::from_entries(Vec::new());
+        idx.load_shacl_shapes(
+            r#"
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix ns: <https://neurostrata.org/vocab#> .
+ns:CustomRuleDomainShape a sh:NodeShape ;
+    sh:targetClass ns:Rule ;
+    sh:property [ sh:path ns:domain ; sh:minCount 1 ; sh:message "custom domain required" ] .
+"#,
+        )
+        .expect("shapes load");
+        let payload = MemoryPayload {
+            content: "rule body".to_string(),
+            user_id: "u1".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
+        };
+        let v = idx.validate_strict_post_image(&payload);
+        assert!(
+            v.iter().any(|x| x.why.contains("custom domain required")),
+            "strict post-image (production gate) must reject custom-shape violation: {v:?}"
         );
     }
 
