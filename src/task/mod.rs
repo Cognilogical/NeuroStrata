@@ -32286,7 +32286,9 @@ exit 0
             .as_array()
             .expect("golden_rules array")
             .iter()
-            .map(|g| delivery_key(g["id"].as_str().unwrap(), g["snippet"].as_str().unwrap()))
+            // The delivered identity is the mode-independent fingerprint;
+            // the snippet key is only recorded for file-touch compatibility.
+            .map(|g| delivery_key(g["id"].as_str().unwrap(), &metadata_fingerprint(g)))
             .collect();
         ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
 
