@@ -9944,8 +9944,9 @@ mod tests {
             err.contains("do not retry blindly"),
             "error must warn against blind retry: {err}"
         );
+        let expected_id = concept_row_id(ns, "committed-but-unhydrated", 1);
         assert!(
-            err.contains("concept_id="),
+            err.contains(&format!("concept_id={expected_id}")),
             "error must include committed concept id: {err}"
         );
 
@@ -9953,8 +9954,7 @@ mod tests {
             .await
             .expect("rows-only load should still work");
         assert!(
-            rows.iter()
-                .any(|(id, _)| id == &concept_row_id(ns, "committed-but-unhydrated", 1)),
+            rows.iter().any(|(id, _)| id == &expected_id),
             "concept row must exist despite hydration failure: {:?}",
             rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>()
         );

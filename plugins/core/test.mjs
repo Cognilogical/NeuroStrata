@@ -2037,9 +2037,8 @@ describe('file touch through context_plan', () => {
         512,
         'aggregate bound holds without evicting any last entry'
       )
-      // Every existing session's last (only) recall must survive; the refused
-      // incoming insert is the 513th session's only entry.
-      let restored = 0
+      // Exact survivor identity: first 512 singletons remain; incoming 513th is refused.
+      const restoredSessions = new Set()
       for (const [sid, recall] of recalls) {
         const before = counters.contextPlanArgs.length
         await restorePrefetchDelivery('pref-ns', [recall])
@@ -2048,18 +2047,27 @@ describe('file touch through context_plan', () => {
           const back = counters.contextPlanArgs.at(-1)
           assert.equal(back.session_id, sid, `wrong session restored for ${sid}`)
           assert.deepEqual(back.forget_request, [recall.request])
-          restored++
+          restoredSessions.add(sid)
         }
       }
-      assert.equal(restored, 512, 'exactly the 512 existing last entries survive')
-      const refused = recalls.at(-1)
+      const expectedSurvivors = new Set(sessions.slice(0, 512))
+      assert.deepEqual(
+        [...restoredSessions].sort(),
+        [...expectedSurvivors].sort(),
+        'exact survivor identity must be the first 512 singleton sessions'
+      )
+      assert.equal(restoredSessions.has('solo-512'), false, 'solo-512 must never deliver')
+      // Pop semantics: all survivors consumed; refused entry was never stored.
+      assert.equal(pendingPrefetchCountForTesting(), 0, 'all survivors popped')
       const before = counters.contextPlanArgs.length
-      await restorePrefetchDelivery('pref-ns', [refused[1]])
+      await restorePrefetchDelivery('pref-ns', [recalls.at(-1)[1]])
       assert.equal(
         counters.contextPlanArgs.length,
         before,
-        `incoming singleton must be refused, not evict another session: ${refused[0]}`
+        'refused incoming singleton must not deliver on restore (pop)'
       )
+      // Count/peek semantics: still absent after failed restore attempt.
+      assert.equal(pendingPrefetchCountForTesting(), 0, 'refused singleton remains absent')
     } finally {
       for (const sid of sessions) incrementSessionEpoch(sid)
       server.close()
