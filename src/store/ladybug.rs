@@ -27675,6 +27675,33 @@ pub fn is_store_busy(err: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<StoreBusy>().is_some())
 }
 
+/// Whether this busy error means no statement was dispatched, so retrying the
+/// same write is safe. Post-dispatch busy is ambiguous (the statement may have
+/// landed) and must not be retried blindly.
+pub fn is_store_busy_pre_dispatch(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<StoreBusy>()
+            .is_some_and(|busy| !busy.dispatched)
+    })
+}
+
+/// Build a typed busy error for tests that need to distinguish pre- and
+/// post-dispatch retry behavior.
+#[cfg(test)]
+pub(crate) fn store_busy_error_for_test(
+    operation: &str,
+    budget: std::time::Duration,
+    dispatched: bool,
+) -> anyhow::Error {
+    StoreBusy {
+        operation: operation.to_string(),
+        budget,
+        dispatched,
+    }
+    .into()
+}
+
 /// The busy message when this error carries [`StoreBusy`].
 pub fn store_busy_message(err: &anyhow::Error) -> Option<String> {
     if !is_store_busy(err) {
@@ -52189,6 +52216,40 @@ eurostrata\src\daemon.rs",
                 ),
                 "{wrapped}"
             );
+        }
+
+        /// Only a pre-dispatch busy failure is safe to retry blindly: nothing was
+        /// sent, so re-applying the write cannot overcount. A post-dispatch busy
+        /// error is ambiguous (the statement may have landed) and must not be
+        /// retried.
+        #[test]
+        fn busy_pre_dispatch_is_retryable_post_dispatch_is_not() {
+            let pre = anyhow::Error::new(StoreBusy {
+                operation: "recording a guard rule hit".to_string(),
+                budget: Duration::from_millis(5),
+                dispatched: false,
+            });
+            let post = anyhow::Error::new(StoreBusy {
+                operation: "recording a guard rule hit".to_string(),
+                budget: Duration::from_millis(5),
+                dispatched: true,
+            });
+
+            assert!(is_store_busy(&pre));
+            assert!(is_store_busy(&post), "both are busy");
+            assert!(
+                is_store_busy_pre_dispatch(&pre),
+                "pre-dispatch busy is safe to retry: {pre}"
+            );
+            assert!(
+                !is_store_busy_pre_dispatch(&post),
+                "post-dispatch busy may have landed; retry would overcount: {post}"
+            );
+
+            // Mirror the retry gate used by the concurrent hit-count test.
+            let attempts = 1u32;
+            assert!(attempts < 16 && is_store_busy_pre_dispatch(&pre));
+            assert!(!(attempts < 16 && is_store_busy_pre_dispatch(&post)));
         }
 
         /// A busy refresh must leave the last good list in place: an empty list
