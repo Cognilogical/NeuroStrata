@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach } from 'node:test'
+import { describe, it, beforeEach, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
 import { createHash } from 'node:crypto'
@@ -2718,6 +2718,13 @@ describe('extractFilePaths', () => {
       const diff = [prev, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
       assert.deepEqual(extractFilePaths({ diff }), [], prev)
     }
+  })
+  it('rejects pathological diff --git anchor in linear time (CodeQL #136)', () => {
+    const evil = 'diff --git a/a a/' + ' a/'.repeat(2000)
+    const diff = [evil, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
+    const t0 = Date.now()
+    assert.deepEqual(extractFilePaths({ diff }), [])
+    assert.ok(Date.now() - t0 < 500, 'pathological diff --git must be rejected quickly')
   })
   it('rejects decoy pair with invalid hunk headers', () => {
     for (const hunk of [
@@ -10693,6 +10700,62 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       )
       // but delivery did happen (tier0 was inserted)
       assert.ok(ev.system.some((p) => String(p.text || '').includes('[NeuroStrata Golden Rule Manifest]')))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('V2 delivered binding: persists tier-0 golden fingerprint (not manifest/full-frame recompute)', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-bind-golden-')
+    try {
+      const scope = wsScope(root)
+      const rules = ['RULE A: keep delivered tier0 binding']
+      const parentPath = wsParent(root, wsState(scope), { golden_rules: rules })
+      const active = JSON.parse(readFileSync(parentPath, 'utf8'))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const ev = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      await sessionContextHandler(ev, config)
+      const after = await loadWorkingSet(scope)
+      const tier0 = renderWorkingSetTier0Prefix(after, active)
+      assert.equal(after.golden_injected_fingerprint, tier0.goldenFingerprint,
+        'V2 must persist golden fingerprint of delivered tier-0 text')
+      assert.notEqual(after.golden_injected_fingerprint, '0'.repeat(64))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('non-V2 binding: persists golden fingerprint of delivered cycle frame', async () => {
+    const root = canonicalTempDir('ns-core-ws-nonv2-bind-')
+    try {
+      const scope = wsScope(root)
+      const rules = ['RULE A: delivered binding']
+      const parentPath = wsParent(root, wsState(scope), { golden_rules: rules })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const ev = { sessionID: scope.sessionId }
+      await sessionContextHandler(ev, config)
+      const after = await loadWorkingSet(scope)
+      const active = JSON.parse(readFileSync(parentPath, 'utf8'))
+      const expected = renderWorkingSetFrame(after, active).goldenFingerprint
+      assert.equal(after.golden_injected_fingerprint, expected,
+        'non-V2 must persist golden fingerprint of the delivered frame')
+      assert.notEqual(after.golden_injected_fingerprint, '0'.repeat(64))
+      // delivered frame was injected into event
+      assert.ok(typeof ev.additionalContext === 'string' && ev.additionalContext.includes('[NeuroStrata Working Set]'))
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()

@@ -9330,7 +9330,36 @@ function isDiffIndexLine(line: string): boolean {
   return /^index [0-9a-f]{4,}\.\.[0-9a-f]{4,}(?: [0-7]{6})?$/.test(line)
 }
 function isDiffGitHeader(line: string): boolean {
-  return /^diff --git ("?(?:a|b)\/.+?"?) ("?(?:a|b)\/.+?"?)$/.test(line)
+  if (!line.startsWith('diff --git ')) return false
+  const rest = line.slice('diff --git '.length)
+  const tokens: string[] = []
+  let i = 0
+  while (i < rest.length) {
+    if (rest[i] === '"') {
+      let j = i + 1
+      while (j < rest.length && rest[j] !== '"') j++
+      if (j >= rest.length) return false
+      tokens.push(rest.slice(i, j + 1))
+      i = j + 1
+      if (i < rest.length && rest[i] !== ' ') return false
+    } else {
+      let j = i
+      while (j < rest.length && rest[j] !== ' ') j++
+      if (j === i) return false
+      tokens.push(rest.slice(i, j))
+      i = j
+    }
+    if (i < rest.length) {
+      if (rest[i] !== ' ') return false
+      i++
+      if (i >= rest.length) return false
+    }
+  }
+  if (tokens.length !== 2) return false
+  return tokens.every((t) => {
+    const v = t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1) : t
+    return (v.startsWith('a/') || v.startsWith('b/')) && v.length > 2
+  })
 }
 function isDiffModeLine(line: string): boolean {
   return /^(?:(?:old|new) mode [0-7]{6,}|(?:new|deleted) file mode [0-7]{6,})$/.test(
