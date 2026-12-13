@@ -10494,6 +10494,17 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         assert.ok(event.system[1].text.includes('the rule was replaced'))
         assert.ok(!event.system[1].text.includes('keep this rule in view'))
       }
+
+      // A long call whose frame changed folds its old messages, with the frame
+      // last; the same call again, unchanged, keeps them all.
+      parent.golden_rules = ['a third rule']
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+      const folded = messageTexts(await call(history))
+      assert.ok(folded[0].startsWith(WORKING_SET_STRIDE_MARKER))
+      assert.ok(folded.length < history.length)
+      assert.equal(folded.at(-2), history.at(-1))
+      assert.ok(folded.at(-1).startsWith(WORKING_SET_FRAME_OPEN))
+      assert.deepEqual(messageTexts(await call(history)).slice(0, -1), history)
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()
