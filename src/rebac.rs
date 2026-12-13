@@ -51,9 +51,10 @@ pub fn check(predicate: &str, user: &str, resource: &str) -> bool {
 
 /// Returns the process/request-authenticated principal for this runtime.
 /// Precedence:
-/// 1. NEUROSTRATA_PRINCIPAL env var, trimmed, non-empty => exact value.
-/// 2. If NEUROSTRATA_STRICT_REBAC is set (non-empty and not "0"/"false"), return
-///    "anonymous" (strict mode is fail-closed and overrides any config default).
+/// 1. If NEUROSTRATA_STRICT_REBAC is set (non-empty and not "0"/"false"), return
+///    "anonymous": strict mode is fail-closed and overrides every other source,
+///    the NEUROSTRATA_PRINCIPAL env var included (#707 P2-3).
+/// 2. NEUROSTRATA_PRINCIPAL env var, trimmed, non-empty => exact value.
 /// 3. Config.default_principal (from ~/.config/neurostrata/config.json), trimmed,
 ///    non-empty => exact value (fail-soft on missing/invalid file).
 /// 4. "anonymous" when nothing is configured (no implicit admin bypass).
@@ -61,12 +62,6 @@ pub fn check(predicate: &str, user: &str, resource: &str) -> bool {
 /// Note: `src/rebac.rs` is compiled standalone into `tests/shacl_validation_test.rs` via `#[path = "../src/rebac.rs"]`,
 /// so `src/rebac.rs` MUST NOT depend on `crate::config` (which is not included in `tests/shacl_validation_test.rs`).
 pub fn current_authenticated_principal() -> String {
-    if let Ok(v) = std::env::var("NEUROSTRATA_PRINCIPAL") {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
     let strict = std::env::var("NEUROSTRATA_STRICT_REBAC")
         .ok()
         .map(|v| {
@@ -75,7 +70,23 @@ pub fn current_authenticated_principal() -> String {
         })
         .unwrap_or(false);
     if strict {
+        // Never override strict mode silently: an operator who set both must
+        // learn which one won.
+        let overridden = std::env::var("NEUROSTRATA_PRINCIPAL")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if overridden {
+            tracing::warn!(
+                "NEUROSTRATA_STRICT_REBAC is set: ignoring the NEUROSTRATA_PRINCIPAL override"
+            );
+        }
         return "anonymous".to_string();
+    }
+    if let Ok(v) = std::env::var("NEUROSTRATA_PRINCIPAL") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
     }
     if let Some(cfg_principal) = read_default_principal_from_config_json() {
         return cfg_principal;
@@ -531,6 +542,17 @@ pub(crate) mod tests {
         let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "  alice  ");
         let _s = EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
         assert_eq!(current_authenticated_principal(), "alice");
+    }
+
+    /// #707 P2-3: strict mode is fail-closed and must not be overridable by the
+    /// principal env var -- an override to "admin" included.
+    #[test]
+    fn strict_mode_overrides_the_env_principal() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let _home = HomeGuard::empty();
+        let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let _s = EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
+        assert_eq!(current_authenticated_principal(), "anonymous");
     }
 
     // resolve_mcp_principal removed (dead in production; server::resolve_request_principal

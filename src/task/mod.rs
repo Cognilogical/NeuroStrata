@@ -12011,7 +12011,16 @@ fn replace_stale_hook(
         }
     }
     drop(f);
-    set_executable(&temp);
+    // A hook that is not executable never runs: fail the install rather than
+    // report the rewrite as done (#714 P2-4).
+    if let Err(e) = set_executable(&temp) {
+        tracing::warn!(
+            "failed to set executable bit on hook temp {}: {e}",
+            temp.display()
+        );
+        let _ = std::fs::remove_file(&temp);
+        return Err(HookSkip::WriteFailed);
+    }
     if let Err(e) = std::fs::rename(&temp, target) {
         tracing::warn!("failed to install scaffold at {}: {e}", target.display());
         let _ = std::fs::remove_file(&temp);
@@ -12104,15 +12113,28 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
     ] {
         let path = scripts_dir.join(rel);
         if !path.exists() && std::fs::write(&path, content).is_ok() {
-            set_executable(&path);
+            if let Err(e) = set_executable(&path) {
+                // The artifact is seeded but not runnable: say so instead of
+                // reporting the tree as complete (#714 P2-4).
+                statuses.push(format!(
+                    "HOOKS WARNING: {} is not executable: {e}",
+                    path.display()
+                ));
+            }
         }
     }
 
     let target = hooks_dir.join("pre-push");
     if !target.exists() {
         if std::fs::write(&target, SCAFFOLDED_PRE_PUSH_HOOK).is_ok() {
-            set_executable(&target);
-            statuses.push(format!("HOOKS: auto-installed pre-push (v{})", version));
+            match set_executable(&target) {
+                Ok(()) => statuses.push(format!("HOOKS: auto-installed pre-push (v{})", version)),
+                // Written but not runnable: never claim the gate is installed.
+                Err(e) => statuses.push(format!(
+                    "HOOKS WARNING: pre-push written to {} but not executable: {e}",
+                    target.display()
+                )),
+            }
         }
         return statuses.join("\n");
     }
@@ -12159,16 +12181,19 @@ fn hook_hygiene_files(root: &std::path::Path) -> String {
     statuses.join("\n")
 }
 
+/// Sets the executable bit, returning the error instead of swallowing it: a
+/// hook without it is not a gate, so every caller must decide what a failed
+/// chmod means for what it reports (#714 P2-4).
 #[cfg(unix)]
-fn set_executable(path: &std::path::Path) {
+fn set_executable(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)) {
-        tracing::warn!("failed to set executable bit on {}: {e}", path.display());
-    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
 }
 
 #[cfg(not(unix))]
-fn set_executable(_path: &std::path::Path) {}
+fn set_executable(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
 
 /// Whether a NeuroStrata pre-push hook is observable at the path git runs.
 ///
@@ -13713,6 +13738,33 @@ mod tests {
                 .unwrap()
                 .contains("local sentinel"),
             "hook_hygiene must not overwrite an existing tracked artifact"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #714 P2-4: a failed chmod is reported, not swallowed -- a hook without
+    /// the executable bit is not a gate.
+    #[cfg(unix)]
+    #[test]
+    fn set_executable_reports_a_failure_and_sets_the_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ns-set-exec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let missing = root.join("missing");
+        assert!(
+            set_executable(&missing).is_err(),
+            "a failed chmod must surface as an error"
+        );
+
+        let hook = root.join("hook");
+        std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        set_executable(&hook).expect("chmod the hook");
+        assert_eq!(
+            std::fs::metadata(&hook).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "the hook must be executable"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
