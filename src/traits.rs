@@ -1202,11 +1202,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The relation-count assertion moved here from the v1 test: v2 declares
-    /// exactly four relations, the fourth being the extraction edge. v3 keeps
-    /// them and adds the rule-honesty fields (A6); v4 adds `procedure` and
-    /// keeps every relation as it was; v5 adds the fact `topology` field,
-    /// which is a field and not a relation; v6 adds the fact `attempt` and `domain_registry` fields.
     /// A store that does not override the row-pinned snapshot must fail the
     /// bracket closed: synthesizing version-0 rows would silently disable the
     /// A→B→A detection, so the default is an explicit error.
@@ -1304,6 +1299,11 @@ mod tests {
         );
     }
 
+    /// The relation-count assertion moved here from the v1 test: v2 declares
+    /// exactly four relations, the fourth being the extraction edge. v3 keeps
+    /// them and adds the rule-honesty fields (A6); v4 adds `procedure` and
+    /// keeps every relation as it was; v5 adds the fact `topology` field,
+    /// which is a field and not a relation; v6 adds the fact `attempt` and `domain_registry` fields.
     #[test]
     fn memory_vocabulary_v7_parses_and_has_exact_relations() {
         let v = memory_vocabulary();
