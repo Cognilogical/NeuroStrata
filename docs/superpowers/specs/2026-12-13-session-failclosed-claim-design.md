@@ -86,6 +86,7 @@ Test call sites discard it explicitly (`let _ =`) or assert it.
 | No fabricated archived end | `read_claim_archives_no_end_without_a_readable_clock` |
 | Persist-on-suppression representation | `end_object_keeps_the_reconciled_release_when_the_explicit_end_is_suppressed` |
 | Backward-clock handoff still ends the lease | `end_session_dates_the_end_at_the_anchor_when_the_clock_rolled_back` |
+| Handoff reports only a recorded end | `handoff_action_reports_only_a_recorded_end` |
 | Non-string top-level status fails closed | `view_of_fails_closed_when_top_level_status_is_not_a_string` |
 | Bogus-string top-level status fails closed | `view_of_fails_closed_when_top_level_status_is_a_bogus_string` |
 | Nested status only when top-level absent | `view_of_falls_back_to_nested_only_when_top_level_is_absent` |

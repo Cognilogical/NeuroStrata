@@ -856,6 +856,17 @@ async fn in_progress_tasks(
         .collect())
 }
 
+/// What a handoff reports: `ended` only when the session's end was actually
+/// recorded. A suppressed end leaves the lease in place, so reporting
+/// `ended` for it would claim a release that did not happen.
+fn handoff_action(end: bool, ended: bool) -> &'static str {
+    if end && ended {
+        "ended"
+    } else {
+        "handoff"
+    }
+}
+
 /// Writes the handoff note on each task `session` holds and, when `end` is
 /// set, ends that claim if it is live. One locked write per task. The
 /// looked-up paths are the reporting folder's (`root`): a task whose claim
@@ -999,11 +1010,7 @@ async fn note_session_tasks(
         entry.insert("task_id".into(), json!(task.id));
         entry.insert(
             "action".into(),
-            json!(if end && held.ended.is_some() {
-                "ended"
-            } else {
-                "handoff"
-            }),
+            json!(handoff_action(end, held.ended.is_some())),
         );
         if !redactions.is_empty() {
             entry.insert("redactions".into(), json!(redactions));
@@ -2741,6 +2748,7 @@ mod tests {
         )
         .await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["did"][0]["action"], json!("ended"), "{reply}");
         let c = claim_of(&f.store, "t-skew").await;
         let ended = c.ended.clone().expect("the lease must not stay live");
         assert_eq!(ended.reason, EndReason::SessionEnded);
@@ -2750,6 +2758,17 @@ mod tests {
             task.get("session_id").is_none(),
             "the lease fields must clear: {task}"
         );
+    }
+
+    /// The report selector is guarded: only a recorded end may be reported
+    /// as ended. The handler's anchor retry makes the negative branch
+    /// unreachable from a fixture, so the pure selector is tested directly.
+    #[test]
+    fn handoff_action_reports_only_a_recorded_end() {
+        assert_eq!(handoff_action(true, true), "ended");
+        assert_eq!(handoff_action(true, false), "handoff");
+        assert_eq!(handoff_action(false, true), "handoff");
+        assert_eq!(handoff_action(false, false), "handoff");
     }
 
     /// #723 P1: a plugin presents its opaque harness session id with the
