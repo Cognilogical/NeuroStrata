@@ -7,8 +7,10 @@
 //! handoff note on each task the session held. Session ids are used as given,
 //! as on every other route (one daemon serves every session; the harness
 //! plugin stamps the real id): exclusivity is what protects a live claim, so
-//! a start never moves a claim whose session the daemon has not seen end. Session ids, agent ids and reasons are opaque
-//! strings: the daemon knows nothing about the harness that sent them.
+//! a start never moves a claim whose session the daemon has not seen end. The
+//! delivered ledger trusts a session id only within one principal.
+//! Session ids, agent ids and reasons are opaque strings: the daemon knows
+//! nothing about the harness that sent them.
 
 use super::claim::{self, EndReason, Holder};
 use super::machine::{annotate, Ctx, Status, Task};

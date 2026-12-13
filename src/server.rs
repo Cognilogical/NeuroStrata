@@ -135,6 +135,17 @@ pub(crate) fn current_authenticated_principal() -> String {
         .unwrap_or_else(|_| crate::rebac::current_authenticated_principal())
 }
 
+/// The principal the current request runs as, `None` outside a request.
+pub(crate) fn request_principal() -> Option<String> {
+    REQUEST_AUTHENTICATED_PRINCIPAL.try_with(Clone::clone).ok()
+}
+
+/// Runs `f` as `principal`: for a route that does not go through
+/// [`process_mcp_request_with_watch_and_principal`].
+pub(crate) fn as_principal<R>(principal: &str, f: impl FnOnce() -> R) -> R {
+    REQUEST_AUTHENTICATED_PRINCIPAL.sync_scope(principal.to_string(), f)
+}
+
 /// Production MCP/HTTP request-path principal resolver.
 ///
 /// Uses the request-scoped authenticated principal (`current_authenticated_principal`)
