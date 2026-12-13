@@ -1713,6 +1713,37 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
+    fn projection_preserves_object_source_as_serialized_json() {
+        // #707 D-P2-1: a non-empty object source is real provenance and must be
+        // projected as its actual JSON, not a constant placeholder.
+        let source = json!({"kind": "owner", "release-run": "r1"});
+        let payload = MemoryPayload {
+            content: "r".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({"source": source}),
+        };
+        let expected = serde_json::to_string(&source).expect("source serializes");
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains(&ttl_string(&expected)),
+            "object source must project its serialized JSON {expected}: {ttl}"
+        );
+        assert!(
+            !ttl.contains("structured-source"),
+            "object source must not collapse to a placeholder: {ttl}"
+        );
+        let v = validate_memory(&payload);
+        assert!(
+            !v.iter().any(|x| x.field == "metadata.source"),
+            "non-empty object source must be accepted: {v:?}"
+        );
+    }
+
+    #[test]
     fn projection_preserves_finite_stale_after_f64() {
         // #731: f64 stale_after must not be silently dropped.
         let payload = MemoryPayload {
@@ -1726,18 +1757,56 @@ ns:CriticalityShape a sh:NodeShape ;
         };
         let ttl = project_memory_payload_to_turtle(&payload);
         assert!(
-            ttl.contains("ns:stale_after") && ttl.contains("1.5"),
-            "finite f64 stale_after must be projected: {ttl}"
+            ttl.contains("ns:stale_after \"1.5\"^^xsd:decimal"),
+            "finite f64 stale_after must be projected as xsd:decimal: {ttl}"
         );
 
-        let nan_payload = MemoryPayload {
-            metadata: json!({"stale_after": f64::NAN}),
+        // JSON cannot carry NaN/Inf (serde_json turns them into null), so the
+        // non-finite guard is only exercised by calling the emitter directly.
+        let mut emitted = Vec::new();
+        emit_f64(&mut emitted, "stale_after", f64::NAN);
+        emit_f64(&mut emitted, "stale_after", f64::INFINITY);
+        emit_f64(&mut emitted, "stale_after", f64::NEG_INFINITY);
+        assert!(
+            emitted.is_empty(),
+            "non-finite f64 must emit no triple: {emitted:?}"
+        );
+
+        // A JSON null is a separate omission path: no triple either.
+        let null_payload = MemoryPayload {
+            metadata: json!({"stale_after": null}),
             ..payload
         };
-        let ttl_nan = project_memory_payload_to_turtle(&nan_payload);
+        let ttl_null = project_memory_payload_to_turtle(&null_payload);
         assert!(
-            !ttl_nan.contains("ns:stale_after"),
-            "non-finite stale_after must be omitted (fail closed): {ttl_nan}"
+            !ttl_null.contains("ns:stale_after"),
+            "null stale_after must be omitted: {ttl_null}"
+        );
+    }
+
+    #[test]
+    fn finite_f64_stale_after_is_rejected_by_w3c_shape() {
+        // Projection preserves finite f64 as xsd:decimal, but the shipped
+        // StaleAfterPropertyShape only admits xsd:string or xsd:integer, so the
+        // value must fail validation (fail closed), not pass silently.
+        let payload = MemoryPayload {
+            content: "f".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({"stale_after": 1.5}),
+        };
+        let ttl = project_memory_payload_to_turtle(&payload);
+        assert!(
+            ttl.contains("\"1.5\"^^xsd:decimal"),
+            "f64 must project as xsd:decimal: {ttl}"
+        );
+        let v = validate_memory(&payload);
+        assert!(
+            v.iter().any(|x| x.field.ends_with("stale_after")),
+            "xsd:decimal stale_after must be rejected by the string/integer shape: {v:?}"
         );
     }
 
