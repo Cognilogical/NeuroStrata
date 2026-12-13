@@ -74,9 +74,19 @@ def edgeGuard (f : Status) (to : Status) : Option Guard :=
   | (.done, .openState) => some .requireReason
   | _ => none
 
+/-- Leaving `inProgress` for `open` or `blocked` ends the claim; blocking an
+`open` task ends one only if it still holds a session's claim. -/
+@[simp]
+def endsClaim (f : Status) (to : Status) (holdsClaim : Bool) : Bool :=
+  match (f, to) with
+  | (.inProgress, .openState) => true
+  | (.inProgress, .blocked) => true
+  | (.openState, .blocked) => holdsClaim
+  | _ => false
+
 @[simp]
 def nextState (task : TaskState) (toState : Status) : TaskState :=
-  if task.status = .inProgress ∧ toState = .openState then
+  if endsClaim task.status toState task.hasSession then
     { task with status := toState, hasAssignee := false, hasSession := false }
   else
     { task with status := toState }
@@ -102,8 +112,8 @@ def applyTag (f : Status) (toState : Status) (hasReason : Bool) (extractionEdgeE
   | .error .extractionRequired => "err_extraction_required"
 
 theorem nextState_status (t : TaskState) (toState : Status) : (nextState t toState).status = toState := by
-  dsimp [nextState]
-  split <;> rfl
+  rcases t with ⟨st, a, b⟩
+  cases st <;> cases b <;> cases toState <;> rfl
 
 theorem no_self_transitions : ∀ (t : TaskState) (ctx : Ctx),
     ∃ legal, apply t t.status ctx = .error (.illegal t.status t.status legal) := by
@@ -139,12 +149,19 @@ theorem block_requires_reason : ∀ (t : TaskState) (ctx : Ctx) (t' : TaskState)
 
 theorem unclaim_clears_claim_exclusively : ∀ (t : TaskState) (toState : Status) (ctx : Ctx) (t' : TaskState),
     apply t toState ctx = .ok t' →
-    (t.status = .inProgress ∧ toState = .openState → t'.hasAssignee = false ∧ t'.hasSession = false) ∧
-    (¬(t.status = .inProgress ∧ toState = .openState) → t'.hasAssignee = t.hasAssignee ∧ t'.hasSession = t.hasSession) := by
+    (endsClaim t.status toState t.hasSession = true → t'.hasAssignee = false ∧ t'.hasSession = false) ∧
+    (endsClaim t.status toState t.hasSession = false → t'.hasAssignee = t.hasAssignee ∧ t'.hasSession = t.hasSession) := by
   intro t toState ctx t'
   rcases t with ⟨st, a, b⟩
   rcases ctx with ⟨hasR, hasE⟩
   cases st <;> cases a <;> cases b <;> cases toState <;> cases hasR <;> cases hasE <;>
     intro hok <;> cases hok <;> decide
+
+theorem blocked_holds_no_claim : ∀ (t : TaskState) (ctx : Ctx) (t' : TaskState),
+    apply t .blocked ctx = .ok t' → t'.hasSession = false := by
+  intro t ctx t'
+  rcases t with ⟨st, a, b⟩
+  rcases ctx with ⟨hasR, hasE⟩
+  cases st <;> cases a <;> cases b <;> cases hasR <;> cases hasE <;> intro hok <;> cases hok <;> decide
 
 end NeuroStrata.TaskMachine

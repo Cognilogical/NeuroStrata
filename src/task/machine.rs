@@ -109,6 +109,16 @@ impl Task {
         self.payload.metadata.get("task")?.get(key)
     }
 
+    /// Whether moving to `to` releases the claim. An open task that nobody
+    /// holds may still name an assignee, which is kept.
+    pub fn releases_claim(&self, to: Status) -> bool {
+        crate::formal_kernel::task_step_ends_claim(
+            self.status().to_kernel(),
+            to.to_kernel(),
+            !super::claim::is_unheld(self.payload.metadata.get("task")),
+        )
+    }
+
     /// The claim's compatibility fields, read through `claim.rs`.
     pub fn claim_fields(&self) -> super::claim::LegacyView<'_> {
         super::claim::legacy_view_of(self.payload.metadata.get("task"))
@@ -186,7 +196,7 @@ pub fn apply(task: &Task, to: Status, ctx: &Ctx) -> Result<Task, TransitionError
     // guard, the legality check, and the unclaim boolean all come from the
     // single source of truth in `formal_kernel`; `TABLE` above stays intact
     // for the legality-error message and its test.
-    let outcome = crate::formal_kernel::task_step(
+    crate::formal_kernel::task_step(
         from.to_kernel(),
         to.to_kernel(),
         !ctx.reason.trim().is_empty(),
@@ -224,11 +234,11 @@ pub fn apply(task: &Task, to: Status, ctx: &Ctx) -> Result<Task, TransitionError
     task_obj.insert("status".into(), serde_json::json!(to.as_str()));
     task_obj.insert("updated_at".into(), serde_json::json!(at));
 
-    // Unclaim is the machine's job, not a handler courtesy: an Open task
-    // carries no live claim, so the InProgress -> Open edge itself clears the
-    // holder's marks. (Only unclaim: reopening a Done row is not a claim, and
-    // Done rows may still say who finished them.)
-    if outcome.clear_claim {
+    // Unclaim is the machine's job, not a handler courtesy: a task set Open or
+    // Blocked is not being worked on, so the edge itself clears the holder's
+    // marks. (Reopening a Done row is not an unclaim, and Done rows may still
+    // say who finished them.)
+    if task.releases_claim(to) {
         super::claim::clear_holder(
             &mut task_obj,
             super::claim::EndReason::Released,

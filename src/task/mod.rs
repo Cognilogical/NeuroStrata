@@ -8147,9 +8147,9 @@ pub async fn handle_task_update(
                 new_claim = true;
                 let session = caller_session.clone().expect("checked above");
                 // The resolution note is the unblock's reason; the claim then
-                // starts from Open, where the machine can accept it. Release any
-                // retained claim from the session that blocked the task so the
-                // resuming caller can take ownership immediately.
+                // starts from Open, where the machine can accept it. Blocking
+                // released the claim; a row blocked by an older version may
+                // still hold one, which is released here.
                 if from_blocked {
                     // Defense in depth (#672 F4 / #678): never clear a live claim
                     // held by another session, even if the earlier gate was bypassed.
@@ -8167,16 +8167,18 @@ pub async fn handle_task_update(
                         Ok(moved) => moved,
                         Err(e) => return format!("ERROR: {}", e),
                     };
-                    claim::clear_holder(
-                        task_obj_mut(&mut task.payload),
-                        claim::EndReason::Released,
-                        &machine::timestamp(),
-                        Some(claim::Holder::of_caller(
-                            session.clone(),
-                            arg_str(&args, "agent_id"),
-                        )),
-                        false,
-                    );
+                    if !unclaimed {
+                        claim::clear_holder(
+                            task_obj_mut(&mut task.payload),
+                            claim::EndReason::Released,
+                            &machine::timestamp(),
+                            Some(claim::Holder::of_caller(
+                                session.clone(),
+                                arg_str(&args, "agent_id"),
+                            )),
+                            false,
+                        );
+                    }
                 }
                 let scope = judged_scope(&args, &store, &namespace, "task_update");
                 let holder = claim::Holder::of_caller(session.clone(), arg_str(&args, "agent_id"));
@@ -8206,12 +8208,13 @@ pub async fn handle_task_update(
                     Ok(ClaimOutcome::Claimed { .. }) => {}
                 }
             } else {
+                let releases = task.releases_claim(to);
                 task = match apply(&task, to, &ctx) {
                     Ok(moved) => moved,
                     Err(e) => return format!("ERROR: {}", e),
                 };
                 // Unclaim releases the holder's marks with it (section 2).
-                if from == Status::InProgress && to == Status::Open {
+                if releases {
                     claim::clear_holder(
                         task_obj_mut(&mut task.payload),
                         claim::EndReason::Released,
@@ -19558,9 +19561,8 @@ exit 0
         );
     }
 
-    /// Blocked -> in_progress requires the resolution note. A live claim held
-    /// by another session is not cleared (#672 F4 / #678); the holder can still
-    /// unblock their own task and reclaim it.
+    /// Blocked -> in_progress requires the resolution note, and claims for the
+    /// session that unblocks: blocking released the old claim.
     #[tokio::test]
     async fn task_update_blocked_to_in_progress_claims_for_the_caller() {
         let store = store_with_namespace("MyProj").await;
@@ -19581,31 +19583,12 @@ exit 0
             "blocked transition must not be an error"
         );
 
-        // A different session cannot steal a live-held blocked task.
-        let stolen = handle_task_update(
-            json!({
-                "namespace": "MyProj", "id": id, "status": "in_progress",
-                "note": "dependency resolved", "session_id": "ses_new"
-            }),
-            emb(),
-            store.clone(),
-        )
-        .await;
-        assert!(
-            stolen.contains("is held by"),
-            "refusal must name the holder"
-        );
-        assert!(
-            !stolen.contains("ses_old"),
-            "refusal must not leak the raw holder session id: {stolen}"
-        );
-
         // Without the resolution note the unblock is refused: it is the
         // reason the machine records for leaving blocked.
         let refused = handle_task_update(
             json!({
                 "namespace": "MyProj", "id": id, "status": "in_progress",
-                "session_id": "ses_old"
+                "session_id": "ses_new"
             }),
             emb(),
             store.clone(),
@@ -19619,7 +19602,7 @@ exit 0
         let reply = handle_task_update(
             json!({
                 "namespace": "MyProj", "id": id, "status": "in_progress",
-                "note": "dependency resolved", "session_id": "ses_old"
+                "note": "dependency resolved", "session_id": "ses_new"
             }),
             emb(),
             store.clone(),
@@ -19630,12 +19613,12 @@ exit 0
         assert_eq!(task.status(), Status::InProgress);
         assert_eq!(
             task.claim_fields().session_id,
-            Some("ses_old"),
-            "the holder keeps the claim"
+            Some("ses_new"),
+            "the session that unblocked holds the claim"
         );
         let claim = task.payload.metadata["task"]["claim"].clone();
         assert_eq!(
-            claim["holder"]["session_id"], "ses_old",
+            claim["holder"]["session_id"], "ses_new",
             "the claim holder is the session that unblocked"
         );
     }
@@ -22040,6 +22023,126 @@ exit 0
         assert!(secs_ago(&task["claim"]["seen_at"]) < 60, "{task}");
         assert_eq!(task["claim"]["history"], json!([]), "{task}");
         assert_eq!(task["session_id"], "ses_a", "{task}");
+    }
+
+    /// Blocking ends the holder's claim exactly as moving the task back to
+    /// open does, so the next session need not wait for it to go stale.
+    #[tokio::test]
+    async fn blocking_a_claimed_task_releases_its_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let root = git_checkout();
+        for status in ["open", "blocked"] {
+            let id = create_task(&store, "MyProj", "the work", 2).await;
+            claim_from(&store, &id, "ses_a", root.path()).await;
+            assert!(stored_task(&store, &id).await["worktree"].is_string());
+            let reply = update_with(
+                &store,
+                &id,
+                json!({ "session_id": "ses_a", "status": status, "note": "waits on CI" }),
+            )
+            .await;
+            assert!(!reply.starts_with("ERROR"), "{reply}");
+            let task = stored_task(&store, &id).await;
+            assert_eq!(task["status"], status, "{task}");
+            assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+            assert_eq!(task["claim"]["holder"]["session_id"], "ses_a", "{task}");
+            for key in ["assignee", "session_id", "branch", "worktree"] {
+                assert!(task.get(key).is_none(), "{status}: {key} stays: {task}");
+            }
+            let view = claim::view_of(Some(&task), chrono::Utc::now().timestamp());
+            assert_eq!(view["live"], false, "{view}");
+        }
+    }
+
+    /// After a block any session may go on at once, through open or straight
+    /// to in_progress, and the release stays on record as it happened.
+    #[tokio::test]
+    async fn any_session_resumes_a_task_its_holder_blocked() {
+        let store = store_with_namespace("MyProj").await;
+        for session in ["ses_a", "ses_b"] {
+            for via_open in [false, true] {
+                let id = create_task(&store, "MyProj", "the work", 2).await;
+                claim_as(&store, &id, "ses_a").await;
+                update_with(
+                    &store,
+                    &id,
+                    json!({ "session_id": "ses_a", "status": "blocked", "note": "waits" }),
+                )
+                .await;
+                // An end time no later write could produce by chance.
+                edit_task(&store, &id, |t| {
+                    t["claim"]["ended"]["at"] = json!("2026-01-01T00:00:00Z")
+                })
+                .await;
+                let next = if via_open { "open" } else { "in_progress" };
+                let reply = update_with(
+                    &store,
+                    &id,
+                    json!({ "session_id": session, "status": next, "note": "CI passed" }),
+                )
+                .await;
+                assert!(!reply.starts_with("ERROR"), "{reply}");
+                if via_open {
+                    claim_as(&store, &id, session).await;
+                }
+                let task = stored_task(&store, &id).await;
+                assert_eq!(task["status"], "in_progress", "{task}");
+                let lease = &task["claim"];
+                assert!(lease["ended"].is_null(), "{task}");
+                assert_eq!(lease["holder"]["session_id"], session, "{task}");
+                let past = lease["history"].as_array().expect("history");
+                assert_eq!(past.len(), 1, "{task}");
+                assert_eq!(past[0]["holder"]["session_id"], "ses_a", "{task}");
+                assert_eq!(
+                    past[0]["ended"],
+                    json!({ "reason": "released", "at": "2026-01-01T00:00:00Z" }),
+                    "{task}"
+                );
+                complete_with(&store, &id, json!({ "session_id": session }))
+                    .await
+                    .expect("the session that resumed completes");
+            }
+        }
+    }
+
+    /// An open row may still carry a live claim: blocking ends it, only its
+    /// holder may do so, and a mere assignment is not a claim and stays.
+    #[tokio::test]
+    async fn blocking_an_open_task_ends_a_retained_claim_and_keeps_an_assignment() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        edit_task(&store, &id, |t| t["status"] = json!("open")).await;
+        let block =
+            |session: &str| json!({ "session_id": session, "status": "blocked", "note": "waits" });
+        let refused = update_with(&store, &id, block("ses_b")).await;
+        assert!(refused.contains("is held by"), "{refused}");
+        update_with(&store, &id, block("ses_a")).await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "blocked", "{task}");
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        assert!(task.get("session_id").is_none(), "{task}");
+
+        let id = create_task(&store, "MyProj", "planned work", 2).await;
+        edit_task(&store, &id, |t| t["assignee"] = json!("agent-a")).await;
+        update_with(&store, &id, block("ses_b")).await;
+        let task = stored_task(&store, &id).await;
+        assert_eq!(task["status"], "blocked", "{task}");
+        assert_eq!(task["assignee"], "agent-a", "{task}");
+    }
+
+    /// The kinetic action's transition ends the claim by the same rule.
+    #[tokio::test]
+    async fn an_action_that_blocks_a_task_releases_its_claim() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let (_, _, staged) =
+            stage_task_transition_at(&id, &payload, "blocked", "waits", "op", "", 1).unwrap();
+        let task = &staged.metadata["task"];
+        assert_eq!(task["claim"]["ended"]["reason"], "released", "{task}");
+        assert!(task.get("session_id").is_none(), "{task}");
     }
 
     #[tokio::test]
@@ -33276,6 +33379,10 @@ exit 0
                 .contains("only the holder's session may change its status or complete it"),
             "non-holder update must be refused: {non_holder_update}"
         );
+        assert!(
+            !non_holder_update.contains("ses_a"),
+            "refusal must not leak the holder session id: {non_holder_update}"
+        );
 
         let non_holder_complete = handle_task_complete(
             json!({
@@ -33315,6 +33422,12 @@ exit 0
         assert_eq!(
             resumed_v["status"], "in_progress",
             "holder can resume: {resumed}"
+        );
+        let task = stored_task(&store, &id).await;
+        assert!(task["claim"]["ended"].is_null(), "{task}");
+        assert_eq!(
+            task["claim"]["history"][0]["ended"]["reason"], "released",
+            "{task}"
         );
     }
 }

@@ -10,7 +10,7 @@ Every Goal in NeuroStrata moves through a strict sequential lifecycle in `src/ta
 | :--- | :--- | :--- |
 | `open` | `neurostrata_task_create` | Edits are blocked until a task exists; no bench-mark mutations succeed. |
 | `in_progress` | `neurostrata_task_update` (status set to `in_progress`) | The task is active but not yet committed. |
-| `blocked` | External event / declared dependency | The task refuses transitions out of itself; surfaces only the blocking cause (`src/task/machine.rs`). |
+| `blocked` | External event / declared dependency | The claim is released. The task refuses transitions out of itself; surfaces only the blocking cause (`src/task/machine.rs`). |
 | `done` | `neurostrata_task_complete` **only after** knowledge extraction | Refused unless at least one architectural rule, fix, or fact was extracted or linked to the goal (`EXTRACTED_FROM`). |
 
 This ordering prevents phantom completions: a subagent cannot self-close a task mid-edit by claiming it finished, because the funnel still requires actual extracted memory.

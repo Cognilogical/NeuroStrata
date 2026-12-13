@@ -7,7 +7,7 @@
 //! Three contracts:
 //! 1. the kernel compiles standalone with zero `--extern` flags (Aeneas/Charon
 //!    extractability precondition);
-//! 2. the exhaustive 4,415-row truth table produced by the Rust kernel equals the
+//! 2. the exhaustive 4,451-row truth table produced by the Rust kernel equals the
 //!    one emitted by `lake --dir proofs exe neurostrata-proofs`;
 //! 3. no Lean proof source carries a `sorry` placeholder or an `axiom`.
 
@@ -31,12 +31,12 @@ use formal_kernel::{
     holder_status_tag, import_precheck_tag, intersect_var_bounds, is_action_memory_shareable,
     is_memory_valid_at, join_task_status, kernel_rule_tag, lifecycle_can_transition,
     may_change_status, procedure_fire_tag, resolve_cross_file_call, resolve_scenario_row,
-    retention_verdict_tag, seq_decision_tag, sovereignty_decision_tag, task_step_tag,
-    verify_derivation_certificate, ActionMemoryKind, ActionReceiptState, ActionTaskTargetStatus,
-    EpistemicStatus, KernelActionReceiptState, KernelCertificateStep, KernelCertificateVerdict,
-    KernelClaimState, KernelConnectorOp, KernelConnectorPostGateInput, KernelConnectorPostVerdict,
-    KernelConnectorPreGateInput, KernelConnectorPreVerdict, KernelHolderRelation,
-    KernelProcedureTrust, ReducerOpKind, TwinBoundError,
+    retention_verdict_tag, seq_decision_tag, sovereignty_decision_tag, task_step_ends_claim,
+    task_step_tag, verify_derivation_certificate, ActionMemoryKind, ActionReceiptState,
+    ActionTaskTargetStatus, EpistemicStatus, KernelActionReceiptState, KernelCertificateStep,
+    KernelCertificateVerdict, KernelClaimState, KernelConnectorOp, KernelConnectorPostGateInput,
+    KernelConnectorPostVerdict, KernelConnectorPreGateInput, KernelConnectorPreVerdict,
+    KernelHolderRelation, KernelProcedureTrust, ReducerOpKind, TwinBoundError,
 };
 
 /// Compact witness tuple for the short CERT_CHAIN fail-closed cases.
@@ -157,8 +157,8 @@ fn repo_root() -> PathBuf {
 /// asserts, so the pre-allocation and the assertion cannot drift apart.
 /// 1,681 existing rows + 2,560 working-set GC rows + 8 cache-tier rows + 128
 /// quantized stride-fold rows + 20 OWL-RL rule rows + 2 CERT_FULL rows + 20
-/// HANDOVER rows.
-const CANONICAL_TRUTH_TABLE_LINES: usize = 4419;
+/// HANDOVER rows + 32 TASK_ENDS_CLAIM rows.
+const CANONICAL_TRUTH_TABLE_LINES: usize = 4451;
 
 /// Generates the canonical truth table in `proofs/Main.lean` order.
 fn generate_rust_truth_table() -> Vec<String> {
@@ -178,6 +178,20 @@ fn generate_rust_truth_table() -> Vec<String> {
                         tag
                     ));
                 }
+            }
+        }
+    }
+
+    for &from in TASK_STATUSES.iter() {
+        for &to in TASK_STATUSES.iter() {
+            for &holds_claim in [false, true].iter() {
+                lines.push(format!(
+                    "TASK_ENDS_CLAIM|{}|{}|{}|{}",
+                    from.as_str(),
+                    to.as_str(),
+                    bool_str(holds_claim),
+                    bool_str(task_step_ends_claim(from, to, holds_claim))
+                ));
             }
         }
     }
@@ -1619,7 +1633,7 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
     assert_eq!(
         rust_lines.len(),
         CANONICAL_TRUTH_TABLE_LINES,
-        "expected {CANONICAL_TRUTH_TABLE_LINES} canonical lines (1681 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 20 HANDOVER); section asserts below are authoritative"
+        "expected {CANONICAL_TRUTH_TABLE_LINES} canonical lines (1681 existing + 2560 WORKING_SET_GC + 8 cache-tier + 128 stride-fold + 20 OWL-RL rule rows + 2 new CERT_FULL rows + 20 HANDOVER + 32 TASK_ENDS_CLAIM); section asserts below are authoritative"
     );
 
     // Section-count verification (authoritative breakdown; matches generation
@@ -1632,6 +1646,11 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         *section_counts.get("TASK_FSM").unwrap_or(&0),
         64,
         "expected 64 TASK_FSM rows"
+    );
+    assert_eq!(
+        *section_counts.get("TASK_ENDS_CLAIM").unwrap_or(&0),
+        32,
+        "expected 32 TASK_ENDS_CLAIM rows"
     );
     assert_eq!(
         *section_counts.get("LIFECYCLE").unwrap_or(&0),
@@ -1867,6 +1886,8 @@ fn rust_formal_kernel_truth_table_matches_lean_cli() {
         "MESH_MERGE|archived|superseded|false|false|true|apply",
         "TASK_FSM|open|done|true|false|err_extraction_required",
         "TASK_FSM|in_progress|done|true|false|err_extraction_required",
+        "TASK_ENDS_CLAIM|in_progress|blocked|true|true",
+        "TASK_ENDS_CLAIM|open|blocked|false|false",
         "TASK_CLAIM|in_progress|caller|live|false|false|false|idempotent_same_session",
         "TASK_CLAIM|in_progress|caller|stale|false|false|false|idempotent_same_session",
         "TASK_CLAIM|in_progress|caller|ended_by_holder_session|false|false|false|revive_own_ended",
