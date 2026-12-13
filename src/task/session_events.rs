@@ -2952,42 +2952,35 @@ mod tests {
     /// that landed, fails retryably, and the replay finishes only the rest.
     #[tokio::test]
     async fn a_partial_write_failure_lands_the_rest_on_replay() {
-        let f = fixture().await;
-        seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
-        seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
-        let flaky = Arc::new(FlakyStore {
-            inner: f.store.clone(),
-            fail_writes: AtomicBool::new(false),
-            fail_list: AtomicBool::new(false),
-            fail_write_id: std::sync::Mutex::new(Some("t-2".to_string())),
-        });
-        let store: Arc<dyn VectorStore> = flaky.clone();
-        let mut end = event("end", "ses-a", &f.root());
-        end["occurred_at"] = json!(utc(NOW + 5));
-        let end = SessionEvent::from_json(&end);
-        let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
-        assert_eq!(http_status(&reply), 503, "{reply}");
-        assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
-        assert!(reply["error"].as_str().unwrap().contains("t-2"), "{reply}");
-        assert!(
-            claim_of(&f.store, "t-1").await.ended.is_some(),
-            "t-1 landed"
-        );
-        assert!(
-            claim_of(&f.store, "t-2").await.ended.is_none(),
-            "t-2 did not"
-        );
+        for (failed, landed) in [("t-2", "t-1"), ("t-1", "t-2")] {
+            let f = fixture().await;
+            seed(&f.store, "t-1", ("ses-a", None), &f.root(), NOW).await;
+            seed(&f.store, "t-2", ("ses-a", None), &f.root(), NOW).await;
+            let flaky = Arc::new(FlakyStore {
+                inner: f.store.clone(),
+                fail_writes: AtomicBool::new(false),
+                fail_list: AtomicBool::new(false),
+                fail_write_id: std::sync::Mutex::new(Some(failed.to_string())),
+            });
+            let store: Arc<dyn VectorStore> = flaky.clone();
+            let end = report(&f, "end", "ses-a", "Wrote the parser", NOW + 5);
+            let end = SessionEvent::from_json(&end);
+            let reply = handle_session_event_at(end.clone(), store.clone(), "admin", NOW + 5).await;
+            assert_eq!(http_status(&reply), 503, "{reply}");
+            assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
+            assert!(reply["error"].as_str().unwrap().contains(failed), "{reply}");
+            assert!(claim_of(&f.store, landed).await.ended.is_some(), "{landed}");
+            assert!(claim_of(&f.store, failed).await.ended.is_none(), "{failed}");
 
-        *flaky.fail_write_id.lock().unwrap() = None;
-        let reply = handle_session_event_at(end, store, "admin", NOW + 6).await;
-        assert_eq!(reply["ok"], json!(true), "{reply}");
-        assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
-        assert!(claim_of(&f.store, "t-2").await.ended.is_some());
-        assert_eq!(
-            handoff_count(&task_of(&f.store, "t-1").await),
-            0,
-            "the handoff still goes to the task worked on, t-2"
-        );
+            *flaky.fail_write_id.lock().unwrap() = None;
+            let reply = handle_session_event_at(end, store, "admin", NOW + 6).await;
+            assert_eq!(reply["ok"], json!(true), "{reply}");
+            assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
+            assert!(claim_of(&f.store, failed).await.ended.is_some());
+            // The task worked on is t-2, whichever of the two writes failed.
+            assert!(handoff(&task_of(&f.store, "t-2").await).contains("Wrote the parser"));
+            assert_eq!(handoff(&task_of(&f.store, "t-1").await), "", "{failed}");
+        }
     }
 
     /// P3-15: a start that races the predecessor's in-flight end applies
