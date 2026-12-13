@@ -7391,7 +7391,7 @@ pub(crate) async fn claim_into(
             last_claimed_at: None,
             seen_at: Some(at),
             ended: None,
-            last_end: None,
+            revived_at: None,
             history: prior_history,
             legacy: false,
             corrupt_downgraded: false,

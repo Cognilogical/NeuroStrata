@@ -86,10 +86,10 @@ pub struct Claim {
     pub seen_at: Option<String>,
     #[serde(default)]
     pub ended: Option<Ended>,
-    /// When the holder's session last ended, kept after its next call revived
-    /// the claim: a report of that same end sent again must not end it twice.
+    /// When the holder's next call brought the claim back after its session
+    /// ended: an end from before that must not end the claim again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_end: Option<String>,
+    pub revived_at: Option<String>,
     #[serde(default)]
     pub history: Vec<PastClaim>,
     /// Read from the old fields; never serialized.
@@ -187,7 +187,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         last_claimed_at: None,
         seen_at: None,
         ended: None,
-        last_end: None,
+        revived_at: None,
         history,
         legacy: true,
         corrupt_downgraded,
@@ -722,14 +722,14 @@ fn install(claim: &mut Claim, holder: Holder, at: &str) {
     claim.last_claimed_at = None;
     claim.seen_at = Some(at.into());
     claim.ended = None;
-    claim.last_end = None;
+    claim.revived_at = None;
 }
 
 /// Clears `ended` and renews `seen_at`, keeping `claimed_at`. Also renews a
-/// live claim, which has no `ended`: its recorded `last_end` stays.
+/// live claim, which has no `ended`: its recorded `revived_at` stays.
 pub fn revive(claim: &mut Claim, at: &str) {
-    if let Some(ended) = claim.ended.take() {
-        claim.last_end = Some(ended.at);
+    if claim.ended.take().is_some() {
+        claim.revived_at = Some(at.into());
     }
     claim.seen_at = Some(at.into());
 }
@@ -743,13 +743,13 @@ pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>) -> bool {
             .and_then(|at| age_of_timestamp(at, 0))
             .map(i64::saturating_neg)
     };
-    let last_end = secs(&claim.last_end);
+    let revived = secs(&claim.revived_at);
     match event_at {
         Some(t) => {
-            last_end.is_some_and(|end| t <= end)
+            revived.is_some_and(|revived| t <= revived)
                 || secs(&claim.claimed_at).is_some_and(|claimed| t < claimed)
         }
-        None => last_end.is_some(),
+        None => revived.is_some(),
     }
 }
 
@@ -905,7 +905,7 @@ mod tests {
             last_claimed_at: None,
             seen_at: Some(ts(seen_ago)),
             ended: None,
-            last_end: None,
+            revived_at: None,
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
@@ -1132,14 +1132,15 @@ mod tests {
     }
 
     /// A repeat claim renews a live claim through `revive` too; that must not
-    /// forget the end the claim came back from.
+    /// forget when the claim came back.
     #[test]
-    fn a_renewed_claim_still_knows_its_last_end() {
+    fn a_renewed_claim_still_knows_when_it_came_back() {
         let mut c = claim(100);
         end_claim(&mut c, EndReason::SessionEnded, &ts(50), None, None);
         revive(&mut c, &ts(40));
         revive(&mut c, &ts(0));
         assert!(is_replayed_end(&c, Some(NOW - 50)), "the same end again");
+        assert!(is_replayed_end(&c, Some(NOW - 45)), "before it came back");
         assert!(is_replayed_end(&c, None), "an untimed end may be a repeat");
         assert!(!is_replayed_end(&c, Some(NOW - 10)), "a later end is real");
         replace_holder(&mut c, holder("B"), &ts(5), EndReason::TakenOver);

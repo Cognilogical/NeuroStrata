@@ -439,7 +439,7 @@ mod tests {
             last_claimed_at: None,
             seen_at: Some(claimed_at.into()),
             ended: None,
-            last_end: None,
+            revived_at: None,
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
