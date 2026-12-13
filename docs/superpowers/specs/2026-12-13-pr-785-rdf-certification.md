@@ -136,15 +136,16 @@ the shared cargo/test locks with the memory guard and bounded build jobs:
 | `projection_preserves_object_source_as_serialized_json`                | 1 passed, 0 failed |
 | `projection_preserves_finite_stale_after_f64`                          | 1 passed, 0 failed |
 | `finite_f64_stale_after_is_rejected_not_dropped`                       | 1 passed, 0 failed |
+| `stale_after_projection_matrix_is_explicit`                            | 1 passed, 0 failed |
 | `validate_strict_post_image_gates_on_custom_w3c_shape`                 | 1 passed, 0 failed |
 | `truncation_guard_fails_closed_on_each_explicit_flag`                  | 1 passed, 0 failed |
 | `rule_source_null_is_present_but_unusable`                             | 1 passed, 0 failed |
 
 Suites:
 
-| Suite                         | Result              |
-| ----------------------------- | ------------------- |
-| `rdf::shacl::tests::`         | 40 passed, 0 failed |
-| `rdf::ontology::plan_tests::` | 14 passed, 0 failed |
+| Suite                 | Result                                    |
+| --------------------- | ----------------------------------------- |
+| `rdf::shacl::tests::` | 41 passed, 0 failed                       |
+| `rdf::ontology::`     | 32 passed, 0 failed (14 are `plan_tests`) |
 
 Formatting: `cargo fmt --all -- --check` clean.

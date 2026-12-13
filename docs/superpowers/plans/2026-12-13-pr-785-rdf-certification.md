@@ -106,7 +106,7 @@ only the real ones, and pin each with a discriminating test.
 ## Verification
 
 - [x] `cargo fmt --all -- --check`
-- [x] Focused: the 7 filters in the spec evidence table, each 1 passed.
-- [x] `rdf::shacl::tests::` - 40 passed, 0 failed.
+- [x] Focused: the 8 filters in the spec evidence table, each 1 passed.
+- [x] `rdf::shacl::tests::` - 41 passed, 0 failed.
 - [x] `rdf::ontology::plan_tests::` - 14 passed, 0 failed.
 - [x] Docs diff check (`git diff --check`).
