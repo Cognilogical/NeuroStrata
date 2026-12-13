@@ -5177,10 +5177,10 @@ pub async fn build_task_graph_context_with_delivery(
         let rule_bytes = final_snippet.as_bytes().len();
         let meta_key =
             crate::context::delivered::delivery_key(&r.id, &metadata_fingerprint(&entry));
-        let snippet_key = crate::context::delivered::delivery_key(&r.id, &final_snippet);
-        let held = delivered_scope.is_some_and(|(ledger, scope)| {
-            ledger.is_delivered(scope, &meta_key) || ledger.is_delivered(scope, &snippet_key)
-        });
+        // The fingerprint alone: a rule sent short is held unchanged in full,
+        // and a metadata change makes it miss.
+        let held =
+            delivered_scope.is_some_and(|(ledger, scope)| ledger.is_delivered(scope, &meta_key));
         if held {
             // Already delivered in this session/epoch: keep in prompt (subagent
             // block must stay complete) but do not consume reply budget. Omit
@@ -5654,9 +5654,10 @@ const ALREADY_DELIVERED_NOTE: &str = "Memories in already_delivered were sent ea
 /// session's context already holds, names their ids in `already_delivered`,
 /// and returns the ledger keys to record once the reply is built.
 ///
-/// A row counts as held when the same row was sent: a short one by every
-/// field it shows, a full one (`include_metadata: true`) by its metadata too,
-/// so a short row sent earlier does not hold it back.
+/// A row counts as held when the same memory was sent: the mode-independent
+/// fingerprint holds unchanged rows across short and full replies, while a
+/// content or metadata change makes it miss and resend. Snippet, short and
+/// full-form keys are recorded too, for the file-touch consumer.
 #[cfg(test)]
 pub(crate) static TASK_DELIVERY_AFTER_PLAN_HOOK: std::sync::Mutex<
     Option<Box<dyn FnOnce() + Send>>,
@@ -5686,8 +5687,8 @@ fn leave_out_delivered(
     use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
     let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
     // The other two memory lists repeat rows of `items`.
-    // Compare on mode-independent metadata fingerprint so short->full mode
-    // switches do not look like content changes.
+    // Hold on the mode-independent fingerprint: an unchanged row stays held
+    // across a short/full switch, while a content or metadata change misses.
     let items: Vec<DeliveryItem> = ["golden_rules", "items"]
         .iter()
         .filter_map(|list| context[*list].as_array())
@@ -5712,13 +5713,16 @@ fn leave_out_delivered(
             rows.retain(|row| !held.contains(&field(row, "id").as_str()));
             for row in rows.iter() {
                 let id = field(row, "id");
+                // Mode-independent identity: a short delivery holds the same
+                // memory in full mode, and a metadata change misses.
+                keys.push(delivery_key(&id, &metadata_fingerprint(row)));
                 // The text alone is what a file touch keys a memory on, so a
                 // rule sent whole here is not sent again there.
                 keys.push(delivery_key(&id, &field(row, "snippet")));
+                // A full row supersets the short form, so both are recorded;
+                // only the short form is recorded for a short delivery.
+                keys.push(delivery_key(&id, &short_row_text(row)));
                 if full_rows {
-                    // A full row also delivers what a short row shows, and its
-                    // full form.
-                    keys.push(delivery_key(&id, &short_row_text(row)));
                     keys.push(delivery_key(&id, &full_row_text(row)));
                 }
             }
@@ -5746,10 +5750,13 @@ fn short_row_text(row: &Value) -> String {
     crate::did::canonicalize_json_value(&slim_row(row)).to_string()
 }
 
-/// Mode-independent identity of a memory row: id, type, location and metadata
-/// without `access_count` (which every read changes). A builder `entry` and the
-/// canonical store row carry the same fields, so one memory fingerprints equal
-/// whichever shape it arrives in; absent fields read as `""` / `{}`.
+/// Mode-independent identity of a memory: type, location, metadata without
+/// `access_count` (which every read changes) and content. A builder `entry`
+/// and the canonical store row carry the same fields, so one memory
+/// fingerprints equal whichever shape it arrives in: the entry shows decorated
+/// text under `snippet`, the row raw text under `content`, and stripping the
+/// presentation prefix makes both raw. Absent fields read as `""` / `{}`.
+/// The id is not part of it; delivery keys already name the memory.
 fn metadata_fingerprint(row: &Value) -> String {
     let text = |key: &str| {
         row.get(key)
@@ -5764,11 +5771,18 @@ fn metadata_fingerprint(row: &Value) -> String {
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("access_count");
     }
+    let shown = if row.get("content").is_some_and(Value::is_string) {
+        text("content")
+    } else {
+        text("snippet")
+    };
+    let prefix = crate::rdf::provenance::presentation_prefix(&metadata);
+    let content = shown.strip_prefix(&prefix).unwrap_or(&shown);
     crate::did::canonicalize_json_value(&json!({
-        "id": text("id"),
         "memory_type": text("memory_type"),
         "location": text("location"),
         "metadata": metadata,
+        "content": content,
     }))
     .to_string()
 }
@@ -6916,9 +6930,7 @@ pub async fn task_create_with_delivery(
                                             &full_row_text(row),
                                         );
                                         // The decision is the fingerprint alone: a mode switch is not a
-
                                         // content change (short rows never record it), and any metadata
-
                                         // change makes it miss.
 
                                         let already = reply_scope.as_ref().is_some_and(|rc| {
@@ -8340,9 +8352,7 @@ pub async fn task_claim_with_delivery(
                                     &full_row_text(row),
                                 );
                                 // The decision is the fingerprint alone: a mode switch is not a
-
                                 // content change (short rows never record it), and any metadata
-
                                 // change makes it miss.
 
                                 let already = reply_scope
@@ -31808,52 +31818,80 @@ exit 0
     }
 
     /// F2 (#764 review): the fingerprint is the identity of a memory, not of
-    /// the shape it arrived in: a builder entry and the canonical row agree,
-    /// absent fields read as empty ones, and a real change is seen.
+    /// the shape it arrived in, and it keeps content identity: a builder entry
+    /// (decorated `snippet`) equals the canonical row (raw `content`), absent
+    /// fields read as empty ones, and a content-only change is seen.
     #[test]
-    fn metadata_fingerprint_is_shape_independent() {
+    fn metadata_fingerprint_is_shape_independent_and_content_sensitive() {
+        let metadata = json!({
+            "pinned": true,
+            "access_count": 3,
+            "deprecation": {"status": "deprecated", "reason": "retired"},
+        });
         let entry = json!({
-            "id": "m1", "memory_type": "rule", "location": "src/a.rs",
-            "snippet": "decorated text",
-            "metadata": {"pinned": true, "access_count": 3},
-            "deprecation_banner": null,
+            "id": "rule-1",
+            "memory_type": "rule",
+            "location": "src/a.rs",
+            "snippet": crate::rdf::provenance::decorate_content("a rule", &metadata),
+            "metadata": metadata,
         });
         let row = json!({
-            "id": "m1", "memory_type": "rule", "location": "src/a.rs",
-            "content": "raw text", "snippet": "raw text",
-            "metadata": {"pinned": true, "access_count": 9},
+            "content": "a rule",
+            "memory_type": "rule",
+            "location": "src/a.rs",
+            "metadata": {
+                "pinned": true,
+                "access_count": 9,
+                "deprecation": {"status": "deprecated", "reason": "retired"},
+            },
         });
         assert_eq!(
             metadata_fingerprint(&entry),
             metadata_fingerprint(&row),
             "one memory must fingerprint equal across builder and store shapes"
         );
-        let bare = json!({"id": "m2", "metadata": null});
-        let empty = json!({"id": "m2", "memory_type": "", "location": "", "metadata": {}});
+        let bare = json!({"metadata": null});
+        let empty = json!({"memory_type": "", "location": "", "metadata": {}});
         assert_eq!(metadata_fingerprint(&bare), metadata_fingerprint(&empty));
-        let changed = json!({
-            "id": "m1", "memory_type": "rule", "location": "src/a.rs",
-            "metadata": {"pinned": true, "scope": "moved"},
-        });
-        assert_ne!(metadata_fingerprint(&entry), metadata_fingerprint(&changed));
-        let moved = json!({
-            "id": "m1", "memory_type": "rule", "location": "src/b.rs",
-            "metadata": {"pinned": true},
-        });
-        assert_ne!(metadata_fingerprint(&entry), metadata_fingerprint(&moved));
+        let mut changed = row.clone();
+        changed["content"] = json!("a rulE");
+        assert_ne!(
+            metadata_fingerprint(&entry),
+            metadata_fingerprint(&changed),
+            "a content-only change must change the fingerprint"
+        );
+        // Past a short-row snippet cap, a canonical row still sees the change.
+        let long = "x".repeat(200);
+        let mut tail = long.clone();
+        tail.pop();
+        tail.push('y');
+        let row_long = json!({"content": long, "metadata": {}});
+        let row_tail = json!({"content": tail, "metadata": {}});
+        assert_ne!(
+            metadata_fingerprint(&row_long),
+            metadata_fingerprint(&row_tail),
+            "content past the snippet cap must still fingerprint"
+        );
+        let mut meta_changed = row.clone();
+        meta_changed["metadata"]["pinned"] = json!(false);
+        assert_ne!(
+            metadata_fingerprint(&row),
+            metadata_fingerprint(&meta_changed)
+        );
     }
 
-    /// P1 (#764 audit): after a short delivery, a metadata-only change must
-    /// resend on the full call. Before the fix the short snippet key suppressed it.
+    /// P1 (#764 audit): a Golden Rule delivered short must be resent on the
+    /// full call when only its metadata changed. Before the fix the recorded
+    /// snippet key suppressed it.
     #[tokio::test]
-    async fn task_create_short_then_full_metadata_only_change_resends() {
+    async fn task_create_short_then_full_golden_rule_metadata_change_resends() {
         let store = once_store().await;
         let ledger = started_ledger();
         let main = json!({"session_id": "s1"});
         once_call(&store, &ledger, None, main.clone()).await;
-        let (vector, mut row) = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
+        let (vector, mut row) = store.get("OnceNs", "rule-1").await.unwrap().unwrap();
         row.metadata["scope"] = json!("moved");
-        store.upsert("OnceNs", "fact-1", vector, row).await.unwrap();
+        store.upsert("OnceNs", "rule-1", vector, row).await.unwrap();
         let second = once_call(
             &store,
             &ledger,
@@ -31861,25 +31899,25 @@ exit 0
             json!({"session_id":"s1","include_metadata":true}),
         )
         .await;
-        let (sent2, _held2) = sent_and_held(&second);
+        let (sent2, held2) = sent_and_held(&second);
         assert!(
-            sent2.contains(&"fact-1"),
-            "metadata-only change must resend after short delivery: sent={sent2:?}"
+            sent2.contains(&"rule-1"),
+            "golden rule metadata-only change must resend after short delivery: sent={sent2:?} held={held2:?}"
         );
     }
 
     /// P1 (#764 audit): same witness on the claim handler.
     #[tokio::test]
-    async fn task_claim_short_then_full_metadata_only_change_resends() {
+    async fn task_claim_short_then_full_golden_rule_metadata_change_resends() {
         let store = once_store().await;
         let ledger = started_ledger();
         let main = json!({"session_id": "s1"});
         let created = once_call(&store, &ledger, None, main.clone()).await;
         let task_id = created["id"].as_str().unwrap().to_string();
         release_for_real_claim(&store, &task_id).await;
-        let (vector, mut row) = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
+        let (vector, mut row) = store.get("OnceNs", "rule-1").await.unwrap().unwrap();
         row.metadata["scope"] = json!("moved");
-        store.upsert("OnceNs", "fact-1", vector, row).await.unwrap();
+        store.upsert("OnceNs", "rule-1", vector, row).await.unwrap();
         let claimed = once_call(
             &store,
             &ledger,
@@ -31887,10 +31925,10 @@ exit 0
             json!({"session_id":"s1","include_metadata":true}),
         )
         .await;
-        let (sent, _held) = sent_and_held(&claimed);
+        let (sent, held) = sent_and_held(&claimed);
         assert!(
-            sent.contains(&"fact-1"),
-            "claim: metadata-only change must resend after short delivery: sent={sent:?}"
+            sent.contains(&"rule-1"),
+            "claim: golden rule metadata-only change must resend after short delivery: sent={sent:?} held={held:?}"
         );
     }
 
@@ -31938,6 +31976,23 @@ exit 0
         assert!(held2.contains(&"rule-1"));
     }
 
+    /// F2 (#764 review): handler-level short→full with nothing changed must
+    /// not resend; the fingerprint holds the row across the mode switch.
+    #[tokio::test]
+    async fn task_create_short_to_full_unchanged_does_not_resend() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        once_call(&store, &ledger, None, json!({"session_id": "s1"})).await;
+        let second = once_call(
+            &store,
+            &ledger,
+            None,
+            json!({"session_id":"s1","include_metadata":true}),
+        )
+        .await;
+        assert_eq!(sent_and_held(&second), (vec![], BOTH.to_vec()));
+    }
+
     /// Handler-level: full->full metadata change must resend exactly once.
     #[tokio::test]
     async fn task_create_full_to_full_metadata_change_resends_once() {
@@ -31966,9 +32021,10 @@ exit 0
         assert!(held3.contains(&"rule-1"));
     }
 
-    /// F2 (#764 review): short→full mode switch must not resend held rules.
-    /// Builder skips held rules (same snippet key) and leave_out_delivered must
-    /// not re-surface them as uncapped rows when mode switches.
+    /// F2 (#764 review): a short→full mode switch alone must not resend held
+    /// rules. The builder decides on the mode-independent fingerprint, and
+    /// leave_out_delivered must not re-surface held rows as uncapped when the
+    /// mode changes.
     #[tokio::test]
     async fn held_golden_rules_not_resent_on_short_to_full_mode_switch() {
         use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
@@ -32012,7 +32068,8 @@ exit 0
                 .collect()
         };
 
-        // Short-mode first call: records snippet+short keys.
+        // Short-mode first call: records the fingerprint plus snippet/short
+        // keys.
         let (mut first, _) = build_task_graph_context_with_delivery(
             &store,
             "probe",
@@ -32765,8 +32822,9 @@ exit 0
         }
     }
 
-    /// A short row does not hold back the full one; a full row is sent again
-    /// when its metadata changed, and not because it was read.
+    /// An unchanged short delivery holds the full row; a full row is sent
+    /// again when its metadata or content changed, and not because it was
+    /// read.
     #[tokio::test]
     async fn a_full_row_is_sent_once_per_metadata() {
         let store = once_store().await;
@@ -32775,9 +32833,10 @@ exit 0
         let full = json!({"session_id": "s1", "include_metadata": true});
         once_call(&store, &ledger, None, short.clone()).await;
         let reply = once_call(&store, &ledger, None, full.clone()).await;
-        assert_eq!(sent_and_held(&reply), (BOTH.to_vec(), vec![]));
-        let rows = &reply["auto_retrieved_context"]["golden_rules"];
-        assert_eq!(rows[0]["metadata"]["pinned"], json!(true), "{rows}");
+        // F2/N2 (review 6319247073): a mode switch is not a change. The rows
+        // were delivered short and nothing changed, so the full call holds
+        // them instead of delivering them twice.
+        assert_eq!(sent_and_held(&reply), (vec![], BOTH.to_vec()));
 
         for id in BOTH {
             store.increment_access_count("OnceNs", id).await.unwrap();
@@ -32788,10 +32847,23 @@ exit 0
         let (vector, mut row) = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
         row.metadata["scope"] = json!("moved");
         store.upsert("OnceNs", "fact-1", vector, row).await.unwrap();
-        let reply = once_call(&store, &ledger, None, full).await;
+        let reply = once_call(&store, &ledger, None, full.clone()).await;
         assert_eq!(sent_and_held(&reply), (vec!["fact-1"], vec!["rule-1"]));
         let sent = sent_row(&reply, "fact-1");
         assert_eq!(sent["metadata"]["scope"], json!("moved"), "{sent}");
+        // The same change on a Golden Rule resends it once, whole, with its
+        // metadata; the unchanged fact stays held.
+        let (vector, mut row) = store.get("OnceNs", "rule-1").await.unwrap().unwrap();
+        row.metadata["scope"] = json!("moved");
+        store.upsert("OnceNs", "rule-1", vector, row).await.unwrap();
+        let reply = once_call(&store, &ledger, None, full).await;
+        let (sent, held) = sent_and_held(&reply);
+        assert_eq!(sent, vec!["rule-1"]);
+        assert_eq!(held, vec!["fact-1"]);
+        assert_eq!(
+            sent_row(&reply, "rule-1")["metadata"]["pinned"],
+            json!(true)
+        );
         // A short row repeats what the full one said.
         let reply = once_call(&store, &ledger, None, short).await;
         assert_eq!(sent_and_held(&reply), (vec![], BOTH.to_vec()));
