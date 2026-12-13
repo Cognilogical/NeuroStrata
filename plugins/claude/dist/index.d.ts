@@ -944,6 +944,10 @@ export declare function injectSubagentPrompt(target: Record<string, unknown>, na
 export declare function extractRepoFilePaths(promptText: string): string[];
 export declare const cachedTaskInjection: Map<string, string | null>;
 export declare const cachedSubagentPromptByTask: Map<string, string | null>;
+/**
+ * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
+ * activeSessionId and cachedTaskInjection.
+ */
 export declare function resolveActiveTaskFromDaemon(namespace: string, preferredTaskId?: string | null, withPromptInjection?: boolean): Promise<{
     taskId: string | null;
     sessionId: string | null;

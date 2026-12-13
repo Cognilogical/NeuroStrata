@@ -20638,6 +20638,125 @@ exit 0
         );
     }
 
+    /// The published contract must keep naming the bound and both flags, and
+    /// the bound is exactly 2048 bytes at a UTF-8 char boundary: 2048 passes
+    /// whole, one more is cut and flagged.
+    #[tokio::test]
+    async fn related_rulings_contract_names_truncation_bound_and_flags() {
+        const CONTRACT: &str = include_str!("../../docs/features-api/mcp-and-http-api.md");
+        for needle in [
+            "bounded to 2048 bytes (UTF-8 char boundary)",
+            "title_truncated: true",
+            "note_truncated: true",
+        ] {
+            assert!(
+                CONTRACT.contains(needle),
+                "API contract no longer names {needle:?}"
+            );
+        }
+        const SERVER: &str = include_str!("../server.rs");
+        for needle in [
+            "bounded to 2048 bytes (UTF-8 char boundary)",
+            "title_truncated/note_truncated true",
+        ] {
+            assert!(
+                SERVER.contains(needle),
+                "tool description no longer names {needle:?}"
+            );
+        }
+
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let exact = create_related_task(&store, "exact", json!({ "labels": ["y"] })).await;
+        let over = create_related_task(&store, "over", json!({ "labels": ["y"] })).await;
+        let set_title = |id: &str, len: usize| {
+            let store = store.clone();
+            let id = id.to_string();
+            async move {
+                let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+                payload.content = "t".repeat(len);
+                store.upsert("MyProj", &id, vector, payload).await.unwrap();
+            }
+        };
+        set_title(&exact, 2048).await;
+        set_title(&over, 2049).await;
+        let prefix = "Owner: decided ";
+        let exact_note = format!("{prefix}{}", "n".repeat(2048 - prefix.len()));
+        add_dated_note(&store, &exact, &exact_note, 1).await;
+        // 2049 bytes whose last char straddles the bound: the cut must back up
+        // to 2047, never split the two-byte char.
+        let over_note = format!("{prefix}{}é", "n".repeat(2047 - prefix.len()));
+        assert_eq!(over_note.len(), 2049);
+        add_dated_note(&store, &over, &over_note, 0).await;
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = |id: &str| {
+            read["related_rulings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["task_id"] == json!(id))
+                .cloned()
+                .unwrap_or_else(|| panic!("no ruling for {id}: {read}"))
+        };
+        let whole = entry(&exact);
+        assert_eq!(whole["title"].as_str().unwrap().len(), 2048, "{whole}");
+        assert_eq!(whole["note"].as_str().unwrap().len(), 2048, "{whole}");
+        assert!(whole.get("title_truncated").is_none(), "{whole}");
+        assert!(whole.get("note_truncated").is_none(), "{whole}");
+
+        let cut = entry(&over);
+        assert_eq!(cut["title"].as_str().unwrap().len(), 2048, "{cut}");
+        assert_eq!(cut["title_truncated"], true, "{cut}");
+        assert_eq!(cut["note"].as_str().unwrap().len(), 2047, "{cut}");
+        assert_eq!(cut["note_truncated"], true, "{cut}");
+    }
+
+    /// A conflict marker left in a shipped doc is debris, not content: fail
+    /// the build rather than publish it.
+    #[test]
+    fn shipped_docs_have_no_conflict_markers() {
+        fn visit(dir: &std::path::Path, offenders: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("read docs dir") {
+                let path = entry.expect("docs entry").path();
+                if path.is_dir() {
+                    visit(&path, offenders);
+                    continue;
+                }
+                if !matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("md") | Some("json") | Some("toml")
+                ) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("read shipped doc");
+                for (n, line) in text.lines().enumerate() {
+                    let trimmed = line.trim_end();
+                    if line.starts_with("<<<<<<<")
+                        || line.starts_with(">>>>>>>")
+                        || trimmed == "======="
+                    {
+                        offenders.push(format!("{}:{}: {line}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+        let mut offenders = Vec::new();
+        visit(&root, &mut offenders);
+        assert!(
+            offenders.is_empty(),
+            "conflict markers in shipped docs: {offenders:#?}"
+        );
+    }
+
     fn decision_ids(reply: &Value) -> Vec<String> {
         reply["task_decisions"]
             .as_array()

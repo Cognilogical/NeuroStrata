@@ -6685,10 +6685,6 @@ export function extractRepoFilePaths(promptText) {
 // Cached daemon subagent prompt injections keyed by active task id.
 export const cachedTaskInjection = new Map();
 export const cachedSubagentPromptByTask = cachedTaskInjection;
-/**
- * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
- * activeSessionId and cachedTaskInjection.
- */
 function opaqueSessionToken(sessionId) {
     return `sid:${createHash('sha256').update(`neurostrata:session:v1:${sessionId}`).digest('hex').slice(0, 16)}`;
 }
@@ -6701,6 +6697,10 @@ function sessionMatches(recSession, recSessionToken, activeSessionId) {
         return true;
     return false;
 }
+/**
+ * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
+ * activeSessionId and cachedTaskInjection.
+ */
 export async function resolveActiveTaskFromDaemon(namespace, preferredTaskId, 
 // false: the caller needs the active task id only. The daemon builds each
 // row's prompt block with a search per in-progress task, which outlasts the

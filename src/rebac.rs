@@ -523,8 +523,9 @@ pub(crate) mod tests {
         }
     }
 
+    // Called by the ENV_LOCK poison regression test in src/server.rs.
     #[test]
-    fn current_authenticated_principal_trims_and_ignores_empty() {
+    pub(crate) fn current_authenticated_principal_trims_and_ignores_empty() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = HomeGuard::empty();
         let _p = EnvGuard::set("NEUROSTRATA_PRINCIPAL", "  alice  ");
@@ -538,8 +539,9 @@ pub(crate) mod tests {
     // (kept out of rebac.rs because integration-test shims compile this module without mod server).
 
     /// #683: when nothing is configured, the default is non-privileged.
+    // Called by the ENV_LOCK poison regression test in src/server.rs.
     #[test]
-    fn default_principal_without_config_or_env_is_not_admin() {
+    pub(crate) fn default_principal_without_config_or_env_is_not_admin() {
         let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _home = HomeGuard::empty();
         let _p = EnvGuard::unset("NEUROSTRATA_PRINCIPAL");

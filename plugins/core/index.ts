@@ -8234,10 +8234,6 @@ export function extractRepoFilePaths(promptText: string): string[] {
 export const cachedTaskInjection: Map<string, string | null> = new Map()
 export const cachedSubagentPromptByTask = cachedTaskInjection
 
-/**
- * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
- * activeSessionId and cachedTaskInjection.
- */
 function opaqueSessionToken(sessionId: string): string {
   return `sid:${createHash('sha256').update(`neurostrata:session:v1:${sessionId}`).digest('hex').slice(0, 16)}`
 }
@@ -8253,6 +8249,10 @@ function sessionMatches(
   return false
 }
 
+/**
+ * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
+ * activeSessionId and cachedTaskInjection.
+ */
 export async function resolveActiveTaskFromDaemon(
   namespace: string,
   preferredTaskId?: string | null,

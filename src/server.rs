@@ -15599,13 +15599,23 @@ mod tests {
         assert_eq!(resolve_request_principal(None), "anonymous");
     }
 
+    /// Poisons `ENV_LOCK`, then runs every site that was converted from
+    /// `.lock().unwrap()` to `.lock().unwrap_or_else(|e| e.into_inner())`.
+    /// Reverting any one of them makes that call panic here. The calls are the
+    /// tests that own the sites (a `#[test]` fn is an ordinary fn), so this
+    /// test executes the real lock acquisition, not a copy of it.
     #[test]
     fn env_lock_poison_does_not_cascade_to_resolve_request_principal() {
-        let _ = std::panic::catch_unwind(|| {
+        let poisoned = std::panic::catch_unwind(|| {
             let _g = crate::rebac::ENV_LOCK.lock().unwrap();
             panic!("poison env lock");
         });
-        // Poisoned lock must not cascade into later callers.
+        assert!(poisoned.is_err(), "the lock must actually be poisoned");
+        crate::rebac::tests::current_authenticated_principal_trims_and_ignores_empty();
+        crate::rebac::tests::default_principal_without_config_or_env_is_not_admin();
+        resolve_request_principal_uses_env_principal();
+        strict_mode_overrides_config_default_principal();
+        // And the request-path resolver itself still answers.
         let _lock = crate::rebac::ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
