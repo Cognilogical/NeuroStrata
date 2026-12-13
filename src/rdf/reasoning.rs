@@ -3361,7 +3361,7 @@ pub fn verify_persisted_certificate(
     let certified_violations: HashSet<_> = certificate
         .disjointness_violations
         .iter()
-        .map(|v| (v.rule.clone(), v.premises.clone(), v.conclusion.clone()))
+        .map(|v| (v.rule, v.premises.clone(), v.conclusion.clone()))
         .collect();
     if certified_violations != expected_violations {
         return Err(ReasoningMaterializeError::KernelVerificationFailed {
@@ -3529,12 +3529,7 @@ impl ReasoningAdapter {
             .iter()
             .filter(|t| !base_nt.contains(&nt_triple(t)))
             .count();
-        if inferred_len > max_inferred_triples {
-            return Err(ReasoningMaterializeError::InferredLimitExceeded {
-                max: max_inferred_triples,
-                actual: inferred_len,
-            });
-        }
+        let main_phase_truncated = inferred_len > max_inferred_triples;
 
         // Deterministic inferred set: sorted by canonical N-Triple rendering.
         let full = reasoner.view_output().to_vec();
@@ -3544,13 +3539,52 @@ impl ReasoningAdapter {
             .collect();
         inferred.sort_by_key(nt_triple);
         inferred.dedup();
+        if main_phase_truncated {
+            // #718/#746: truncate to a deterministic, proof-closed in-budget prefix
+            // (fail-closed) instead of erroring. A blind prefix can include triples
+            // whose premises were truncated away; greedy audit keeps only certifiable
+            // triples so the truncated certificate is verifiable and callers can
+            // bail on the explicit truncated flag before query evaluation.
+            let mut kept: Vec<oxrdf::Triple> = Vec::with_capacity(max_inferred_triples);
+            let mut kept_set: HashSet<String> = HashSet::new();
+            let mut pending: Vec<oxrdf::Triple> = inferred;
+            let mut progress = true;
+            while progress && kept.len() < max_inferred_triples {
+                progress = false;
+                let mut next_pending: Vec<oxrdf::Triple> = Vec::new();
+                for t in pending {
+                    if kept.len() >= max_inferred_triples {
+                        break;
+                    }
+                    let nt = nt_triple(&t);
+                    if kept_set.contains(&nt) {
+                        continue;
+                    }
+                    let mut audit_triples = base_triples.to_vec();
+                    audit_triples.extend(kept.iter().cloned());
+                    audit_triples.push(t.clone());
+                    let g = AuditGraph::new_with_base(audit_triples, base_triples.to_vec());
+                    if audit_step(&g, &t).is_some() {
+                        kept_set.insert(nt);
+                        kept.push(t);
+                        progress = true;
+                    } else {
+                        next_pending.push(t);
+                    }
+                }
+                pending = next_pending;
+            }
+            inferred = kept;
+        }
 
         // OWL-only owl:sameAs post-pass (prp-fp/prp-ifp). `reasonable` does not
         // emit these entailments, so inject the missing conclusions at a fixed
         // point and let the audit certify them. The RDFS profile excludes every
         // OWL-only rule, so the post-pass runs for OWL RL only.
-        let mut truncated = false;
-        if profile == ReasoningProfile::OwlRl {
+        let mut truncated = main_phase_truncated;
+        // Skip post-pass when main phase already truncated: prefix is bounded and
+        // proof-closed; post-pass would add non-prefix work.
+        if !truncated && profile == ReasoningProfile::OwlRl {
             // The upstream reasoner emits neither `prp-fp`/`prp-ifp` sameAs
             // conclusions nor the equality consequences of injecting them.
             // Run both passes to a fixpoint, always bounded by the remaining
@@ -4142,13 +4176,17 @@ mod tests {
             ex_tb("http://ex.org/x", RDF_TYPE, "http://ex.org/A"),
         ];
         let adapter = ReasoningAdapter::new();
-        let err = adapter
+        // #718/#746: over-budget main phase returns a deterministic proof-closed
+        // truncated prefix (fail-closed) so callers bail on truncated flag.
+        let out = adapter
             .materialize_owl2_rl_with_proofs(&base, "test/ns", 0, ReasoningProfile::OwlRl)
-            .expect_err("limit 0 must fail closed");
-        match err {
-            ReasoningMaterializeError::InferredLimitExceeded { max, .. } => assert_eq!(max, 0),
-            _ => panic!("expected InferredLimitExceeded"),
-        }
+            .expect("over-budget main phase must truncate (fail-closed), not error");
+        assert!(out.truncated, "cap exceeded must mark closure truncated");
+        assert!(
+            out.inferred_triples.is_empty(),
+            "cap 0 must yield empty certified prefix"
+        );
+        all_inferred_are_certified(&out);
     }
 
     #[test]
@@ -5766,10 +5804,9 @@ mod tests {
 
     #[test]
     fn inferred_limit_rejected_before_certificate_allocation() {
-        // P2: base triples are now loaded and reasoned in a single pass. The
-        // cap is enforced on the borrowed full view BEFORE `view_output().to_vec()`
-        // or any proof/nquad vector is allocated, but `actual` therefore reports
-        // the true full closure size rather than a partial batch count.
+        // P2/#718/#746: cap enforced on the borrowed full view before proof/nquad
+        // allocation. Over-budget main phase returns a deterministic proof-closed
+        // truncated prefix (fail-closed) so callers bail on truncated flag.
         let p = "http://ex.org/tp";
         let mut base = vec![ex_tb(p, RDF_TYPE, EX_TRP)];
         for i in 0..40 {
@@ -5785,21 +5822,26 @@ mod tests {
         let full_count = full.certificate.inferred_triple_count;
         assert!(full_count > 500, "fixture must produce a large closure");
 
-        match ReasoningAdapter::new().materialize_owl2_rl_with_proofs(
-            &base,
-            "test/ns",
-            8,
-            ReasoningProfile::OwlRl,
-        ) {
-            Err(ReasoningMaterializeError::InferredLimitExceeded { max, actual }) => {
-                assert_eq!(max, 8);
-                assert_eq!(
-                    actual, full_count,
-                    "cap is checked on the full borrowed view before allocation"
-                );
-            }
-            Err(_) | Ok(_) => panic!("expected InferredLimitExceeded"),
-        }
+        let capped = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 8, ReasoningProfile::OwlRl)
+            .expect("over-budget main phase must truncate (fail-closed), not error");
+        assert!(
+            capped.truncated,
+            "over-budget result must be marked truncated"
+        );
+        assert!(
+            capped.inferred_triples.len() <= 8,
+            "truncated prefix must respect cap"
+        );
+        assert!(
+            !capped.inferred_triples.is_empty(),
+            "proof-closed prefix should retain certifiable inferences"
+        );
+        assert_eq!(
+            capped.certificate.inferred_triple_count,
+            capped.inferred_triples.len()
+        );
+        all_inferred_are_certified(&capped);
     }
 
     // ---- I4: exact reasonable 0.5.0-a1 supported-behavior matrix ----
@@ -6391,13 +6433,13 @@ mod tests {
             ));
             // chain instance: x -p0-> n0 -p1-> n1 ... -p{n-1}-> y
             let mut cur = "http://ex.org/x".to_string();
-            for i in 0..n {
+            for (i, prop) in props.iter().enumerate() {
                 let next = if i + 1 == n {
                     "http://ex.org/y".to_string()
                 } else {
                     format!("http://ex.org/n{i}")
                 };
-                base.push(ex_tb(&cur, &props[i], &next));
+                base.push(ex_tb(&cur, prop, &next));
                 cur = next;
             }
             let conclusion = ex_tb("http://ex.org/x", "http://ex.org/super", "http://ex.org/y");
