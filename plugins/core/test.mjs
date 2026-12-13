@@ -10471,7 +10471,8 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     try {
       const scope = wsScope(root)
       const parentPath = wsParent(root, wsState(scope), {
-        golden_rules: ['keep this rule in view']
+        golden_rules: ['keep this rule in view'],
+        handoff_note: 'finish the packer'
       })
       const config = {
         projectRoot: root,
@@ -10506,6 +10507,12 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         messageTexts(first)[1]
       ])
       assertOpenCodeMessages(second.messages)
+      for (const event of [first, second])
+        assert.ok(
+          messageTexts(event)
+            .at(-1)
+            .includes('[NeuroStrata Handoff] finish the packer')
+        )
 
       // A long unchanged call keeps its whole history.
       const history = Array.from({ length: 30 }, (_, i) => `message ${i}`)
@@ -12557,30 +12564,49 @@ describe('Task 5: quantized stride window projection', () => {
     assert.equal(messages.length, 2)
   })
 
-  it('leaves host text that quotes a NeuroStrata block alone', async () => {
+  it('replaces only the blocks the plugin added, never text that looks like one', async () => {
     const core = await import('./dist/index.js')
-    const tier0 =
-      '[NeuroStrata Golden Rules — IMMORTAL PREFIX]\n[NeuroStrata End Immortal Prefix]\n'
-    const delta = `${WORKING_SET_FRAME_OPEN} delta\n${WORKING_SET_FRAME_CLOSE}\n`
-    const quotedRules = { type: 'text', text: `AGENTS.md says: ${tier0}` }
-    const system = [quotedRules]
-    core.upsertWorkingSetSystemPrefix(system, tier0)
-    assert.deepEqual(system, [quotedRules, { type: 'text', text: tier0 }])
-    const before = { role: 'user', content: `what is this? ${delta}` }
-    const after = { role: 'user', content: `${delta}what is this?` }
-    // A pasted frame with an attachment: replacing it would lose the image.
-    const attached = {
-      role: 'user',
-      content: [{ type: 'text', text: delta }, { type: 'image', image: 'x' }]
-    }
-    const messages = [before, after, attached]
-    core.upsertWorkingSetMessageTailDelta(messages, delta)
-    assert.deepEqual(messages, [
-      before,
-      after,
-      attached,
-      { role: 'user', content: delta }
-    ])
+    const tier0 = (rule) =>
+      `[NeuroStrata Golden Rules — IMMORTAL PREFIX]\n  - ${rule}\n[NeuroStrata End Immortal Prefix]\n`
+    const delta = (note) =>
+      `${WORKING_SET_FRAME_OPEN} ${note}\n${WORKING_SET_FRAME_CLOSE}\n`
+    const part = (text) => ({ type: 'text', text })
+    const hostSystem = [
+      part(`AGENTS.md says: ${tier0('old')}`),
+      part(`${tier0('old')}Host instructions after the block.`),
+      part(`${tier0('old')}Host text between. ${tier0('old')}`),
+      part(tier0('old'))
+    ]
+    const system = [...hostSystem]
+    core.upsertWorkingSetSystemPrefix(system, tier0('one'))
+    assert.deepEqual(system, [...hostSystem, part(tier0('one'))])
+    core.upsertWorkingSetSystemPrefix(system, tier0('two'))
+    assert.deepEqual(system, [...hostSystem, part(tier0('two'))])
+
+    const user = (content) => ({ role: 'user', content })
+    const hostMessages = [
+      // A pasted frame that is the whole message, early and as the newest one.
+      user(delta('pasted')),
+      user(`what is this? ${delta('pasted')}`),
+      user(`${delta('pasted')}what is this?`),
+      user([part(delta('pasted')), { type: 'image', image: 'x' }]),
+      user(delta('pasted'))
+    ]
+    const messages = [...hostMessages]
+    core.upsertWorkingSetMessageTailDelta(messages, delta('one'))
+    assert.deepEqual(messages, [...hostMessages, user(delta('one'))])
+    core.upsertWorkingSetMessageTailDelta(messages, delta('two'))
+    assert.deepEqual(messages, [...hostMessages, user(delta('two'))])
+  })
+
+  it('a changed start handoffs block replaces only the one the plugin added', async () => {
+    const core = await import('./dist/index.js')
+    const marker = '[NeuroStrata Handoffs]'
+    const host = { type: 'text', text: `${marker} is a heading in my notes` }
+    const system = [host]
+    core.upsertWorkingSetSystemPrefix(system, `${marker} one`, marker)
+    core.upsertWorkingSetSystemPrefix(system, `${marker} two`, marker)
+    assert.deepEqual(system, [host, { type: 'text', text: `${marker} two` }])
   })
 })
 

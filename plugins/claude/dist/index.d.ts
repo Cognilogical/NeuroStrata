@@ -724,7 +724,7 @@ export declare function projectWorkingSetMessages(messages: unknown[], state: Wo
     quantizedFrontier: number;
     foldedCount: number;
 };
-/** Replace or append the immutable-prefix system part in place. */
+/** Append the immutable-prefix system part, or replace the one added before. */
 export declare function upsertWorkingSetSystemPrefix(system: unknown[], tier0Text: string, marker?: string): boolean;
 /** Attach or update the volatile delta on the tail without touching prefix. */
 export declare function upsertWorkingSetMessageTailDelta(messages: unknown[], deltaText: string): boolean;

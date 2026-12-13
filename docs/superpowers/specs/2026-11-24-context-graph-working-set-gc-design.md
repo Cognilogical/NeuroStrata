@@ -1115,14 +1115,15 @@ built both lists anew for this model call. Steps 1 and 3 therefore run on every
 call; step 2 runs only when the frame fingerprint changed:
 
 1. **Tier 0 System Prefix**: `upsertWorkingSetSystemPrefix(event.system, tier0.text)`
-   replaces any existing `[NeuroStrata Golden Rules — IMMORTAL PREFIX]` part in
-   place (or appends one `{ type: "text", text: tier0.text }` entry) without
-   touching any other system parts.
+   appends one `{ type: "text", text: tier0.text }` entry, or replaces the one
+   the plugin added to this list before, without touching any other system
+   part, even one that quotes the block.
 2. **Tier 1 Quantized Stride Folding**: `projectWorkingSetMessages` folds
    pre-frontier history in `event.messages` in place.
 3. **Tier 2 Tail Delta**: `upsertWorkingSetMessageTailDelta(event.messages, delta.text)`
-   attaches or updates the volatile `[NeuroStrata Active Context]` delta block on
-   the tail message so prefix token positions `0..N-1` remain untouched.
+   appends the volatile `[NeuroStrata Active Context]` delta block as the tail
+   message, or updates the one the plugin added to this list before, so prefix
+   token positions `0..N-1` and the user's own messages remain untouched.
 
 For flat-context events without `event.system`/`event.messages`,
 `upsertWorkingSetFrame` uses this sink precedence:

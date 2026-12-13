@@ -5746,7 +5746,7 @@ export function renderWorkingSetDeltaFrame(
   const close = `${WORKING_SET_FRAME_CLOSE}\n`
   const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`
   // The handoff goes here, not in tier 0: it has its own size limit, so it
-  // never takes room from the Golden Rules.
+  // takes room from the roots and stubs below, never from the Golden Rules.
   const handoff = wsHandoffLine(parent)
   const tier0Bytes = renderWorkingSetTier0Prefix(state, activeSession).usedBytes
   const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes)
@@ -5855,13 +5855,13 @@ function wsMessageText(value: unknown): string {
  * `{ role, content: string }` record crashes the session. Hosts whose
  * messages carry string content get a string-content message.
  */
-function wsUserMessage(messages: unknown[], text: string): unknown {
+function wsUserMessage(messages: unknown[], text: string): object {
   for (const message of messages) {
     const ctor = (message as { constructor?: unknown } | null)?.constructor as
       | { user?: unknown }
       | undefined
     if (ctor && ctor !== Object && typeof ctor.user === 'function')
-      return (ctor.user as (text: string) => unknown)(text)
+      return (ctor.user as (text: string) => object)(text)
   }
   return typeof wsRecord(messages[0])?.content === 'string'
     ? { role: 'user', content: text }
@@ -5930,30 +5930,42 @@ export function projectWorkingSetMessages(
   }
 }
 
-/** Replace or append the immutable-prefix system part in place. */
+/**
+ * The system parts and messages this plugin added. Only these are ever
+ * replaced: text alone cannot tell a block from one that a user pasted or an
+ * AGENTS.md quotes.
+ */
+const wsOwnBlocks = new WeakSet<object>()
+function wsOwnBlock<T extends object>(block: T): T {
+  wsOwnBlocks.add(block)
+  return block
+}
+function wsOwnBlockIndex(
+  list: unknown[],
+  marker: string,
+  textOf: (value: unknown) => string
+): number {
+  return list.findIndex(
+    (value) =>
+      typeof value === 'object' &&
+      value !== null &&
+      wsOwnBlocks.has(value) &&
+      textOf(value).startsWith(marker)
+  )
+}
+
+/** Append the immutable-prefix system part, or replace the one added before. */
 export function upsertWorkingSetSystemPrefix(
   system: unknown[],
   tier0Text: string,
   marker: string = WORKING_SET_TIER0_OPEN
 ): boolean {
   if (!Array.isArray(system)) return false
-  let index = -1
-  for (let i = 0; i < system.length; i++) {
-    if (wsPartText(system[i]).startsWith(marker)) {
-      index = i
-      break
-    }
-  }
-  if (index !== -1) {
-    if (wsPartText(system[index]) === tier0Text) return false
-    const record = wsRecord(system[index])
-    system[index] =
-      record && typeof record.text === 'string'
-        ? { ...record, text: tier0Text }
-        : { type: 'text', text: tier0Text }
-    return true
-  }
-  system.push({ type: 'text', text: tier0Text })
+  const index = wsOwnBlockIndex(system, marker, wsPartText)
+  if (index !== -1 && wsPartText(system[index]) === tier0Text) return false
+  const part = wsOwnBlock({ type: 'text', text: tier0Text })
+  if (index !== -1) system[index] = part
+  else system.push(part)
   return true
 }
 
@@ -5963,27 +5975,11 @@ export function upsertWorkingSetMessageTailDelta(
   deltaText: string
 ): boolean {
   if (!Array.isArray(messages)) return false
-  let index = -1
-  for (let i = 0; i < messages.length; i++) {
-    // Only a message that is nothing but a frame: one that quotes a frame, or
-    // carries an attachment beside it, is the user's or the agent's own.
-    const content = wsRecord(messages[i])?.content
-    if (Array.isArray(content) && content.length > 1) continue
-    const text = wsMessageText(messages[i])
-    if (
-      text.startsWith(WORKING_SET_FRAME_OPEN) &&
-      text.trimEnd().endsWith(WORKING_SET_FRAME_CLOSE)
-    ) {
-      index = i
-      break
-    }
-  }
-  if (index !== -1) {
-    if (wsMessageText(messages[index]) === deltaText) return false
-    messages[index] = wsUserMessage(messages, deltaText)
-    return true
-  }
-  messages.push(wsUserMessage(messages, deltaText))
+  const index = wsOwnBlockIndex(messages, WORKING_SET_FRAME_OPEN, wsMessageText)
+  if (index !== -1 && wsMessageText(messages[index]) === deltaText) return false
+  const message = wsOwnBlock(wsUserMessage(messages, deltaText))
+  if (index !== -1) messages[index] = message
+  else messages.push(message)
   return true
 }
 
