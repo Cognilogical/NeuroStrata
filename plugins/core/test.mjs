@@ -2661,6 +2661,31 @@ describe('extractFilePaths', () => {
     ].join('\n')
     assert.deepEqual(extractFilePaths({ diff }), ['src/x.ts'])
   })
+  it('keeps a/ and b/ on literal patch-marker paths', () => {
+    // `*** Update File:` names a real path: a file may be `a/src/x.ts`.
+    for (const prefix of ['a/', 'b/']) {
+      assert.deepEqual(
+        extractFilePaths({
+          command: patch([`*** Update File: ${prefix}src/x.ts`])
+        }),
+        [`${prefix}src/x.ts`]
+      )
+      assert.deepEqual(
+        extractFilePaths({
+          command: patch([`*** Add File: ${prefix}src/y.ts`])
+        }),
+        [`${prefix}src/y.ts`]
+      )
+    }
+    assert.deepEqual(
+      extractFilePaths({
+        command: patch([
+          '*** Update File: a/src/from.ts\n*** Move to: b/src/to.ts'
+        ])
+      }),
+      ['a/src/from.ts', 'b/src/to.ts']
+    )
+  })
   it('parses adversarial padding in linear time (ReDoS regression)', () => {
     const n = 200_000
     for (const text of [

@@ -9211,14 +9211,20 @@ function consumePendingRecall(
   return shifted
 }
 
-/** Strip a git header's quoting, `a/`/`b/` prefix and tab-separated timestamp. */
+/** Strip a git header's quoting and tab-separated timestamp. */
 function cleanPatchPath(value: string): string {
   const tab = value.indexOf('\t')
   let path = (tab === -1 ? value : value.slice(0, tab)).trim()
   if (path.length >= 2 && path.startsWith('"') && path.endsWith('"'))
     path = path.slice(1, -1)
-  if (path.startsWith('a/') || path.startsWith('b/')) path = path.slice(2)
   return path
+}
+
+/** Strip a unified-diff header path's `a/`/`b/` prefix. Only `---`/`+++`
+ *  header paths carry it: a `*** Update File:` path is literal, so a file
+ *  genuinely named `a/src/x.ts` must keep its prefix. */
+function stripDiffHeaderPrefix(path: string): string {
+  return path.startsWith('a/') || path.startsWith('b/') ? path.slice(2) : path
 }
 
 function isPatchSpace(ch: string | undefined): boolean {
@@ -9287,8 +9293,8 @@ function extractPatchPaths(raw: unknown): string[] {
     const to =
       i + 1 < lines.length ? diffHeaderPath(lines[i + 1], '+++') : null
     if (from === null || to === null) continue
-    const fromPath = cleanPatchPath(from)
-    const toPath = cleanPatchPath(to)
+    const fromPath = stripDiffHeaderPrefix(cleanPatchPath(from))
+    const toPath = stripDiffHeaderPrefix(cleanPatchPath(to))
     // `/dev/null` is the absence of a side (an add or a delete), not a file.
     if (fromPath && fromPath !== '/dev/null') paths.push(fromPath)
     if (toPath && toPath !== '/dev/null') paths.push(toPath)

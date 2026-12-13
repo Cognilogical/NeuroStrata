@@ -196,7 +196,8 @@ async function postToolUseReply(projectDir, event) {
       event.isError === true ||
       event.tool_response?.is_error === true ||
       event.tool_response?.isError === true,
-    advanceTurn: false
+    advanceTurn: false,
+    subagent: isSubagent(event)
   })
   if (cycle.replacementText !== null) {
     output.hookSpecificOutput.updatedToolOutput = cycle.replacementText
