@@ -772,6 +772,11 @@ pub struct MaterializationCertificate {
     /// certified, but the closure is incomplete and must not be presented as a
     /// full closure.
     pub truncated: bool,
+    /// True when the greedy proof-closed prefix selector exhausted its bounded
+    /// audit-work budget before certifying the full in-budget prefix. This is a
+    /// deterministic fail-closed signal: selection stopped to guarantee prompt
+    /// termination, not because the prefix was fully certified.
+    pub audit_work_budget_exhausted: bool,
 }
 
 impl MaterializationCertificate {
@@ -3533,6 +3538,29 @@ impl ReasoningAdapter {
         max_inferred_triples: usize,
         profile: ReasoningProfile,
     ) -> Result<MaterializationCertificate, ReasoningMaterializeError> {
+        self.materialize_owl2_rl_with_proofs_with_audit_budget(
+            base_triples,
+            namespace,
+            max_inferred_triples,
+            profile,
+            None,
+        )
+    }
+
+    /// Test/diagnostic variant of [`Self::materialize_owl2_rl_with_proofs`] that
+    /// allows overriding the greedy prefix-selector audit-work budget.
+    ///
+    /// `max_audit_work_override` is in audit-step units (one candidate audit per
+    /// unit). `None` preserves the production default
+    /// `max_inferred_triples.saturating_mul(256).max(4096)`.
+    pub fn materialize_owl2_rl_with_proofs_with_audit_budget(
+        &self,
+        base_triples: &[oxrdf::Triple],
+        namespace: &str,
+        max_inferred_triples: usize,
+        profile: ReasoningProfile,
+        max_audit_work_override: Option<usize>,
+    ) -> Result<MaterializationCertificate, ReasoningMaterializeError> {
         // Fail before allocating the base set or constructing a reasoner. The
         // inferred cap is enforced below, but that bound is only meaningful if
         // the explicit input itself is bounded first.
@@ -3573,6 +3601,7 @@ impl ReasoningAdapter {
         inferred.sort_by_key(nt_triple);
         inferred.dedup();
         let mut truncated = main_phase_truncated;
+        let mut audit_work_budget_exhausted = false;
         if main_phase_truncated {
             // #718/#746: truncate to a deterministic, proof-closed in-budget prefix
             // (fail-closed) instead of erroring. A blind prefix can include triples
@@ -3591,14 +3620,14 @@ impl ReasoningAdapter {
             // prefix. When the budget is exhausted we stop selecting and mark the
             // result truncated (fail-closed).
             let mut audit_work: usize = 0;
-            let max_audit_work: usize = max_inferred_triples.saturating_mul(256).max(4096);
-            let mut work_budget_exhausted = false;
+            let max_audit_work: usize = max_audit_work_override
+                .unwrap_or_else(|| max_inferred_triples.saturating_mul(256).max(4096));
             let mut progress = true;
-            while progress && kept.len() < max_inferred_triples && !work_budget_exhausted {
+            while progress && kept.len() < max_inferred_triples && !audit_work_budget_exhausted {
                 progress = false;
                 let mut next_pending: Vec<oxrdf::Triple> = Vec::new();
                 for t in std::mem::take(&mut pending) {
-                    if kept.len() >= max_inferred_triples || work_budget_exhausted {
+                    if kept.len() >= max_inferred_triples || audit_work_budget_exhausted {
                         break;
                     }
                     let nt = nt_triple(&t);
@@ -3607,7 +3636,7 @@ impl ReasoningAdapter {
                     }
                     audit_work = audit_work.saturating_add(1);
                     if audit_work > max_audit_work {
-                        work_budget_exhausted = true;
+                        audit_work_budget_exhausted = true;
                         break;
                     }
                     audit_graph.push_triple(t.clone());
@@ -3622,11 +3651,11 @@ impl ReasoningAdapter {
                         next_pending.push(t);
                     }
                 }
-                if !work_budget_exhausted {
+                if !audit_work_budget_exhausted {
                     pending = next_pending;
                 }
             }
-            if work_budget_exhausted {
+            if audit_work_budget_exhausted {
                 truncated = true;
             }
             inferred = kept;
@@ -3773,6 +3802,7 @@ impl ReasoningAdapter {
             inferred_nquads,
             rdf_star_annotations,
             truncated,
+            audit_work_budget_exhausted,
         })
     }
 }
@@ -6585,33 +6615,46 @@ mod tests {
 
     #[test]
     fn bounded_work_large_over_budget_closure_terminates_promptly_with_proof_closed_prefix() {
-        // P1 #746 / neurostrata-5a5g: a transitive chain yields O(n^2) inferred
-        // triples. With a small cap the main closure is over budget and the
-        // greedy prefix selector must not rebuild audit indexes per candidate.
-        // This synthetic case must terminate promptly and return a deterministic,
-        // proof-closed truncated prefix.
+        // P1 #746 / neurostrata-5a5g: an over-budget closure must terminate
+        // promptly and return a deterministic, proof-closed truncated prefix.
+        //
+        // Symmetric property yields one directly-certifiable inferred triple per
+        // base edge (all certifiable on the first pass), so a forced-small audit
+        // budget is guaranteed to exhaust before the cap is filled. This makes the
+        // test discriminate the budget guard itself: removing the guard would keep
+        // selecting until cap/exhaustion and never set `audit_work_budget_exhausted`.
         let n: usize = 120;
         let p = oxrdf::NamedNode::new_unchecked("http://ex.org/p");
         let rdf_type =
             oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
-        let owl_trans =
-            oxrdf::NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#TransitiveProperty");
+        let owl_sym =
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#SymmetricProperty");
         let mut base: Vec<oxrdf::Triple> = Vec::with_capacity(n + 1);
-        base.push(oxrdf::Triple::new(p.clone(), rdf_type, owl_trans));
+        base.push(oxrdf::Triple::new(p.clone(), rdf_type, owl_sym));
         for i in 0..n {
             base.push(oxrdf::Triple::new(
-                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/n{i}")),
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/s{i}")),
                 p.clone(),
-                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/n{}", i + 1)),
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/o{i}")),
             ));
         }
         let adapter = ReasoningAdapter::new();
         let start = std::time::Instant::now();
         let out = adapter
-            .materialize_owl2_rl_with_proofs(&base, "urn:test:bounded", 32, ReasoningProfile::OwlRl)
+            .materialize_owl2_rl_with_proofs_with_audit_budget(
+                &base,
+                "urn:test:bounded",
+                32,
+                ReasoningProfile::OwlRl,
+                Some(10),
+            )
             .expect("over-budget closure must return certified truncated prefix");
         let elapsed = start.elapsed();
         assert!(out.truncated, "over-budget closure must be truncated");
+        assert!(
+            out.audit_work_budget_exhausted,
+            "forced-small audit budget must be the truncation cause"
+        );
         assert!(
             out.inferred_triples.len() <= 32,
             "prefix must respect cap: {}",
