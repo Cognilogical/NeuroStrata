@@ -1067,7 +1067,9 @@ export declare const ENDING_SESSION_MAX_AGE_MS = 30000;
  * The last assistant message in a JSONL transcript (Claude Code's
  * `{type: "assistant", message: {content}}` or Codex's
  * `{payload: {role: "assistant", content}}`), whitespace folded and cut to
- * `max` characters. Undefined when there is none or the file is unreadable.
+ * `max` characters. "No response requested." says nothing about the work, so
+ * the message before it is used. Undefined when there is none or the file is
+ * unreadable.
  */
 export declare function lastAssistantExcerpt(transcriptPath: string | undefined, max?: number): string | undefined;
 /**
@@ -1089,7 +1091,7 @@ export declare function findReplacedSession(event: Record<string, unknown>, env:
 } | undefined;
 /**
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
- * handoff note on the session's tasks, and on `end` to end its claims. A
+ * handoff on the task being worked on, and on `end` to end its claims. A
  * Claude `/clear` end first records itself under its Claude process, so the
  * start that follows can take its claims over. Never throws.
  */
