@@ -8577,11 +8577,48 @@ pub async fn handle_task_get(args: Value, store: Arc<dyn VectorStore>) -> String
     task_get_with_delivery(args, store, &Default::default()).await
 }
 
+/// Logged when a listing looks like one from a plugin older than the
+/// `include_prompt_injection` default of false. An agent can send the same
+/// call, so the text says "may be".
+const OLD_PLUGIN_WARNING: &str = "neurostrata_task_list was called for in_progress tasks without include_prompt_injection. The caller may be an older harness plugin: its subagents now start without the Golden Rules block. To refresh the plugin files, call neurostrata_get_snapshot in that project or run `neurostrata-mcp hooks install` there, then restart the harness. Update a plugin installed another way by hand. Logged once per namespace until the daemon restarts.";
+
+/// The namespaces [`OLD_PLUGIN_WARNING`] was logged for.
+#[derive(Default)]
+struct OldPluginWarnings(StdMutex<HashSet<String>>);
+
+impl OldPluginWarnings {
+    /// True the first time a namespace gets the call an older plugin sends
+    /// when it wants the prompt block: `status: "in_progress"` with
+    /// `include_prompt_injection` left out, answered with at least one row.
+    /// Current plugins always send the argument.
+    fn due(&self, args: &Value, namespace: &str, status: Option<Status>, rows: usize) -> bool {
+        args.get("include_prompt_injection").is_none()
+            && status == Some(Status::InProgress)
+            && rows > 0
+            && self
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(namespace.to_string())
+    }
+}
+
 /// `neurostrata_task_list`: one short row per task. A row leaves out the
-/// description (about 40% of a long listing) unless `include_description`
-/// asks for it; `query` still matches it, so a row can match on text it does
-/// not show. `neurostrata_task_get` returns one task's description.
+/// description unless `include_description` asks for it, and the prompt block
+/// unless `include_prompt_injection` does. `query` still matches the
+/// description, so a row can match on text it does not show.
+/// `neurostrata_task_get` returns one task's description.
 pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> String {
+    static WARNINGS: std::sync::LazyLock<OldPluginWarnings> =
+        std::sync::LazyLock::new(OldPluginWarnings::default);
+    task_list_with_warnings(args, store, &WARNINGS).await
+}
+
+async fn task_list_with_warnings(
+    args: Value,
+    store: Arc<dyn VectorStore>,
+    warnings: &OldPluginWarnings,
+) -> String {
     let namespace = match required_str(&args, "namespace") {
         Ok(v) => v,
         Err(e) => return e,
@@ -8667,6 +8704,20 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
             claim::legacy_view_of(m.payload.metadata.get("task")).assignee == Some(who.as_str())
         });
     }
+    if !include_retired {
+        tasks.retain(|m| !gate::is_retired(&m.payload.metadata, now));
+    }
+    // An uncommitted follow-up is staged work that a failed completion may
+    // still roll back: hide it from ordinary listings, not just `ready`.
+    tasks.retain(|m| !follow_up_is_staged(&m.payload) || committed.contains(&m.id));
+    if ready_only {
+        tasks.retain(|m| {
+            gate::task_status(m) == Status::Open
+                && !gate::is_retired(&m.payload.metadata, now)
+                && is_ready(&m.id, &m.payload, &statuses, &committed)
+        });
+    }
+    // Last, because it lowercases each remaining row's text.
     if let Some(query) = &query {
         tasks.retain(|m| {
             let description = m
@@ -8681,18 +8732,13 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
                 .any(|text| text.to_lowercase().contains(query.as_str()))
         });
     }
-    if !include_retired {
-        tasks.retain(|m| !gate::is_retired(&m.payload.metadata, now));
-    }
-    // An uncommitted follow-up is staged work that a failed completion may
-    // still roll back: hide it from ordinary listings, not just `ready`.
-    tasks.retain(|m| !follow_up_is_staged(&m.payload) || committed.contains(&m.id));
-    if ready_only {
-        tasks.retain(|m| {
-            gate::task_status(m) == Status::Open
-                && !gate::is_retired(&m.payload.metadata, now)
-                && is_ready(&m.id, &m.payload, &statuses, &committed)
-        });
+
+    if warnings.due(&args, &namespace, status_filter, tasks.len()) {
+        tracing::warn!(
+            namespace = %namespace,
+            "{}",
+            OLD_PLUGIN_WARNING
+        );
     }
 
     // Highest priority first; ties keep the list deterministic by id.
@@ -8761,7 +8807,7 @@ pub async fn handle_task_list(args: Value, store: Arc<dyn VectorStore>) -> Strin
     }
 
     // Compact, unlike the other task replies: a listing is many rows, and
-    // indentation was about a seventh of a long one.
+    // indentation adds to each one.
     json!({
         "namespace": namespace,
         "count": summaries.len(),
@@ -29030,7 +29076,7 @@ exit 0
         assert_eq!(row["status"], "in_progress");
         assert_eq!(row["priority"], json!(1));
         assert_eq!(row["assignee"], "agent-a");
-        assert_eq!(row["session_id"], "ses_short");
+        assert_eq!(row["session_id"], Value::Null, "redacted: {short}");
         assert_eq!(row["labels"], json!(["burn"]));
         assert_eq!(row["ready"], json!(false));
         for field in [
@@ -29103,6 +29149,47 @@ exit 0
         assert_eq!(reply, parsed.to_string(), "no indentation");
     }
 
+    /// The call an older plugin sends for the prompt block is logged once per
+    /// namespace; no other listing is, and the reply stays the same.
+    #[tokio::test]
+    async fn task_list_warns_once_on_the_call_an_older_plugin_sends() {
+        let store = store_with_namespace("MyProj").await;
+        for (namespace, id) in [("MyProj", "MyProj-aaaa"), ("Other", "Other-aaaa")] {
+            let task = json!({ "status": "in_progress", "priority": 1 });
+            upsert_task_row(&store, namespace, id, "the work", task, json!({})).await;
+        }
+        let logs = crate::util::CapturedLogs::default();
+        let _subscriber = tracing::dispatcher::set_default(&logs.warn_dispatch());
+        let warnings = OldPluginWarnings::default();
+        let logged = || logs.text().matches(OLD_PLUGIN_WARNING).count();
+
+        let old_call = json!({ "namespace": "MyProj", "status": "in_progress" });
+        let mut explicit_false = old_call.clone();
+        explicit_false["include_prompt_injection"] = json!(false);
+        let mut explicit_true = old_call.clone();
+        explicit_true["include_prompt_injection"] = json!(true);
+        let quiet = task_list_with_warnings(explicit_false, store.clone(), &warnings).await;
+        for args in [
+            explicit_true,
+            json!({ "namespace": "MyProj" }),
+            json!({ "namespace": "MyProj", "status": "open" }),
+            json!({ "namespace": "MyProj", "status": "in_progress", "query": "no such task" }),
+        ] {
+            task_list_with_warnings(args, store.clone(), &warnings).await;
+        }
+        assert_eq!(logged(), 0, "{}", logs.text());
+
+        let warned = task_list_with_warnings(old_call.clone(), store.clone(), &warnings).await;
+        assert_eq!(logged(), 1, "{}", logs.text());
+        assert_eq!(warned, quiet, "the reply does not change");
+        task_list_with_warnings(old_call, store.clone(), &warnings).await;
+        assert_eq!(logged(), 1, "once per namespace: {}", logs.text());
+
+        let other = json!({ "namespace": "Other", "status": "in_progress" });
+        task_list_with_warnings(other, store.clone(), &warnings).await;
+        assert_eq!(logged(), 2, "{}", logs.text());
+    }
+
     /// `query` is a case-insensitive text match over id, title and
     /// description, also when the row does not show the description, and it
     /// narrows the other filters instead of replacing them.
@@ -29119,22 +29206,33 @@ exit 0
                 "MyProj-bbbb",
                 "second piece of work",
                 json!({ "status": "open", "priority": 2, "blocked_by": ["MyProj-aaaa"],
+                    "labels": ["burn"],
                     "description": "The PARSER drops a trailing comma." }),
             ),
             (
                 "MyProj-cccc",
                 "third piece of work",
                 json!({ "status": "in_progress", "priority": 3, "assignee": "agent-a",
-                    "description": "Nothing to do with it." }),
+                    "description": "Nothing to do with it. ÜBERSICHT, Straße." }),
             ),
             (
                 "MyProj-dddd",
                 "an old parser fix",
-                json!({ "status": "done", "priority": 4 }),
+                json!({ "status": "done", "priority": 4,
+                    "description": "It lost the last token." }),
             ),
         ] {
             upsert_task_row(&store, "MyProj", id, title, task, json!({})).await;
         }
+        upsert_task_row(
+            &store,
+            "MyProj",
+            "MyProj-eeee",
+            "a replaced parser task",
+            json!({ "status": "open", "priority": 5 }),
+            json!({ "valid_to": chrono::Utc::now().timestamp() - 1 }),
+        )
+        .await;
 
         // Title and description, whatever the case; done stays hidden.
         let hits = listed(&store, json!({ "namespace": "MyProj", "query": "pArSeR" })).await;
@@ -29160,6 +29258,27 @@ exit 0
                 json!({ "include_done": true }),
                 vec!["MyProj-aaaa", "MyProj-bbbb", "MyProj-dddd"],
             ),
+            (
+                json!({ "include_retired": true }),
+                vec!["MyProj-aaaa", "MyProj-bbbb", "MyProj-eeee"],
+            ),
+            (json!({ "assignee": "agent-a" }), vec![]),
+            (
+                json!({ "assignee": "agent-a", "query": "nothing to do" }),
+                vec!["MyProj-cccc"],
+            ),
+            (json!({ "query": "last token" }), vec![]),
+            (
+                json!({ "include_done": true, "query": "last token" }),
+                vec!["MyProj-dddd"],
+            ),
+            // Assignee, labels and blocked_by are not searched.
+            (json!({ "query": "agent-a" }), vec![]),
+            (json!({ "query": "burn" }), vec![]),
+            (json!({ "query": "myproj-aaaa" }), vec!["MyProj-aaaa"]),
+            // Both sides are lowercased, not case-folded.
+            (json!({ "query": "übersicht" }), vec!["MyProj-cccc"]),
+            (json!({ "query": "strasse" }), vec![]),
         ] {
             let mut args = json!({ "namespace": "MyProj", "query": "parser" });
             for (key, value) in filter.as_object().unwrap() {

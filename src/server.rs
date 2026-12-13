@@ -26572,22 +26572,19 @@ mod tests {
             .find(|t| t["name"] == "neurostrata_task_list")
             .expect("task_list is listed");
         let description = tool["description"].as_str().unwrap_or("");
-        assert!(
-            description.contains("include_description: true returns it, or neurostrata_task_get"),
-            "{description}"
-        );
+        for name in ["include_description", "neurostrata_task_get"] {
+            assert!(description.contains(name), "{name}: {description}");
+        }
         let properties = &tool["inputSchema"]["properties"];
         assert_eq!(properties["query"]["type"], "string", "{tool}");
-        assert_eq!(
-            properties["include_description"]["type"], "boolean",
-            "{tool}"
-        );
-        assert!(
-            properties["include_prompt_injection"]["description"]
-                .as_str()
-                .is_some_and(|d| d.starts_with("Defaults to false")),
-            "{tool}"
-        );
+        for flag in ["include_description", "include_prompt_injection"] {
+            assert_eq!(properties[flag]["type"], "boolean", "{flag}: {tool}");
+            let text = properties[flag]["description"].as_str().unwrap_or("");
+            assert!(
+                text.to_lowercase().contains("defaults to false"),
+                "{flag}: {text}"
+            );
+        }
     }
 
     #[tokio::test]
