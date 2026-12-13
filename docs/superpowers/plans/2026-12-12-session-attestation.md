@@ -15,8 +15,8 @@
 - Substitute `<feature-worktree>` with the dispatcher-supplied absolute worktree path; never commit a maintainer machine path into tracked docs (doc_gate).
 - Build: `CARGO_BUILD_JOBS=1 TMPDIR=/var/tmp CARGO_TARGET_DIR=<disk-backed-dir> cargo test --bin neurostrata-mcp <filter>`. One cargo at a time. No `--all-targets`, no `scripts/check-staged-quality.sh`.
 - No `#[ignore]`, skipped tests, weakened assertions, stubs, TODO/deferrals.
-- Commits `--no-verify`; push with `NEUROSTRATA_SKIP_GATE=1`. Owner merges only. Body `Refs #746`.
-- No Beam write access; implementation lane is IceMan/Savant.
+- Commits must pass the normal hook/gate checks; do not bypass hooks/gates. Owner merges only. Body `Refs #746`.
+- No Beam write access; implementation lane is the assigned builder.
 
 ## Review Focus
 
@@ -66,7 +66,7 @@ In `persist_session_file_dropping_stale` (`src/task/mod.rs:2519`), compute the a
 `... cargo test --bin neurostrata-mcp session_attestation -- --nocapture` → PASS.
 `... cargo test --bin neurostrata-mcp session_file -- --nocapture` → PASS (existing persist/stale tests unchanged).
 
-- [ ] **Step 6: Commit** — `git add src/task/mod.rs && git commit --no-verify -m "feat(session): daemon-attest active_session.json (#746)"`
+- [ ] **Step 6: Commit** — `git add src/task/mod.rs && git commit -m "feat(session): daemon-attest active_session.json (#746)"`
 
 ---
 
@@ -92,7 +92,7 @@ In `persist_session_file_dropping_stale` (`src/task/mod.rs:2519`), compute the a
 `... cargo test --bin neurostrata-mcp session_events -- --nocapture` → PASS.
 `... cargo test --bin neurostrata-mcp end_session -- --nocapture` → PASS.
 
-- [ ] **Step 5: Commit** — `git add src/task/session_events.rs && git commit --no-verify -m "fix(session): refuse unattested End/Compact evidence (#746)"`
+- [ ] **Step 5: Commit** — `git add src/task/session_events.rs && git commit -m "fix(session): refuse unattested End/Compact evidence (#746)"`
 
 ---
 
@@ -100,8 +100,8 @@ In `persist_session_file_dropping_stale` (`src/task/mod.rs:2519`), compute the a
 
 **Files:** `docs/features-api/mcp-and-http-api.md` (note daemon-attested session evidence and legacy fail-closed behavior).
 
-- [ ] **Step 1: Add the doc note and commit** — `git add docs/features-api/mcp-and-http-api.md && git commit --no-verify -m "docs(api): daemon-attested session evidence (#746)"`
-- [ ] **Step 2: Parent runs full bin suite, targeted doc gate, `git diff --check`.**
+- [ ] **Step 1: Add the doc note and commit** — `git add docs/features-api/mcp-and-http-api.md && git commit -m "docs(api): daemon-attested session evidence (#746)"`
+- [ ] **Step 2: Parent runs focused tests for the touched areas, `cargo fmt --all -- --check`, and `git diff --check`; CI and gate-receipt verification cover the rest (no full bin suite).**
 - [ ] **Step 3: Parent pushes branch, opens PR `Refs #746`, runs checker-free, CI, gate-receipt; owner merges.**
 
 No self-approval; parent enforces the gates.

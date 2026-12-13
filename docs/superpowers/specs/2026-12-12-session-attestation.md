@@ -33,15 +33,23 @@ Owner ruling 2026-12-12: make the evidence daemon-issued and unforgeable.
   Written by `persist_session_file_dropping_stale`
   (`src/task/mod.rs:2519`), which already owns session-file writes; do not add
   a second writer.
-- Verification: `session_evidenced_in_root` (`src/task/session_events.rs:225`)
-  returns true only when the named session/file carries a well-formed
-  attestation recomputed with the same key and message. Missing, malformed,
-  non-hex, wrong-length, or mismatched value = not evidenced (fail closed).
-- Why not a nonce map: a map keyed by (namespace, session) needs persistence
-  across daemon restarts and cleanup; the HMAC is stateless and survives
-  restarts. Token rotation (operator lockout recovery) invalidates old session
-  files; they become unattested until the session's next start refresh, which
-  is the documented, fail-closed behavior.
+- Verification: `session_evidenced_in_root` (`src/task/session_events.rs`) returns
+  true only when the named session/file carries a well-formed attestation
+  recomputed with the same key and message. Missing, malformed, non-hex,
+  wrong-length, or mismatched value = not evidenced (fail closed). A present but
+  unreadable/unparseable session file is treated as unusable (not as absent) so
+  anonymous End/Compact cannot fall back to the held-claim DB path on a corrupted
+  or planted-bad file (CF1 fail-closed).
+- Replay scope (accepted, documented): the HMAC is stateless (no nonce/expiry).
+  It binds `namespace + session_id + canonical_root`, so a copied attestation is
+  invalid for any other namespace/session/root. Replaying the exact daemon-written
+  file bytes in the same authorized folder is equivalent to the folder already
+  containing that daemon-issued evidence; it does not confer authority for a
+  different session or folder. Token rotation invalidates old session files; they
+  become unattested until the session's next start refresh, which is the
+  documented, fail-closed behavior. Stronger liveness (expiry/nonce/purpose) is
+  an owner decision tracked as `neurostrata-knqk` (assignee `ksmeltzer`, deadline
+  `2026-12-15`); this PR defers no implementation.
 
 ## Authorization behavior (pin exactly)
 

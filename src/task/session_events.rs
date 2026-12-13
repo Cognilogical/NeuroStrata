@@ -222,39 +222,50 @@ fn utc(now: i64) -> String {
         .unwrap_or_else(super::machine::timestamp)
 }
 
-/// The reporting folder names this session in its own session file. This is
-/// the only proof a lifecycle report carries that the session actually ran
-/// here: the folder-authorization gate proves the folder belongs to the
-/// namespace, not that the caller may act on an arbitrary session id.
-/// The file must carry a daemon-issued attestation bound to namespace/session/root;
-/// missing, malformed, or mismatched attestation fails closed (#746).
-/// `expected_namespace` is the mutation's resolved namespace; a file-supplied
-/// namespace is never trusted for verification (prevents cross-namespace replay).
-pub(super) fn session_evidenced_in_root(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionFileEvidence {
+    /// No session file present (cross-worktree case may fall back to held-claim).
+    Absent,
+    /// File exists but cannot be read/parsed as a JSON object (fail closed, #746 CF1).
+    Unusable,
+    /// File parsed but does not name this session.
+    NotNamed,
+    /// File names this session but lacks a valid attestation for the resolved namespace.
+    NamedButUnattested,
+    /// File names this session and carries a valid daemon attestation.
+    Evidenced,
+}
+
+fn session_file_evidence(
     root: &Path,
     expected_namespace: &str,
     session: &str,
-) -> bool {
-    let Some(obj) = std::fs::read_to_string(root.join(".NeuroStrata").join("active_session.json"))
+) -> SessionFileEvidence {
+    let path = root.join(".NeuroStrata").join("active_session.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SessionFileEvidence::Absent,
+        Err(_) => return SessionFileEvidence::Unusable,
+    };
+    let Some(obj) = serde_json::from_str::<Value>(&raw)
         .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v.as_object().cloned())
     else {
-        return false;
+        return SessionFileEvidence::Unusable;
     };
-    let file_namespace = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
-    if expected_namespace.is_empty() || file_namespace != expected_namespace {
-        return false;
-    }
-    let canonical_root = super::session_attestation_canonical_root(root);
     let top_matches = obj.get("session_id").and_then(Value::as_str) == Some(session);
     let in_sessions = obj
         .get("sessions")
         .and_then(Value::as_object)
         .is_some_and(|m| m.contains_key(session));
     if !top_matches && !in_sessions {
-        return false;
+        return SessionFileEvidence::NotNamed;
     }
+    let file_namespace = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
+    if expected_namespace.is_empty() || file_namespace != expected_namespace {
+        return SessionFileEvidence::NamedButUnattested;
+    }
+    let canonical_root = super::session_attestation_canonical_root(root);
     // Prefer per-session attestation when present; fall back to top-level.
     let presented = if in_sessions {
         obj.get("sessions")
@@ -268,36 +279,32 @@ pub(super) fn session_evidenced_in_root(
         obj.get("session_attestation").and_then(Value::as_str)
     };
     let Some(presented) = presented else {
-        return false;
+        return SessionFileEvidence::NamedButUnattested;
     };
-    super::verify_session_attestation(expected_namespace, session, &canonical_root, presented)
+    if super::verify_session_attestation(expected_namespace, session, &canonical_root, presented) {
+        SessionFileEvidence::Evidenced
+    } else {
+        SessionFileEvidence::NamedButUnattested
+    }
 }
 
-/// True when the reporting folder's session file names `session` but lacks a
-/// valid daemon attestation for the resolved namespace. A planted/legacy or
-/// cross-namespace file must fail closed; absence of any file is different
-/// (cross-worktree case may fall back to held-claim).
-fn session_named_but_unattested_in_root(
+/// The reporting folder names this session in its own session file. This is
+/// the only proof a lifecycle report carries that the session actually ran
+/// here: the folder-authorization gate proves the folder belongs to the
+/// namespace, not that the caller may act on an arbitrary session id.
+/// The file must carry a daemon-issued attestation bound to namespace/session/root;
+/// missing, malformed, or mismatched attestation fails closed (#746).
+/// `expected_namespace` is the mutation's resolved namespace; a file-supplied
+/// namespace is never trusted for verification (prevents cross-namespace replay).
+pub(super) fn session_evidenced_in_root(
     root: &Path,
     expected_namespace: &str,
     session: &str,
 ) -> bool {
-    let Some(obj) = std::fs::read_to_string(root.join(".NeuroStrata").join("active_session.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-    else {
-        return false;
-    };
-    let top_matches = obj.get("session_id").and_then(Value::as_str) == Some(session);
-    let in_sessions = obj
-        .get("sessions")
-        .and_then(Value::as_object)
-        .is_some_and(|m| m.contains_key(session));
-    if !top_matches && !in_sessions {
-        return false;
-    }
-    !session_evidenced_in_root(root, expected_namespace, session)
+    matches!(
+        session_file_evidence(root, expected_namespace, session),
+        SessionFileEvidence::Evidenced
+    )
 }
 
 /// A session may end/compact only when the reporting folder evidences it or
@@ -314,18 +321,25 @@ async fn session_authorized_for_mutation(
     principal: &str,
     now: i64,
 ) -> Result<bool, String> {
-    if session_evidenced_in_root(root, namespace, session) {
+    // Parse once (#746 P2-8): avoid triple read/parse and duplicated predicate drift.
+    let evidence = session_file_evidence(root, namespace, session);
+    if matches!(evidence, SessionFileEvidence::Evidenced) {
         return Ok(true);
     }
     let p = principal.trim();
     let privileged = p == "admin" || p == "owner";
-    // A planted/legacy or cross-namespace session file that names this session
-    // but is not daemon-attested for the resolved namespace must fail closed
-    // for anonymous callers (#746). Only the no-file cross-worktree case may
-    // fall back to the held-claim DB path. Admin/owner may still act through
-    // the held-claim path.
-    if session_named_but_unattested_in_root(root, namespace, session) && !privileged {
-        return Ok(false);
+    // A planted/legacy/cross-namespace or present-but-unusable session file that
+    // names (or may name) this session must fail closed for anonymous callers
+    // (#746 CF1/P2-8). Only the no-file / not-named cross-worktree case may fall
+    // back to the held-claim DB path. Admin/owner may still act through the
+    // held-claim path when the file is merely unattested/not-named.
+    match evidence {
+        SessionFileEvidence::Unusable => return Ok(false),
+        SessionFileEvidence::NamedButUnattested if !privileged => return Ok(false),
+        SessionFileEvidence::Absent
+        | SessionFileEvidence::NotNamed
+        | SessionFileEvidence::NamedButUnattested
+        | SessionFileEvidence::Evidenced => {}
     }
     // Propagate scan failures so the caller returns a retryable store error
     // (503) instead of a skipped 200 that would discard the report.
@@ -2661,26 +2675,8 @@ mod tests {
     /// daemon bearer (anonymous), so an end the reporting folder evidences
     /// is bound to that session's identity, not the caller's principal.
     fn ensure_test_daemon_token() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            let path = crate::daemon::token_path();
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(&path, "test-daemon-token-746a").unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            }
-        });
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = crate::daemon::token_path();
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "test daemon token must be owner-only");
-        }
+        // Shared helper (P2-4): avoids diverged copies and real-token clobber.
+        super::super::tests::ensure_test_daemon_token();
     }
 
     fn write_attested_session_file(root: &str, namespace: &str, session: &str) {
@@ -2750,6 +2746,36 @@ mod tests {
         );
         let c = claim_of(&f.store, "t-victim").await;
         assert!(c.ended.is_none(), "victim claim must remain live: {c:?}");
+    }
+
+    /// #746 CF1: present-but-unparseable session file must fail closed (not fall
+    /// back to held-claim DB path for anonymous callers).
+    #[tokio::test]
+    async fn end_refuses_unparseable_session_file_for_anonymous_principal() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim2", ("ses-victim2", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(ns_dir.join("active_session.json"), b"{not json").unwrap();
+        let body = event("end", "ses-victim2", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-victim2").await;
+        assert!(
+            c.ended.is_none(),
+            "victim claim must remain live on unparseable file: {c:?}"
+        );
     }
 
     /// #746 A2: legitimate plugin path - daemon-written attested file allows anonymous end.
