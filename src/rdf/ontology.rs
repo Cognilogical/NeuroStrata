@@ -2869,10 +2869,14 @@ mod plan_tests {
             !report.new_shacl_violations.is_empty(),
             "new SHACL violation expected"
         );
-        assert!(report
-            .new_shacl_violations
-            .iter()
-            .any(|v| v.focus.contains("x")));
+        assert!(
+            report
+                .new_shacl_violations
+                .iter()
+                .any(|v| v.focus == format!("{EX}x")),
+            "violation must name the exact focus node, got {:?}",
+            report.new_shacl_violations
+        );
     }
 
     #[test]
