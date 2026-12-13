@@ -3048,9 +3048,12 @@ fn render_subagent_prompt(
 
 /// Rebuild the Golden Rule prompt lines at a shorter snippet length. Every
 /// rule keeps its id and its line — only the snippet shrinks (240 -> 60 min).
-fn golden_prompt_lines(golden_rules: &[SearchResult], snippet_len: usize) -> Vec<String> {
+fn golden_prompt_lines<'a>(
+    golden_rules: impl IntoIterator<Item = &'a SearchResult>,
+    snippet_len: usize,
+) -> Vec<String> {
     golden_rules
-        .iter()
+        .into_iter()
         .map(|r| {
             let snippet: String = r.payload.content.chars().take(snippet_len).collect();
             let presented = crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
@@ -5099,33 +5102,14 @@ pub async fn build_task_graph_context_with_delivery(
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut golden_bytes: usize = 0;
     let mut shown_fresh: usize = 0;
+    let mut shown_golden: Vec<&SearchResult> = Vec::new();
+    let mut held_golden_ids: Vec<String> = Vec::new();
 
     for r in &golden_rules {
         // Whole, not a snippet: a session is sent a rule once, so a cut copy
         // would be the only one it gets.
         let presented =
             crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
-        let rule_bytes = presented.as_bytes().len();
-        let held = delivered_scope.is_some_and(|(ledger, scope)| {
-            ledger.is_delivered(
-                scope,
-                &crate::context::delivered::delivery_key(&r.id, &presented),
-            )
-        });
-        if !held
-            && shown_fresh > 0
-            && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES
-        {
-            // Defer whole rule: exclude from this call's hit set (no partial leak)
-            // but do NOT record delivery keys so a later call can send it whole.
-            seen_ids.insert(r.id.clone());
-            continue;
-        }
-        if !held {
-            golden_bytes = golden_bytes.saturating_add(rule_bytes);
-            shown_fresh += 1;
-        }
-        seen_ids.insert(r.id.clone());
         let mut entry = json!({
             "id": r.id,
             "memory_type": r.payload.memory_type,
@@ -5134,7 +5118,37 @@ pub async fn build_task_graph_context_with_delivery(
             "metadata": r.payload.metadata,
         });
         crate::rdf::provenance::attach_presentation(&mut entry, &r.payload.metadata, "snippet");
+        let final_snippet = entry
+            .get("snippet")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let rule_bytes = final_snippet.as_bytes().len();
+        let held = delivered_scope.is_some_and(|(ledger, scope)| {
+            ledger.is_delivered(
+                scope,
+                &crate::context::delivered::delivery_key(&r.id, &final_snippet),
+            )
+        });
+        if held {
+            // Already delivered in this session/epoch: skip emission and budget.
+            // leave_out_delivered cannot see un-emitted rows, so record the id
+            // in the context for the caller's already_delivered list.
+            held_golden_ids.push(r.id.clone());
+            seen_ids.insert(r.id.clone());
+            continue;
+        }
+        if shown_fresh > 0 && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES {
+            // Defer whole rule: exclude from this call's hit set (no partial leak)
+            // but do NOT record delivery keys so a later call can send it whole.
+            seen_ids.insert(r.id.clone());
+            continue;
+        }
+        golden_bytes = golden_bytes.saturating_add(rule_bytes);
+        shown_fresh += 1;
+        seen_ids.insert(r.id.clone());
         golden_json.push(entry);
+        shown_golden.push(r);
         let snippet: String = r.payload.content.chars().take(240).collect();
         let line_presented =
             crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
@@ -5385,7 +5399,7 @@ pub async fn build_task_graph_context_with_delivery(
 
     let expansion_error_value = expansion_error.map(Value::String).unwrap_or(Value::Null);
 
-    let auto_retrieved_context = json!({
+    let mut auto_retrieved_context = json!({
         "query": payload.content,
         "golden_rules": golden_json,
         "items": hits_json,
@@ -5398,6 +5412,10 @@ pub async fn build_task_graph_context_with_delivery(
         "project_thesis": project_thesis,
         "domain_concepts": domain_concepts,
     });
+    if !held_golden_ids.is_empty() {
+        auto_retrieved_context["already_delivered"] = json!(held_golden_ids);
+        auto_retrieved_context["already_delivered_note"] = json!(ALREADY_DELIVERED_NOTE);
+    }
 
     let mut bridges_prompt = conceptual_bridges
         .as_array()
@@ -5442,7 +5460,7 @@ pub async fn build_task_graph_context_with_delivery(
             taxonomy_prompt = String::new();
         } else if golden_snippet_len > 60 {
             golden_snippet_len = std::cmp::max(60, golden_snippet_len.saturating_sub(30));
-            golden_lines = golden_prompt_lines(&golden_rules, golden_snippet_len);
+            golden_lines = golden_prompt_lines(shown_golden.iter().copied(), golden_snippet_len);
         } else {
             break;
         }
@@ -5632,8 +5650,18 @@ fn leave_out_delivered(
             }
         }
     }
-    if !held.is_empty() {
-        context["already_delivered"] = json!(held);
+    let mut all_held: Vec<Value> = context["already_delivered"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for id in held {
+        let v = json!(id);
+        if !all_held.contains(&v) {
+            all_held.push(v);
+        }
+    }
+    if !all_held.is_empty() {
+        context["already_delivered"] = Value::Array(all_held);
         context["already_delivered_note"] = json!(ALREADY_DELIVERED_NOTE);
     }
     keys
@@ -31227,6 +31255,284 @@ exit 0
         }
     }
 
+    /// F1 (#764 review): held budget exemption must use the same finalized
+    /// (post-attach_presentation) snippet key that leave_out_delivered records.
+    /// A decorated rule (not_definition) is double-decorated in the entry; the
+    /// old pre-attach_presentation key never matched, so the rule was re-shown
+    /// and re-charged against budget on every call.
+    #[tokio::test]
+    async fn decorated_golden_rule_held_key_matches_record_path() {
+        use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
+        let store = temp_store().await;
+        store.init("probe").await.expect("init probe");
+        let big = "R".repeat(3000);
+        for (id, n) in [("gr-a", 1u8), ("gr-b", 2u8), ("gr-c", 3u8)] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: format!("{n}:{big}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({
+                            "pinned": true,
+                            "access_count": 0,
+                            "not_definition": "not a general rule"
+                        }),
+                    },
+                )
+                .await
+                .expect("seed golden rule");
+        }
+        let payload = MemoryPayload {
+            content: "implement feature".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let shown_ids = |ctx: &Value| -> Vec<String> {
+            ctx["golden_rules"]
+                .as_array()
+                .expect("golden_rules array")
+                .iter()
+                .filter_map(|g| g["id"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let (mut first, _) = build_task_graph_context_with_delivery(
+            &store,
+            "probe",
+            "task-1",
+            &[0.1f32; 4],
+            &payload,
+            None,
+        )
+        .await;
+        let first_ids = shown_ids(&first);
+        assert!(
+            first_ids.contains(&"gr-a".to_string()),
+            "gr-a shown first: {first_ids:?}"
+        );
+        assert!(
+            !first_ids.contains(&"gr-c".to_string()),
+            "gr-c must be deferred first: {first_ids:?}"
+        );
+
+        // Record through the real production path (leave_out_delivered reads the
+        // finalized snippet from the entry, same as handlers do).
+        let ledger = DeliveredLedger::default();
+        let scope = SessionScope::new("probe", "s1", None);
+        ledger.begin_session_epoch(&scope, EpochStart::Startup);
+        let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
+        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
+
+        // The decorated shown rules must be recognized as held (key matches).
+        let (second, _) = build_task_graph_context_with_delivery(
+            &store,
+            "probe",
+            "task-1",
+            &[0.1f32; 4],
+            &payload,
+            Some((&ledger, &scope)),
+        )
+        .await;
+        let second_ids = shown_ids(&second);
+        assert!(
+            !second_ids.contains(&"gr-a".to_string()) && !second_ids.contains(&"gr-b".to_string()),
+            "already-delivered decorated rules must not be re-shown/re-budgeted: {second_ids:?}"
+        );
+        assert!(
+            second_ids.contains(&"gr-c".to_string()),
+            "deferred decorated rule must get its turn once budget is free: {second_ids:?}"
+        );
+        let whole = second["golden_rules"]
+            .as_array()
+            .expect("golden_rules array")
+            .iter()
+            .find(|g| g["id"].as_str() == Some("gr-c"))
+            .expect("gr-c row");
+        let snippet = whole["snippet"].as_str().unwrap();
+        assert!(snippet.contains(&big), "whole rule, not a cut: {snippet}");
+        assert!(
+            snippet.contains("NOT DEFINITION"),
+            "decorated snippet preserved: {snippet}"
+        );
+    }
+
+    /// F4 (#764 review): deferred rules must stay absent from the shipped prompt
+    /// even when prompt shedding rebuilds golden lines. Rebuilding from the full
+    /// rule set re-introduced deferred rules as truncated snippets.
+    #[tokio::test]
+    async fn shed_prompt_excludes_deferred_golden_rules() {
+        let store = temp_store().await;
+        store.init("probe").await.expect("init probe");
+        // 22 rules * ~340 bytes = ~7480 > 6500 budget, so some are deferred.
+        // 19 shown lines * ~400 chars > 3500 chars, so shedding triggers.
+        for n in 0..22u8 {
+            store
+                .upsert(
+                    "probe",
+                    &format!("gr-{n:02}"),
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: format!("R{n:02}-{}", "x".repeat(320)),
+                        user_id: "owner".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({"pinned": true, "access_count": 0}),
+                    },
+                )
+                .await
+                .expect("seed golden rule");
+        }
+        let payload = MemoryPayload {
+            content: "implement feature".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let (ctx, prompt) = build_task_graph_context_with_delivery(
+            &store,
+            "probe",
+            "task-1",
+            &[0.1f32; 4],
+            &payload,
+            None,
+        )
+        .await;
+        let shown: Vec<String> = ctx["golden_rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|g| g["id"].as_str().map(str::to_owned))
+            .collect();
+        assert!(shown.len() < 22, "some rules must be deferred: {shown:?}");
+        for n in 0..22u8 {
+            let id = format!("gr-{n:02}");
+            if !shown.contains(&id) {
+                assert!(
+                    !prompt.contains(&id),
+                    "deferred rule {id} must not appear in shed prompt"
+                );
+            }
+        }
+        for id in &shown {
+            assert!(
+                prompt.contains(id.as_str()),
+                "shown rule {id} missing from prompt"
+            );
+        }
+    }
+
+    /// F2 (#764 review): short→full mode switch must not resend held rules.
+    /// Builder skips held rules (same snippet key) and leave_out_delivered must
+    /// not re-surface them as uncapped rows when mode switches.
+    #[tokio::test]
+    async fn held_golden_rules_not_resent_on_short_to_full_mode_switch() {
+        use crate::context::delivered::{DeliveredLedger, EpochStart, SessionScope};
+        let store = temp_store().await;
+        store.init("probe").await.expect("init probe");
+        let big = "M".repeat(3000);
+        for (id, n) in [("gr-a", 1u8), ("gr-b", 2u8), ("gr-c", 3u8)] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: format!("{n}:{big}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({"pinned": true, "access_count": 0}),
+                    },
+                )
+                .await
+                .expect("seed golden rule");
+        }
+        let payload = MemoryPayload {
+            content: "implement feature".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let shown_ids = |ctx: &Value| -> Vec<String> {
+            ctx["golden_rules"]
+                .as_array()
+                .expect("golden_rules array")
+                .iter()
+                .filter_map(|g| g["id"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        // Short-mode first call: records snippet+short keys.
+        let (mut first, _) = build_task_graph_context_with_delivery(
+            &store,
+            "probe",
+            "task-1",
+            &[0.1f32; 4],
+            &payload,
+            None,
+        )
+        .await;
+        let first_ids = shown_ids(&first);
+        assert!(
+            !first_ids.contains(&"gr-c".to_string()),
+            "gr-c deferred on first call: {first_ids:?}"
+        );
+        let ledger = DeliveredLedger::default();
+        let scope = SessionScope::new("probe", "s1", None);
+        ledger.begin_session_epoch(&scope, EpochStart::Startup);
+        let keys = leave_out_delivered(&mut first, false, &ledger, &scope);
+        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
+
+        // Full-mode second call: builder must not re-emit held rules, and
+        // leave_out_delivered must not surface them either.
+        let (mut second, _) = build_task_graph_context_with_delivery(
+            &store,
+            "probe",
+            "task-1",
+            &[0.1f32; 4],
+            &payload,
+            Some((&ledger, &scope)),
+        )
+        .await;
+        let keys2 = leave_out_delivered(&mut second, true, &ledger, &scope);
+        let second_ids = shown_ids(&second);
+        assert!(
+            !second_ids.contains(&"gr-a".to_string()) && !second_ids.contains(&"gr-b".to_string()),
+            "held rules must not be resent on mode switch: {second_ids:?}"
+        );
+        // gr-c should now be deliverable (was deferred, not recorded).
+        assert!(
+            second_ids.contains(&"gr-c".to_string()),
+            "deferred rule should arrive on full-mode call: {second_ids:?}"
+        );
+        // Recording should not produce duplicate spam; keys2 is for newly shown rows.
+        assert!(
+            !keys2.is_empty(),
+            "newly shown deferred rule should produce delivery keys"
+        );
+    }
+
     /// Review #746 finding 1: a rule deferred by the reply budget must arrive
     /// whole on a later call once the rules ahead of it are already held by
     /// the session. Counting their bytes against the cap starves it forever.
@@ -31568,7 +31874,7 @@ exit 0
     }
 
     #[tokio::test]
-    async fn task_claim_pending_reply_keys_invisible_until_settled() {
+    async fn task_claim_pending_reply_keys_resent_until_settled() {
         let store = once_store().await;
         let ledger = started_ledger();
         let main = json!({"session_id": "s1"});
@@ -31588,14 +31894,14 @@ exit 0
         .await;
         assert_eq!(sent_and_held(&pending), (BOTH.to_vec(), vec![]));
 
-        // While pending (not settled), the keys are not settled-delivered;
-        // a retry without settle/forget resends them.
+        // While r1 is pending (not settled), a retry records its own pending
+        // request and must resend: pending holders do not count as delivered.
         release_for_real_claim(&store, &task_id).await;
         let retried = once_call(
             &store,
             &ledger2,
             Some(&task_id),
-            json!({"session_id":"s1","request_id":"r2"}),
+            json!({"session_id":"s1","request_id":"r2","pending":true}),
         )
         .await;
         assert_eq!(
@@ -31604,16 +31910,21 @@ exit 0
             "pending keys are not settled; retry must resend"
         );
 
-        // Settling the retry's request makes the next call omit.
+        // Settling the pending requests is what makes the next call omit.
+        // If settle were a no-op, r1/r2 would still be pending and this would resend.
         release_for_real_claim(&store, &task_id).await;
         let settled = once_call(
             &store,
             &ledger2,
             Some(&task_id),
-            json!({"session_id":"s1","settled":["r2"],"request_id":"r3"}),
+            json!({"session_id":"s1","settled":["r1","r2"],"request_id":"r3"}),
         )
         .await;
-        assert_eq!(sent_and_held(&settled), (vec![], BOTH.to_vec()));
+        assert_eq!(
+            sent_and_held(&settled),
+            (vec![], BOTH.to_vec()),
+            "settled pending keys must not be resent"
+        );
     }
 
     #[tokio::test]
@@ -31625,19 +31936,23 @@ exit 0
         let task_id = created["id"].as_str().unwrap().to_string();
         assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
 
-        // Lost reply: pending request recorded.
+        // Lost reply: first request recorded as settled (the reply was sent but
+        // the client never got it). Keys must stay delivered until forget_request
+        // gives them back; a pending record would be resendable even with forget
+        // handling stubbed out, which would make this test non-discriminating.
         let ledger2 = started_ledger();
         release_for_real_claim(&store, &task_id).await;
         let first = once_call(
             &store,
             &ledger2,
             Some(&task_id),
-            json!({"session_id":"s1","request_id":"lost-1","pending":true}),
+            json!({"session_id":"s1","request_id":"lost-1"}),
         )
         .await;
         assert_eq!(sent_and_held(&first), (BOTH.to_vec(), vec![]));
 
         // Forget gives the lost request's keys back; next call resends.
+        // Without forget_request this would omit because lost-1 is settled.
         release_for_real_claim(&store, &task_id).await;
         let resent = once_call(
             &store,

@@ -7720,79 +7720,6 @@ async fn get_snapshot_reading_with_delivery(
             ),
         })
         .collect();
-    let delivery_plan = crate::context::delivered::plan_once(
-        &delivered,
-        reply_lease.as_ref().map(|c| &c.scope),
-        &delivery_items,
-        5,
-    );
-
-    // Exclude both shown and already-delivered omitted rows from the strap so
-    // a once-per-context row never reappears in the strap (spec §3.2 step 3).
-    let mut strap_exclude_ids: Vec<String> = delivery_plan
-        .show
-        .iter()
-        .map(|item| item.id.clone())
-        .collect();
-    strap_exclude_ids.extend(delivery_plan.omitted.iter().map(|item| item.id.clone()));
-
-    // Build strap candidates off the pre-truncation list.
-    let selected = select_domain_strap(&all_memories, &strap_exclude_ids, mode, &requested_slugs);
-
-    let strap_entries: Vec<Value> = selected
-        .iter()
-        .map(|r| {
-            let slug = crate::domain::domain_keys(&r.payload.metadata)
-                .into_iter()
-                .next()
-                .unwrap_or_default();
-            let prefix = if crate::attempt::is_failed_attempt(&r.payload.metadata) {
-                crate::attempt::FAILED_ATTEMPT_PREFIX
-            } else {
-                ""
-            };
-            let budget = 120usize.saturating_sub(prefix.chars().count());
-            let snippet = format!(
-                "{}{}",
-                prefix,
-                r.payload.content.chars().take(budget).collect::<String>()
-            );
-            let valid_from = r
-                .payload
-                .metadata
-                .get("valid_from")
-                .cloned()
-                .unwrap_or(Value::Null);
-            let access_count = r
-                .payload
-                .metadata
-                .get("access_count")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            serde_json::json!({
-                "id": r.id,
-                "memory_type": r.payload.memory_type,
-                "domain": slug,
-                "valid_from": valid_from,
-                "access_count": access_count,
-                "snippet": snippet,
-            })
-        })
-        .collect();
-
-    let domain_strap = if strap_entries.is_empty() {
-        format!("Domain strap [mode: {}] (0): []", mode)
-    } else {
-        match serde_json::to_string_pretty(&strap_entries) {
-            Ok(body) => format!(
-                "Domain strap [mode: {}] ({}):\n{}",
-                mode,
-                strap_entries.len(),
-                body
-            ),
-            Err(e) => format!("Domain strap [mode: {}]: unreadable ({}).", mode, e),
-        }
-    };
 
     let registered_domains_line = if registered_domains.is_empty() {
         "Registered domains (0): none".to_string()
@@ -8149,34 +8076,6 @@ async fn get_snapshot_reading_with_delivery(
             Vec::new()
         }
     };
-    let show_ids: std::collections::HashSet<String> = delivery_plan
-        .show
-        .iter()
-        .map(|item| item.id.clone())
-        .collect();
-    all_memories.retain(|r| show_ids.contains(&r.id));
-
-    let body = if all_memories.is_empty() {
-        format!("No active memories found for namespace: {}", namespace)
-    } else {
-        // Capability C: snapshot rows carry the same structured presentation
-        // and prepended banner as search/file/related rows.
-        let mut rows: Vec<serde_json::Value> = all_memories
-            .iter()
-            .filter_map(|r| serde_json::to_value(r).ok())
-            .collect();
-        for (row, source) in rows.iter_mut().zip(all_memories.iter()) {
-            if let Some(payload) = row.get_mut("payload") {
-                crate::rdf::provenance::attach_presentation(
-                    payload,
-                    &source.payload.metadata,
-                    "content",
-                );
-            }
-        }
-        serde_json::to_string_pretty(&rows)
-            .map_err(|e| format!("Internal serialization error: {}", e))?
-    };
     // Communities (N) section (§5.6): render when communities exist.
     let communities_section = if communities_rows.is_empty() {
         String::new()
@@ -8385,6 +8284,131 @@ async fn get_snapshot_reading_with_delivery(
     let readiness_section =
         crate::task::snapshot_readiness::render_readiness_section(&readiness_input);
 
+    // Plan/record under one reply turn with epoch recheck (no awaits between
+    // plan and record) so concurrent replies cannot show+record the same keys.
+    let mut stale_epoch = reply_lease
+        .as_ref()
+        .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    let _turn = delivered.reply_turn();
+    let delivery_plan = crate::context::delivered::plan_once(
+        &delivered,
+        reply_lease.as_ref().map(|c| &c.scope),
+        &delivery_items,
+        5,
+    );
+    #[cfg(test)]
+    if let Some(hook) = crate::task::TASK_DELIVERY_AFTER_PLAN_HOOK
+        .lock()
+        .unwrap()
+        .take()
+    {
+        hook();
+    }
+    stale_epoch = stale_epoch
+        || reply_lease
+            .as_ref()
+            .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
+    let delivery_plan = if stale_epoch {
+        crate::context::delivered::plan_once(&delivered, None, &delivery_items, 5)
+    } else {
+        delivery_plan
+    };
+
+    // Exclude both shown and already-delivered omitted rows from the strap so
+    // a once-per-context row never reappears in the strap (spec §3.2 step 3).
+    let mut strap_exclude_ids: Vec<String> = delivery_plan
+        .show
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    strap_exclude_ids.extend(delivery_plan.omitted.iter().map(|item| item.id.clone()));
+    let selected = select_domain_strap(&all_memories, &strap_exclude_ids, mode, &requested_slugs);
+    let strap_entries: Vec<Value> = selected
+        .iter()
+        .map(|r| {
+            let slug = crate::domain::domain_keys(&r.payload.metadata)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            let prefix = if crate::attempt::is_failed_attempt(&r.payload.metadata) {
+                crate::attempt::FAILED_ATTEMPT_PREFIX
+            } else {
+                ""
+            };
+            let budget = 120usize.saturating_sub(prefix.chars().count());
+            let snippet = format!(
+                "{}{}",
+                prefix,
+                r.payload.content.chars().take(budget).collect::<String>()
+            );
+            let valid_from = r
+                .payload
+                .metadata
+                .get("valid_from")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let access_count = r
+                .payload
+                .metadata
+                .get("access_count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            serde_json::json!({
+                "id": r.id,
+                "memory_type": r.payload.memory_type,
+                "domain": slug,
+                "valid_from": valid_from,
+                "access_count": access_count,
+                "snippet": snippet,
+            })
+        })
+        .collect();
+    let domain_strap = if strap_entries.is_empty() {
+        format!("Domain strap [mode: {}] (0): []", mode)
+    } else {
+        match serde_json::to_string_pretty(&strap_entries) {
+            Ok(s) => format!(
+                "Domain strap [mode: {}] ({}):\n{}",
+                mode,
+                strap_entries.len(),
+                s
+            ),
+            Err(e) => format!("Domain strap [mode: {}]: unreadable ({}).", mode, e),
+        }
+    };
+
+    let show_ids: std::collections::HashSet<String> = delivery_plan
+        .show
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+    let shown_memories: Vec<_> = all_memories
+        .iter()
+        .filter(|r| show_ids.contains(&r.id))
+        .cloned()
+        .collect();
+    let body = if shown_memories.is_empty() {
+        format!("No active memories found for namespace: {}", namespace)
+    } else {
+        // Capability C: snapshot rows carry the same structured presentation
+        // and prepended banner as search/file/related rows.
+        let mut rows: Vec<serde_json::Value> = shown_memories
+            .iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        for (row, source) in rows.iter_mut().zip(shown_memories.iter()) {
+            if let Some(payload) = row.get_mut("payload") {
+                crate::rdf::provenance::attach_presentation(
+                    payload,
+                    &source.payload.metadata,
+                    "content",
+                );
+            }
+        }
+        serde_json::to_string_pretty(&rows)
+            .map_err(|e| format!("Internal serialization error: {}", e))?
+    };
+
     let mut parts: Vec<String> = vec![task_head.to_string()];
     if !handoffs_line.is_empty() {
         parts.push(handoffs_line);
@@ -8443,14 +8467,16 @@ async fn get_snapshot_reading_with_delivery(
         Some(hint) => format!("{snapshot}\n{hint}"),
         None => snapshot,
     };
-    if let Some(lease) = &reply_lease {
-        delivered.record(
-            &lease.scope,
-            Some(lease.epoch),
-            lease.request.as_deref(),
-            lease.pending,
-            &delivery_plan.keys,
-        );
+    if !stale_epoch {
+        if let Some(lease) = &reply_lease {
+            delivered.record(
+                &lease.scope,
+                Some(lease.epoch),
+                lease.request.as_deref(),
+                lease.pending,
+                &delivery_plan.keys,
+            );
+        }
     }
     Ok(out)
 }
@@ -25489,6 +25515,68 @@ mod tests {
             );
         }
         assert!(!line.contains("\"id\": \"6\""), "id 6 not omitted: {line}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_concurrent_same_scope_does_not_duplicate_delivery() {
+        let (store, ids) = store_with_six_ranked_rows("probe", false).await;
+        let delivered = reported_ledger();
+        let args = serde_json::json!({"namespace": "probe", "session_id": "sess-a"});
+        crate::task::set_task_delivery_after_plan_hook(|| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        });
+        let store_a = store.clone();
+        let delivered_a = delivered.clone();
+        let args_a = args.clone();
+        let mut first =
+            tokio::spawn(
+                async move { get_snapshot_with_delivery(args_a, store_a, delivered_a).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let store_b = store.clone();
+        let delivered_b = delivered.clone();
+        let args_b = args.clone();
+        let mut second =
+            tokio::spawn(
+                async move { get_snapshot_with_delivery(args_b, store_b, delivered_b).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !second.is_finished(),
+            "second snapshot must wait while reply_turn is held across planning"
+        );
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), &mut first)
+            .await
+            .expect("first snapshot should finish")
+            .expect("join")
+            .expect("first");
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), &mut second)
+            .await
+            .expect("second snapshot should finish")
+            .expect("join")
+            .expect("second");
+        let shown = |text: &str| {
+            ids[..5]
+                .iter()
+                .filter(|id| text.contains(&format!("\"id\": \"{}\"", id)))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let first_shown = shown(&first);
+        let second_shown = shown(&second);
+        assert_eq!(
+            first_shown,
+            ids[..5].to_vec(),
+            "first snapshot should show top-5: {first}"
+        );
+        assert!(
+            second_shown.is_empty(),
+            "second same-scope snapshot must not duplicate delivered keys; second showed {second_shown:?}\nFIRST:\n{first}\nSECOND:\n{second}"
+        );
+        assert!(
+            second.contains("### Already delivered (5):"),
+            "second should report delivered keys: {second}"
+        );
     }
 
     #[tokio::test]
