@@ -104,4 +104,8 @@ Focused evidence: 3 `session_events` CF1 tests passed together with the 8 target
 
 No self-approval; parent enforces the gates.
 
-Owner decision pending (tracked `neurostrata-knqk`, assignee `ksmeltzer`, deadline `2026-12-15`): stronger HMAC liveness (expiry/nonce/purpose). Replay scope is documented in the spec; this plan defers no implementation of its own.
+Panel remediation (review `6322385582`): the attestation is now expiry-bound
+(`issued_at` inside the MAC, one-hour TTL) and authorization re-checks the named
+claim against the store, closing the standing P1/P2 rather than only narrowing
+them. `neurostrata-knqk` recorded the earlier owner decision request; the spec
+documents the implemented mechanism.
