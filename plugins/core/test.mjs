@@ -1938,6 +1938,46 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('bounds the pending pool across sessions without emptying any session', async () => {
+    // No ledger: the mock would dedup the same delivery_key within a session
+    // and never produce the 9x64 entries needed to cross the aggregate cap.
+    const { server, counters } = await touchDaemon()
+    const sessions = Array.from({ length: 9 }, (_, i) => `flood-${i}`)
+    try {
+      // 9 sessions x 64 (per-session cap) = 576 > 512 aggregate cap: the
+      // global bound must shed 64 entries without draining a whole session.
+      const lastRecalls = []
+      for (const sid of sessions) {
+        let recall
+        for (let i = 0; i < 65; i++) {
+          ;[recall] = await prefetchMemoriesForFiles(
+            'pref-ns',
+            [`src/${sid}-${i}.ts`],
+            { sessionId: sid }
+          )
+        }
+        lastRecalls.push([sid, recall])
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        512,
+        'aggregate bound is 512 across all sessions'
+      )
+      // Each session keeps its most recent undelivered recall: eviction
+      // rotates, so a flood from one session cannot steal another's recall.
+      for (const [sid, recall] of lastRecalls) {
+        await restorePrefetchDelivery('pref-ns', [recall])
+        const back = counters.contextPlanArgs.at(-1)
+        assert.equal(back.session_id, sid, `lost give-back for ${sid}`)
+        assert.deepEqual(back.forget_request, [recall.request])
+      }
+    } finally {
+      for (const sid of sessions) incrementSessionEpoch(sid)
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('sends every touched file in one file_touch call, in the session', async () => {
     const { server, counters } = await touchDaemon()
     try {

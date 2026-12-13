@@ -2459,18 +2459,37 @@ fn ensure_ready_probe_count(path: &Path) -> usize {
 
 /// A model artifact is usable only when it declares exactly one input of a
 /// supported Laya feature width: "some valid ONNX graph" is not enough.
-fn validate_laya_model_shape(input_count: usize, width: usize) -> Result<(), String> {
+/// `None` is a symbolic/unknown shape, which inference treats as width 6; a
+/// concrete unsupported width (e.g. 3) must fail rather than be normalized
+/// to 6 by `laya_input_width` and misreported as Ready.
+fn validate_laya_model_shape(
+    input_count: usize,
+    declared_width: Option<usize>,
+) -> Result<(), String> {
     if input_count != 1 {
         return Err(format!(
             "expected exactly one model input, found {input_count}"
         ));
     }
-    if width != 2 && width != 6 {
-        return Err(format!(
+    match declared_width {
+        None => Ok(()),
+        Some(width) if width == 2 || width == 6 => Ok(()),
+        Some(width) => Err(format!(
             "input width {width} is not a supported Laya feature width (2 or 6)"
-        ));
+        )),
     }
-    Ok(())
+}
+
+/// Declared last-dimension width of the session's first input, including
+/// widths the inference path cannot use. `None` means symbolic/unknown;
+/// readiness must not reject such a graph (inference defaults to width 6).
+fn laya_declared_input_width(session: &Session) -> Option<usize> {
+    session
+        .inputs()
+        .first()
+        .and_then(|i| i.dtype().tensor_shape())
+        .and_then(|shape| shape.last().copied())
+        .and_then(|d| usize::try_from(d).ok())
 }
 
 /// Last ONNX artifact probe, keyed by path and file identity (length +
@@ -2588,7 +2607,7 @@ impl LearningRuntimeManager {
                                         .map_err(|e| e.to_string())?;
                                     validate_laya_model_shape(
                                         session.inputs().len(),
-                                        laya_input_width(&session),
+                                        laya_declared_input_width(&session),
                                     )
                                 })
                                 .await
@@ -2655,12 +2674,15 @@ mod ensure_ready_tests {
 
     #[test]
     fn validate_laya_model_shape_requires_one_supported_input() {
-        assert!(validate_laya_model_shape(1, 2).is_ok());
-        assert!(validate_laya_model_shape(1, 6).is_ok());
-        let err = validate_laya_model_shape(2, 6).unwrap_err();
+        assert!(validate_laya_model_shape(1, Some(2)).is_ok());
+        assert!(validate_laya_model_shape(1, Some(6)).is_ok());
+        let err = validate_laya_model_shape(2, Some(6)).unwrap_err();
         assert!(err.contains("exactly one model input"), "{err}");
-        let err = validate_laya_model_shape(1, 3).unwrap_err();
+        let err = validate_laya_model_shape(1, Some(3)).unwrap_err();
         assert!(err.contains("input width 3"), "{err}");
+        // A symbolic/unknown width is inferred at 6; readiness must not
+        // reject a graph it can actually run.
+        assert!(validate_laya_model_shape(1, None).is_ok());
     }
 
     #[tokio::test]
