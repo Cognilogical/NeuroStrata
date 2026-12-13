@@ -383,7 +383,8 @@ find a build program corresponding to "Ninja"`. Visual Studio bundles one.
 `numeric_limits<uint64_t>::max()`, which the `max` macro from `windows.h` breaks
 (`C2589`). The script adds `-DNOMINMAX` to `CXXFLAGS` for the build, keeps any
 flags already set, and restores the variable afterwards. The workflows set the
-same flag. If you call cargo directly, set `CXXFLAGS=-DNOMINMAX` yourself.
+same flag. If you call cargo directly, add `-DNOMINMAX` to `CXXFLAGS` yourself and
+keep any flags it already has.
 
 **A debug build does not link.** `cargo build` without `--release` compiles the
 vendored C++ with full debug info, and the resulting static `lbug.lib` passes the
