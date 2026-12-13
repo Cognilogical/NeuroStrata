@@ -2676,6 +2676,33 @@ describe('extractFilePaths', () => {
     ].join('\n')
     assert.deepEqual(extractFilePaths({ diff }), [])
   })
+  it('rejects decoy ---/+++ pair followed by non-hunk @@ line', () => {
+    const diff = [
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      '@@ this is not a real hunk header @@',
+      '+looks like content'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [])
+  })
+  it('rejects decoy ---/+++ pair preceded by prose starting with index', () => {
+    const diff = [
+      'index of files in this release:',
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      'plain text follows'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [])
+  })
+  it('rejects *** marker lines in plain text without Begin Patch envelope', () => {
+    const text = [
+      'notes:',
+      '*** Update File: plugins/core/index.ts',
+      '*** Add File: plugins/core/evil.ts',
+      '*** Move to: plugins/core/moved.ts'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
   it('strips git header timestamps and prefixes from diff paths', () => {
     const diff = [
       '--- a/src/x.ts\t2026-01-01 00:00:00.000000000 +0000',
@@ -10570,6 +10597,42 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         changed.messages[1].content[0].text,
         first.messages[1].content[0].text
       )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('V2 manifest-only tier-0 (over-cap) does not persist golden mark', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-manifest-golden-')
+    try {
+      const scope = wsScope(root)
+      const bigRules = Array.from(
+        { length: 40 },
+        (_, i) => `RULE-${i}: ${'x'.repeat(200)}`
+      )
+      const parentPath = wsParent(root, wsState(scope), {
+        golden_rules: bigRules
+      })
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const ev = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      await sessionContextHandler(ev, config)
+      const after = await loadWorkingSet(scope)
+      assert.equal(
+        after.golden_injected_fingerprint,
+        '0'.repeat(64),
+        'manifest-only tier-0 must not persist full golden mark'
+      )
+      // but delivery did happen (tier0 was inserted)
+      assert.ok(ev.system.some((p) => String(p.text || '').includes('[NeuroStrata Golden Rule Manifest]')))
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()

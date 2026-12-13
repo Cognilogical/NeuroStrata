@@ -4618,6 +4618,9 @@ function wsGoldenRules(state, activeSession) {
     }
     return rules;
 }
+function wsTier0IsManifestOnly(tier0Text) {
+    return tier0Text.includes('[NeuroStrata Golden Rule Manifest]');
+}
 /** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
 export function renderWorkingSetTier0Prefix(state, activeSession) {
     const parent = wsRecord(activeSession) ?? {};
@@ -7324,6 +7327,7 @@ export async function sessionContextHandler(event, config) {
         if (!cycle.changed)
             return;
         let deliveredState = null;
+        let deliveredGoldenFingerprint = null;
         if (Array.isArray(event.system) && Array.isArray(event.messages)) {
             const state = await loadWorkingSet(scope);
             const tier0 = renderWorkingSetTier0Prefix(state, active);
@@ -7336,9 +7340,13 @@ export async function sessionContextHandler(event, config) {
             // Persist the golden mark only when this call demonstrably delivered the
             // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
             // not record delivery that did not happen (V2 never delivers the full
-            // frame; only tier0 carries golden rules).
-            if (tier0Changed)
+            // frame; only tier0 carries golden rules). A manifest-only tier-0 (over
+            // cap) omits rule text, so do not persist a full golden mark for it.
+            if (tier0Changed && !wsTier0IsManifestOnly(tier0.text)) {
                 deliveredState = state;
+                deliveredGoldenFingerprint =
+                    renderWorkingSetFrame(state, active).goldenFingerprint;
+            }
         }
         else {
             if (!Array.isArray(event.context) &&
@@ -7349,13 +7357,21 @@ export async function sessionContextHandler(event, config) {
             if (!upsertWorkingSetFrame(event, cycle.frame))
                 return;
             deliveredState = await loadWorkingSet(scope);
+            // Bind the persisted mark to the text actually rendered from the
+            // reloaded state (not the pre-reload cycle fingerprint).
+            deliveredGoldenFingerprint =
+                renderWorkingSetFrame(deliveredState, active).goldenFingerprint;
         }
-        sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch;
-        rememberWorkingSetInjection(scope, cycle.fingerprint);
+        // Record in-memory delivery marks only when this call demonstrably
+        // delivered (a no-op V2 insertion must not claim delivery).
+        if (deliveredState) {
+            sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch;
+            rememberWorkingSetInjection(scope, cycle.fingerprint);
+        }
         // The frame was delivered: record which rules it carried, or the next
         // call sends the Golden Rules all over again (#670 P2-6).
-        if (deliveredState && typeof cycle.goldenFingerprint === 'string')
-            await persistInjectionMarks(scope, cycle.goldenFingerprint, null, deliveredState);
+        if (deliveredState && typeof deliveredGoldenFingerprint === 'string')
+            await persistInjectionMarks(scope, deliveredGoldenFingerprint, null, deliveredState);
     }
     catch {
         // Working-set injection is advisory; never block the host context hook.
@@ -7572,23 +7588,45 @@ function diffHeaderPath(line, marker) {
         return null;
     return i < line.length ? line.slice(i) : null;
 }
+function isUnifiedHunkHeader(line) {
+    return /^@@+ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@+/.test(line);
+}
+function isDiffIndexLine(line) {
+    return /^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6,})?(?:\s|$)/.test(line);
+}
 /** Every file a patch names: each `*** Update/Add/Delete File:` header and
- *  `*** Move to:` target, or a unified diff's paired `--- a/` / `+++ b/`
- *  headers. A `---/+++` pair is accepted only when anchored in real patch
- *  structure (a following `@@` hunk, or preceding diff metadata such as
- *  `diff --git` / `index` / mode lines), so paired content decoys are not
- *  mistaken for files. */
+ *  `*** Move to:` target inside a `*** Begin Patch` envelope, or a unified
+ *  diff's paired `--- a/` / `+++ b/` headers. A `---/+++` pair is accepted
+ *  only when anchored in real patch structure (a following real `@@` hunk
+ *  header, or preceding diff metadata such as `diff --git` / a real `index`
+ *  line / mode lines). Marker lines outside a patch envelope and unanchored
+ *  header-shaped decoys are not mistaken for files. */
 function extractPatchPaths(raw) {
     if (typeof raw !== 'string')
         return [];
     const lines = raw.split(/\r?\n/u);
     const paths = [];
+    let inPatchEnvelope = false;
     for (let i = 0; i < lines.length; i++) {
+        if (lines[i].startsWith('*** Begin Patch')) {
+            inPatchEnvelope = true;
+            continue;
+        }
+        if (lines[i].startsWith('*** End Patch')) {
+            inPatchEnvelope = false;
+            continue;
+        }
         const marker = patchMarkerPath(lines[i]);
         if (marker !== null) {
-            const path = cleanPatchPath(marker);
-            if (path)
-                paths.push(path);
+            // Accept markers inside an explicit envelope, or a raw patch fragment
+            // whose first non-empty line is itself a patch marker (no envelope).
+            const rawPatchFragment = !inPatchEnvelope &&
+                lines.findIndex((l) => l.trim() !== '') === i;
+            if (inPatchEnvelope || rawPatchFragment) {
+                const path = cleanPatchPath(marker);
+                if (path)
+                    paths.push(path);
+            }
             continue;
         }
         const from = diffHeaderPath(lines[i], '---');
@@ -7597,9 +7635,9 @@ function extractPatchPaths(raw) {
             continue;
         const prev = i > 0 ? lines[i - 1] : '';
         const next = i + 2 < lines.length ? lines[i + 2] : '';
-        const anchored = next.startsWith('@@') ||
+        const anchored = isUnifiedHunkHeader(next) ||
             prev.startsWith('diff --git ') ||
-            prev.startsWith('index ') ||
+            isDiffIndexLine(prev) ||
             prev.startsWith('old mode ') ||
             prev.startsWith('new mode ') ||
             prev.startsWith('new file mode ') ||
@@ -7613,8 +7651,13 @@ function extractPatchPaths(raw) {
             prev === '*** Begin Patch';
         if (!anchored)
             continue;
-        const fromPath = stripDiffHeaderPrefix(cleanPatchPath(from));
-        const toPath = stripDiffHeaderPrefix(cleanPatchPath(to));
+        const fromRaw = cleanPatchPath(from);
+        const toRaw = cleanPatchPath(to);
+        // Paired-prefix law: old side carries a/ (or /dev/null), new side b/ (or /dev/null).
+        if (fromRaw.startsWith('b/') || toRaw.startsWith('a/'))
+            continue;
+        const fromPath = stripDiffHeaderPrefix(fromRaw);
+        const toPath = stripDiffHeaderPrefix(toRaw);
         // `/dev/null` is the absence of a side (an add or a delete), not a file.
         if (fromPath && fromPath !== '/dev/null')
             paths.push(fromPath);
