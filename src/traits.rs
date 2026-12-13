@@ -822,6 +822,24 @@ pub trait VectorStore: Send + Sync + AsAny {
         Ok(std::collections::HashSet::new())
     }
 
+    /// Row-pinned active-generation snapshot for ABA-safe bracketing.
+    ///
+    /// Returns one sorted entry per published source
+    /// `(source_key, active_generation, publication_version)`. Unlike
+    /// [`active_generations`], the publication version distinguishes an
+    /// A→B→A pointer flip that restores the same active generation number.
+    /// Stores without staged ingestion return an empty snapshot.
+    async fn active_generation_snapshot(&self, namespace: &str) -> Result<Vec<(String, u64, u64)>> {
+        let mut rows: Vec<(String, u64, u64)> = self
+            .active_generations(namespace)
+            .await?
+            .into_iter()
+            .map(|g| (String::new(), g, 0))
+            .collect();
+        rows.sort();
+        Ok(rows)
+    }
+
     /// The ids of every node in `generation`. A storage-level primitive for
     /// generation-scoped filtering and tests; the default returns nothing.
     async fn generation_nodes(&self, _namespace: &str, _generation: u64) -> Result<Vec<String>> {

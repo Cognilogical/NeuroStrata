@@ -7845,50 +7845,29 @@ async fn get_snapshot_reading_with_delivery(
     let mut doctor_rows_vec: Option<Vec<SearchResult>> = None;
     let mut doctor_active_generations: Option<std::collections::HashSet<u64>> = None;
     if trigger {
-        // Bracket rows with active_generations before/after list() and retry on
-        // pointer flip, same as AC4 precheck, so classification never pairs a
-        // row snapshot with a mismatched generation set.
+        // Bracket rows with a row-pinned active-generation snapshot
+        // (source_key, active_generation, publication_version) before/after the
+        // row read. The publication version detects an A→B→A flip that restores
+        // the same active generation number, which a plain generation-number
+        // set would miss.
         const MAX_DOCTOR_GEN_ATTEMPTS: usize = 8;
         let mut last_err: Option<String> = None;
         if full_read {
-            // The snapshot already loaded the whole namespace; bracket the
-            // active_generations around those rows without an extra full list.
-            let mut stable_gens: Option<std::collections::HashSet<u64>> = None;
-            for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
-                let gen_before = match store.active_generations(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                let gen_after = match store.active_generations(namespace).await {
-                    Ok(g) => g,
-                    Err(e) => {
-                        last_err = Some(e.to_string());
-                        break;
-                    }
-                };
-                if gen_before == gen_after {
-                    stable_gens = Some(gen_after);
-                    break;
-                }
-            }
-            match stable_gens {
-                Some(gens) => {
-                    doctor_active_generations = Some(gens);
+            // The snapshot already loaded the whole namespace; there is no row
+            // read to bracket here, so take one snapshot (no fake back-to-back
+            // compare with no rows between).
+            match store.active_generation_snapshot(namespace).await {
+                Ok(gens) => {
+                    doctor_active_generations = Some(
+                        gens.into_iter()
+                            .map(|(_, generation, _)| generation)
+                            .collect(),
+                    );
                     doctor_ran = true;
                     doctor_read_failed = false;
                 }
-                None => {
-                    tracing::warn!(
-                        "doctor pass skipped for '{namespace}': {}",
-                        last_err.unwrap_or_else(|| {
-                            format!(
-                                "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
-                            )
-                        })
-                    );
+                Err(e) => {
+                    tracing::warn!("doctor pass skipped for '{namespace}': {e}");
                     doctor_ran = false;
                     doctor_read_failed = true;
                 }
@@ -7896,7 +7875,7 @@ async fn get_snapshot_reading_with_delivery(
         } else {
             let mut bracketed: Option<(Vec<SearchResult>, std::collections::HashSet<u64>)> = None;
             for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
-                let gen_before = match store.active_generations(namespace).await {
+                let gen_before = match store.active_generation_snapshot(namespace).await {
                     Ok(g) => g,
                     Err(e) => {
                         last_err = Some(e.to_string());
@@ -7918,7 +7897,7 @@ async fn get_snapshot_reading_with_delivery(
                         break;
                     }
                 };
-                let gen_after = match store.active_generations(namespace).await {
+                let gen_after = match store.active_generation_snapshot(namespace).await {
                     Ok(g) => g,
                     Err(e) => {
                         last_err = Some(e.to_string());
@@ -7927,7 +7906,13 @@ async fn get_snapshot_reading_with_delivery(
                 };
                 if gen_before == gen_after {
                     rows.sort_by(|a, b| a.id.cmp(&b.id));
-                    bracketed = Some((rows, gen_after));
+                    bracketed = Some((
+                        rows,
+                        gen_after
+                            .into_iter()
+                            .map(|(_, generation, _)| generation)
+                            .collect(),
+                    ));
                     break;
                 }
             }

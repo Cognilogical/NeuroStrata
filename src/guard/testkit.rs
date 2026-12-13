@@ -62,6 +62,9 @@ pub struct MockStore {
     /// Optional scripted answers consumed one per `active_generations` call,
     /// so tests can model an ingest publication racing a pinned read.
     active_generations_sequence: Mutex<std::collections::VecDeque<HashSet<u64>>>,
+    /// Optional scripted row-pinned snapshots consumed one per
+    /// `active_generation_snapshot` call (ABA-safe bracket tests).
+    active_generation_snapshot_sequence: Mutex<std::collections::VecDeque<Vec<(String, u64, u64)>>>,
 }
 
 impl MockStore {
@@ -79,6 +82,7 @@ impl MockStore {
             export_graph: Mutex::new(serde_json::json!({"nodes": [], "links": []})),
             active_generations: Mutex::new(HashSet::new()),
             active_generations_sequence: Mutex::new(std::collections::VecDeque::new()),
+            active_generation_snapshot_sequence: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -104,6 +108,14 @@ impl MockStore {
             self.set_active_generations(last);
         }
         self.set_active_generations_sequence(seq);
+    }
+
+    /// Script successive `active_generation_snapshot` answers (row-pinned).
+    pub fn set_active_generation_snapshot_seq(&self, seq: Vec<Vec<(String, u64, u64)>>) {
+        *self
+            .active_generation_snapshot_sequence
+            .lock()
+            .expect("mock store lock") = seq.into();
     }
 
     /// The number of `list_namespaces` calls this store has served.
@@ -465,6 +477,25 @@ impl VectorStore for MockStore {
             .lock()
             .expect("mock store lock")
             .clone())
+    }
+
+    async fn active_generation_snapshot(
+        &self,
+        _namespace: &str,
+    ) -> Result<Vec<(String, u64, u64)>> {
+        if let Some(scripted) = self
+            .active_generation_snapshot_sequence
+            .lock()
+            .expect("mock store lock")
+            .pop_front()
+        {
+            return Ok(scripted);
+        }
+        let gens = self.active_generations(_namespace).await?;
+        let mut out: Vec<(String, u64, u64)> =
+            gens.into_iter().map(|g| (String::new(), g, 0)).collect();
+        out.sort();
+        Ok(out)
     }
 
     async fn list_namespaces(&self) -> Result<Vec<String>> {

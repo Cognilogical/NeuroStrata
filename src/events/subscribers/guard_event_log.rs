@@ -224,13 +224,15 @@ impl MemorySubscriber for GuardEventLog {
         // The dispatcher derives the context namespace from this same pulse, so
         // a divergence means the subscriber was handed a store for a namespace
         // the call never named. Writing anyway would file the audit row (and
-        // key the replay ack) under the wrong owner (#632 P3 #18).
+        // key the replay ack) under the wrong owner (#632 P3 #18). This is a
+        // permanent mismatch: retrying cannot make the namespaces agree, so ack
+        // the delivery after a loud log instead of looping forever.
         if namespace.as_str() != ctx.namespace {
-            return Err(anyhow::anyhow!(
-                "guard_event_log: pulse namespace '{namespace}' does not match the subscriber context's '{}'",
+            tracing::error!(
+                "guard_event_log: permanent namespace mismatch (no-retry): pulse namespace '{namespace}' does not match subscriber context '{}'; dropping audit record",
                 ctx.namespace
-            )
-            .into());
+            );
+            return Ok(());
         }
 
         // The namespace comes off the context, which the dispatcher derived
@@ -1390,8 +1392,9 @@ mod tests {
     }
 
     /// The pulse's namespace is what the dispatcher puts on the context; a
-    /// divergence means the subscriber was wired to the wrong store, and the
-    /// row must not be filed under a namespace the call never named.
+    /// divergence means the subscriber was wired to the wrong store. Retrying
+    /// cannot fix a permanent mismatch, so the handler must ack (no-retry) and
+    /// never file the row under a namespace the call never named.
     #[tokio::test]
     async fn a_pulse_namespace_that_differs_from_the_context_is_refused() {
         let store = crate::guard::testkit::MockStore::new();
@@ -1403,7 +1406,10 @@ mod tests {
                 &ctx,
             )
             .await;
-        assert!(result.is_err(), "a mismatched namespace is refused");
+        assert!(
+            result.is_ok(),
+            "a mismatched namespace is permanent/no-retry (acked), not an infinite retry: {result:?}"
+        );
         assert_eq!(store.upsert_calls(), 0, "and nothing is written");
     }
 
@@ -1498,6 +1504,31 @@ mod tests {
             json!("some-other-trace"),
             "and its found-call details are untouched"
         );
+    }
+
+    /// #664 P2-7: a pulse/context namespace mismatch is a permanent routing
+    /// poison, not a transient failure. Returning Err would loop forever on a
+    /// retry-facing durable path; the handler must ack (Ok) and write nothing.
+    #[tokio::test]
+    async fn namespace_mismatch_is_permanent_no_retry() {
+        let mock = crate::guard::testkit::MockStore::new();
+        let ctx = crate::events::SubscriberContext::new(&mock, "ctx-ns", 123);
+        let pulse = ThalamicPulse::GuardedActionFired {
+            trace_id: "t1".to_string(),
+            action_type: "shell".to_string(),
+            payload_hash: 1,
+            verdict: "deny".to_string(),
+            rule_ids_triggered: vec![],
+            namespace: "pulse-ns".to_string(),
+        };
+        let sub = GuardEventLog::new(4);
+        let token = crate::events::RecursionToken::root();
+        let res = sub.handle(&pulse, &token, &ctx).await;
+        assert!(
+            res.is_ok(),
+            "namespace mismatch must be permanent/no-retry (Ok), got: {res:?}"
+        );
+        assert_eq!(mock.upsert_calls(), 0, "must not write across namespaces");
     }
 
     /// The other half of the comparison: a retry that finds the exact

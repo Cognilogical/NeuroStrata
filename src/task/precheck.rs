@@ -34,15 +34,16 @@ pub async fn normalize_and_precheck_namespace(
     })?;
     // The AC4 gate must not guess: classifying without the live generation set
     // would let a superseded declaration rebind onto another source's row, so a
-    // failed read blocks instead of falling back (#632). Read active_generations
-    // before and after list() and retry if a concurrent ingest publication
-    // flipped a pointer between the two reads.
+    // failed read blocks instead of falling back (#632). Bracket list() with a
+    // row-pinned active-generation snapshot (source_key, active_generation,
+    // publication_version) before and after; the publication version detects an
+    // A→B→A flip that restores the same active generation number.
     const MAX_GENERATION_BRACKET_ATTEMPTS: usize = 8;
     let mut memories = None;
     let mut active_generations = None;
     for _ in 0..MAX_GENERATION_BRACKET_ATTEMPTS {
         let gen_before = store
-            .active_generations(namespace)
+            .active_generation_snapshot(namespace)
             .await
             .map_err(|e| e.to_string())?;
         let rows = store
@@ -50,12 +51,17 @@ pub async fn normalize_and_precheck_namespace(
             .await
             .map_err(|e| e.to_string())?;
         let gen_after = store
-            .active_generations(namespace)
+            .active_generation_snapshot(namespace)
             .await
             .map_err(|e| e.to_string())?;
         if gen_before == gen_after {
             memories = Some(rows);
-            active_generations = Some(gen_after);
+            active_generations = Some(
+                gen_after
+                    .into_iter()
+                    .map(|(_, generation, _)| generation)
+                    .collect(),
+            );
             break;
         }
     }
@@ -64,7 +70,7 @@ pub async fn normalize_and_precheck_namespace(
         _ => {
             return Err(format!(
                 "generation set unstable for namespace '{namespace}': \
-                 active_generations changed across list() after {MAX_GENERATION_BRACKET_ATTEMPTS} attempts"
+                 active_generation_snapshot changed across list() after {MAX_GENERATION_BRACKET_ATTEMPTS} attempts"
             ));
         }
     };
@@ -234,6 +240,27 @@ mod tests {
         assert!(
             err.contains("generation set unstable"),
             "expected distinct unstable-generation error, got: {err}"
+        );
+    }
+
+    /// #664 P2-4: an A→B→A flip that restores the same active generation
+    /// number must NOT pass the bracket. The row-pinned snapshot includes
+    /// publication_version, so the ABA is detected and precheck retries.
+    #[tokio::test]
+    async fn precheck_detects_aba_generation_flip_by_publication_version() {
+        let mock = crate::guard::testkit::MockStore::new();
+        // Same generation number (1) but publication_version changes (A->B->A).
+        // Old set-only bracket would wrongly accept the first pair.
+        mock.set_active_generation_snapshot_seq(vec![
+            vec![("src".to_string(), 1_u64, 1_u64)], // before: A
+            vec![("src".to_string(), 1_u64, 3_u64)], // after:  A' (ABA, version bumped)
+            vec![("src".to_string(), 1_u64, 3_u64)], // retry before: stable
+            vec![("src".to_string(), 1_u64, 3_u64)], // retry after:  stable
+        ]);
+        let store: &dyn crate::traits::VectorStore = &mock;
+        assert!(
+            normalize_and_precheck_namespace(store, "ns").await.is_ok(),
+            "stable snapshot pair must pass after ABA is detected and retried"
         );
     }
 }

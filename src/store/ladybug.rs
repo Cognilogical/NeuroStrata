@@ -9729,6 +9729,38 @@ fn active_generations_checked(
     Ok(gens)
 }
 
+/// Row-pinned active-generation snapshot for ABA-safe bracketing.
+///
+/// Returns sorted `(source_key, active_generation, publication_version)` rows.
+/// `publication_version` changes on every publication, so an A→B→A flip that
+/// restores the same active generation number is still detected.
+fn active_generation_snapshot_of(
+    conn: &Connection,
+    namespace: &str,
+) -> Result<Vec<(String, u64, u64)>> {
+    let query = format!(
+        "MATCH (g:IngestGeneration) WHERE g.namespace = '{}' AND g.active_generation > 0 \
+         RETURN g.source_key, g.active_generation, coalesce(g.publication_version, 0)",
+        escape_ladybug_string(namespace)
+    );
+    let mut out = Vec::new();
+    for row in conn.query(&query)? {
+        let row = row.row_result()?;
+        let source_key = format!("{}", row[0]);
+        let gen = match format!("{}", row[1]).parse::<i64>() {
+            Ok(g) if g > 0 => g as u64,
+            _ => continue,
+        };
+        let ver = match format!("{}", row[2]).parse::<i64>() {
+            Ok(v) if v > 0 => v as u64,
+            _ => 0,
+        };
+        out.push((source_key, gen, ver));
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Each source's recorded previous generation (the rollback target).
 fn previous_generations_of(
     conn: &Connection,
@@ -23130,6 +23162,19 @@ impl VectorStore for LadybugStore {
 
     async fn active_generations(&self, namespace: &str) -> Result<std::collections::HashSet<u64>> {
         self.active_generations_public(namespace).await
+    }
+
+    async fn active_generation_snapshot(&self, namespace: &str) -> Result<Vec<(String, u64, u64)>> {
+        if namespace == QUARANTINE_NAMESPACE {
+            return Ok(Vec::new());
+        }
+        let namespace = namespace.to_string();
+        self.read_with_turn_within(
+            "reading active generation snapshot",
+            READ_TURN_BUDGET,
+            move |conn| active_generation_snapshot_of(conn, &namespace),
+        )
+        .await
     }
 
     async fn generation_nodes(&self, namespace: &str, generation: u64) -> Result<Vec<String>> {
