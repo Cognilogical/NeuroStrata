@@ -4624,29 +4624,17 @@ export function renderWorkingSetTier0Prefix(state, activeSession) {
     const open = `${WORKING_SET_TIER0_OPEN}\n`;
     const close = `${WORKING_SET_TIER0_CLOSE}\n`;
     const rules = wsGoldenRules(state, parent);
-    const handoff = wsHandoffLine(parent);
     const projections = rules.map((rule) => wsGoldenProjection({ id: rule.id }, wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)));
-    let body = handoff + projections.join('');
+    let body = projections.join('');
     if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
-        // J-5/J-14/J-18(b): keep manifest ahead of/with a truncated handoff.
         const idsHash = wsSha(rules
             .map((rule) => rule.id)
             .sort()
             .join('\n'));
         const manifest = `[NeuroStrata Golden Rule Manifest] count=${rules.length} | ids_sha256=${idsHash} | expand:neurostrata_get_snapshot\n`;
-        let handoffLine = handoff;
-        body = manifest + handoffLine;
-        while (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES &&
-            handoffLine.length > 0) {
-            handoffLine = wsTruncateUtf8(handoffLine, Math.max(0, Buffer.byteLength(handoffLine) - 1));
-            body = manifest + handoffLine;
-        }
-        if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
-            // J-19: the manifest is the last resort, not an exemption -- an
-            // over-cap prefix is worse than a truncated manifest line.
-            const available = Math.max(0, WORKING_SET_TIER0_MAX_BYTES - Buffer.byteLength(open + close));
-            body = wsTruncateUtf8(manifest, available);
-        }
+        // J-19: the manifest is the last resort, not an exemption -- an
+        // over-cap prefix is worse than a truncated manifest line.
+        body = wsTruncateUtf8(manifest, Math.max(0, WORKING_SET_TIER0_MAX_BYTES - Buffer.byteLength(open + close)));
     }
     const text = open + body + close;
     return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) };
@@ -4656,6 +4644,9 @@ export function renderWorkingSetDeltaFrame(state, activeSession, options) {
     const parent = wsRecord(activeSession) ?? {};
     const close = `${WORKING_SET_FRAME_CLOSE}\n`;
     const header = `${WORKING_SET_FRAME_OPEN} Namespace: ${wsHeaderValue(parent.namespace ?? state.namespace, 128)} | Active Task: ${wsHeaderValue(parent.task_id ?? parent.active_task_id, 128)} [${wsHeaderValue(parent.status, 32)}] | Epoch: ${state.epoch} | Turn: ${state.turn_seq}\n`;
+    // The handoff goes here, not in tier 0: it has its own size limit, so it
+    // never takes room from the Golden Rules.
+    const handoff = wsHandoffLine(parent);
     const tier0Bytes = renderWorkingSetTier0Prefix(state, activeSession).usedBytes;
     const maxAllowed = Math.max(0, WORKING_SET_MAX_FRAME_BYTES - tier0Bytes);
     const budget = Math.min(wsU32(options?.maxBytes) ? options.maxBytes : maxAllowed, maxAllowed);
@@ -4664,7 +4655,7 @@ export function renderWorkingSetDeltaFrame(state, activeSession, options) {
     const goldenLines = options?.omitImmortalRules
         ? []
         : wsGoldenRules(state, parent).map((rule) => wsGoldenProjection({ id: rule.id }, wsTruncateUtf8(rule.summary, WORKING_SET_SUMMARY_MAX_BYTES)));
-    const baseBytes = Buffer.byteLength(header + workingHeading + close) +
+    const baseBytes = Buffer.byteLength(header + handoff + workingHeading + close) +
         (options?.omitImmortalRules ? 0 : Buffer.byteLength(goldenHeading)) +
         goldenLines.reduce((sum, line) => sum + Buffer.byteLength(line), 0);
     const candidates = [
@@ -4691,6 +4682,7 @@ export function renderWorkingSetDeltaFrame(state, activeSession, options) {
         used += Buffer.byteLength(line);
     }
     let text = header +
+        handoff +
         (options?.omitImmortalRules ? '' : goldenHeading) +
         goldenLines.join('') +
         workingHeading +

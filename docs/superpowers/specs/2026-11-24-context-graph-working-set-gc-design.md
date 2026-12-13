@@ -1069,6 +1069,7 @@ state (`task_header`, `PinnedRoot`, `YoungGen`, `edges`, `EvictedStub`,
 
 ```text
 [NeuroStrata Active Context] Namespace: <ns> | Active Task: <task> [<status>] | Epoch: <e> | Turn: <t>
+[NeuroStrata Handoff] <note, at most 512 bytes; left out when there is none>
 [NeuroStrata Working Set]
 [Root] <id> | <summary> | expand:<tool>
 [Young] <id> | <summary> | expand:<tool>
