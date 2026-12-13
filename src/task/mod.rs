@@ -5620,19 +5620,31 @@ fn slim_row(row: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Drops fields the delivery plan needs but the agent must never see.
-fn strip_internal_context_fields(context: &mut Value) {
-    if let Some(obj) = context.as_object_mut() {
-        for key in CONTEXT_MEMORY_LISTS {
-            if let Some(rows) = obj.get_mut(key).and_then(Value::as_array_mut) {
-                for row in rows {
-                    if let Some(row) = row.as_object_mut() {
-                        row.remove("_content_digest");
-                    }
-                }
+/// Fields the delivery plan needs but the agent must never see.
+const INTERNAL_CONTEXT_FIELDS: [&str; 1] = ["_content_digest"];
+
+/// Drops internal fields everywhere in a reply, in every array and nested
+/// object, not only the memory lists known today: a new list cannot leak.
+fn strip_internal_context_fields(value: &mut Value) {
+    match value {
+        Value::Object(obj) => {
+            for field in INTERNAL_CONTEXT_FIELDS {
+                obj.remove(field);
+            }
+            for child in obj.values_mut() {
+                strip_internal_context_fields(child);
             }
         }
+        Value::Array(rows) => rows.iter_mut().for_each(strip_internal_context_fields),
+        _ => {}
     }
+}
+
+/// The one exit for a task create/claim reply: encoding happens after the
+/// scrub, so no reply shape can bypass it.
+fn encode_task_reply(mut reply: Value) -> String {
+    strip_internal_context_fields(&mut reply);
+    encode(&reply)
 }
 
 /// The context `task_claim` and `task_create` answer with by default: the
@@ -5731,8 +5743,13 @@ fn leave_out_delivered(
                 // memory in full mode, and a metadata change misses.
                 keys.push(delivery_key(&id, &metadata_fingerprint(row)));
                 // The text alone is what a file touch keys a memory on, so a
-                // rule sent whole here is not sent again there.
-                keys.push(delivery_key(&id, &field(row, "snippet")));
+                // rule sent whole here is not sent again there. An empty
+                // snippet is no text: its key would be the same constant for
+                // every snippet-less row of one id.
+                let snippet = field(row, "snippet");
+                if !snippet.is_empty() {
+                    keys.push(delivery_key(&id, &snippet));
+                }
                 // A full row supersets the short form, so both are recorded;
                 // only the short form is recorded for a short delivery.
                 keys.push(delivery_key(&id, &short_row_text(row)));
@@ -5788,23 +5805,19 @@ fn metadata_fingerprint(row: &Value) -> String {
     // An entry carries the digest of the whole content (its snippet is
     // capped); a canonical row carries the content itself, raw: a prefix is
     // presentation added to a snippet, never part of the stored content.
-    let content = match row.get("_content_digest").and_then(Value::as_str) {
-        Some(digest) => digest.to_string(),
-        None => {
-            let from_snippet = !row.get("content").is_some_and(Value::is_string);
-            let shown = if from_snippet {
-                text("snippet")
-            } else {
-                text("content")
-            };
-            let prefix = crate::rdf::provenance::presentation_prefix(&metadata);
-            let raw = if from_snippet {
-                shown.strip_prefix(&prefix).unwrap_or(&shown)
-            } else {
-                &shown
-            };
-            content_digest(raw)
-        }
+    // A digest is only a claim about the content. When the row carries the
+    // content itself, believe the content: a stale or forged digest must not
+    // suppress a real change.
+    let content = match row.get("content").and_then(Value::as_str) {
+        Some(raw) => content_digest(raw),
+        None => match row.get("_content_digest").and_then(Value::as_str) {
+            Some(digest) => digest.to_string(),
+            None => {
+                let snippet = text("snippet");
+                let prefix = crate::rdf::provenance::presentation_prefix(&metadata);
+                content_digest(snippet.strip_prefix(&prefix).unwrap_or(&snippet))
+            }
+        },
     };
     crate::did::canonicalize_json_value(&json!({
         "memory_type": text("memory_type"),
@@ -7028,8 +7041,7 @@ pub async fn task_create_with_delivery(
             if let Some(obj) = hits_for_reply.as_object_mut() {
                 obj.remove("held_golden_rules_snapshot");
             }
-            strip_internal_context_fields(&mut hits_for_reply);
-            let reply = encode(&json!({
+            let reply = encode_task_reply(json!({
                 "id": id,
                 "namespace": namespace,
                 "task": task_summary(&id, &payload, false),
@@ -8159,7 +8171,7 @@ pub async fn task_claim_with_delivery(
             drop(_claim_guard);
             add_task_decisions(&mut body, &store, &namespace, &id).await;
             add_related_rulings(&mut body, &store, &namespace, &id).await;
-            return encode(&body);
+            return encode_task_reply(body);
         }
         Ok(ClaimOutcome::Claimed {
             took_over_worktree,
@@ -8448,9 +8460,8 @@ pub async fn task_claim_with_delivery(
     if let Some(obj) = ctx.as_object_mut() {
         obj.remove("held_golden_rules_snapshot");
     }
-    strip_internal_context_fields(&mut ctx);
     reply["auto_retrieved_context"] = ctx;
-    let reply = encode(&reply);
+    let reply = encode_task_reply(reply);
     if !stale_epoch {
         if let Some((rc, keys)) = reply_scope.zip(keys) {
             delivered.record(
@@ -31944,6 +31955,38 @@ exit 0
         );
     }
 
+    /// P3 (#764 panel at 96681973): a digest is a claim about the whole
+    /// content. When the row also carries that content, a stale or forged
+    /// digest is recomputed instead of suppressing a real change.
+    #[test]
+    fn metadata_fingerprint_recomputes_a_forged_content_digest() {
+        let honest = json!({
+            "memory_type": "fact",
+            "location": "",
+            "content": "real text",
+            "metadata": {},
+        });
+        let forged = json!({
+            "memory_type": "fact",
+            "location": "",
+            "content": "real text",
+            "_content_digest": content_digest("not the real text"),
+            "metadata": {},
+        });
+        assert_eq!(
+            metadata_fingerprint(&forged),
+            metadata_fingerprint(&honest),
+            "a forged digest must not change the identity of unchanged content"
+        );
+        let mut changed = forged.clone();
+        changed["content"] = json!("real text!");
+        assert_ne!(
+            metadata_fingerprint(&forged),
+            metadata_fingerprint(&changed),
+            "a forged digest must not suppress a content change"
+        );
+    }
+
     /// P1 (#764 audit): a Golden Rule delivered short must be resent on the
     /// full call when only its metadata changed. Before the fix the recorded
     /// snippet key suppressed it.
@@ -32018,6 +32061,67 @@ exit 0
         assert!(
             ledger.is_delivered(&scope, &delivery_key("rule-1", &snippet)),
             "full delivery must record the snippet key"
+        );
+    }
+
+    /// P3 (#764 panel at 96681973): an empty snippet has no text to key a
+    /// file touch on; recording `delivery_key(id, "")` would make every
+    /// snippet-less row for one id collide.
+    #[test]
+    fn an_empty_snippet_records_no_constant_file_touch_key() {
+        use crate::context::delivered::{delivery_key, SessionScope};
+        let ledger = started_ledger();
+        let scope = SessionScope::new("OnceNs", "s1", None);
+        let mut ctx = json!({
+            "golden_rules": [],
+            "items": [{
+                "id": "empty-1",
+                "memory_type": "fact",
+                "location": "",
+                "snippet": "",
+                "metadata": {},
+            }],
+        });
+        let keys = leave_out_delivered(&mut ctx, false, &ledger, &scope);
+        assert!(
+            !keys.contains(&delivery_key("empty-1", "")),
+            "an empty snippet must not record the constant key: {keys:?}"
+        );
+    }
+
+    /// P3 (#764 panel at 96681973): the fingerprint changed shape, so a
+    /// pre-fingerprint ledger key can never match a new one. The cost is
+    /// bounded: exactly one duplicate resend, then the new key holds.
+    #[tokio::test]
+    async fn a_legacy_ledger_key_costs_one_resend_then_holds() {
+        use crate::context::delivered::{delivery_key, EpochStart, SessionScope};
+        let store = once_store().await;
+        // Learn the old-form (snippet) key the previous code recorded.
+        let probe = started_ledger();
+        let first = once_call(&store, &probe, None, json!({"session_id": "s1"})).await;
+        let snippet = sent_row(&first, "rule-1")["snippet"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let legacy = delivery_key("rule-1", &snippet);
+
+        // A fresh scope holding only that legacy key, as after deploy.
+        let ledger = crate::context::delivered::DeliveredLedger::default();
+        let scope = SessionScope::new("OnceNs", "s1", None);
+        ledger.begin_session_epoch(&scope, EpochStart::Startup);
+        ledger.mark_delivered(&scope, &[legacy]);
+
+        let resent = once_call(&store, &ledger, None, json!({"session_id": "s1"})).await;
+        let (sent, held) = sent_and_held(&resent);
+        assert!(
+            sent.contains(&"rule-1"),
+            "an old key cannot match the new fingerprint: one bounded resend: sent={sent:?} held={held:?}"
+        );
+        let settled = once_call(&store, &ledger, None, json!({"session_id": "s1"})).await;
+        assert_eq!(
+            sent_and_held(&settled),
+            (vec![], BOTH.to_vec()),
+            "after the one resend the fingerprint holds"
         );
     }
 
@@ -32413,7 +32517,10 @@ exit 0
             args["title"] = json!("once fixture work");
             task_create_with_delivery(args, emb(), store.clone(), ledger).await
         };
-        serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"))
+        let reply = serde_json::from_str(&reply).unwrap_or_else(|_| panic!("not JSON: {reply}"));
+        // Every create and claim reply, not just the arrays a test knows.
+        assert_no_internal_fields(&reply);
+        reply
     }
 
     /// The seeded memories a reply sent, and those it named as held.
@@ -32439,17 +32546,51 @@ exit 0
         (sent, held)
     }
 
-    /// No delivery-plan bookkeeping may reach the agent.
+    /// No delivery-plan bookkeeping may reach the agent, in any emitted
+    /// array or nested object, and never in the encoded reply.
     fn assert_no_internal_fields(reply: &Value) {
-        let ctx = &reply["auto_retrieved_context"];
-        for list in CONTEXT_MEMORY_LISTS {
-            for row in ctx[list].as_array().into_iter().flatten() {
-                assert!(
-                    row.get("_content_digest").is_none(),
-                    "{list} leaked an internal field: {row}"
-                );
+        fn walk(value: &Value) {
+            match value {
+                Value::Object(obj) => {
+                    for field in INTERNAL_CONTEXT_FIELDS {
+                        assert!(
+                            obj.get(field).is_none(),
+                            "reply leaked internal field {field}: {value}"
+                        );
+                    }
+                    for child in obj.values() {
+                        walk(child);
+                    }
+                }
+                Value::Array(rows) => rows.iter().for_each(walk),
+                _ => {}
             }
         }
+        walk(reply);
+        let encoded = reply.to_string();
+        for field in INTERNAL_CONTEXT_FIELDS {
+            assert!(
+                !encoded.contains(field),
+                "encoded reply leaked internal field {field}: {encoded}"
+            );
+        }
+    }
+
+    /// P3 (#764 panel at 96681973): the scrub is one choke point over the
+    /// whole reply, so a digest in an array outside the known memory lists
+    /// cannot leak.
+    #[test]
+    fn internal_field_scrub_reaches_every_emitted_array() {
+        let mut reply = json!({
+            "auto_retrieved_context": {
+                "items": [{"id": "a", "_content_digest": "known-list"}],
+                "already_delivered": ["a"],
+            },
+            "not_a_known_list": [{"nested": [{"_content_digest": "unknown-array"}]}],
+            "subagent_prompt_injection": "text",
+        });
+        strip_internal_context_fields(&mut reply);
+        assert_no_internal_fields(&reply);
     }
 
     /// The row a reply sent for memory `id`.
@@ -32591,8 +32732,16 @@ exit 0
         let (sent, held) = sent_and_held(&stale);
         assert_eq!(sent, BOTH.to_vec(), "full context restored");
         assert!(held.is_empty(), "no already_delivered on stale epoch");
-        let fresh = once_call(&store, &ledger, None, main).await;
+        let fresh = once_call(&store, &ledger, None, main.clone()).await;
         assert_eq!(sent_and_held(&fresh), (BOTH.to_vec(), vec![]));
+        // Convergence: the fresh call recorded the new epoch, so the next
+        // call holds instead of resending forever.
+        let settled = once_call(&store, &ledger, None, main).await;
+        assert_eq!(
+            sent_and_held(&settled),
+            (vec![], BOTH.to_vec()),
+            "a third call must converge on held"
+        );
     }
 
     /// R1: restore fixture (full-row variant) with a builder-held Golden Rule.
@@ -32615,6 +32764,18 @@ exit 0
         let (sent, held) = sent_and_held(&stale);
         assert_eq!(sent, BOTH.to_vec(), "full context restored");
         assert!(held.is_empty(), "no already_delivered on stale epoch");
+        // Symmetric convergence: a fresh claim in the new epoch delivers
+        // both, and a further claim holds them.
+        release_for_real_claim(&store, &task_id).await;
+        let fresh = once_call(&store, &ledger, Some(&task_id), main.clone()).await;
+        assert_eq!(sent_and_held(&fresh), (BOTH.to_vec(), vec![]));
+        release_for_real_claim(&store, &task_id).await;
+        let settled = once_call(&store, &ledger, Some(&task_id), main).await;
+        assert_eq!(
+            sent_and_held(&settled),
+            (vec![], BOTH.to_vec()),
+            "a further claim must converge on held"
+        );
     }
 
     #[tokio::test]
