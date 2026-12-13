@@ -1903,6 +1903,41 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('bounds the pending pool per session, never evicting another session', async () => {
+    const { server, counters } = await touchDaemon({ ledger: new Map() })
+    try {
+      // Each session's first touch leaves one pending entry. A global
+      // oldest-first eviction drops s-0's only entry once the 65th session
+      // inserts; a per-session bound has nothing to evict.
+      const recalls = []
+      for (let i = 0; i < 65; i++) {
+        const [recall] = await prefetchMemoriesForFiles(
+          'pref-ns',
+          [`src/session-${i}.ts`],
+          { sessionId: `s-${i}` }
+        )
+        recalls.push(recall)
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        65,
+        'every session keeps its own entry'
+      )
+      await restorePrefetchDelivery('pref-ns', [recalls[0]])
+      const back = counters.contextPlanArgs.at(-1)
+      assert.equal(back.session_id, 's-0')
+      assert.deepEqual(
+        back.forget_request,
+        [recalls[0].request],
+        'another session must not evict the oldest session entry'
+      )
+    } finally {
+      for (let i = 0; i < 65; i++) incrementSessionEpoch(`s-${i}`)
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('sends every touched file in one file_touch call, in the session', async () => {
     const { server, counters } = await touchDaemon()
     try {
@@ -11841,6 +11876,31 @@ describe('PR #435 regression tests', () => {
       )
       const afterSynthetic = await loadWorkingSet(scope)
       assert.deepEqual(afterSynthetic.recent_event_ids, [hostId])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('records fallback-shaped ids that do not match the producer template', async () => {
+    const root = canonicalTempDir('ns-core-ws-fallback-shape-')
+    try {
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope, { turn_seq: 0 }))
+      const malformed = [
+        ':PostToolUse:fallback:0123456789abcdef',
+        'opencode::fallback:0123456789abcdef',
+        'opencode:PostToolUse:fallback:',
+        'opencode:PostToolUse:fallback:not-hex',
+        'opencode:PostToolUse:fallback:0123456789abcdeZ'
+      ]
+      for (const [i, id] of malformed.entries()) {
+        await runWorkingSetTurnBoundary(scope, id, `turn-m${i}`)
+        const state = await loadWorkingSet(scope)
+        assert.ok(
+          state.recent_event_ids.includes(id),
+          `${id} is not the producer's synthetic shape and must be recorded`
+        )
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

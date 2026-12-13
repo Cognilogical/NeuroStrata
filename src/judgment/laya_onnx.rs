@@ -2434,6 +2434,95 @@ pub struct LearningRuntimeManager {
     paths: LearningPaths,
 }
 
+/// Test-only probe counter keyed by artifact path: proves the readiness probe
+/// is cached for an unchanged artifact without relying on wall-clock timing.
+#[cfg(test)]
+static ENSURE_READY_PROBE_COUNTS: std::sync::Mutex<
+    std::collections::BTreeMap<std::path::PathBuf, usize>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn record_ensure_ready_probe(path: &Path) {
+    let mut counts = ENSURE_READY_PROBE_COUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *counts.entry(path.to_path_buf()).or_default() += 1;
+}
+
+#[cfg(test)]
+fn ensure_ready_probe_count(path: &Path) -> usize {
+    let counts = ENSURE_READY_PROBE_COUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    counts.get(path).copied().unwrap_or(0)
+}
+
+/// A model artifact is usable only when it declares exactly one input of a
+/// supported Laya feature width: "some valid ONNX graph" is not enough.
+fn validate_laya_model_shape(input_count: usize, width: usize) -> Result<(), String> {
+    if input_count != 1 {
+        return Err(format!(
+            "expected exactly one model input, found {input_count}"
+        ));
+    }
+    if width != 2 && width != 6 {
+        return Err(format!(
+            "input width {width} is not a supported Laya feature width (2 or 6)"
+        ));
+    }
+    Ok(())
+}
+
+/// Last ONNX artifact probe, keyed by path and file identity (length +
+/// modified time). Opening a full ORT session is the expensive part of a
+/// readiness check; an unchanged artifact must not pay it again, while a
+/// replaced artifact changes its identity and is probed afresh.
+#[derive(Default)]
+struct ArtifactProbeCache {
+    entries: std::sync::Mutex<
+        std::collections::HashMap<
+            std::path::PathBuf,
+            (u64, Option<std::time::SystemTime>, Result<(), String>),
+        >,
+    >,
+}
+
+impl ArtifactProbeCache {
+    async fn probe<F, Fut>(
+        &self,
+        path: &Path,
+        identity: (u64, Option<std::time::SystemTime>),
+        probe: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), String>>,
+    {
+        let cached = {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.get(path).and_then(|(len, modified, result)| {
+                ((*len, *modified) == identity).then(|| result.clone())
+            })
+        };
+        if let Some(result) = cached {
+            return result;
+        }
+        let result = probe().await;
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(path.to_path_buf(), (identity.0, identity.1, result.clone()));
+        result
+    }
+}
+
+/// Process-wide because readiness is asked from short-lived managers.
+static ARTIFACT_PROBE_CACHE: std::sync::OnceLock<ArtifactProbeCache> = std::sync::OnceLock::new();
+
+fn artifact_probe_cache() -> &'static ArtifactProbeCache {
+    ARTIFACT_PROBE_CACHE.get_or_init(ArtifactProbeCache::default)
+}
+
 impl LearningRuntimeManager {
     pub fn new(paths: LearningPaths) -> Self {
         Self { paths }
@@ -2475,30 +2564,51 @@ impl LearningRuntimeManager {
                     }
                     // Non-stub bytes still prove nothing: readiness must rest
                     // on semantic validity, so actually open the artifact with
-                    // ORT. The old tiny/corrupt guard here was unreachable
-                    // (is_stub_onnx_bytes already owns the size signal).
-                    let artifact = model_artifact.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        let env =
-                            crate::embed::shared_ort_environment().map_err(|e| e.to_string())?;
-                        let mut builder = Session::builder(env).map_err(|e| e.to_string())?;
-                        builder
-                            .commit_from_file(&artifact)
-                            .map_err(|e| e.to_string())?;
-                        Ok::<(), String>(())
-                    })
-                    .await
-                    {
-                        Ok(Ok(())) => LayaReadiness::Ready,
-                        Ok(Err(e)) => LayaReadiness::Degraded {
+                    // ORT. The probe is cached per artifact identity: a full
+                    // session load is the cost, not the stat.
+                    let identity = (
+                        bytes.len() as u64,
+                        std::fs::metadata(&model_artifact)
+                            .and_then(|m| m.modified())
+                            .ok(),
+                    );
+                    let probe = artifact_probe_cache()
+                        .probe(&model_artifact, identity, || {
+                            let artifact = model_artifact.clone();
+                            async move {
+                                match tokio::task::spawn_blocking(move || {
+                                    #[cfg(test)]
+                                    record_ensure_ready_probe(&artifact);
+                                    let env = crate::embed::shared_ort_environment()
+                                        .map_err(|e| e.to_string())?;
+                                    let mut builder =
+                                        Session::builder(env).map_err(|e| e.to_string())?;
+                                    let session = builder
+                                        .commit_from_file(&artifact)
+                                        .map_err(|e| e.to_string())?;
+                                    validate_laya_model_shape(
+                                        session.inputs().len(),
+                                        laya_input_width(&session),
+                                    )
+                                })
+                                .await
+                                {
+                                    Ok(result) => result,
+                                    Err(e) => {
+                                        Err(format!("model.onnx validation task failed: {e}"))
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                    match probe {
+                        Ok(()) => LayaReadiness::Ready,
+                        Err(e) => LayaReadiness::Degraded {
                             reason: format!(
                                 "model.onnx at {} is not loadable as an ONNX graph: {}",
                                 model_artifact.display(),
                                 e
                             ),
-                        },
-                        Err(e) => LayaReadiness::Degraded {
-                            reason: format!("model.onnx validation task failed: {e}"),
                         },
                     }
                 }
@@ -2542,6 +2652,16 @@ impl LearningRuntimeManager {
 mod ensure_ready_tests {
     use super::*;
     use LayaReadiness::{Degraded, Ready};
+
+    #[test]
+    fn validate_laya_model_shape_requires_one_supported_input() {
+        assert!(validate_laya_model_shape(1, 2).is_ok());
+        assert!(validate_laya_model_shape(1, 6).is_ok());
+        let err = validate_laya_model_shape(2, 6).unwrap_err();
+        assert!(err.contains("exactly one model input"), "{err}");
+        let err = validate_laya_model_shape(1, 3).unwrap_err();
+        assert!(err.contains("input width 3"), "{err}");
+    }
 
     #[tokio::test]
     async fn learning_runtime_manager_ensure_ready_degrades_on_empty_cache_dir() {
@@ -2603,6 +2723,45 @@ mod ensure_ready_tests {
         std::fs::write(cache.join("model.onnx"), model).unwrap();
         let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
         assert_eq!(mgr.ensure_ready().await, Ready);
+    }
+
+    /// The readiness probe opens a full ORT session; an unchanged artifact must
+    /// not pay that cost on every call.
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_probes_an_unchanged_artifact_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let artifact = cache.join("model.onnx");
+        std::fs::write(&artifact, model).unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        assert_eq!(mgr.ensure_ready().await, Ready);
+        assert_eq!(mgr.ensure_ready().await, Ready);
+        assert_eq!(
+            ensure_ready_probe_count(&artifact),
+            1,
+            "an unchanged model artifact must be probed only once"
+        );
+    }
+
+    /// A replaced artifact changes its identity, so the cached probe must not
+    /// keep reporting the old verdict.
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_revalidates_a_replaced_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let model = crate::learning::trainer::build_calibrated_linear_onnx(&[1.0; 6], 0.0);
+        let artifact = cache.join("model.onnx");
+        std::fs::write(&artifact, model).unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        assert_eq!(mgr.ensure_ready().await, Ready);
+        std::fs::write(&artifact, vec![0xABu8; 512]).unwrap();
+        assert!(
+            matches!(mgr.ensure_ready().await, Degraded { .. }),
+            "a replaced artifact must be probed again, not served from cache"
+        );
     }
 
     /// Bytes longer than the stub threshold are not evidence of a model.

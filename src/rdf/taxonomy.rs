@@ -1215,7 +1215,10 @@ async fn load_active_rows_and_edges(
         .filter(|r| is_active_non_conflicting(&r.payload, now_ts))
         .map(|r| (r.id, r.payload))
         .collect();
-    let active_edges = store.list_edges(namespace).await.unwrap_or_default();
+    let active_edges = store
+        .list_edges(namespace)
+        .await
+        .map_err(|e| format!("failed to list edges for namespace '{namespace}': {e}"))?;
     Ok((active_rows, active_edges))
 }
 
@@ -9838,6 +9841,32 @@ mod tests {
         assert!(
             is_active_payload(&payload, chrono::Utc::now().timestamp()),
             "legacy row must remain active when migration aborted"
+        );
+    }
+
+    /// #707 P2-1: an edge-table scan failure must reach the caller, never be
+    /// folded into an empty edge list (a partial graph silently rendered as
+    /// if the namespace had no edges).
+    #[tokio::test]
+    async fn load_active_rows_and_edges_propagates_list_edges_failure() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        store
+            .with_conn(|conn| {
+                conn.query("DROP TABLE RELATES_TO")?;
+                Ok(())
+            })
+            .await
+            .expect("drop relation table");
+
+        let err = load_active_rows_and_edges(&store, ns, chrono::Utc::now().timestamp())
+            .await
+            .expect_err("a failed edge scan must not degrade to an empty edge list");
+        assert!(
+            err.contains("failed to list edges"),
+            "error should identify the edge scan failure: {err}"
         );
     }
 

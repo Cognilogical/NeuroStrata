@@ -5059,13 +5059,18 @@ function sessionOwnClaim(parent, sessionId) {
     return taskId ? { taskId, status: asString(entry.status) } : undefined;
 }
 function isSyntheticFallbackEventId(eventId) {
-    // The producer template is `<harness>:<event>:fallback:<hash>`. Anchor the
-    // marker to that segment so a host id that merely contains `:fallback:`
-    // elsewhere is not misclassified as synthetic.
+    // The producer template is `<harness>:<event>:fallback:<16-hex sha256>`
+    // (plugins/opencode/cli-hook.mjs). Anchor the marker to that segment AND
+    // validate the whole shape: an id that merely resembles the template is a
+    // host id, and must be recorded like any other.
     if (typeof eventId !== 'string')
         return false;
     const parts = eventId.split(':');
-    return parts.length === 4 && parts[2] === 'fallback';
+    return (parts.length === 4 &&
+        parts[0] !== '' &&
+        parts[1] !== '' &&
+        parts[2] === 'fallback' &&
+        /^[0-9a-f]{16}$/.test(parts[3]));
 }
 function wsRememberEvent(state, eventId) {
     if (!eventId || !wsText(eventId, 256) || isSyntheticFallbackEventId(eventId))
@@ -6031,24 +6036,40 @@ let openCodeSessionStream = false;
 const pendingPrefetchDeliveries = new Map();
 /** Bound like its neighbours: a dropped confirm must not grow it forever. */
 const PENDING_PREFETCH_MAX = 64;
+/** The session a pending touch belongs to; a sessionless touch is its own. */
+function pendingSessionId(session) {
+    return session.session_id ?? '__default__';
+}
 /** Drops the pending touches recorded by one session; another session's
  *  entries belong to its own context and must survive this reset. */
 function clearPendingPrefetchForSession(sessionId) {
     const sid = sessionId ?? '__default__';
     for (const [key, entry] of pendingPrefetchDeliveries) {
-        if ((entry.session.session_id ?? '__default__') === sid)
+        if (pendingSessionId(entry.session) === sid)
             pendingPrefetchDeliveries.delete(key);
     }
 }
 function setPendingPrefetch(key, entry) {
-    // Re-insert so the entry is the newest, then evict the oldest insertions.
+    // Re-insert so the entry is the newest, then evict the oldest insertions
+    // of this session only. A global bound would let one busy session drop
+    // another session's undelivered recall (and the rules its denied edit
+    // would give back). Each session stays bounded at PENDING_PREFETCH_MAX.
     pendingPrefetchDeliveries.delete(key);
     pendingPrefetchDeliveries.set(key, entry);
-    while (pendingPrefetchDeliveries.size > PENDING_PREFETCH_MAX) {
-        const oldest = pendingPrefetchDeliveries.keys().next().value;
-        if (oldest === undefined)
-            break;
-        pendingPrefetchDeliveries.delete(oldest);
+    const sid = pendingSessionId(entry.session);
+    let own = 0;
+    for (const other of pendingPrefetchDeliveries.values()) {
+        if (pendingSessionId(other.session) === sid)
+            own++;
+    }
+    while (own > PENDING_PREFETCH_MAX) {
+        for (const [otherKey, other] of pendingPrefetchDeliveries) {
+            if (pendingSessionId(other.session) === sid) {
+                pendingPrefetchDeliveries.delete(otherKey);
+                own--;
+                break;
+            }
+        }
     }
 }
 /**
