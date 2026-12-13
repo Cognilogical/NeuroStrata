@@ -7915,14 +7915,25 @@ async fn get_snapshot_reading_with_delivery(
                     doctor_read_failed = false;
                 }
                 None => {
-                    let reason = last_err.unwrap_or_else(|| {
-                        format!("generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts")
-                    });
-                    tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
-                    bracket_skip = Some(format!(
-                        "active-generation bracket did not settle ({reason}) after {} row read(s); doctor state not advanced",
-                        bracket_row_reads
-                    ));
+                    // An error (row read or snapshot read) is not exhaustion:
+                    // keep the doctor silent as before and only trace it. The
+                    // visible skip line is for a bracket that never settled,
+                    // where the attempts were made and the state stayed put.
+                    match last_err {
+                        Some(reason) => {
+                            tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
+                        }
+                        None => {
+                            let reason = format!(
+                                "generation set unstable after {MAX_DOCTOR_GEN_ATTEMPTS} attempts"
+                            );
+                            tracing::warn!("doctor pass skipped for '{namespace}': {reason}");
+                            bracket_skip = Some(format!(
+                                "active-generation bracket did not settle ({reason}) after {} row read(s); doctor state not advanced",
+                                bracket_row_reads
+                            ));
+                        }
+                    }
                     doctor_ran = false;
                     doctor_read_failed = true;
                 }

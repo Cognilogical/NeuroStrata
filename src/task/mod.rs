@@ -28379,6 +28379,15 @@ exit 0
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
         }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // A delegating wrapper must forward every capability: the trait
+            // default fails the bracket closed, which would break callers that
+            // only meant to inject one unrelated fault.
+            self.inner.active_generation_snapshot(namespace).await
+        }
         async fn upsert(
             &self,
             namespace: &str,
@@ -31759,6 +31768,14 @@ exit 0
         async fn init(&self, namespace: &str) -> anyhow::Result<()> {
             self.inner.init(namespace).await
         }
+        async fn active_generation_snapshot(
+            &self,
+            namespace: &str,
+        ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+            // Forward the row-pinned snapshot: the default fails closed, and
+            // this wrapper only injects unrelated list/get faults.
+            self.inner.active_generation_snapshot(namespace).await
+        }
         async fn upsert(
             &self,
             namespace: &str,
@@ -32867,6 +32884,14 @@ exit 0
         impl VectorStore for RegistryConflictStore {
             async fn init(&self, namespace: &str) -> anyhow::Result<()> {
                 self.inner.init(namespace).await
+            }
+            async fn active_generation_snapshot(
+                &self,
+                namespace: &str,
+            ) -> anyhow::Result<Vec<(String, u64, u64)>> {
+                // Forward the row-pinned snapshot: the default fails closed, and
+                // this wrapper only injects a registry CAS conflict.
+                self.inner.active_generation_snapshot(namespace).await
             }
             async fn upsert(
                 &self,
