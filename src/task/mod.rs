@@ -62,6 +62,15 @@ fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     }
 }
 
+/// `None` when the argument is left out or null; any other type is an error.
+fn optional_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("ERROR: '{}' must be true or false.", key)),
+    }
+}
+
 fn string_list(args: &Value, key: &str) -> Result<Vec<String>, String> {
     match args.get(key) {
         None => Ok(Vec::new()),
@@ -8591,8 +8600,14 @@ impl OldPluginWarnings {
     /// when it wants the prompt block: `status: "in_progress"` with
     /// `include_prompt_injection` left out, answered with at least one row.
     /// Current plugins always send the argument.
-    fn due(&self, args: &Value, namespace: &str, status: Option<Status>, rows: usize) -> bool {
-        args.get("include_prompt_injection").is_none()
+    fn due(
+        &self,
+        prompt_injection_arg: Option<bool>,
+        namespace: &str,
+        status: Option<Status>,
+        rows: usize,
+    ) -> bool {
+        prompt_injection_arg.is_none()
             && status == Some(Status::InProgress)
             && rows > 0
             && self
@@ -8642,13 +8657,16 @@ async fn task_list_with_warnings(
     };
     let assignee_filter = arg_str(&args, "assignee").map(|s| s.to_string());
     // A blank query is no filter, as in neurostrata_context_plan.
-    let query = arg_str(&args, "query")
-        .map(|q| q.trim().to_lowercase())
-        .filter(|q| !q.is_empty());
-    let include_description = args
-        .get("include_description")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    // Another type is refused: ignoring it would return the whole listing.
+    let query = match args.get("query") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(q)) => Some(q.trim().to_lowercase()).filter(|q| !q.is_empty()),
+        Some(_) => return "ERROR: 'query' must be a string.".to_string(),
+    };
+    let include_description = match optional_bool(&args, "include_description") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
     let include_done = args
         .get("include_done")
         .and_then(|v| v.as_bool())
@@ -8661,19 +8679,20 @@ async fn task_list_with_warnings(
         .get("include_retired")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let include_history = args
-        .get("include_history")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let include_history = match optional_bool(&args, "include_history") {
+        Ok(v) => v.unwrap_or(false),
+        Err(e) => return e,
+    };
     // The block is a hybrid search and a graph expansion per in-progress
     // task, and it repeats the Golden Rules on every row, so only a caller
     // that needs the brief (a plugin building a subagent's prompt) asks for
     // it. With many tasks in progress, building it outlasts a hook's time
     // limit.
-    let include_prompt_injection = args
-        .get("include_prompt_injection")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let prompt_injection_arg = match optional_bool(&args, "include_prompt_injection") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let include_prompt_injection = prompt_injection_arg.unwrap_or(false);
 
     // Task rows only: the listing and the blocker statuses both read tasks and
     // nothing else, and listing the whole namespace grew the daemon ~100 MB per
@@ -8733,7 +8752,7 @@ async fn task_list_with_warnings(
         });
     }
 
-    if warnings.due(&args, &namespace, status_filter, tasks.len()) {
+    if warnings.due(prompt_injection_arg, &namespace, status_filter, tasks.len()) {
         tracing::warn!(
             namespace = %namespace,
             "{}",
@@ -10908,7 +10927,7 @@ used only when anchoring to specific files or code symbols; correct outdated
 records via `neurostrata_supersede_memory`; never bulk-delete).
 - **Graph-First Lookup:** Before blind `grep`/`glob` or editing files, query `neurostrata_memories_for_file`, `neurostrata_related`, `neurostrata_trace_call_chain`, `neurostrata_impact_analysis`, `neurostrata_search_memory` (`mode`: `"hybrid"` (default), `include_references`: true), or `neurostrata_sparql_query` for `GOVERNS`, `DEPENDS_ON`, and AST `calls`/`imports` edges.
 - **Subagent Prompt Propagation:** Subagents start with a blank context window. Write the Graph-First rule into your session plan on init, and paste the `subagent_prompt_injection` block returned by `neurostrata_task_claim` into EVERY subagent prompt you spawn.
-- **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `include_prompt_injection: true`.
+- **Task Brief Again:** Need a claimed task's brief again (a new subagent, or after a compaction)? Call `neurostrata_task_list` with `status: "in_progress"`, `query: "<task id>"` and `include_prompt_injection: true`; without `query` you get every active task's brief.
 - **Zero-Touch Harness Plugin Auto-Install & Hooks:** On init (`neurostrata_bootstrap`, `neurostrata_task_setup`, and `neurostrata_get_snapshot`), NeuroStrata automatically detects the active CLI/terminal agent harness (`opencode`, `openclaw`, `claude`, `hermes`, `codex`, `github-cli`), installs/wires the zero-dependency plugin under `.NeuroStrata/plugins/<harness>/`, and self-heals both `.git/hooks/pre-push` and `.git/hooks/pre-commit`.
 
 ## 5. Task vs procedure (do not confuse)
@@ -29188,6 +29207,38 @@ exit 0
         let other = json!({ "namespace": "Other", "status": "in_progress" });
         task_list_with_warnings(other, store.clone(), &warnings).await;
         assert_eq!(logged(), 2, "{}", logs.text());
+    }
+
+    /// A wrongly typed `query` or flag is refused, not ignored: ignoring it
+    /// returned the whole listing, or rows without the part that was asked
+    /// for. Null still means "not set".
+    #[tokio::test]
+    async fn task_list_refuses_a_wrongly_typed_query_or_flag() {
+        let store = store_with_namespace("MyProj").await;
+        for (id, title) in [("MyProj-aaaa", "one"), ("MyProj-bbbb", "two")] {
+            let task = json!({ "status": "open", "priority": 1 });
+            upsert_task_row(&store, "MyProj", id, title, task, json!({})).await;
+        }
+        for (key, value, kind) in [
+            ("query", json!(7), "a string"),
+            ("query", json!(["one"]), "a string"),
+            ("include_prompt_injection", json!("true"), "true or false"),
+            ("include_description", json!("true"), "true or false"),
+            ("include_history", json!(1), "true or false"),
+        ] {
+            let mut args = json!({ "namespace": "MyProj" });
+            args[key] = value;
+            assert_eq!(
+                handle_task_list(args, store.clone()).await,
+                format!("ERROR: '{key}' must be {kind}.")
+            );
+        }
+        let unset = json!({ "namespace": "MyProj", "query": null, "include_history": null,
+            "include_description": null, "include_prompt_injection": null });
+        assert_eq!(
+            handle_task_list(unset, store.clone()).await,
+            handle_task_list(json!({ "namespace": "MyProj" }), store.clone()).await
+        );
     }
 
     /// `query` is a case-insensitive text match over id, title and
