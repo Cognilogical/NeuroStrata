@@ -2425,9 +2425,11 @@ mod tests {
         let live = now - gate::STALE_AFTER_SECS + 60;
         let stale = now - gate::STALE_AFTER_SECS - 10;
         seed_legacy(&f.store, "t-live", "ses-a", &f.root(), live).await;
-        seed_legacy(&f.store, "t-stale", "ses-a", &f.root(), stale).await;
-        let reply = send(&f, event("compact", "ses-a", &f.root()), now).await;
-        assert_eq!(reply["did"].as_array().unwrap().len(), 2, "{reply}");
+        seed_legacy(&f.store, "t-stale", "ses-b", &f.root(), stale).await;
+        for session in ["ses-a", "ses-b"] {
+            let reply = send(&f, event("compact", session, &f.root()), now).await;
+            assert_eq!(reply["did"].as_array().unwrap().len(), 1, "{reply}");
+        }
         for (id, at) in [("t-live", live), ("t-stale", stale)] {
             let task = task_of(&f.store, id).await;
             assert_eq!(task["updated_at"], json!(utc(at)), "{id}");

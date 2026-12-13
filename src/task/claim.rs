@@ -719,9 +719,12 @@ fn install(claim: &mut Claim, holder: Holder, at: &str) {
     claim.last_end = None;
 }
 
-/// Clears `ended` and renews `seen_at`, keeping `claimed_at`.
+/// Clears `ended` and renews `seen_at`, keeping `claimed_at`. Also renews a
+/// live claim, which has no `ended`: its recorded `last_end` stays.
 pub fn revive(claim: &mut Claim, at: &str) {
-    claim.last_end = claim.ended.take().map(|e| e.at);
+    if let Some(ended) = claim.ended.take() {
+        claim.last_end = Some(ended.at);
+    }
     claim.seen_at = Some(at.into());
 }
 
@@ -1119,6 +1122,22 @@ mod tests {
         assert!(c.ended.is_none());
         assert_eq!(c.seen_at, Some(ts(0)));
         assert_eq!(c.claimed_at, claimed);
+    }
+
+    /// A repeat claim renews a live claim through `revive` too; that must not
+    /// forget the end the claim came back from.
+    #[test]
+    fn a_renewed_claim_still_knows_its_last_end() {
+        let mut c = claim(100);
+        end_claim(&mut c, EndReason::SessionEnded, &ts(50), None, None);
+        revive(&mut c, &ts(40));
+        revive(&mut c, &ts(0));
+        assert!(is_replayed_end(&c, Some(NOW - 50)), "the same end again");
+        assert!(is_replayed_end(&c, None), "an untimed end may be a repeat");
+        assert!(!is_replayed_end(&c, Some(NOW - 10)), "a later end is real");
+        replace_holder(&mut c, holder("B"), &ts(5), EndReason::TakenOver);
+        assert!(is_replayed_end(&c, Some(NOW - 10)), "before this claim");
+        assert!(!is_replayed_end(&c, None), "a new claim has no earlier end");
     }
 
     #[test]
