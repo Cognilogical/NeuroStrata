@@ -9041,8 +9041,11 @@ export async function sessionContextHandler(
         deliveredState = state
         // Bind to the exact delivered tier-0 text (not full-frame/reloaded).
         deliveredGoldenFingerprint = tier0.goldenFingerprint
+        // The in-memory resend mark must name the frame the cycle comparator
+        // will re-derive from this same reloaded state, not the pre-reload
+        // cycle fingerprint.
         deliveredFrameFingerprint =
-          typeof cycle.fingerprint === 'string' ? cycle.fingerprint : null
+          renderWorkingSetFrame(state, active).fingerprint
       }
     } else {
       if (

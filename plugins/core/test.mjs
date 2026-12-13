@@ -10706,56 +10706,137 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
     }
   })
 
-  it('V2 delivered binding: persists tier-0 golden fingerprint (not manifest/full-frame recompute)', async () => {
-    const root = canonicalTempDir('ns-core-ws-v2-bind-golden-')
+  it('V2 reload-divergence: delivers reloaded B tier0, persists B golden, remembers B frame', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-diverge-')
     try {
       const scope = wsScope(root)
-      const rules = ['RULE A: keep delivered tier0 binding']
-      const parentPath = wsParent(root, wsState(scope), { golden_rules: rules })
-      const active = JSON.parse(readFileSync(parentPath, 'utf8'))
+      const stateA = wsState(scope, {
+        roots: [wsNode('rule-a', 'golden_rule', { summary: 'RULE A: cycle' })]
+      })
+      const stateB = wsState(scope, {
+        roots: [wsNode('rule-b', 'golden_rule', { summary: 'RULE B: reloaded' })]
+      })
+      const parentPath = wsParent(root, stateA)
       const config = {
         projectRoot: root,
         namespace: 'NeuroStrata',
         intentDetection: { enabled: false, injectReminder: false }
       }
+      // Precompute B's finalized state and comparator fingerprint.
+      wsParent(root, stateB)
+      await runWorkingSetContextCycle(scope)
+      const stateBFinal = await loadWorkingSet(scope)
+      wsParent(root, stateA)
+      const activeA = JSON.parse(readFileSync(parentPath, 'utf8'))
+
       const ev = {
         sessionID: scope.sessionId,
         system: [{ type: 'text', text: 'host system' }],
         messages: [OpenCodeMessage.user('hello')]
       }
-      await sessionContextHandler(ev, config)
+      const pending = sessionContextHandler(ev, config)
+      // Deterministic seam: one microtask lets the cycle persist and suspend;
+      // rewrite the on-disk state before the handler's reload.
+      await Promise.resolve()
+      const mid = JSON.parse(readFileSync(parentPath, 'utf8'))
+      mid.working_set = {
+        ...stateBFinal,
+        last_injected_fingerprint: '0'.repeat(64)
+      }
+      writeFileSync(parentPath, JSON.stringify(mid, null, 2))
+      await pending
+
+      assert.ok(
+        ev.system.some((p) => String(p.text || '').includes('RULE B')),
+        'V2 must deliver reloaded B tier0'
+      )
       const after = await loadWorkingSet(scope)
-      const tier0 = renderWorkingSetTier0Prefix(after, active)
-      assert.equal(after.golden_injected_fingerprint, tier0.goldenFingerprint,
-        'V2 must persist golden fingerprint of delivered tier-0 text')
-      assert.notEqual(after.golden_injected_fingerprint, '0'.repeat(64))
+      const tier0B = renderWorkingSetTier0Prefix(after, activeA)
+      assert.equal(
+        after.golden_injected_fingerprint,
+        tier0B.goldenFingerprint,
+        'V2 must persist reloaded B tier0 golden fingerprint, not cycle A'
+      )
+      assert.equal(
+        after.golden_injected_fingerprint,
+        renderWorkingSetFrame(stateBFinal, activeA).goldenFingerprint,
+        'B tier0 golden fingerprint is B frame golden fingerprint'
+      )
+      // Next unchanged context cycle must not resend (remembered B frame).
+      const beforeSecond = readFileSync(parentPath, 'utf8')
+      const ev2 = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      await sessionContextHandler(ev2, config)
+      assert.equal(
+        readFileSync(parentPath, 'utf8'),
+        beforeSecond,
+        'V2 in-memory mark must be B frame fingerprint so next cycle is unchanged'
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()
     }
   })
 
-  it('non-V2 binding: persists golden fingerprint of delivered cycle frame', async () => {
-    const root = canonicalTempDir('ns-core-ws-nonv2-bind-')
+  it('non-V2 reload-divergence: delivers cycle A frame, persists A golden, next call delivers B', async () => {
+    const root = canonicalTempDir('ns-core-ws-nonv2-diverge-')
     try {
       const scope = wsScope(root)
-      const rules = ['RULE A: delivered binding']
-      const parentPath = wsParent(root, wsState(scope), { golden_rules: rules })
+      const stateA = wsState(scope, {
+        roots: [wsNode('rule-a', 'golden_rule', { summary: 'RULE A: cycle' })]
+      })
+      const stateB = wsState(scope, {
+        roots: [wsNode('rule-b', 'golden_rule', { summary: 'RULE B: reloaded' })]
+      })
+      const parentPath = wsParent(root, stateA)
       const config = {
         projectRoot: root,
         namespace: 'NeuroStrata',
         intentDetection: { enabled: false, injectReminder: false }
       }
+      const parentA = JSON.parse(readFileSync(parentPath, 'utf8'))
+      const frameA = renderWorkingSetFrame(stateA, parentA)
+      wsParent(root, stateB)
+      await runWorkingSetContextCycle(scope)
+      const stateBFinal = await loadWorkingSet(scope)
+      wsParent(root, stateA)
+
       const ev = { sessionID: scope.sessionId }
-      await sessionContextHandler(ev, config)
+      const pending = sessionContextHandler(ev, config)
+      await Promise.resolve()
+      const mid = JSON.parse(readFileSync(parentPath, 'utf8'))
+      mid.working_set = {
+        ...stateBFinal,
+        last_injected_fingerprint: '0'.repeat(64)
+      }
+      writeFileSync(parentPath, JSON.stringify(mid, null, 2))
+      await pending
+
+      assert.ok(
+        String(ev.additionalContext || '').includes('RULE A'),
+        'non-V2 must deliver the cycle A frame'
+      )
       const after = await loadWorkingSet(scope)
-      const active = JSON.parse(readFileSync(parentPath, 'utf8'))
-      const expected = renderWorkingSetFrame(after, active).goldenFingerprint
-      assert.equal(after.golden_injected_fingerprint, expected,
-        'non-V2 must persist golden fingerprint of the delivered frame')
-      assert.notEqual(after.golden_injected_fingerprint, '0'.repeat(64))
-      // delivered frame was injected into event
-      assert.ok(typeof ev.additionalContext === 'string' && ev.additionalContext.includes('[NeuroStrata Working Set]'))
+      assert.equal(
+        after.golden_injected_fingerprint,
+        frameA.goldenFingerprint,
+        'non-V2 must persist delivered cycle A golden fingerprint, not reloaded B render'
+      )
+      assert.notEqual(
+        after.golden_injected_fingerprint,
+        renderWorkingSetFrame(stateBFinal, parentA).goldenFingerprint,
+        'persisted mark must not be the reloaded B render'
+      )
+      // Next call must deliver B (the divergent on-disk state).
+      const ev2 = { sessionID: scope.sessionId }
+      await sessionContextHandler(ev2, config)
+      assert.ok(
+        String(ev2.additionalContext || '').includes('RULE B'),
+        'next call must deliver the divergent B frame'
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()
