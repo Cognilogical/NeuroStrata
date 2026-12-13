@@ -3247,9 +3247,11 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
             metadata: serde_json::json!({"source": "owner", "enforcement": "ENFORCED"}),
         };
         let v = idx.shacl_validate(&payload);
+        // W3C results for a custom metadata path carry the normalized
+        // `metadata.<key>` field, not the bare local name.
         let domain_reasons: Vec<&str> = v
             .iter()
-            .filter(|x| x.field == "domain")
+            .filter(|x| x.field == "metadata.domain")
             .map(|x| x.why.as_str())
             .collect();
         // distinct same-field+different-why retained (AND-merge, not OR-collapse)
