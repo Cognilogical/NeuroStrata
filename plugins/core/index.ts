@@ -823,9 +823,7 @@ export function wsEffectiveTimeoutMs(
   fallback: number
 ): number {
   const value =
-    typeof requested === 'number' &&
-    Number.isFinite(requested) &&
-    requested > 0
+    typeof requested === 'number' && Number.isFinite(requested) && requested > 0
       ? requested
       : fallback
   return Math.min(value, MAX_TIMER_DELAY_MS)
@@ -5705,12 +5703,25 @@ function wsGoldenRules(
 export function renderWorkingSetTier0Prefix(
   state: WorkingSetState,
   activeSession?: ActiveSessionState | null
-): { text: string; usedBytes: number; fingerprint: string } {
+): {
+  text: string
+  usedBytes: number
+  fingerprint: string
+  goldenFingerprint: string
+  manifestOnly: boolean
+} {
   const parent = wsRecord(activeSession) ?? {}
   const open = `${WORKING_SET_TIER0_OPEN}\n`
   const close = `${WORKING_SET_TIER0_CLOSE}\n`
   const rules = wsGoldenRules(state, parent)
   const handoff = wsHandoffLine(parent)
+  const goldenFingerprint = wsSha(
+    rules
+      .map((rule) =>
+        wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary)
+      )
+      .join('')
+  )
   const projections = rules.map((rule) =>
     wsGoldenProjection(
       { id: rule.id } as WorkingSetNode,
@@ -5718,7 +5729,9 @@ export function renderWorkingSetTier0Prefix(
     )
   )
   let body = handoff + projections.join('')
+  let manifestOnly = false
   if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
+    manifestOnly = true
     // J-5/J-14/J-18(b): keep manifest ahead of/with a truncated handoff.
     const idsHash = wsSha(
       rules
@@ -5750,7 +5763,13 @@ export function renderWorkingSetTier0Prefix(
     }
   }
   const text = open + body + close
-  return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
+  return {
+    text,
+    usedBytes: Buffer.byteLength(text),
+    fingerprint: wsSha(text),
+    goldenFingerprint,
+    manifestOnly
+  }
 }
 
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
@@ -6696,6 +6715,7 @@ export async function runWorkingSetToolCycle(input: {
   outputIsText: boolean
   isError: boolean
   advanceTurn: boolean
+  subagent?: boolean
 }): Promise<{
   replacementText: string | null
   frame: string
@@ -6785,7 +6805,9 @@ export async function runWorkingSetToolCycle(input: {
       final.fingerprint !== beforeInjected
     : final.fingerprint !== beforeInjected ||
       final.fingerprint !== beforeFingerprint
-  if (changed && !input.advanceTurn) {
+  // A subagent shares its parent's session file: recording the mark here
+  // would tell the main agent that its still-owed rule was already sent.
+  if (changed && !input.advanceTurn && !input.subagent) {
     final.state.last_injected_fingerprint = final.fingerprint
     rememberWorkingSetInjection(scope, final.fingerprint)
   }
@@ -6852,11 +6874,17 @@ async function workingSetInjectionInner(
   const full = renderWorkingSetFrame(state, parent)
   // Send the cycle's own frame only with the rules fingerprint of that very
   // text, so what is marked sent is always what was sent.
+  // A cycle's fingerprints are caller-supplied: accept only the HEX64 shape
+  // the persisted marks use, so an arbitrary string can never be marked sent.
+  // (A crafted HEX64 mark is still trusted: the session file is the caller's
+  // own storage and carries no integrity secret.)
   const useCycle =
     typeof cycle.frame === 'string' &&
     cycle.frame !== '' &&
     typeof cycle.fingerprint === 'string' &&
-    typeof cycle.goldenFingerprint === 'string'
+    HEX64.test(cycle.fingerprint) &&
+    typeof cycle.goldenFingerprint === 'string' &&
+    HEX64.test(cycle.goldenFingerprint)
   const fullText = useCycle ? cycle.frame! : full.text
   const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
   const golden = useCycle ? cycle.goldenFingerprint! : full.goldenFingerprint
@@ -6884,22 +6912,35 @@ async function workingSetInjectionInner(
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-async function persistInjectionMarks(
+export async function persistInjectionMarks(
   scope: WorkingSetScope,
   golden: string,
   last: string | null,
   fallback: WorkingSetState
 ): Promise<void> {
   const active = wsScope(scope)
-  if (active === null || isHomeWithoutGit(active.projectRoot)) return
+  if (active === null) return
+  if (isHomeWithoutGit(active.projectRoot)) {
+    // `~/.NeuroStrata` belongs to SynapticMesh: nothing is written there, so
+    // the mark is lost and the rules will be resent. Say so instead of
+    // letting the frame go out as if it had been recorded (#670 P2-1).
+    warnSessionFile(
+      `persistInjectionMarks:home:${active.projectRoot}`,
+      `${active.projectRoot} is the home folder without a project marker; Golden Rule injection marks were not persisted and the rules may be sent again.`
+    )
+    return
+  }
   // Synchronous: the write is done before this returns. A false result
   // (lock not acquired, state dir refused, or an invalid state) leaves a
   // sent frame unmarked, so it is named instead of silently retried: the
   // failure mode is a duplicate resend, never a lost rule (#706 F2).
+  let ran = false
+  let validated = false
   const persisted = mutateSessionFileLocked(
     active.projectRoot,
     join(active.projectRoot, '.NeuroStrata', 'active_session.json'),
     (current) => {
+      ran = true
       const parent = current ?? {}
       const base = (parent.working_set ?? fallback) as WorkingSetState
       const next = wsValidateState(
@@ -6911,12 +6952,23 @@ async function persistInjectionMarks(
         active
       )
       if (next === null) return parent
+      validated = true
       parent.working_set = next
       return parent
     },
     WORKING_SET_MAX_ACTIVE_SESSION_BYTES
   )
-  if (!persisted)
+  if (!ran)
+    warnSessionFile(
+      `persistInjectionMarks:unavailable:${active.projectRoot}`,
+      'Golden Rule injection marks could not be persisted because the session state could not be locked/read; the rules may be sent again.'
+    )
+  else if (!validated)
+    warnSessionFile(
+      `persistInjectionMarks:invalid:${active.projectRoot}`,
+      'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.'
+    )
+  else if (!persisted)
     warnSessionFile(
       `persistInjectionMarks:${active.projectRoot}`,
       'Golden Rule injection marks were not persisted; the rules may be sent again.'
@@ -6952,6 +7004,22 @@ export function isReadOnlyInspectionTool(name: string): boolean {
 
 export function isSubagentTool(name: string): boolean {
   return SUBAGENT_TOOLS.has(name)
+}
+
+/**
+ * Whether a hook event comes from a subagent. A subagent shares its parent's
+ * session id, so a missed signal lets it take the only copy of a changed rule
+ * and the main agent never sees it. Every field the hosts are known to send is
+ * consulted; a false positive only costs the main agent one resend, while a
+ * false negative loses a rule.
+ */
+export function isSubagentEvent(event: any): boolean {
+  if (!event || typeof event !== 'object') return false
+  if (asString(event.agent_id) ?? asString(event.agentId)) return true
+  if (event.subagent === true || event.is_subagent === true) return true
+  if (asString(event.parent_tool_use_id) ?? asString(event.parentToolUseId))
+    return true
+  return !!(asString(event.subagent_type) ?? asString(event.subagentType))
 }
 
 export function isCodeExecTool(name: string): boolean {
@@ -8245,7 +8313,11 @@ function sessionMatches(
 ): boolean {
   if (!activeSessionId) return false
   if (recSession && recSession === activeSessionId) return true
-  if (recSessionToken && recSessionToken === opaqueSessionToken(activeSessionId)) return true
+  if (
+    recSessionToken &&
+    recSessionToken === opaqueSessionToken(activeSessionId)
+  )
+    return true
   return false
 }
 
@@ -8313,7 +8385,11 @@ export async function resolveActiveTaskFromDaemon(
         asString(rec.session_token) ?? asString(claim.session_token) ?? null
       const recWorktree =
         asString(rec.worktree) ?? asString(claim.worktree) ?? null
-      const sameSession = sessionMatches(recSession, recSessionToken, activeSessionId)
+      const sameSession = sessionMatches(
+        recSession,
+        recSessionToken,
+        activeSessionId
+      )
       // Strict specificity: an explicit preference wins, then the current
       // session+worktree, then session, then worktree, then any in_progress.
       // A task owned by another session must never hijack this session.
@@ -8356,7 +8432,12 @@ export async function resolveActiveTaskFromDaemon(
           // Never store an opaque token as the active session id; keep the real
           // session id for MCP calls. Adopt a raw id only when present
           // (non-redacted); preferredTaskId may intentionally switch sessions.
-          if (sessionId && (!activeSessionId || sessionId === activeSessionId || preferredTaskId)) {
+          if (
+            sessionId &&
+            (!activeSessionId ||
+              sessionId === activeSessionId ||
+              preferredTaskId)
+          ) {
             activeSessionId = sessionId
           }
           // When server redacts session_id (null) but provides a matching
@@ -8950,15 +9031,45 @@ export async function sessionContextHandler(
   try {
     const cycle = await runWorkingSetContextCycle(scope)
     if (!cycle.changed) return
+    let deliveredState: WorkingSetState | null = null
+    let deliveredGoldenFingerprint: string | null = null
+    let deliveredFrameFingerprint: string | null = null
     if (Array.isArray(event.system) && Array.isArray(event.messages)) {
       const state = await loadWorkingSet(scope)
-      const tier0 = renderWorkingSetTier0Prefix(state, active)
-      const delta = renderWorkingSetDeltaFrame(state, active, {
+      // The cycle reloads the parent after loading state; a parent field that
+      // changed in between must not leave us rendering from the stale capture.
+      const reloaded = wsReadParent(scope)
+      const deliveredParent =
+        reloaded.status === 'valid' && reloaded.parent
+          ? sessionOwnParent(reloaded.parent, scope.sessionId)
+          : active
+      const tier0 = renderWorkingSetTier0Prefix(state, deliveredParent)
+      const delta = renderWorkingSetDeltaFrame(state, deliveredParent, {
         omitImmortalRules: true
       })
-      upsertWorkingSetSystemPrefix(event.system, tier0.text)
+      const tier0Changed = upsertWorkingSetSystemPrefix(
+        event.system,
+        tier0.text
+      )
       event.messages = projectWorkingSetMessages(event.messages, state).messages
       upsertWorkingSetMessageTailDelta(event.messages, delta.text)
+      // Persist the golden mark only when this call demonstrably delivered the
+      // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
+      // not record delivery that did not happen (V2 never delivers the full
+      // frame; only tier0 carries golden rules). A manifest-only tier-0 (over
+      // cap) omits rule text, so do not persist a full golden mark for it.
+      if (tier0Changed && !tier0.manifestOnly) {
+        deliveredState = state
+        // Bind to the exact delivered tier-0 text (not full-frame/reloaded).
+        deliveredGoldenFingerprint = tier0.goldenFingerprint
+        // The in-memory resend mark must name the frame the cycle comparator
+        // will re-derive from this same reloaded state, not the pre-reload
+        // cycle fingerprint.
+        deliveredFrameFingerprint = renderWorkingSetFrame(
+          state,
+          deliveredParent
+        ).fingerprint
+      }
     } else {
       if (
         !Array.isArray(event.context) &&
@@ -8968,9 +9079,30 @@ export async function sessionContextHandler(
         event.additionalContext = ''
       }
       if (!upsertWorkingSetFrame(event, cycle.frame)) return
+      // Bind the persisted mark to the frame actually delivered (cycle.frame).
+      deliveredState = await loadWorkingSet(scope)
+      deliveredGoldenFingerprint =
+        typeof cycle.goldenFingerprint === 'string'
+          ? cycle.goldenFingerprint
+          : null
+      deliveredFrameFingerprint =
+        typeof cycle.fingerprint === 'string' ? cycle.fingerprint : null
     }
-    sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch
-    rememberWorkingSetInjection(scope, cycle.fingerprint)
+    // Record in-memory delivery marks only when this call demonstrably
+    // delivered (a no-op V2 insertion must not claim delivery).
+    if (deliveredState && typeof deliveredFrameFingerprint === 'string') {
+      sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch
+      rememberWorkingSetInjection(scope, deliveredFrameFingerprint)
+    }
+    // The frame was delivered: record which rules it carried, or the next
+    // call sends the Golden Rules all over again (#670 P2-6).
+    if (deliveredState && typeof deliveredGoldenFingerprint === 'string')
+      await persistInjectionMarks(
+        scope,
+        deliveredGoldenFingerprint,
+        null,
+        deliveredState
+      )
   } catch {
     // Working-set injection is advisory; never block the host context hook.
   }
@@ -9157,15 +9289,199 @@ function consumePendingRecall(
   return shifted
 }
 
+/** Strip a git header's quoting and tab-separated timestamp. */
+function cleanPatchPath(value: string): string {
+  const tab = value.indexOf('\t')
+  let path = (tab === -1 ? value : value.slice(0, tab)).trim()
+  if (path.length >= 2 && path.startsWith('"') && path.endsWith('"'))
+    path = path.slice(1, -1)
+  return path
+}
+
+/** Strip a unified-diff header path's `a/`/`b/` prefix. Only `---`/`+++`
+ *  header paths carry it: a `*** Update File:` path is literal, so a file
+ *  genuinely named `a/src/x.ts` must keep its prefix. */
+function stripDiffHeaderPrefix(path: string): string {
+  return path.startsWith('a/') || path.startsWith('b/') ? path.slice(2) : path
+}
+
+function isPatchSpace(ch: string | undefined): boolean {
+  return ch !== undefined && /\s/u.test(ch)
+}
+
+/** Index of the first non-space at or after `start`. A per-character scan,
+ *  so adversarial padding costs one step per character, never backtracking. */
+function skipPatchSpaces(value: string, start: number): number {
+  let i = start
+  while (i < value.length && isPatchSpace(value[i])) i++
+  return i
+}
+
+/** The path of a `*** Update/Add/Delete File:` or `*** Move to:` line, or
+ *  null when the line is not one. */
+function patchMarkerPath(line: string): string | null {
+  if (!line.startsWith('***')) return null
+  let i = skipPatchSpaces(line, 3)
+  if (i === 3) return null
+  const wordStart = i
+  while (i < line.length && !isPatchSpace(line[i])) i++
+  const word = line.slice(wordStart, i)
+  if (
+    word !== 'Update' &&
+    word !== 'Add' &&
+    word !== 'Delete' &&
+    word !== 'Move'
+  )
+    return null
+  const secondStart = skipPatchSpaces(line, i)
+  i = secondStart
+  while (i < line.length && !isPatchSpace(line[i]) && line[i] !== ':') i++
+  const second = line.slice(secondStart, i)
+  if (word === 'Move' ? second !== 'to' : second !== 'File') return null
+  if (line[i] !== ':') return null
+  i = skipPatchSpaces(line, i + 1)
+  return i < line.length ? line.slice(i) : null
+}
+
+/** The path of a `--- ` or `+++ ` diff header line, or null. */
+function diffHeaderPath(line: string, marker: '---' | '+++'): string | null {
+  if (!line.startsWith(marker)) return null
+  const i = skipPatchSpaces(line, 3)
+  if (i === 3) return null
+  return i < line.length ? line.slice(i) : null
+}
+
+function isUnifiedHunkHeader(line: string): boolean {
+  return /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: .*)?$/.test(line)
+}
+function isDiffIndexLine(line: string): boolean {
+  return /^index [0-9a-f]{4,}\.\.[0-9a-f]{4,}(?: [0-7]{6})?$/.test(line)
+}
+function isDiffGitHeader(line: string): boolean {
+  if (!line.startsWith('diff --git ')) return false
+  const rest = line.slice('diff --git '.length)
+  const tokens: string[] = []
+  let i = 0
+  while (i < rest.length) {
+    if (rest[i] === '"') {
+      let j = i + 1
+      while (j < rest.length && rest[j] !== '"') j++
+      if (j >= rest.length) return false
+      tokens.push(rest.slice(i, j + 1))
+      i = j + 1
+      if (i < rest.length && rest[i] !== ' ') return false
+    } else {
+      let j = i
+      while (j < rest.length && rest[j] !== ' ') j++
+      if (j === i) return false
+      tokens.push(rest.slice(i, j))
+      i = j
+    }
+    if (i < rest.length) {
+      if (rest[i] !== ' ') return false
+      i++
+      if (i >= rest.length) return false
+    }
+  }
+  if (tokens.length !== 2) return false
+  return tokens.every((t) => {
+    const v = t.startsWith('"') && t.endsWith('"') ? t.slice(1, -1) : t
+    return (v.startsWith('a/') || v.startsWith('b/')) && v.length > 2
+  })
+}
+function isDiffModeLine(line: string): boolean {
+  return /^(?:(?:old|new) mode [0-7]{6,}|(?:new|deleted) file mode [0-7]{6,})$/.test(
+    line
+  )
+}
+function isDiffSimilarityLine(line: string): boolean {
+  return /^(?:similarity|dissimilarity) index (?:100|[1-9]?\d)%$/.test(line)
+}
+function isDiffNameStatusLine(line: string): boolean {
+  return /^(?:(?:rename|copy) (?:from|to) \S.+)$/.test(line)
+}
+function hasPatchStructure(lines: string[]): boolean {
+  return lines.some(
+    (line) =>
+      isUnifiedHunkHeader(line) ||
+      isDiffGitHeader(line) ||
+      isDiffIndexLine(line) ||
+      isDiffModeLine(line) ||
+      isDiffSimilarityLine(line) ||
+      isDiffNameStatusLine(line)
+  )
+}
+
+/** Lines strictly inside a matched `*** Begin Patch`/`*** End Patch`
+ *  envelope. A Begin while one is already open is ignored, so a second
+ *  unterminated Begin never re-enters the first envelope. Spans are
+ *  disjoint, so marking costs one step per line. */
+function matchedEnvelopeLines(lines: string[]): boolean[] {
+  const inside = new Array<boolean>(lines.length).fill(false)
+  let open = -1
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] === '*** Begin Patch') {
+      if (open < 0) open = i
+    } else if (lines[i] === '*** End Patch' && open >= 0) {
+      for (let j = open + 1; j < i; j++) inside[j] = true
+      open = -1
+    }
+  }
+  return inside
+}
+
 /** Every file a patch names: each `*** Update/Add/Delete File:` header and
- *  `*** Move to:` target, or a unified diff's `--- a/` / `+++ b/` headers. */
+ *  `*** Move to:` target inside a real `*** Begin Patch`/`*** End Patch`
+ *  envelope (exact lines), or a raw patch fragment whose first non-empty line
+ *  is a patch marker and that contains patch structure; or a unified diff's
+ *  paired `--- a/` / `+++ b/` headers anchored by a real `@@` hunk header or
+ *  real diff metadata. Decoys/prose are not mistaken for files. */
 function extractPatchPaths(raw: unknown): string[] {
   if (typeof raw !== 'string') return []
-  const paths = [
-    ...raw.matchAll(
-      /^(?:\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*|---\s+a\/|\+\+\+\s+b\/)([^\r\n]+)/gm
-    )
-  ].map((m) => m[1].trim())
+  const lines = raw.split(/\r?\n/u)
+  const paths: string[] = []
+  const firstNonEmpty = lines.findIndex((l) => l.trim() !== '')
+  const begin = lines.indexOf('*** Begin Patch')
+  const inPatchEnvelope = matchedEnvelopeLines(lines)
+  const rawFragment =
+    begin < 0 &&
+    firstNonEmpty >= 0 &&
+    patchMarkerPath(lines[firstNonEmpty]) !== null &&
+    hasPatchStructure(lines)
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] === '*** Begin Patch' || lines[i] === '*** End Patch') continue
+    const marker = patchMarkerPath(lines[i])
+    if (marker !== null) {
+      if (inPatchEnvelope[i] || rawFragment) {
+        const path = cleanPatchPath(marker)
+        if (path) paths.push(path)
+      }
+      continue
+    }
+    const from = diffHeaderPath(lines[i], '---')
+    const to = i + 1 < lines.length ? diffHeaderPath(lines[i + 1], '+++') : null
+    if (from === null || to === null) continue
+    const prev = i > 0 ? lines[i - 1] : ''
+    const next = i + 2 < lines.length ? lines[i + 2] : ''
+    const anchored =
+      isUnifiedHunkHeader(next) ||
+      isDiffGitHeader(prev) ||
+      isDiffIndexLine(prev) ||
+      isDiffModeLine(prev) ||
+      isDiffSimilarityLine(prev) ||
+      isDiffNameStatusLine(prev)
+    if (!anchored) continue
+    const fromRaw = cleanPatchPath(from)
+    const toRaw = cleanPatchPath(to)
+    // Paired-prefix law: old side carries a/ (or /dev/null), new side b/ (or /dev/null).
+    if (fromRaw.startsWith('b/') || toRaw.startsWith('a/')) continue
+    const fromPath = stripDiffHeaderPrefix(fromRaw)
+    const toPath = stripDiffHeaderPrefix(toRaw)
+    // `/dev/null` is the absence of a side (an add or a delete), not a file.
+    if (fromPath && fromPath !== '/dev/null') paths.push(fromPath)
+    if (toPath && toPath !== '/dev/null') paths.push(toPath)
+    i++
+  }
   return [...new Set(paths)].filter(Boolean)
 }
 
@@ -10666,7 +10982,7 @@ export async function watchOpenCodeSessions(
           rememberStartHandoffs(body, result)
         })
         .catch((err) => {
-          console.error("neurostrata: session event report failed:", err)
+          console.error('neurostrata: session event report failed:', err)
         })
     }
   } catch {
