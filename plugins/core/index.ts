@@ -9025,8 +9025,15 @@ export async function sessionContextHandler(
     let deliveredFrameFingerprint: string | null = null
     if (Array.isArray(event.system) && Array.isArray(event.messages)) {
       const state = await loadWorkingSet(scope)
-      const tier0 = renderWorkingSetTier0Prefix(state, active)
-      const delta = renderWorkingSetDeltaFrame(state, active, {
+      // The cycle reloads the parent after loading state; a parent field that
+      // changed in between must not leave us rendering from the stale capture.
+      const reloaded = wsReadParent(scope)
+      const deliveredParent =
+        reloaded.status === 'valid' && reloaded.parent
+          ? sessionOwnParent(reloaded.parent, scope.sessionId)
+          : active
+      const tier0 = renderWorkingSetTier0Prefix(state, deliveredParent)
+      const delta = renderWorkingSetDeltaFrame(state, deliveredParent, {
         omitImmortalRules: true
       })
       const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text)
@@ -9045,7 +9052,7 @@ export async function sessionContextHandler(
         // will re-derive from this same reloaded state, not the pre-reload
         // cycle fingerprint.
         deliveredFrameFingerprint =
-          renderWorkingSetFrame(state, active).fingerprint
+          renderWorkingSetFrame(state, deliveredParent).fingerprint
       }
     } else {
       if (

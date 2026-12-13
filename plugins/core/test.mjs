@@ -10722,8 +10722,10 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         namespace: 'NeuroStrata',
         intentDetection: { enabled: false, injectReminder: false }
       }
-      // Precompute B's finalized state and comparator fingerprint.
-      wsParent(root, stateB)
+      // Precompute B's finalized state and comparator fingerprint with the
+      // divergent parent field that the mid-write will introduce.
+      const handoffB = 'HANDOFF B: reloaded parent'
+      wsParent(root, stateB, { handoff_note: handoffB })
       await runWorkingSetContextCycle(scope)
       const stateBFinal = await loadWorkingSet(scope)
       wsParent(root, stateA)
@@ -10739,6 +10741,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       // rewrite the on-disk state before the handler's reload.
       await Promise.resolve()
       const mid = JSON.parse(readFileSync(parentPath, 'utf8'))
+      mid.handoff_note = handoffB
       mid.working_set = {
         ...stateBFinal,
         last_injected_fingerprint: '0'.repeat(64)
@@ -10749,6 +10752,10 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       assert.ok(
         ev.system.some((p) => String(p.text || '').includes('RULE B')),
         'V2 must deliver reloaded B tier0'
+      )
+      assert.ok(
+        ev.system.some((p) => String(p.text || '').includes(handoffB)),
+        'V2 must render tier0 from the reloaded parent B, not the stale capture'
       )
       const after = await loadWorkingSet(scope)
       const tier0B = renderWorkingSetTier0Prefix(after, activeA)
