@@ -4719,6 +4719,17 @@ pub async fn migrate_legacy_taxonomy_row_ids(
         // or inactive), handle carefully.
         match store.get(namespace, &canonical_id).await {
             Ok(Some((_existing_vector, existing_payload))) => {
+                if is_foreign_or_restricted_row(&existing_payload)
+                    || (existing_payload.memory_type != "thesis"
+                        && existing_payload.memory_type != "concept")
+                    || existing_payload.memory_type != payload.memory_type
+                {
+                    report.conflicts += 1;
+                    report.details.push(format!(
+                        "conflict {id}: canonical target {canonical_id} has incompatible type/ownership; refusing migration"
+                    ));
+                    continue;
+                }
                 let existing_active = is_active_payload(&existing_payload, now_ts);
                 if existing_active {
                     let legacy_fp = fingerprint_live_row(Some(&payload), now_ts);
@@ -5797,6 +5808,79 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_ids_rejects_foreign_canonical_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        let legacy_id = "thesis-team~2eproj--v1";
+        let canonical = thesis_row_id(ns, 1);
+        // Canonical target exists but is foreign/restricted -> must refuse migration.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            &canonical,
+            "thesis",
+            json!({"thesis_version": 1, "valid_from": 0, "mesh": {"origin": "foreign"}}),
+        )
+        .await;
+        seed_raw_taxonomy_row(&store, ns, legacy_id, "thesis", None).await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migration must report, not abort");
+        assert_eq!(report.migrated, 0, "{:?}", report.details);
+        assert!(report.conflicts >= 1, "{:?}", report.details);
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|d| d.contains("incompatible type/ownership; refusing migration")),
+            "{:?}",
+            report.details
+        );
+        // Legacy untouched (no retirement marker).
+        let (_, old) = store.get(ns, legacy_id).await.unwrap().unwrap();
+        assert!(old.metadata.get("superseded_by").is_none());
+    }
+
+    #[tokio::test]
+    async fn migrate_legacy_taxonomy_ids_rejects_wrong_type_canonical_target() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let ns = "team.proj";
+        store.init(ns).await.expect("init");
+        let legacy_id = "thesis-team~2eproj--v1";
+        let canonical = thesis_row_id(ns, 1);
+        // Canonical target exists but is wrong memory type.
+        seed_raw_taxonomy_row_with_metadata(
+            &store,
+            ns,
+            &canonical,
+            "fact",
+            json!({"thesis_version": 1, "valid_from": 0}),
+        )
+        .await;
+        seed_raw_taxonomy_row(&store, ns, legacy_id, "thesis", None).await;
+
+        let report = migrate_legacy_taxonomy_row_ids(&store, ns, false)
+            .await
+            .expect("migration must report, not abort");
+        assert_eq!(report.migrated, 0, "{:?}", report.details);
+        assert!(report.conflicts >= 1, "{:?}", report.details);
+        assert!(
+            report
+                .details
+                .iter()
+                .any(|d| d.contains("incompatible type/ownership; refusing migration")),
+            "{:?}",
+            report.details
+        );
+        let (_, old) = store.get(ns, legacy_id).await.unwrap().unwrap();
+        assert!(old.metadata.get("superseded_by").is_none());
     }
 
     #[tokio::test]

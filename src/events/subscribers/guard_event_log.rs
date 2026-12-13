@@ -97,28 +97,7 @@ impl GuardEventLog {
             found_trace_id = %found.metadata.get("trace_id").map(|v| v.to_string()).unwrap_or_else(|| "none".to_string()),
             "guard_event_log: a durable audit id holds a different call; quarantining the entry (operator attention required)"
         );
-        let payload = MemoryPayload {
-            content: format!(
-                "guard_event quarantine: durable id {conflicted_id} (generation {generation}, seq {seq}) holds a row that does not record the delivered call"
-            ),
-            user_id: SYSTEM_USER_ID.to_string(),
-            memory_type: GUARD_EVENT_QUARANTINE_TYPE.to_string(),
-            agent_name: Some("thalamic_bus".to_string()),
-            location: String::new(),
-            location_lines: String::new(),
-            metadata: json!({
-                "conflicted_id": conflicted_id,
-                "generation": generation,
-                "seq": seq,
-                "found_trace_id": found.metadata.get("trace_id"),
-                "found_action_type": found.metadata.get("action_type"),
-                "found_payload_hash": found.metadata.get("payload_hash"),
-                "found_verdict": found.metadata.get("verdict"),
-                "found_rule_ids_triggered": found.metadata.get("rule_ids_triggered"),
-                "namespace": namespace,
-                "source": "thalamic_bus:guard_event_log",
-            }),
-        };
+        let payload = quarantine_payload(namespace, conflicted_id, generation, seq, found);
         match ctx
             .store
             .append_record(
@@ -138,29 +117,10 @@ impl GuardEventLog {
                     Ok(Some((_id, found_row))) => {
                         // The quarantine id is deterministic, so a row there
                         // may be an earlier retry's -- or a collision. Ack only
-                        // when every field, including the found call's own
-                        // details, is the same quarantine; a stale or partial
-                        // row with these routing fields must not be acked as
-                        // the prior one (#714).
-                        let same = found_row.memory_type == GUARD_EVENT_QUARANTINE_TYPE
-                            && found_row.metadata.get("conflicted_id")
-                                == payload.metadata.get("conflicted_id")
-                            && found_row.metadata.get("generation")
-                                == payload.metadata.get("generation")
-                            && found_row.metadata.get("seq") == payload.metadata.get("seq")
-                            && found_row.metadata.get("namespace")
-                                == payload.metadata.get("namespace")
-                            && found_row.metadata.get("found_trace_id")
-                                == payload.metadata.get("found_trace_id")
-                            && found_row.metadata.get("found_action_type")
-                                == payload.metadata.get("found_action_type")
-                            && found_row.metadata.get("found_payload_hash")
-                                == payload.metadata.get("found_payload_hash")
-                            && found_row.metadata.get("found_verdict")
-                                == payload.metadata.get("found_verdict")
-                            && found_row.metadata.get("found_rule_ids_triggered")
-                                == payload.metadata.get("found_rule_ids_triggered");
-                        if same {
+                        // when the whole payload is the same quarantine; a
+                        // stale or partial row that agrees on the routing
+                        // fields must not be acked as the prior one (#714).
+                        if same_quarantine(&found_row, &payload) {
                             Ok(())
                         } else {
                             Err(error)
@@ -171,6 +131,67 @@ impl GuardEventLog {
             }
         }
     }
+}
+
+/// The row that records a poisoned durable entry. Built once so the write and
+/// the retry comparison can never disagree about what a quarantine is.
+fn quarantine_payload(
+    namespace: &str,
+    conflicted_id: &str,
+    generation: u64,
+    seq: u64,
+    found: &MemoryPayload,
+) -> MemoryPayload {
+    MemoryPayload {
+        content: format!(
+            "guard_event quarantine: durable id {conflicted_id} (generation {generation}, seq {seq}) holds a row that does not record the delivered call"
+        ),
+        user_id: SYSTEM_USER_ID.to_string(),
+        memory_type: GUARD_EVENT_QUARANTINE_TYPE.to_string(),
+        agent_name: Some("thalamic_bus".to_string()),
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: json!({
+            "conflicted_id": conflicted_id,
+            "generation": generation,
+            "seq": seq,
+            "found_trace_id": found.metadata.get("trace_id"),
+            "found_action_type": found.metadata.get("action_type"),
+            "found_payload_hash": found.metadata.get("payload_hash"),
+            "found_verdict": found.metadata.get("verdict"),
+            "found_rule_ids_triggered": found.metadata.get("rule_ids_triggered"),
+            "namespace": namespace,
+            "source": "thalamic_bus:guard_event_log",
+        }),
+    }
+}
+
+/// Whether a row found under the deterministic quarantine id is the quarantine
+/// a retry would write. Compares the whole payload, not a checklist of routing
+/// fields: a lookalike that agrees on every field the checklist named but
+/// carries other text is a collision, not the prior quarantine (#714 P2-8).
+fn same_quarantine(found: &MemoryPayload, expected: &MemoryPayload) -> bool {
+    // The store materializes the facet fields on every write, so compare
+    // through the same normalizer rather than requiring the raw object.
+    let mut found_metadata = found.metadata.clone();
+    let mut expected_metadata = expected.metadata.clone();
+    crate::domain::materialize_facets_bitemporal(
+        GUARD_EVENT_QUARANTINE_TYPE,
+        &mut found_metadata,
+        0,
+    );
+    crate::domain::materialize_facets_bitemporal(
+        GUARD_EVENT_QUARANTINE_TYPE,
+        &mut expected_metadata,
+        0,
+    );
+    found.content == expected.content
+        && found.user_id == expected.user_id
+        && found.memory_type == expected.memory_type
+        && found.agent_name == expected.agent_name
+        && found.location == expected.location
+        && found.location_lines == expected.location_lines
+        && found_metadata == expected_metadata
 }
 
 #[async_trait]
@@ -1065,6 +1086,80 @@ mod tests {
                 .expect("read the quarantine row")
                 .is_some(),
             "the mismatch is on record"
+        );
+    }
+
+    /// #714 P2-8: the quarantine ack is payload equality, not a field
+    /// checklist. A row under the deterministic quarantine id that agrees with
+    /// every field the enumerative comparison looked at but carries different
+    /// content is not the prior quarantine and must not be acked.
+    #[tokio::test]
+    async fn a_quarantine_id_holding_a_different_payload_is_not_acked() {
+        let (_dir, store) = scratch("quarantine-payload");
+        store.init("poisoned").await.expect("init");
+        let delivery = audit_delivery(77, 21);
+        let first = guarded("poisoned", "guard-validate-2-2");
+
+        deliver(
+            &store,
+            "poisoned",
+            delivery,
+            &first,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .expect("the first delivery writes the audit row");
+        let audit = audit_id("poisoned", Some(delivery));
+        let (_, committed) = store
+            .get("poisoned", &audit)
+            .await
+            .expect("read the audit row")
+            .expect("the audit row is there");
+
+        // Every routing field agrees with what `quarantine` would write; only
+        // the payload's own text differs.
+        let quarantine_id = "poisoned::guard_event_quarantine::77::21".to_string();
+        let planted = MemoryPayload {
+            content: "a planted row, not the quarantine record".to_string(),
+            user_id: SYSTEM_USER_ID.to_string(),
+            memory_type: GUARD_EVENT_QUARANTINE_TYPE.to_string(),
+            agent_name: Some("thalamic_bus".to_string()),
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({
+                "conflicted_id": audit,
+                "generation": 77,
+                "seq": 21,
+                "found_trace_id": committed.metadata.get("trace_id"),
+                "found_action_type": committed.metadata.get("action_type"),
+                "found_payload_hash": committed.metadata.get("payload_hash"),
+                "found_verdict": committed.metadata.get("verdict"),
+                "found_rule_ids_triggered": committed.metadata.get("rule_ids_triggered"),
+                "namespace": "poisoned",
+                "source": "thalamic_bus:guard_event_log",
+            }),
+        };
+        store
+            .append_record(
+                "poisoned",
+                &quarantine_id,
+                vec![0.0; TEST_DIMENSIONS],
+                planted,
+            )
+            .await
+            .expect("plant the lookalike");
+
+        let refused = deliver(
+            &store,
+            "poisoned",
+            delivery,
+            &guarded("poisoned", "guard-validate-3-3"),
+            chrono::Utc::now().timestamp(),
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "a lookalike quarantine row is not a prior quarantine"
         );
     }
 

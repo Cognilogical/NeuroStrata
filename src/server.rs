@@ -684,7 +684,7 @@ async fn _with_watch(
                     },
                     {
                         "name": "neurostrata_task_get",
-                        "description": "Read one task without claiming it: status, holder (assignee, session_id), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each whole with task_id, title, task_status (a done task's ruling is kept and marked done) and at. With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
+                        "description": "Read one task without claiming it: status, holder (assignee, agent_id; session id not disclosed), branch, worktree, blockers and its latest notes, plus history_count, and task_decisions: the live rules and facts whose waits_on or extracted_from names the task, whole, and related_rulings: notes the ruling detector flags from other tasks sharing a non-blank label or a parent with this one (or its parent or children), retired and archived tasks skipped, last 14 days (a note stamped more than 5 minutes in the future is skipped), newest first, at most 5, each with task_id, title, task_status, at, note; title/note are bounded to 2048 bytes (UTF-8 char boundary) and when truncated include title_truncated/note_truncated true (a done task's ruling is kept and marked done). With session_id, a related ruling this session's context already holds is left out and named in related_rulings_already_delivered as {task_id, title, task_status, at} (current title and task_status refreshed; note not resent); this needs a client that reports session starts and compactions; others, and a subagent (agent_id), get everything. include_history: true returns every note. Use it to check a task another session holds, a finished task, or a blocker; a claim is a write and cannot stand in for a read.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
@@ -1388,7 +1388,7 @@ async fn _with_watch(
                                 "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, request_id, forget_request, pending, settled, and stateless are read." },
                                 "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
-                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id." },
+                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
                                 "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true." },
@@ -3263,20 +3263,31 @@ async fn file_touch_plan(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
-    let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
+    // A non-boolean `pending` is not "false": dropping the flag would deliver
+    // a call the caller asked to hold back (#716 P2-2).
+    let pending = match arguments.get("pending") {
+        None => false,
+        Some(Value::Bool(pending)) => *pending,
+        Some(other) => {
+            return refuse(format!(
+                "pending must be a boolean, got {other}: a touch that asked to hold its memories back is never delivered as if it had not"
+            ));
+        }
+    };
     let request = text_arg("request_id");
+    // A stateless call names its session only to credit the lookup: the
+    // ledger is neither read nor written.
+    let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
     // A pending touch holds its memories back from other touches; without a
     // request id nothing could ever settle or give it back, so it would
-    // silently become a settled record (#702). Refuse instead.
-    if pending && request.is_none() {
+    // silently become a settled record (#702). Refuse instead -- except when
+    // stateless: nothing is recorded, so `pending` is inert there (#716 P2-1).
+    if pending && !stateless && request.is_none() {
         return refuse(
             "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
                 .to_string(),
         );
     }
-    // A stateless call names its session only to credit the lookup: the
-    // ledger is neither read nor written.
-    let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
@@ -15561,7 +15572,9 @@ mod tests {
     // Moved here from rebac.rs tests because integration-test shims compile rebac.rs without mod server.
     #[test]
     fn resolve_request_principal_uses_env_principal() {
-        let _lock = crate::rebac::ENV_LOCK.lock().unwrap();
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _home = crate::rebac::tests::HomeGuard::empty();
         {
             let _p = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "alice");
@@ -15589,12 +15602,41 @@ mod tests {
     /// #683/#672 P1-1: strict mode overrides a config-file default principal.
     #[test]
     fn strict_mode_overrides_config_default_principal() {
-        let _lock = crate::rebac::ENV_LOCK.lock().unwrap();
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _home = crate::rebac::tests::HomeGuard::with_default_principal("config-admin");
         let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
         let _s = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_STRICT_REBAC", "1");
         assert_eq!(current_authenticated_principal(), "anonymous");
         assert_eq!(resolve_request_principal(None), "anonymous");
+    }
+
+    /// Poisons `ENV_LOCK`, then runs every site that was converted from
+    /// `.lock().unwrap()` to `.lock().unwrap_or_else(|e| e.into_inner())`.
+    /// Reverting any one of them makes that call panic here. The calls are the
+    /// tests that own the sites (a `#[test]` fn is an ordinary fn), so this
+    /// test executes the real lock acquisition, not a copy of it.
+    #[test]
+    fn env_lock_poison_does_not_cascade_to_resolve_request_principal() {
+        let poisoned = std::panic::catch_unwind(|| {
+            let _g = crate::rebac::ENV_LOCK.lock().unwrap();
+            panic!("poison env lock");
+        });
+        assert!(poisoned.is_err(), "the lock must actually be poisoned");
+        crate::rebac::tests::current_authenticated_principal_trims_and_ignores_empty();
+        crate::rebac::tests::default_principal_without_config_or_env_is_not_admin();
+        resolve_request_principal_uses_env_principal();
+        strict_mode_overrides_config_default_principal();
+        // And the request-path resolver itself still answers.
+        let _lock = crate::rebac::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = crate::rebac::tests::HomeGuard::empty();
+        let _p = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_PRINCIPAL");
+        let _s = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let principal = resolve_request_principal(None);
+        assert_eq!(principal, "anonymous");
     }
 
     #[test]
@@ -34307,6 +34349,66 @@ mod context_plan_tests {
             "{refused}"
         );
         // Nothing was recorded: the next touch still sends the rule.
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// #716 P2-1: a stateless touch records nothing, so `pending` is inert
+    /// there -- refusing it for lacking a request id would reject a call that
+    /// cannot create the record the refusal protects against.
+    #[tokio::test]
+    async fn file_touch_pending_is_inert_when_stateless() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let reply = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "pending": true, "stateless": true}),
+        )
+        .await;
+        assert_ne!(
+            reply["ok"],
+            json!(false),
+            "an inert pending is not refused: {reply}"
+        );
+        // Nothing was recorded: the next touch still sends the rule.
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// #716 P2-2: a non-boolean `pending` is not "false" -- silently dropping
+    /// the flag would deliver a call the caller asked to hold back.
+    #[tokio::test]
+    async fn file_touch_refuses_a_non_boolean_pending() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1", "pending": "true"}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("boolean"),
+            "{refused}"
+        );
+        // Nothing was recorded under the dropped flag's request id.
         let after = touch(
             &store,
             &ledger,

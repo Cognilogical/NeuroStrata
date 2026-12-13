@@ -17,17 +17,28 @@ pub const NS_PREFIX: &str = "urn:neurostrata:ns#";
 ///
 /// Format cutover (issue #672 / J2,J6): records signed only by the RDF payload
 /// now also require the `busSeq` quad when `bus_seq` is present. Old 2-field
-/// RDF-signed records that omitted `busSeq` are no longer accepted as
-/// RDF-ordering-authenticated; they fall back to unsigned/legacy handling at
-/// the import gate. This is intentional: a missing busSeq left replay/stale
-/// decisions unauthenticated.
+/// RDF-signed records that omitted `busSeq` no longer authenticate their
+/// ordering metadata and are refused with `SignatureDisposition::Invalid` at
+/// the import gate; there is no unsigned/legacy fallback for them (only a
+/// full-record or legacy v1 JSON signature can still verify such a record).
+/// This is intentional: a missing busSeq left replay/stale decisions
+/// unauthenticated.
+///
+/// Graph-token cutover (K7): namespace graph tokens are percent-escaped, and
+/// `%` itself is escaped to `%25`, so the mapping is injective. Before that, a
+/// namespace containing a literal `%3E` collided with an escaped `>` from a
+/// different namespace.
 
 /// Escape a namespace for use inside a URN graph token (K7).
+///
+/// `%` is escaped first-class so an already-escaped sequence in the input
+/// cannot be confused with an escape this function emitted (injectivity).
 fn escape_graph_token(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
-            '>' | '<' | '"' | '{' | '}' | '|' | '^' | '\\' | '`' | ' ' | '\n' | '\r' | '\t' => {
+            '%' | '>' | '<' | '"' | '{' | '}' | '|' | '^' | '\\' | '`' | ' ' | '\n' | '\r'
+            | '\t' => {
                 out.push_str(&format!("%{:02X}", ch as u32));
             }
             _ => out.push(ch),
@@ -121,9 +132,9 @@ fn escape_inline_literal(value: &str) -> String {
 
 /// Does `quads` authenticate exactly the ordering metadata `record` carries?
 ///
-/// True when the record carries no ordering metadata (nothing to
-/// authenticate) or when every ordering quad derived from the record's own
-/// `bus_generation` / `applied_origins` is present in the stored payload.
+/// True when the ordering quads carried for this record are EXACTLY the set
+/// derived from the record's own `bus_generation` / `bus_seq` /
+/// `applied_origins` (both empty is a valid match: nothing to authenticate).
 /// Used to gate RDF-only signature verification: that payload covers the
 /// quads, and only the quads, so ordering fields it does not contain are
 /// unauthenticated and must never be applied.
@@ -146,13 +157,14 @@ pub fn rdf_authenticates_ordering(
     if !present_errors.is_empty() || !expected_errors.is_empty() {
         return false;
     }
-    if expected_set.is_empty() {
-        return true;
-    }
     // Consistency, not mere presence (J1/K14): the ordering quads carried
     // for this record must be EXACTLY the expected set. A subset check
     // would authenticate a payload also carrying a conflicting second
     // `busGeneration`/`busSeq`/`appliedOrigin` quad for the same record.
+    //
+    // No empty-expected short circuit: a record that carries no ordering
+    // metadata must still reject a payload that carries ordering quads for
+    // it, otherwise those unauthenticated quads would be accepted.
     let subject = format!("<urn:neurostrata:memory:{}>", record.id);
     let ordering_predicates = [
         "<urn:neurostrata:ns#busGeneration>",
@@ -162,7 +174,13 @@ pub fn rdf_authenticates_ordering(
     let present_ordering: std::collections::BTreeSet<&String> = present
         .iter()
         .filter(|quad| {
-            quad.starts_with(&subject) && ordering_predicates.iter().any(|p| quad.contains(p))
+            // Match the parsed predicate term, not a substring: a literal
+            // value may itself contain the text of an ordering predicate.
+            let terms = split_nq_terms(quad);
+            terms.first() == Some(&subject.as_str())
+                && terms
+                    .get(1)
+                    .is_some_and(|predicate| ordering_predicates.contains(predicate))
         })
         .collect();
     let expected_refs: std::collections::BTreeSet<&String> = expected_set.iter().collect();
@@ -1040,6 +1058,80 @@ mod tests {
         assert_ne!(
             colon, plain,
             "distinct (origin, seq, at) tuples must not collide (K11)"
+        );
+        // Isolate the escaping: same seq/at, only the origin differs. An
+        // origin that is already an escape sequence must not collide with an
+        // origin that escapes to it (this is why `%` is escaped too).
+        let literal_percent =
+            mesh_ordering_quad_lines("id-1", "ns", None, None, &make("a%3A1", 2, 100));
+        assert_ne!(
+            colon, literal_percent,
+            "origin 'a:1' and origin 'a%3A1' must not collide at equal seq/at (K11)"
+        );
+    }
+
+    #[test]
+    fn escape_graph_token_is_injective_across_percent_sequences() {
+        // K7: escaping must be injective. A literal `%3E` in one namespace
+        // must not produce the same token as an escaped `>` from another.
+        assert_eq!(escape_graph_token("a>b"), "a%3Eb");
+        assert_eq!(escape_graph_token("a%3Eb"), "a%253Eb");
+        assert_ne!(
+            escape_graph_token("a>b"),
+            escape_graph_token("a%3Eb"),
+            "literal percent sequence must not collide with an escaped delimiter"
+        );
+    }
+
+    #[test]
+    fn rdf_authenticates_ordering_rejects_stray_ordering_quads_when_record_has_none() {
+        let mut record = ordering_test_record();
+        record.bus_generation = None;
+        record.bus_seq = None;
+        record.applied_origins.clear();
+        // Nothing to authenticate: an empty payload is consistent.
+        assert!(
+            rdf_authenticates_ordering(&record, ""),
+            "record with no ordering metadata authenticates an empty set"
+        );
+        // But a payload that carries ordering quads for a record that has
+        // none must be rejected, not waved through by an empty-set shortcut.
+        let stray = format!(
+            "<urn:neurostrata:memory:{}> <urn:neurostrata:ns#busGeneration> \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> <urn:neurostrata:graph:test.ns:domain:gen:0> .",
+            record.id
+        );
+        assert!(
+            !rdf_authenticates_ordering(&record, &stray),
+            "stray ordering quad must not authenticate when the record carries none"
+        );
+    }
+
+    #[test]
+    fn rdf_authenticates_ordering_accepts_independently_authored_exact_set() {
+        // The expected set is hand-authored here, not produced by the same
+        // generator being tested: this is independent evidence that the
+        // exact-set comparison accepts the true ordering projection.
+        let record = ordering_test_record();
+        let id = record.id;
+        let graph = "<urn:neurostrata:graph:test.ns:domain:gen:0>";
+        let mut literal = format!(
+            "<urn:neurostrata:memory:{id}> <urn:neurostrata:ns#busGeneration> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> {graph} .\n\
+             <urn:neurostrata:memory:{id}> <urn:neurostrata:ns#busSeq> \"7\"^^<http://www.w3.org/2001/XMLSchema#integer> {graph} .\n\
+             <urn:neurostrata:memory:{id}> <urn:neurostrata:ns#appliedOrigin> \"2:5:1700000000\"^^<http://www.w3.org/2001/XMLSchema#string> {graph} .\n\
+             <urn:neurostrata:memory:{id}> <urn:neurostrata:ns#appliedOrigin> \"2@node-a:5:1700000000\"^^<http://www.w3.org/2001/XMLSchema#string> {graph} ."
+        );
+        assert!(
+            rdf_authenticates_ordering(&record, &literal),
+            "hand-authored exact ordering set must authenticate: {literal}"
+        );
+        // A non-ordering quad whose literal VALUE contains an ordering
+        // predicate's text must not be mistaken for an ordering quad.
+        literal.push_str(&format!(
+            "\n<urn:neurostrata:memory:{id}> <urn:neurostrata:ns#content> \"<urn:neurostrata:ns#busSeq>\"^^<http://www.w3.org/2001/XMLSchema#string> {graph} ."
+        ));
+        assert!(
+            rdf_authenticates_ordering(&record, &literal),
+            "predicate text inside a literal value must not be treated as an ordering quad"
         );
     }
 }
