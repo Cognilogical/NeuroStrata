@@ -3,7 +3,7 @@
 ## Metadata
 - Date: 2026-12-13
 - Task: `neurostrata-ckcf` (issue `#746`, session fail-closed lane)
-- Base: `origin/main` `66ad15f6` (branch `issue-746-session-failclosed`, worktree `/var/tmp/ns-746-session`)
+- Base: `origin/main` `66ad15f6` (branch `issue-746-session-failclosed`, worktree `<feature-worktree>`)
 - Scope: claim end-cycle semantics, fail-closed claim view/stamps, explicit end outcome.
 - Status: implemented (`src/task/claim.rs`, `src/task/mod.rs`, `src/task/resolve.rs`, `src/task/session_events.rs`, `src/server.rs` test helper).
 

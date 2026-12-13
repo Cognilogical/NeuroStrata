@@ -9,8 +9,8 @@
 
 ## Constraints
 - Real fixes with discriminating tests; no weakened assertions, no stubs.
-- Focused tests only, serialized under `/var/tmp/ns-test.lock` with
-  `CARGO_TARGET_DIR=/var/tmp/ns-746-session-target` and a memory cap.
+- Focused tests only, serialized under `<test-lock>` with
+  `CARGO_TARGET_DIR=<target-dir>` and a memory cap.
 - No thread resolution by this lane; receipts are head-bound comments.
 
 ## Tasks
