@@ -8630,16 +8630,17 @@ pub async fn task_get_with_delivery(
     if let Err(e) = crate::domain::validate_id(&id) {
         return e.to_string();
     }
-    let namespace = crate::server::resolve_namespace(&store, namespace).await;
-    // Before the first store read that feeds the reply, so a clear or compact
-    // during it ends this epoch. A scope folds case, so the raw name finds it.
-    let reply_scope = match delivered.open_reply(&args, &namespace) {
+    // Open the reply BEFORE the first store read: a clear or compact during
+    // resolve_namespace must end this epoch, not be captured as the new one.
+    // A scope folds case, so the raw name finds it.
+    let reply_scope = match delivered.open_reply(&args, namespace) {
         Ok(v) => v,
         Err(msg) => {
             return serde_json::json!({"error":{"type":"invalid_request","message":msg},"content":[]})
                 .to_string()
         }
     };
+    let namespace = crate::server::resolve_namespace(&store, namespace).await;
     if let Err(e) = crate::domain::validate_id_for_namespace(&id, &namespace) {
         return e.to_string();
     }
