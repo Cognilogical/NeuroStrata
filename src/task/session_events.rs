@@ -955,15 +955,37 @@ async fn note_session_tasks(
             held.legacy = false;
             let outcome = claim::end_claim(&mut held, EndReason::SessionEnded, &at, None, None);
             if outcome == claim::EndOutcome::Suppressed {
-                tracing::debug!(
-                    session,
-                    task = %task.id,
-                    "handoff end suppressed by cycle guard; existing end kept"
-                );
+                // The event stamp predates the claim's cycle (a backward
+                // clock or a future-dated claim), so the guard refuses it.
+                // The lease must still end: date the end at the claim's own
+                // readable anchor, the cycle start, rather than leave a live
+                // lease behind an "ended" report.
+                match held.claimed_at.clone() {
+                    Some(anchor) => {
+                        let retry = claim::end_claim(
+                            &mut held,
+                            EndReason::SessionEnded,
+                            &anchor,
+                            None,
+                            None,
+                        );
+                        tracing::warn!(
+                            session,
+                            task = %task.id,
+                            stamp = %at,
+                            anchor = %anchor,
+                            ?retry,
+                            "handoff end stamp predates the claim cycle; dated at the anchor"
+                        );
+                    }
+                    None => tracing::warn!(
+                        session,
+                        task = %task.id,
+                        stamp = %at,
+                        "handoff end suppressed with no anchor; lease kept"
+                    ),
+                }
             }
-            // The handoff proceeds regardless: the session's end is what
-            // clears the lease, and the end record is history. A suppressed
-            // end keeps the previous record without changing the handoff.
             claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
         }
         keep_legacy_lease(&task, &mut noted);
@@ -977,7 +999,11 @@ async fn note_session_tasks(
         entry.insert("task_id".into(), json!(task.id));
         entry.insert(
             "action".into(),
-            json!(if end { "ended" } else { "handoff" }),
+            json!(if end && held.ended.is_some() {
+                "ended"
+            } else {
+                "handoff"
+            }),
         );
         if !redactions.is_empty() {
             entry.insert("redactions".into(), json!(redactions));
@@ -2696,6 +2722,34 @@ mod tests {
         .await;
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
+    }
+
+    /// A backward clock (or a future-dated claim) makes the event stamp
+    /// predate the claim's cycle, and the cycle guard refuses it. The lease
+    /// must still end: the end is dated at the claim's own cycle anchor
+    /// instead of leaving a live lease behind an "ended" report.
+    #[tokio::test]
+    async fn end_session_dates_the_end_at_the_anchor_when_the_clock_rolled_back() {
+        let f = fixture().await;
+        seed(&f.store, "t-skew", ("ses-a", None), &f.root(), NOW + 100).await;
+        let body = event("end", "ses-a", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "ses-a",
+            NOW + 5,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        let c = claim_of(&f.store, "t-skew").await;
+        let ended = c.ended.clone().expect("the lease must not stay live");
+        assert_eq!(ended.reason, EndReason::SessionEnded);
+        assert_eq!(ended.at, utc(NOW + 100), "dated at the cycle anchor");
+        let task = task_of(&f.store, "t-skew").await;
+        assert!(
+            task.get("session_id").is_none(),
+            "the lease fields must clear: {task}"
+        );
     }
 
     /// #723 P1: a plugin presents its opaque harness session id with the

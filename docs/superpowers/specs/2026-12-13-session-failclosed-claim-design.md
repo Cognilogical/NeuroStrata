@@ -52,7 +52,11 @@ surrounding mutation. Per call site:
   regardless; the kernel decision grants it and the end record is history that
   `replace_holder` archives.
 - Session handoff (`src/task/session_events.rs`): the handoff proceeds
-  regardless; the session's end clears the lease and the end record is history.
+  regardless; the session's end clears the lease and the end record is
+  history. When the event stamp predates the claim's cycle (a backward clock
+  or a future-dated claim), the end is dated at the claim's own cycle anchor
+  so the lease still clears, and the outcome reports `ended` only when an end
+  exists.
 Test call sites discard it explicitly (`let _ =`) or assert it.
 
 ### Fail-closed claim view (`claim::view_of`, `src/task/claim.rs:790`)
@@ -81,6 +85,7 @@ Test call sites discard it explicitly (`let _ =`) or assert it.
 | No fabricated end without a clock | `read_claim_fabricates_no_end_without_a_readable_clock` |
 | No fabricated archived end | `read_claim_archives_no_end_without_a_readable_clock` |
 | Persist-on-suppression representation | `end_object_keeps_the_reconciled_release_when_the_explicit_end_is_suppressed` |
+| Backward-clock handoff still ends the lease | `end_session_dates_the_end_at_the_anchor_when_the_clock_rolled_back` |
 | Non-string top-level status fails closed | `view_of_fails_closed_when_top_level_status_is_not_a_string` |
 | Bogus-string top-level status fails closed | `view_of_fails_closed_when_top_level_status_is_a_bogus_string` |
 | Nested status only when top-level absent | `view_of_falls_back_to_nested_only_when_top_level_is_absent` |

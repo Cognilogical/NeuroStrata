@@ -82,5 +82,9 @@
 - [x] Added the missing tests, renamed the misdescribed flagship test, and
       made the equality test discriminate.
 - [x] Spec corrected (RED note, no-stored-end wording, residual design notes).
+- [x] Codex P2 at `2d56a7fd` (`session_events.rs:874`): a suppressed handoff end
+      no longer leaves a live lease behind an "ended" report; the end is dated
+      at the claim's cycle anchor and the outcome reports what happened.
+      Test: `end_session_dates_the_end_at_the_anchor_when_the_clock_rolled_back`.
 
 Owner merges; this lane never merges.
