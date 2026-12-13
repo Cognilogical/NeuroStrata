@@ -10305,7 +10305,9 @@ function messageText(content: unknown): string {
  * The last assistant message in a JSONL transcript (Claude Code's
  * `{type: "assistant", message: {content}}` or Codex's
  * `{payload: {role: "assistant", content}}`), whitespace folded and cut to
- * `max` characters. Undefined when there is none or the file is unreadable.
+ * `max` characters. "No response requested." says nothing about the work, so
+ * the message before it is used. Undefined when there is none or the file is
+ * unreadable.
  */
 export function lastAssistantExcerpt(
   transcriptPath: string | undefined,
@@ -10341,7 +10343,8 @@ export function lastAssistantExcerpt(
       asString(message.role) === 'assistant'
     if (!assistant) continue
     const said = messageText(message.content).replace(/\s+/g, ' ').trim()
-    if (said) return said.slice(0, max)
+    if (said && !/^no response requested\.?$/i.test(said))
+      return said.slice(0, max)
   }
   return undefined
 }

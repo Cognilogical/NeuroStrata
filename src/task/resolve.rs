@@ -438,6 +438,7 @@ mod tests {
             claimed_at: Some(claimed_at.into()),
             seen_at: Some(claimed_at.into()),
             ended: None,
+            last_end: None,
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,

@@ -189,6 +189,14 @@ fn redact_task_payload(payload: &mut MemoryPayload) -> usize {
             }
         }
     }
+    if let Some(Value::String(note)) = task
+        .get_mut(session_events::LAST_HANDOFF)
+        .and_then(|h| h.get_mut("note"))
+    {
+        let (scrubbed, found) = crate::secrets::redact(note);
+        *note = scrubbed;
+        count += found.len();
+    }
     count
 }
 
@@ -1450,6 +1458,11 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         } else {
             history
         };
+        // The automatic handoff is kept beside the history, not in it.
+        let handoff = field(session_events::LAST_HANDOFF);
+        if !handoff.is_null() {
+            summary[session_events::LAST_HANDOFF] = handoff;
+        }
     } else {
         summary["history_count"] = json!(history.as_array().map_or(0, Vec::len));
     }
@@ -7363,6 +7376,7 @@ pub(crate) async fn claim_into(
             claimed_at: Some(at.clone()),
             seen_at: Some(at),
             ended: None,
+            last_end: None,
             history: prior_history,
             legacy: false,
             corrupt_downgraded: false,

@@ -33594,6 +33594,7 @@ mod context_plan_tests {
                 claimed_at: Some(now.clone()),
                 seen_at: Some(now.clone()),
                 ended: None,
+                last_end: None,
                 history: vec![],
                 legacy: false,
                 corrupt_downgraded: false,

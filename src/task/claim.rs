@@ -82,6 +82,10 @@ pub struct Claim {
     pub seen_at: Option<String>,
     #[serde(default)]
     pub ended: Option<Ended>,
+    /// When the holder's session last ended, kept after its next call revived
+    /// the claim: a report of that same end sent again must not end it twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_end: Option<String>,
     #[serde(default)]
     pub history: Vec<PastClaim>,
     /// Read from the old fields; never serialized.
@@ -178,6 +182,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         claimed_at: None,
         seen_at: None,
         ended: None,
+        last_end: None,
         history,
         legacy: true,
         corrupt_downgraded,
@@ -711,12 +716,32 @@ fn install(claim: &mut Claim, holder: Holder, at: &str) {
     claim.claimed_at = Some(at.into());
     claim.seen_at = Some(at.into());
     claim.ended = None;
+    claim.last_end = None;
 }
 
 /// Clears `ended` and renews `seen_at`, keeping `claimed_at`.
 pub fn revive(claim: &mut Claim, at: &str) {
-    claim.ended = None;
+    claim.last_end = claim.ended.take().map(|e| e.at);
     claim.seen_at = Some(at.into());
+}
+
+/// Whether a session-end report repeats an end from before the claim was last
+/// taken or revived. `event_at` is when the session ended on the client; a
+/// report without it cannot be told from a repeat once the claim was revived.
+pub fn is_replayed_end(claim: &Claim, event_at: Option<i64>) -> bool {
+    let secs = |at: &Option<String>| {
+        at.as_deref()
+            .and_then(|at| age_of_timestamp(at, 0))
+            .map(i64::saturating_neg)
+    };
+    let last_end = secs(&claim.last_end);
+    match event_at {
+        Some(t) => {
+            last_end.is_some_and(|end| t <= end)
+                || secs(&claim.claimed_at).is_some_and(|claimed| t < claimed)
+        }
+        None => last_end.is_some(),
+    }
 }
 
 /// The `claim` field of the `task_claim` and `task_get` replies: always an
@@ -870,6 +895,7 @@ mod tests {
             claimed_at: Some(ts(seen_ago)),
             seen_at: Some(ts(seen_ago)),
             ended: None,
+            last_end: None,
             history: vec![],
             legacy: false,
             corrupt_downgraded: false,
