@@ -2714,7 +2714,12 @@ describe('extractFilePaths', () => {
     }
   })
   it('rejects decoy pair anchored by bare diff metadata prefixes', () => {
-    for (const prev of ['diff --git', 'diff --git foo', 'old mode', 'copy to ']) {
+    for (const prev of [
+      'diff --git',
+      'diff --git foo',
+      'old mode',
+      'copy to '
+    ]) {
       const diff = [prev, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
       assert.deepEqual(extractFilePaths({ diff }), [], prev)
     }
@@ -2724,7 +2729,10 @@ describe('extractFilePaths', () => {
     const diff = [evil, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
     const t0 = Date.now()
     assert.deepEqual(extractFilePaths({ diff }), [])
-    assert.ok(Date.now() - t0 < 500, 'pathological diff --git must be rejected quickly')
+    assert.ok(
+      Date.now() - t0 < 500,
+      'pathological diff --git must be rejected quickly'
+    )
   })
   it('rejects decoy pair with invalid hunk headers', () => {
     for (const hunk of [
@@ -2756,18 +2764,89 @@ describe('extractFilePaths', () => {
       '*** Add File: src/b.ts',
       '+hello'
     ].join('\n')
-    assert.deepEqual(extractFilePaths({ patchText: frag }), ['src/a.ts', 'src/b.ts'])
+    assert.deepEqual(extractFilePaths({ patchText: frag }), [
+      'src/a.ts',
+      'src/b.ts'
+    ])
   })
   it('rejects single marker line with no patch structure (N2 prose mint)', () => {
     const text = '*** Update File: plugins/core/index.ts'
     assert.deepEqual(extractFilePaths({ patchText: text }), [])
   })
+  it('rejects two marker lines without patch structure (raw fragment)', () => {
+    const text = ['*** Update File: src/a.ts', '*** Add File: src/b.ts'].join(
+      '\n'
+    )
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus bullet line as raw fragment', () => {
+    const text = ['*** Update File: src/a.ts', '- bullet point'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus junk @@ line as raw fragment', () => {
+    const text = ['*** Update File: src/a.ts', '@@ not a hunk @@'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus loose diff --git line as raw fragment', () => {
+    const text = ['*** Update File: src/a.ts', 'diff --git foo bar'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('rejects marker plus stray End Patch without Begin', () => {
+    const text = ['*** Update File: src/a.ts', '*** End Patch'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('does not re-enter on a second unterminated Begin envelope', () => {
+    const text = [
+      '*** Begin Patch',
+      '*** Update File: src/a.ts',
+      '*** End Patch',
+      '*** Begin Patch',
+      '*** Update File: src/b.ts'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), ['src/a.ts'])
+  })
+  it('rejects ---/+++ pair anchored only by a lone Begin', () => {
+    const text = [
+      '*** Begin Patch',
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      '+x'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('positive controls: real git header/mode/similarity/rename anchors', () => {
+    const anchors = [
+      ['diff --git a/src/g.ts b/src/g.ts', 'src/g.ts'],
+      ['old mode 100644', 'src/m.ts'],
+      ['similarity index 90%', 'src/s.ts'],
+      ['rename from src/r.ts', 'src/r.ts']
+    ]
+    for (const [anchor, path] of anchors) {
+      const diff = [anchor, `--- a/${path}`, `+++ b/${path}`, '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [path], anchor)
+    }
+  })
   it('positive controls: valid hunk/index/envelope anchor real paths', () => {
-    const hunk = ['--- a/src/x.ts', '+++ b/src/x.ts', '@@ -1,1 +1,1 @@', '-a', '+b'].join('\n')
+    const hunk = [
+      '--- a/src/x.ts',
+      '+++ b/src/x.ts',
+      '@@ -1,1 +1,1 @@',
+      '-a',
+      '+b'
+    ].join('\n')
     assert.deepEqual(extractFilePaths({ diff: hunk }), ['src/x.ts'])
-    const idx = ['index abcdef1..abcdef2 100644', '--- a/src/y.ts', '+++ b/src/y.ts', '+x'].join('\n')
+    const idx = [
+      'index abcdef1..abcdef2 100644',
+      '--- a/src/y.ts',
+      '+++ b/src/y.ts',
+      '+x'
+    ].join('\n')
     assert.deepEqual(extractFilePaths({ diff: idx }), ['src/y.ts'])
-    const env = ['*** Begin Patch', '*** Update File: src/z.ts', '*** End Patch'].join('\n')
+    const env = [
+      '*** Begin Patch',
+      '*** Update File: src/z.ts',
+      '*** End Patch'
+    ].join('\n')
     assert.deepEqual(extractFilePaths({ patchText: env }), ['src/z.ts'])
   })
   it('strips git header timestamps and prefixes from diff paths', () => {
@@ -5992,7 +6071,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
           }
         }
       })
-      const patch = '*** Update File: src/codex.rs\n@@\n-a\n+b\n'
+      const patch = '*** Update File: src/codex.rs\n@@ -1 +1 @@\n-a\n+b\n'
       const result = await beforeExecFn({ tool: 'apply_patch', input: patch })
       assert.ok(
         counters.memoriesForFile >= 1,
@@ -6032,7 +6111,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
       const result = await handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'apply_patch',
-        input: '*** Add File: src/new.rs\n+hello\n'
+        input: '*** Add File: src/new.rs\n@@ -0,0 +1 @@\n+hello\n'
       })
       assert.ok(
         counters.memoriesForFile >= 1,
@@ -6069,7 +6148,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
         tool: { hook: async () => {} },
         hooks: {}
       })
-      const patch = '*** Update File: src/codex.rs\n@@\n-a\n+b\n'
+      const patch = '*** Update File: src/codex.rs\n@@ -1 +1 @@\n-a\n+b\n'
       await handleHookEvent({
         hook_event_name: 'PreToolUse',
         tool_name: 'apply_patch',
@@ -6148,7 +6227,7 @@ describe('round-8: Codex apply_patch extraction, decoded ledger matching, and ba
           }
         }
       })
-      const patch = '*** Update File: src/codex.rs\n@@\n-a\n+b\n'
+      const patch = '*** Update File: src/codex.rs\n@@ -1 +1 @@\n-a\n+b\n'
       await beforeExecFn({ tool: 'apply_patch', input: patch })
       assert.equal(counters.guardValidate, 1)
       const payload = counters.guardArgs[0].payload
@@ -7049,7 +7128,9 @@ export default {}
 
       // J-22: all-empty text parts are not successful text output either.
       rmSync(capture, { force: true })
-      await runPost({ tool_response: { content: [{ type: 'text', text: '' }] } })
+      await runPost({
+        tool_response: { content: [{ type: 'text', text: '' }] }
+      })
       ;[call] = calls()
       assert.equal(call.rawText, null)
       assert.equal(call.outputIsText, false)
@@ -10699,7 +10780,11 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         'manifest-only tier-0 must not persist full golden mark'
       )
       // but delivery did happen (tier0 was inserted)
-      assert.ok(ev.system.some((p) => String(p.text || '').includes('[NeuroStrata Golden Rule Manifest]')))
+      assert.ok(
+        ev.system.some((p) =>
+          String(p.text || '').includes('[NeuroStrata Golden Rule Manifest]')
+        )
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
       resetModuleState()
@@ -10714,7 +10799,9 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         roots: [wsNode('rule-a', 'golden_rule', { summary: 'RULE A: cycle' })]
       })
       const stateB = wsState(scope, {
-        roots: [wsNode('rule-b', 'golden_rule', { summary: 'RULE B: reloaded' })]
+        roots: [
+          wsNode('rule-b', 'golden_rule', { summary: 'RULE B: reloaded' })
+        ]
       })
       const parentPath = wsParent(root, stateA)
       const config = {
@@ -10796,7 +10883,9 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
         roots: [wsNode('rule-a', 'golden_rule', { summary: 'RULE A: cycle' })]
       })
       const stateB = wsState(scope, {
-        roots: [wsNode('rule-b', 'golden_rule', { summary: 'RULE B: reloaded' })]
+        roots: [
+          wsNode('rule-b', 'golden_rule', { summary: 'RULE B: reloaded' })
+        ]
       })
       const parentPath = wsParent(root, stateA)
       const config = {
@@ -10909,12 +10998,7 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       const origError = console.error
       console.error = (...args) => warnings.push(args.join(' '))
       try {
-        await persistInjectionMarks(
-          scope,
-          'f'.repeat(64),
-          null,
-          wsState(scope)
-        )
+        await persistInjectionMarks(scope, 'f'.repeat(64), null, wsState(scope))
       } finally {
         console.error = origError
       }
@@ -12371,7 +12455,10 @@ describe('Task 5: tier 0 / tier 2 split rendering', () => {
     const roots = Array.from({ length: 120 }, (_, i) =>
       wsNode(`rule:${i}`, 'golden_rule', { summary: 'x'.repeat(200) })
     )
-    const tier0 = core.renderWorkingSetTier0Prefix(wsState(scope, { roots }), null)
+    const tier0 = core.renderWorkingSetTier0Prefix(
+      wsState(scope, { roots }),
+      null
+    )
     assert.match(tier0.text, /\[NeuroStrata Golden Rule Manifest\]/)
     assert.ok(
       tier0.usedBytes <= core.WORKING_SET_TIER0_MAX_BYTES,

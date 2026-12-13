@@ -823,9 +823,7 @@ export function wsEffectiveTimeoutMs(
   fallback: number
 ): number {
   const value =
-    typeof requested === 'number' &&
-    Number.isFinite(requested) &&
-    requested > 0
+    typeof requested === 'number' && Number.isFinite(requested) && requested > 0
       ? requested
       : fallback
   return Math.min(value, MAX_TIMER_DELAY_MS)
@@ -8315,7 +8313,11 @@ function sessionMatches(
 ): boolean {
   if (!activeSessionId) return false
   if (recSession && recSession === activeSessionId) return true
-  if (recSessionToken && recSessionToken === opaqueSessionToken(activeSessionId)) return true
+  if (
+    recSessionToken &&
+    recSessionToken === opaqueSessionToken(activeSessionId)
+  )
+    return true
   return false
 }
 
@@ -8383,7 +8385,11 @@ export async function resolveActiveTaskFromDaemon(
         asString(rec.session_token) ?? asString(claim.session_token) ?? null
       const recWorktree =
         asString(rec.worktree) ?? asString(claim.worktree) ?? null
-      const sameSession = sessionMatches(recSession, recSessionToken, activeSessionId)
+      const sameSession = sessionMatches(
+        recSession,
+        recSessionToken,
+        activeSessionId
+      )
       // Strict specificity: an explicit preference wins, then the current
       // session+worktree, then session, then worktree, then any in_progress.
       // A task owned by another session must never hijack this session.
@@ -8426,7 +8432,12 @@ export async function resolveActiveTaskFromDaemon(
           // Never store an opaque token as the active session id; keep the real
           // session id for MCP calls. Adopt a raw id only when present
           // (non-redacted); preferredTaskId may intentionally switch sessions.
-          if (sessionId && (!activeSessionId || sessionId === activeSessionId || preferredTaskId)) {
+          if (
+            sessionId &&
+            (!activeSessionId ||
+              sessionId === activeSessionId ||
+              preferredTaskId)
+          ) {
             activeSessionId = sessionId
           }
           // When server redacts session_id (null) but provides a matching
@@ -9036,7 +9047,10 @@ export async function sessionContextHandler(
       const delta = renderWorkingSetDeltaFrame(state, deliveredParent, {
         omitImmortalRules: true
       })
-      const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text)
+      const tier0Changed = upsertWorkingSetSystemPrefix(
+        event.system,
+        tier0.text
+      )
       event.messages = projectWorkingSetMessages(event.messages, state).messages
       upsertWorkingSetMessageTailDelta(event.messages, delta.text)
       // Persist the golden mark only when this call demonstrably delivered the
@@ -9051,8 +9065,10 @@ export async function sessionContextHandler(
         // The in-memory resend mark must name the frame the cycle comparator
         // will re-derive from this same reloaded state, not the pre-reload
         // cycle fingerprint.
-        deliveredFrameFingerprint =
-          renderWorkingSetFrame(state, deliveredParent).fingerprint
+        deliveredFrameFingerprint = renderWorkingSetFrame(
+          state,
+          deliveredParent
+        ).fingerprint
       }
     } else {
       if (
@@ -9066,7 +9082,9 @@ export async function sessionContextHandler(
       // Bind the persisted mark to the frame actually delivered (cycle.frame).
       deliveredState = await loadWorkingSet(scope)
       deliveredGoldenFingerprint =
-        typeof cycle.goldenFingerprint === 'string' ? cycle.goldenFingerprint : null
+        typeof cycle.goldenFingerprint === 'string'
+          ? cycle.goldenFingerprint
+          : null
       deliveredFrameFingerprint =
         typeof cycle.fingerprint === 'string' ? cycle.fingerprint : null
     }
@@ -9383,15 +9401,33 @@ function isDiffNameStatusLine(line: string): boolean {
   return /^(?:(?:rename|copy) (?:from|to) \S.+)$/.test(line)
 }
 function hasPatchStructure(lines: string[]): boolean {
-  let markers = 0
-  for (const line of lines) {
-    if (patchMarkerPath(line) !== null) markers++
-    if (isUnifiedHunkHeader(line)) return true
-    if (/^@@( .*)?$/.test(line)) return true
-    if (line === '*** End Patch') return true
-    if (/^diff --git \S+ \S+/.test(line)) return true
+  return lines.some(
+    (line) =>
+      isUnifiedHunkHeader(line) ||
+      isDiffGitHeader(line) ||
+      isDiffIndexLine(line) ||
+      isDiffModeLine(line) ||
+      isDiffSimilarityLine(line) ||
+      isDiffNameStatusLine(line)
+  )
+}
+
+/** Lines strictly inside a matched `*** Begin Patch`/`*** End Patch`
+ *  envelope. A Begin while one is already open is ignored, so a second
+ *  unterminated Begin never re-enters the first envelope. Spans are
+ *  disjoint, so marking costs one step per line. */
+function matchedEnvelopeLines(lines: string[]): boolean[] {
+  const inside = new Array<boolean>(lines.length).fill(false)
+  let open = -1
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] === '*** Begin Patch') {
+      if (open < 0) open = i
+    } else if (lines[i] === '*** End Patch' && open >= 0) {
+      for (let j = open + 1; j < i; j++) inside[j] = true
+      open = -1
+    }
   }
-  return markers >= 2
+  return inside
 }
 
 /** Every file a patch names: each `*** Update/Add/Delete File:` header and
@@ -9404,38 +9440,26 @@ function extractPatchPaths(raw: unknown): string[] {
   if (typeof raw !== 'string') return []
   const lines = raw.split(/\r?\n/u)
   const paths: string[] = []
-  let inPatchEnvelope = false
   const firstNonEmpty = lines.findIndex((l) => l.trim() !== '')
   const begin = lines.indexOf('*** Begin Patch')
-  const end = lines.lastIndexOf('*** End Patch')
-  const hasEnvelopePair = begin >= 0 && end > begin
+  const inPatchEnvelope = matchedEnvelopeLines(lines)
   const rawFragment =
-    !hasEnvelopePair &&
     begin < 0 &&
     firstNonEmpty >= 0 &&
     patchMarkerPath(lines[firstNonEmpty]) !== null &&
-    (hasPatchStructure(lines) ||
-      lines.slice(firstNonEmpty + 1).some((l) => /^[+-]/.test(l) || /^@@/.test(l)))
+    hasPatchStructure(lines)
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i] === '*** Begin Patch') {
-      if (hasEnvelopePair) inPatchEnvelope = true
-      continue
-    }
-    if (lines[i] === '*** End Patch') {
-      if (inPatchEnvelope) inPatchEnvelope = false
-      continue
-    }
+    if (lines[i] === '*** Begin Patch' || lines[i] === '*** End Patch') continue
     const marker = patchMarkerPath(lines[i])
     if (marker !== null) {
-      if (inPatchEnvelope || rawFragment) {
+      if (inPatchEnvelope[i] || rawFragment) {
         const path = cleanPatchPath(marker)
         if (path) paths.push(path)
       }
       continue
     }
     const from = diffHeaderPath(lines[i], '---')
-    const to =
-      i + 1 < lines.length ? diffHeaderPath(lines[i + 1], '+++') : null
+    const to = i + 1 < lines.length ? diffHeaderPath(lines[i + 1], '+++') : null
     if (from === null || to === null) continue
     const prev = i > 0 ? lines[i - 1] : ''
     const next = i + 2 < lines.length ? lines[i + 2] : ''
@@ -9445,8 +9469,7 @@ function extractPatchPaths(raw: unknown): string[] {
       isDiffIndexLine(prev) ||
       isDiffModeLine(prev) ||
       isDiffSimilarityLine(prev) ||
-      isDiffNameStatusLine(prev) ||
-      prev === '*** Begin Patch'
+      isDiffNameStatusLine(prev)
     if (!anchored) continue
     const fromRaw = cleanPatchPath(from)
     const toRaw = cleanPatchPath(to)
@@ -10959,7 +10982,7 @@ export async function watchOpenCodeSessions(
           rememberStartHandoffs(body, result)
         })
         .catch((err) => {
-          console.error("neurostrata: session event report failed:", err)
+          console.error('neurostrata: session event report failed:', err)
         })
     }
   } catch {
