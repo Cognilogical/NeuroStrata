@@ -1386,7 +1386,7 @@ async fn _with_watch(
                                 "trigger": { "type": "string", "description": "\"file_touch\": the governing memories of the files one tool call touches, for a harness plugin. Each of files is looked up as neurostrata_memories_for_file looks up a path (limit 5, no AST neighborhood); the memories are dealt across the files in turns, whole within max_bytes (default 6,500 characters) or as pointers. The reply's files holds one memories_for_file-shaped entry per file (path, resolved_path, memories each with delivery_key, not_shown, error when its lookup failed). Only trigger, namespace, files, max_bytes, project_root, session_id, agent_id, request_id, forget_request, pending, settled, and stateless are read." },
                                 "session_id": { "type": "string", "description": "file_touch only: the caller's session. The daemon leaves out what it sent the session whole this epoch, naming the ids in already_delivered, and remembers what it sends whole now. Without it the call is stateless." },
                                 "agent_id": { "type": "string", "description": "file_touch only: a subagent's id; a subagent has its own context, so its own delivered set." },
-                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id." },
+                                "pending": { "type": "boolean", "description": "file_touch only: the guard may still deny this call (a mutating tool). What it sends keeps no other call from sending the same memories until it is settled, or for 60 seconds. Requires request_id; inert with stateless." },
                                 "stateless": { "type": "boolean", "description": "file_touch only: session_id only credits the lookup; nothing is left out or recorded as delivered." },
                                 "settled": { "type": "array", "items": { "type": "string" }, "description": "file_touch only: request_id values of pending calls the guard allowed; what they sent now counts as delivered." },
                                 "request_id": { "type": "string", "description": "file_touch only: names this request, so a caller that gives up waiting can send forget_request with it, or settle it; required when pending is true." },
@@ -3261,20 +3261,31 @@ async fn file_touch_plan(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     };
-    let pending = arguments.get("pending").and_then(Value::as_bool) == Some(true);
+    // A non-boolean `pending` is not "false": dropping the flag would deliver
+    // a call the caller asked to hold back (#716 P2-2).
+    let pending = match arguments.get("pending") {
+        None => false,
+        Some(Value::Bool(pending)) => *pending,
+        Some(other) => {
+            return refuse(format!(
+                "pending must be a boolean, got {other}: a touch that asked to hold its memories back is never delivered as if it had not"
+            ));
+        }
+    };
     let request = text_arg("request_id");
+    // A stateless call names its session only to credit the lookup: the
+    // ledger is neither read nor written.
+    let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
     // A pending touch holds its memories back from other touches; without a
     // request id nothing could ever settle or give it back, so it would
-    // silently become a settled record (#702). Refuse instead.
-    if pending && request.is_none() {
+    // silently become a settled record (#702). Refuse instead -- except when
+    // stateless: nothing is recorded, so `pending` is inert there (#716 P2-1).
+    if pending && !stateless && request.is_none() {
         return refuse(
             "pending requires request_id: a pending touch holds its memories back, and only a request id lets them be settled or given back"
                 .to_string(),
         );
     }
-    // A stateless call names its session only to credit the lookup: the
-    // ledger is neither read nor written.
-    let stateless = arguments.get("stateless").and_then(Value::as_bool) == Some(true);
     let scope = text_arg("session_id")
         .filter(|_| !stateless)
         .map(|session_id| SessionScope::new(namespace, session_id, text_arg("agent_id")));
@@ -34265,6 +34276,66 @@ mod context_plan_tests {
             "{refused}"
         );
         // Nothing was recorded: the next touch still sends the rule.
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// #716 P2-1: a stateless touch records nothing, so `pending` is inert
+    /// there -- refusing it for lacking a request id would reject a call that
+    /// cannot create the record the refusal protects against.
+    #[tokio::test]
+    async fn file_touch_pending_is_inert_when_stateless() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let reply = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "pending": true, "stateless": true}),
+        )
+        .await;
+        assert_ne!(
+            reply["ok"],
+            json!(false),
+            "an inert pending is not refused: {reply}"
+        );
+        // Nothing was recorded: the next touch still sends the rule.
+        let after = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1"}),
+        )
+        .await;
+        assert_ids(&after, "memories", &["rule:a"]);
+    }
+
+    /// #716 P2-2: a non-boolean `pending` is not "false" -- silently dropping
+    /// the flag would deliver a call the caller asked to hold back.
+    #[tokio::test]
+    async fn file_touch_refuses_a_non_boolean_pending() {
+        let (_tmp, store, ledger) = touch_fixture().await;
+        let refused = touch(
+            &store,
+            &ledger,
+            &["src/one.rs"],
+            json!({"session_id": "s1", "request_id": "r1", "pending": "true"}),
+        )
+        .await;
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("boolean"),
+            "{refused}"
+        );
+        // Nothing was recorded under the dropped flag's request id.
         let after = touch(
             &store,
             &ledger,
