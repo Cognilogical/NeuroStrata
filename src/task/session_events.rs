@@ -323,23 +323,18 @@ async fn session_authorized_for_mutation(
 ) -> Result<bool, String> {
     // Parse once (#746 P2-8): avoid triple read/parse and duplicated predicate drift.
     let evidence = session_file_evidence(root, namespace, session);
-    if matches!(evidence, SessionFileEvidence::Evidenced) {
-        return Ok(true);
-    }
     let p = principal.trim();
     let privileged = p == "admin" || p == "owner";
     // A planted/legacy/cross-namespace or present-but-unusable session file that
     // names (or may name) this session must fail closed for anonymous callers
     // (#746 CF1/P2-8). Only the no-file / not-named cross-worktree case may fall
     // back to the held-claim DB path. Admin/owner may still act through the
-    // held-claim path when the file is merely unattested/not-named.
+    // held-claim path when the file is unusable, merely unattested, or not named.
     match evidence {
-        SessionFileEvidence::Unusable => return Ok(false),
-        SessionFileEvidence::NamedButUnattested if !privileged => return Ok(false),
-        SessionFileEvidence::Absent
-        | SessionFileEvidence::NotNamed
-        | SessionFileEvidence::NamedButUnattested
-        | SessionFileEvidence::Evidenced => {}
+        SessionFileEvidence::Unusable | SessionFileEvidence::NamedButUnattested if !privileged => {
+            return Ok(false)
+        }
+        _ => {}
     }
     // Propagate scan failures so the caller returns a retryable store error
     // (503) instead of a skipped 200 that would discard the report.
@@ -348,6 +343,13 @@ async fn session_authorized_for_mutation(
     // named session actually holds an in-progress claim in this namespace so
     // a random session id cannot be ended; cross-worktree claims are still
     // allowed because end is namespace-wide by design.
+    //
+    // This holds on the attested path too: an attestation proves the daemon
+    // wrote the file, not that the claim it names still exists. Restored
+    // bytes re-verify, so without this check an ended, taken-over, or
+    // archived session's old file would authorize End/Compact forever. The
+    // attestation's issue time and TTL bound the bytes; this check binds them
+    // to current claim state (#746 P1/P2).
     Ok(rows
         .into_iter()
         .any(|row| held_claim(&row_task(&row), session).is_some()))
@@ -2679,13 +2681,14 @@ mod tests {
         super::super::tests::ensure_test_daemon_token();
     }
 
-    fn write_attested_session_file(root: &str, namespace: &str, session: &str) {
+    fn write_attested_session_file_at(root: &str, namespace: &str, session: &str, issued_at: i64) {
         ensure_test_daemon_token();
         let ns_dir = Path::new(root).join(".NeuroStrata");
         std::fs::create_dir_all(&ns_dir).unwrap();
         let canonical_root = super::super::session_attestation_canonical_root(Path::new(root));
-        let att = super::super::session_attestation(namespace, session, &canonical_root)
-            .expect("test daemon token must exist");
+        let att =
+            super::super::session_attestation_at(namespace, session, &canonical_root, issued_at)
+                .expect("test daemon token must exist");
         std::fs::write(
             ns_dir.join("active_session.json"),
             json!({
@@ -2698,9 +2701,16 @@ mod tests {
         .unwrap();
     }
 
+    fn write_attested_session_file(root: &str, namespace: &str, session: &str) {
+        write_attested_session_file_at(root, namespace, session, chrono::Utc::now().timestamp());
+    }
+
     #[tokio::test]
     async fn end_session_authorized_by_folder_evidence_with_anonymous_principal() {
         let f = fixture().await;
+        // A session with no claim has nothing to end, so authorization now also
+        // requires the claim it names to still be held (see the takeover test).
+        seed(&f.store, "t-anon", ("ses-anon", None), &f.root(), NOW).await;
         write_attested_session_file(&f.root(), NS, "ses-anon");
         let body = event("end", "ses-anon", &f.root());
         let reply = handle_session_event_at(
@@ -2799,6 +2809,92 @@ mod tests {
             c.ended.is_some(),
             "attested anonymous end must end claim: {c:?}"
         );
+    }
+
+    /// #746 P1: a valid attestation is a snapshot, not a standing grant. Once
+    /// the claim it names is gone (taken over here), the old file must not
+    /// authorize; the successor's claim is untouched either way.
+    #[tokio::test]
+    async fn end_refuses_attested_file_after_claim_taken_over() {
+        let f = fixture().await;
+        // The original held the claim, then the successor took it over: the
+        // attested file still names the original, whose claim is now ended.
+        seed(&f.store, "t-taken", ("ses-original", None), &f.root(), NOW).await;
+        seed(
+            &f.store,
+            "t-taken",
+            ("ses-successor", None),
+            &f.root(),
+            NOW + 1,
+        )
+        .await;
+        write_attested_session_file(&f.root(), NS, "ses-original");
+        let body = event("end", "ses-original", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-taken").await;
+        assert_eq!(c.holder.session_id, "ses-successor");
+        assert!(c.ended.is_none(), "successor claim must stay live: {c:?}");
+    }
+
+    /// #746 P1/P2: an attestation past its TTL no longer verifies, even though
+    /// the session still holds a claim and the bytes are otherwise intact.
+    #[tokio::test]
+    async fn end_refuses_expired_attested_file_even_with_held_claim() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
+        let expired =
+            chrono::Utc::now().timestamp() - super::super::SESSION_ATTESTATION_TTL_SECS - 1;
+        write_attested_session_file_at(&f.root(), NS, "ses-victim", expired);
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-victim").await;
+        assert!(c.ended.is_none(), "expired evidence must not end: {c:?}");
+    }
+
+    /// #746 P3: a corrupt file proves nothing, but it must not lock out a
+    /// privileged caller whose session really holds a claim.
+    #[tokio::test]
+    async fn end_allows_admin_through_held_claim_on_unusable_session_file() {
+        let f = fixture().await;
+        seed(&f.store, "t-admin", ("ses-victim", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(ns_dir.join("active_session.json"), b"{not json").unwrap();
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "admin",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
     }
 
     /// #746 A2: legacy unattested file fails closed even when victim has a held claim.

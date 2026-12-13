@@ -2618,11 +2618,11 @@ fn persist_active_session_file_with_home(
 /// removed when that task leaves `in_progress` (complete, release, block) or a
 /// snapshot finds it no longer held (archived, taken over).
 ///
-/// Attestation (#746): every entry whose claim is verified live is signed;
-/// every other entry loses its attestation -- including an entry the timestamp
-/// guard keeps during a scan window -- and stays unattested until a locked
-/// recheck proves it live. There is no single "winner" session — multiple
-/// legitimate holders coexist.
+/// Attestation (#746): every entry whose claim is verified live is signed.
+/// An entry the timestamp guard keeps during a scan window, or whose row
+/// could not be read, keeps its existing attestation because it is not proven
+/// stale; a proven-stale entry loses it. There is no single "winner" session
+/// — multiple legitimate holders coexist.
 const SESSION_CLAIMS_KEY: &str = "sessions";
 
 /// Take the per-session claims out of a session object; a missing or
@@ -2680,13 +2680,27 @@ fn session_attestation_key() -> Option<Vec<u8>> {
     }
 }
 
-fn session_attestation_message(namespace: &str, session: &str, canonical_root: &str) -> Vec<u8> {
-    let mut msg = b"ns.session_attestation.v1\0".to_vec();
+/// How long a daemon-minted attestation stays usable. It bounds replay of
+/// copied file bytes and the authority of a file no persist has refreshed
+/// since (an idle namespace has no live claim to re-prove the session), while
+/// a session that still holds its claim is re-authorized from the store
+/// regardless of the age (#746 P1/P2).
+pub(super) const SESSION_ATTESTATION_TTL_SECS: i64 = 3600;
+
+fn session_attestation_message(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    issued_at: i64,
+) -> Vec<u8> {
+    let mut msg = b"ns.session_attestation.v2\0".to_vec();
     msg.extend_from_slice(namespace.as_bytes());
     msg.push(0);
     msg.extend_from_slice(session.as_bytes());
     msg.push(0);
     msg.extend_from_slice(canonical_root.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(issued_at.to_string().as_bytes());
     msg
 }
 
@@ -2737,14 +2751,63 @@ pub(super) fn session_attestation_canonical_root(root: &std::path::Path) -> Stri
         .to_string()
 }
 
+pub(super) fn session_attestation_at(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    issued_at: i64,
+) -> Option<String> {
+    let key = session_attestation_key()?;
+    let msg = session_attestation_message(namespace, session, canonical_root, issued_at);
+    Some(format!(
+        "{issued_at}.{}",
+        hex::encode(hmac_sha256(&key, &msg))
+    ))
+}
+
 pub(super) fn session_attestation(
     namespace: &str,
     session: &str,
     canonical_root: &str,
 ) -> Option<String> {
-    let key = session_attestation_key()?;
-    let msg = session_attestation_message(namespace, session, canonical_root);
-    Some(hex::encode(hmac_sha256(&key, &msg)))
+    session_attestation_at(
+        namespace,
+        session,
+        canonical_root,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+/// Verify an attestation at `now`: it must parse, be no more than
+/// [`SESSION_ATTESTATION_TTL_SECS`] old (and not from the future), and carry a
+/// MAC that matches the namespace/session/root/issued-at it names. Expiry is
+/// what bounds replay of copied bytes and stale-file authority; the MAC alone
+/// would verify forever (#746 P1/P2).
+pub(super) fn verify_session_attestation_at(
+    namespace: &str,
+    session: &str,
+    canonical_root: &str,
+    presented: &str,
+    now: i64,
+) -> bool {
+    let Some((issued_at, _)) = presented.trim().split_once('.') else {
+        return false;
+    };
+    let Ok(issued_at) = issued_at.parse::<i64>() else {
+        return false;
+    };
+    // Small forward skew tolerated; a far-future stamp is not trusted.
+    if issued_at > now.saturating_add(60) {
+        return false;
+    }
+    if now.saturating_sub(issued_at) > SESSION_ATTESTATION_TTL_SECS {
+        return false;
+    }
+    let Some(expected) = session_attestation_at(namespace, session, canonical_root, issued_at)
+    else {
+        return false;
+    };
+    constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
 }
 
 pub(super) fn verify_session_attestation(
@@ -2753,10 +2816,13 @@ pub(super) fn verify_session_attestation(
     canonical_root: &str,
     presented: &str,
 ) -> bool {
-    let Some(expected) = session_attestation(namespace, session, canonical_root) else {
-        return false;
-    };
-    constant_time_eq(expected.as_bytes(), presented.trim().as_bytes())
+    verify_session_attestation_at(
+        namespace,
+        session,
+        canonical_root,
+        presented,
+        chrono::Utc::now().timestamp(),
+    )
 }
 
 /// The session-file write. `stale_session_claims` are `(session, task)`
@@ -2767,10 +2833,11 @@ pub(super) fn verify_session_attestation(
 /// no second store read is needed under the lock (#517).
 /// `verified_live_sessions` are session ids verified as live holders before
 /// this write; only these (plus the active holder) receive or keep daemon
-/// attestation. Every other entry loses its attestation -- including an entry
-/// the timestamp guard shelters from deletion -- so it stays unattested until
-/// a locked recheck proves it live (#746). A live holder whose attestation
-/// cannot be minted (token unavailable) keeps its existing value.
+/// attestation. `unverified_sessions` are entries whose row could not be read:
+/// together with guard-sheltered entries they keep their existing attestation
+/// because they are not proven stale (#746). A live holder whose attestation
+/// cannot be minted (token unavailable) keeps its existing value too.
+#[cfg(test)]
 fn persist_session_file_dropping_stale(
     project_root: &std::path::Path,
     namespace: &str,
@@ -2779,6 +2846,30 @@ fn persist_session_file_dropping_stale(
     stale_session_claims: &[(String, String)],
     stale_observed_at: Option<i64>,
     verified_live_sessions: &std::collections::HashSet<String>,
+    homes: &[std::path::PathBuf],
+) {
+    persist_session_file_classified(
+        project_root,
+        namespace,
+        golden_rules,
+        active_task,
+        stale_session_claims,
+        stale_observed_at,
+        verified_live_sessions,
+        &std::collections::HashSet::new(),
+        homes,
+    );
+}
+
+fn persist_session_file_classified(
+    project_root: &std::path::Path,
+    namespace: &str,
+    golden_rules: &[SearchResult],
+    active_task: Option<(&str, &MemoryPayload)>,
+    stale_session_claims: &[(String, String)],
+    stale_observed_at: Option<i64>,
+    verified_live_sessions: &std::collections::HashSet<String>,
+    unverified_sessions: &std::collections::HashSet<String>,
     homes: &[std::path::PathBuf],
 ) {
     if let Some(reason) = session_root_denied(project_root, namespace, None, homes) {
@@ -2817,6 +2908,10 @@ fn persist_session_file_dropping_stale(
 
     active.insert("namespace".to_string(), json!(namespace));
     let mut claims = take_session_claims(&mut active);
+    // Sessions the timestamp guard shelters from the drop: their entry is kept
+    // because it may be a claim that landed during the scan, so their
+    // attestation is kept too rather than hard-denying a possible live claim.
+    let mut sheltered: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Only an entry that still names the task found stale is dropped: a
     // claim written since then keeps its entry.
     for (session, stale_task) in stale_session_claims {
@@ -2833,7 +2928,10 @@ fn persist_session_file_dropping_stale(
         if let Some(observed) = stale_observed_at {
             match session_updated_at(entry.get("updated_at")) {
                 Some(ts) if ts < observed => {}
-                _ => continue,
+                _ => {
+                    sheltered.insert(session.clone());
+                    continue;
+                }
             }
         }
         // Only the stale task goes: a sibling claim of the same session stays.
@@ -3098,15 +3196,17 @@ fn persist_session_file_dropping_stale(
     active.insert("golden_rules".to_string(), json!(golden_strings));
 
     // Daemon-issued attestation: binds this session file to namespace/session/root
-    // so a planted file cannot authorize End/Compact (#746). Absent when the
-    // daemon token cannot be read (never a placeholder).
+    // so a planted file cannot authorize End/Compact (#746). It carries an
+    // issue time; authorization also bounds its age and re-checks the named
+    // claim against the store, so a retained value cannot authorize forever.
+    // Absent when the daemon token cannot be read (never a placeholder).
     //
     // Sign only what this write can prove live: every session the store verified
     // as a live holder (the pre-lock scan plus the active task's revalidated
-    // holder). Every other session loses its attestation, even when the
-    // timestamp guard keeps its entry because it may be a claim that landed
-    // during the scan (#517): a sheltered entry is retained but UNATTESTED
-    // until a locked recheck proves it live. A no-active-task persist has no
+    // holder). A guard-sheltered entry (kept because it may have landed during
+    // the scan) and an entry whose row could not be read keep their attestation:
+    // neither is proven stale, and stripping them would hard-deny a possibly
+    // live claim. A proven-stale entry loses it. A no-active-task persist has no
     // authoritative winner, so nothing is attested by rank alone: the top-level
     // value is kept only for a scan-proven-live session, and only scan-proven
     // live per-session entries keep theirs; every other attestation drops.
@@ -3129,11 +3229,11 @@ fn persist_session_file_dropping_stale(
             }
             // Mint failure (token unavailable): keep existing attestation so a
             // transient read failure does not strip evidence from a live holder.
-            // Verification rejects an invalid/stale value anyway.
+        } else if unverified_sessions.contains(sid.as_str()) {
+            // The row could not be read: keep the existing value rather than
+            // treat an error as proof the claim ended.
         } else {
-            // Not proven live by this write: drop the attestation. A stale
-            // entry the timestamp guard keeps is retained as a claim but stays
-            // unattested until a locked recheck proves it live (#746 P1).
+            // Proven not live by this write: drop the attestation.
             active.remove("session_attestation");
         }
     } else {
@@ -3145,17 +3245,20 @@ fn persist_session_file_dropping_stale(
         for sid in session_ids {
             let live = verified_live_sessions.contains(sid.as_str())
                 || active_holder.as_deref() == Some(sid.as_str());
+            let uncertain =
+                sheltered.contains(sid.as_str()) || unverified_sessions.contains(sid.as_str());
             if let Some(entry) = sessions.get_mut(&sid).and_then(Value::as_object_mut) {
                 if live {
                     if let Some(att) = session_attestation(namespace, &sid, &canonical_root) {
                         entry.insert("attestation".to_string(), json!(att));
                     }
                     // Mint failure (token unavailable): keep existing attestation.
+                } else if uncertain {
+                    // Guard-sheltered or unreadable row: not proven stale, so
+                    // keep the claim's evidence. Expiry and the authorization
+                    // liveness check bound what it can do (#746 P1/P2).
                 } else {
-                    // Not proven live: drop the attestation even when the
-                    // timestamp guard keeps the entry. The claim survives, but
-                    // it cannot keep End/Compact authority until a locked
-                    // recheck proves it live (#746 P1).
+                    // Proven not live: drop the attestation.
                     entry.remove("attestation");
                 }
             }
@@ -4501,12 +4604,13 @@ async fn persist_active_session_file_async(
     stale_session_claims: Vec<(String, String)>,
     stale_observed_at: Option<i64>,
     verified_live_sessions: std::collections::HashSet<String>,
+    unverified_sessions: std::collections::HashSet<String>,
 ) {
     let root = project_root.to_path_buf();
     let namespace = namespace.to_string();
     let rules = golden_rules.to_vec();
     if let Err(err) = tokio::task::spawn_blocking(move || {
-        persist_session_file_dropping_stale(
+        persist_session_file_classified(
             &root,
             &namespace,
             &rules,
@@ -4516,6 +4620,7 @@ async fn persist_active_session_file_async(
             &stale_session_claims,
             stale_observed_at,
             &verified_live_sessions,
+            &unverified_sessions,
             &session_home_dirs(),
         );
     })
@@ -4557,17 +4662,21 @@ pub(crate) async fn refresh_active_session_file(
     // entry at or after it lands between the scan and the write, and the
     // persist's drop guard keeps that entry without another store read
     // (#517). The scan runs on both paths so persist can attest every
-    // verified-live holder (not just the active one); any entry not proven
-    // live loses its attestation, including a guard-sheltered stale one,
-    // which is retained as a claim but stays unattested until a locked
-    // recheck proves it live (A-N2/A-N5/C-1).
+    // verified-live holder (not just the active one). A proven-stale entry
+    // loses its attestation; a guard-sheltered one (possibly a claim that
+    // landed during the scan) or one whose row could not be read keeps it,
+    // bounded by attestation expiry and the authorization liveness check
+    // (A-N2/A-N5/C-1, #746 P1/P2).
     let stale_observed_at = Some(chrono::Utc::now().timestamp_millis());
     let scan = scan_session_claims(store, namespace, project_root).await;
     let mut verified_live = scan.verified_live;
-    // Carry proven-stale entries through on both paths so persist can drop or
-    // de-attest them (guard-sheltered entries keep their row but lose
-    // attestation until rechecked). Leaving stale entries attested on the
-    // claimed path would let a claim-ended session keep End/Compact authority.
+    // Entries whose row could not be read: carry them too, so persist neither
+    // drops their claim nor strips their evidence on uncertain evidence.
+    let unverified = scan.unverified;
+    // Carry proven-stale entries through on both paths so persist can drop
+    // them and strip their attestation. A guard-sheltered entry keeps both row
+    // and attestation (it may have landed during the scan) but the expiry and
+    // liveness checks still bound its authority.
     let stale = scan.stale;
     let _session_guard = SESSION_FILE_LOCK.lock().await;
     // The file is only ever this namespace's: a root that carries another
@@ -4619,6 +4728,7 @@ pub(crate) async fn refresh_active_session_file(
                 stale,
                 stale_observed_at,
                 verified_live,
+                unverified,
             )
             .await;
         }
@@ -4711,6 +4821,7 @@ pub(crate) async fn refresh_active_session_file(
         stale,
         stale_observed_at,
         verified_live,
+        unverified,
     )
     .await;
 }
@@ -4772,6 +4883,10 @@ struct SessionClaimScan {
     stale: Vec<(String, String)>,
     /// Session IDs verified as the live holder of their named in-progress claim.
     verified_live: std::collections::HashSet<String>,
+    /// Session IDs whose row could not be read: neither stale nor live. Their
+    /// claims and attestations are left untouched -- a read error proves
+    /// nothing, and stripping evidence on uncertainty is a false deny (#746).
+    unverified: std::collections::HashSet<String>,
 }
 
 /// The per-session entries of the session file at `project_root` classified
@@ -4791,6 +4906,7 @@ async fn scan_session_claims(
         return SessionClaimScan {
             stale: Vec::new(),
             verified_live: std::collections::HashSet::new(),
+            unverified: std::collections::HashSet::new(),
         };
     };
     let claims = take_session_claims(&mut active);
@@ -4814,6 +4930,7 @@ async fn classify_session_claims(
 ) -> SessionClaimScan {
     let mut stale = Vec::new();
     let mut verified_live = std::collections::HashSet::new();
+    let mut unverified = std::collections::HashSet::new();
     for (session, task_id) in entries {
         #[cfg(test)]
         run_stale_read_hook("scan");
@@ -4831,12 +4948,15 @@ async fn classify_session_claims(
                 verified_live.insert(session);
             }
             Ok(false) => stale.push((session, task_id)),
-            Err(()) => {}
+            Err(()) => {
+                unverified.insert(session);
+            }
         }
     }
     SessionClaimScan {
         stale,
         verified_live,
+        unverified,
     }
 }
 
@@ -25708,12 +25828,43 @@ exit 0
     fn session_attestation_is_stable_and_hex_encoded() {
         ensure_test_daemon_token();
         let root = "/tmp/ns-attest-root";
-        let a = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
-        let b = super::session_attestation("NeuroStrata", "ses-a", root).unwrap();
+        // A fixed issue time: the value is a deterministic MAC over it.
+        let a = super::session_attestation_at("NeuroStrata", "ses-a", root, 1_800_000_000).unwrap();
+        let b = super::session_attestation_at("NeuroStrata", "ses-a", root, 1_800_000_000).unwrap();
         assert_eq!(a, b);
-        assert_eq!(a.len(), 64);
-        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(a, a.to_lowercase());
+        let (issued, tag) = a
+            .split_once('.')
+            .expect("attestation carries its issue time");
+        assert_eq!(issued, "1800000000");
+        assert_eq!(tag.len(), 64);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(tag, tag.to_lowercase());
+    }
+
+    /// The issue time is part of the MAC and the verifier bounds its age:
+    /// copied bytes stop verifying after the TTL, and a moved-forward stamp
+    /// does not extend them (#746 P1/P2).
+    #[test]
+    fn session_attestation_expires_after_its_ttl() {
+        ensure_test_daemon_token();
+        let root = "/tmp/ns-attest-root";
+        let now = 1_800_000_000;
+        let at = |issued: i64| super::session_attestation_at("NeuroStrata", "ses-a", root, issued);
+        let verify = |presented: &str, now: i64| {
+            super::verify_session_attestation_at("NeuroStrata", "ses-a", root, presented, now)
+        };
+        let fresh = at(now - 10).unwrap();
+        assert!(verify(&fresh, now));
+        let at_limit = at(now - super::SESSION_ATTESTATION_TTL_SECS).unwrap();
+        assert!(verify(&at_limit, now), "the TTL boundary is still valid");
+        let expired = at(now - super::SESSION_ATTESTATION_TTL_SECS - 1).unwrap();
+        assert!(!verify(&expired, now), "one second past the TTL is not");
+        let future = at(now + 120).unwrap();
+        assert!(!verify(&future, now), "a far-future stamp is not trusted");
+        // Re-stamping an expired tag with a fresh time does not revive it.
+        let (_, tag) = expired.split_once('.').unwrap();
+        let restamped = format!("{now}.{tag}");
+        assert!(!verify(&restamped, now));
     }
 
     #[test]
@@ -25989,9 +26140,11 @@ exit 0
     }
 
     #[test]
-    fn persist_keeps_stale_guard_protected_entry_but_strips_attestation() {
-        // C-1/P1: the timestamp guard keeps a possibly-new claim's ENTRY, but a
-        // session not proven live must stay UNATTESTED until a locked recheck.
+    fn persist_keeps_stale_guard_protected_entry_and_its_attestation() {
+        // C-1/A-N4/P2: the timestamp guard keeps an entry that may be a claim
+        // that landed during the scan. It is not proven stale, so its
+        // attestation is kept too; authorization re-checks the claim against
+        // the store, so a really-dead session gains nothing from the bytes.
         ensure_test_daemon_token();
         let root = git_checkout();
         let ns_dir = root.path().join(".NeuroStrata");
@@ -26028,12 +26181,74 @@ exit 0
             "guard-protected entry must not be dropped: {entry}"
         );
         assert!(
-            entry.get("attestation").is_none(),
-            "guard-protected stale entry must be retained but UNATTESTED: {entry}"
+            entry
+                .get("attestation")
+                .is_some_and(|att| super::verify_session_attestation(
+                    "NeuroStrata",
+                    "ses-b",
+                    &canonical,
+                    att.as_str().unwrap_or_default()
+                )),
+            "guard-protected entry is not proven stale; its attestation must survive: {entry}"
         );
         assert!(
-            !super::session_events::session_evidenced_in_root(root.path(), "NeuroStrata", "ses-b",),
-            "guard-protected stale session must not be evidenced after persist"
+            super::session_events::session_evidenced_in_root(root.path(), "NeuroStrata", "ses-b",),
+            "the sheltered entry keeps its file evidence; the authorization liveness check is what refuses a dead claim"
+        );
+    }
+
+    /// An entry whose row could not be read is neither stale nor live: a read
+    /// error is not proof the claim ended, so the entry and its attestation
+    /// stay. The authorization liveness check (not a strip on uncertainty)
+    /// decides whether the claim still exists (#746 P2).
+    #[test]
+    fn persist_keeps_err_classified_entry_and_attestation() {
+        ensure_test_daemon_token();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let att = super::session_attestation("NeuroStrata", "ses-b", &canonical).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            serde_json::to_string_pretty(&json!({
+                "namespace": "NeuroStrata",
+                "session_id": "ses-b",
+                "session_attestation": att,
+                "sessions": {
+                    "ses-b": {"task_id":"neurostrata-b","status":"in_progress","updated_at":1,"task_updated_at":100,"attestation":att}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut unverified = std::collections::HashSet::new();
+        unverified.insert("ses-b".to_string());
+        super::persist_session_file_classified(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            None,
+            &[],
+            None,
+            &std::collections::HashSet::new(),
+            &unverified,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        let entry = &stored["sessions"]["ses-b"];
+        assert_eq!(
+            entry.get("task_id").and_then(|v| v.as_str()),
+            Some("neurostrata-b"),
+            "an unreadable row must not drop the entry: {entry}"
+        );
+        let att = entry
+            .get("attestation")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("attestation stripped on a read error: {stored}"));
+        assert!(
+            super::verify_session_attestation("NeuroStrata", "ses-b", &canonical, att),
+            "attestation must stay valid: {stored}"
         );
     }
 
@@ -26111,6 +26326,98 @@ exit 0
             &canonical,
             live_att
         ));
+    }
+
+    #[test]
+    fn persist_unverifiable_active_holder_keeps_only_scan_verified_attestations() {
+        // #746 P1: when the active task names no holder, nothing attributes the
+        // file's session ids, so rank alone must not keep an attestation. Only
+        // a session the scan verified live does.
+        ensure_test_daemon_token();
+        let root = git_checkout();
+        let ns_dir = root.path().join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical = super::session_attestation_canonical_root(root.path());
+        let write_file = || {
+            let att = super::session_attestation("NeuroStrata", "ses-x", &canonical).unwrap();
+            std::fs::write(
+                ns_dir.join("active_session.json"),
+                serde_json::to_string_pretty(&json!({
+                    "namespace": "NeuroStrata",
+                    "session_id": "ses-x",
+                    "task_id": "neurostrata-x",
+                    "status": "in_progress",
+                    "session_attestation": att,
+                    "sessions": {
+                        "ses-x": {"task_id":"neurostrata-x","status":"in_progress","updated_at":1,"attestation":att}
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        // A legacy/no-holder payload: `holder_of` is None.
+        let holderless = MemoryPayload {
+            content: "x".into(),
+            user_id: "k".into(),
+            memory_type: "task".into(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({"task":{"status":"in_progress","updated_at":"2026-06-01T00:00:00Z"}}),
+        };
+        write_file();
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-x", &holderless)),
+            &[],
+            Some(2_000),
+            &std::collections::HashSet::new(),
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        assert!(
+            stored.get("session_attestation").is_none(),
+            "an unattributable top-level session must not stay attested: {stored}"
+        );
+        assert!(
+            stored["sessions"]["ses-x"].get("attestation").is_none(),
+            "an unverified session must not keep its attestation: {stored}"
+        );
+        assert!(!super::session_events::session_evidenced_in_root(
+            root.path(),
+            "NeuroStrata",
+            "ses-x",
+        ));
+        // The same file, with the session scan-verified live, keeps evidence:
+        // the scan decides, not the active task's rank.
+        write_file();
+        let mut live = std::collections::HashSet::new();
+        live.insert("ses-x".to_string());
+        super::persist_session_file_dropping_stale(
+            root.path(),
+            "NeuroStrata",
+            &[],
+            Some(("neurostrata-x", &holderless)),
+            &[],
+            Some(2_000),
+            &live,
+            &session_home_dirs(),
+        );
+        let stored = stored_session(root.path());
+        assert!(
+            super::verify_session_attestation(
+                "NeuroStrata",
+                "ses-x",
+                &canonical,
+                stored["sessions"]["ses-x"]["attestation"]
+                    .as_str()
+                    .expect("a scan-verified session keeps its attestation"),
+            ),
+            "verified-live session must stay evidenced: {stored}"
+        );
     }
 
     #[test]
@@ -26431,7 +26738,11 @@ exit 0
             .get("session_attestation")
             .and_then(Value::as_str)
             .expect("top-level attestation must be written");
-        assert_eq!(att.len(), 64);
+        let (_, tag) = att
+            .split_once('.')
+            .expect("attestation carries its issue time");
+        assert_eq!(tag.len(), 64);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(super::session_events::session_evidenced_in_root(
             dir.path(),
             "MyProj",
