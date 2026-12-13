@@ -32305,6 +32305,50 @@ exit 0
         );
     }
 
+    /// R1: restore fixture (full-row variant) with a builder-held Golden Rule.
+    #[tokio::test]
+    async fn task_create_restores_full_context_when_epoch_changes_before_finalize_full_rows() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        let main = json!({"session_id": "s1", "include_metadata": true});
+        let created = once_call(&store, &ledger, None, main.clone()).await;
+        assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_after_plan_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let stale = once_call(&store, &ledger, None, main.clone()).await;
+        let (sent, held) = sent_and_held(&stale);
+        assert_eq!(sent, BOTH.to_vec(), "full context restored");
+        assert!(held.is_empty(), "no already_delivered on stale epoch");
+        let fresh = once_call(&store, &ledger, None, main).await;
+        assert_eq!(sent_and_held(&fresh), (BOTH.to_vec(), vec![]));
+    }
+
+    /// R1: restore fixture (full-row variant) with a builder-held Golden Rule.
+    #[tokio::test]
+    async fn task_claim_restores_full_context_when_epoch_changes_before_finalize_full_rows() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let scope = crate::context::delivered::SessionScope::new("OnceNs", "s1", None);
+        let main = json!({"session_id": "s1", "include_metadata": true});
+        let created = once_call(&store, &ledger, None, main.clone()).await;
+        let task_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(sent_and_held(&created), (BOTH.to_vec(), vec![]));
+        release_for_real_claim(&store, &task_id).await;
+        let hook_ledger = ledger.clone();
+        let hook_scope = scope.clone();
+        set_task_delivery_after_plan_hook(move || {
+            hook_ledger.begin_epoch(&hook_scope, crate::context::delivered::EpochStart::Compact);
+        });
+        let stale = once_call(&store, &ledger, Some(&task_id), main.clone()).await;
+        let (sent, held) = sent_and_held(&stale);
+        assert_eq!(sent, BOTH.to_vec(), "full context restored");
+        assert!(held.is_empty(), "no already_delivered on stale epoch");
+    }
+
     #[tokio::test]
     async fn task_claim_pending_reply_keys_resent_until_settled() {
         let store = once_store().await;
