@@ -49,6 +49,7 @@ unusable (null/blank/number/bool/array/empty object) or absent but
 payload with no usable provenance.
 
 Contract now:
+
 - Unusable or missing `source` is omitted. W3C `minCount` fails closed, and
   the legacy `has_source` check rejects it too.
 - A non-empty object `source` is real provenance and is preserved as its JSON
@@ -56,6 +57,7 @@ Contract now:
 - An empty object is unusable and omitted.
 
 Tests:
+
 - `projection_does_not_fabricate_source_placeholder_for_unusable_source`:
   blank and missing sources emit neither the placeholder nor `ns:source`, and
   `validate_memory` rejects both.
@@ -70,18 +72,24 @@ Tests:
 
 The dedicated `stale_after` projection (`src/rdf/shacl.rs:462-476`) handled
 string, i64, and u64 but silently dropped every `f64`. Now a finite `f64` is
-projected as `xsd:decimal`; non-finite values are omitted (fail closed).
+projected as `xsd:decimal`, so the validator rejects it with the exact
+provenance message instead of silently dropping it. Non-finite values emit no
+triple; the shapes admit absence (`sh:minCount 0`), so omission is acceptance,
+not rejection.
 
 Tests:
+
 - `projection_preserves_finite_stale_after_f64`: finite `1.5` projects as
   `"1.5"^^xsd:decimal`; `emit_f64` called directly with `NaN`, `INFINITY`, and
   `NEG_INFINITY` emits no triple (JSON turns non-finite into null, so the guard
   is only reachable by a direct call); a JSON null emits no triple.
-- `finite_f64_stale_after_is_rejected_by_w3c_shape`: the projected
-  `xsd:decimal` is rejected by the shipped `StaleAfterPropertyShape`
-  (`src/schemas/shacl/memory-shapes.v1.ttl:196-204`, `xsd:string` or
-  `xsd:integer` only), pinning the fail-closed validation outcome rather than
-  projection alone.
+- `finite_f64_stale_after_is_rejected_not_dropped`: the projected
+  `xsd:decimal` produces the exact provenance rejection
+  `stale_after must be an RFC3339 timestamp or a non-negative Unix epoch`. The
+  rejecting oracle is that parser (`src/rdf/provenance.rs:444-453`), not
+  `StaleAfterPropertyShape`: the shipped property shape
+  (`src/schemas/shacl/memory-shapes.v1.ttl:196-204`) is not attached to a
+  targeted node shape, so the engine never evaluates it.
 
 The second half of `#731` (`FIXED_METADATA_KEYS` omits marker predicates at
 `src/rdf/shacl.rs:135`) is not confirmed in current source: no marker predicate
@@ -89,13 +97,17 @@ has a dedicated projection, so adding one would be speculative. No change.
 
 ### #718 P1-1 residual - truncation guard (MOSTLY MOOT, test added)
 
-`certified_closure_with_limit` (`src/rdf/ontology.rs:1918-1942`) already
-fail-closes on `cert.truncated || cert.audit_work_budget_exhausted`
-(`src/rdf/ontology.rs:1931-1935`), and `#782` sets `truncated = true` when the
-audit-work budget is exhausted (`src/rdf/reasoning.rs:3658-3660`). The existing
-test asserted the preflight cap message. Added
-`certified_closure_rejects_explicit_truncation_flag` as a consumer-level guard
-on the small-limit path.
+`certified_closure_with_limit` (`src/rdf/ontology.rs:1918-1942`) fail-closes
+through `closure_truncation_error`, which checks
+`cert.truncated || cert.audit_work_budget_exhausted`; `#782` currently folds an
+exhausted audit-work budget into `truncated`
+(`src/rdf/reasoning.rs:3658-3660`), and the dual-flag check keeps the guard if
+those signals are ever split. Added
+`truncation_guard_fails_closed_on_each_explicit_flag`, which constructs
+certificates directly (no inferred-cap path), drives each flag alone and both
+together, and asserts the exact message
+`OWL-RL materialization truncated: closure incomplete`; the all-clear
+certificate returns `None`.
 
 ### #656 F3 - truncation signal (ALREADY FIXED / MOOT)
 
@@ -118,21 +130,21 @@ duplicate or contradicting change.
 Focused tests, `cargo test --bin neurostrata-mcp <filter> -- --nocapture` under
 the shared cargo/test locks with the memory guard and bounded build jobs:
 
-| Filter | Result |
-| --- | --- |
+| Filter                                                                 | Result             |
+| ---------------------------------------------------------------------- | ------------------ |
 | `projection_does_not_fabricate_source_placeholder_for_unusable_source` | 1 passed, 0 failed |
-| `projection_preserves_object_source_as_serialized_json` | 1 passed, 0 failed |
-| `projection_preserves_finite_stale_after_f64` | 1 passed, 0 failed |
-| `finite_f64_stale_after_is_rejected_by_w3c_shape` | 1 passed, 0 failed |
-| `validate_strict_post_image_gates_on_custom_w3c_shape` | 1 passed, 0 failed |
-| `certified_closure_rejects_explicit_truncation_flag` | 1 passed, 0 failed |
-| `rule_source_null_is_present_but_unusable` | 1 passed, 0 failed |
+| `projection_preserves_object_source_as_serialized_json`                | 1 passed, 0 failed |
+| `projection_preserves_finite_stale_after_f64`                          | 1 passed, 0 failed |
+| `finite_f64_stale_after_is_rejected_not_dropped`                       | 1 passed, 0 failed |
+| `validate_strict_post_image_gates_on_custom_w3c_shape`                 | 1 passed, 0 failed |
+| `truncation_guard_fails_closed_on_each_explicit_flag`                  | 1 passed, 0 failed |
+| `rule_source_null_is_present_but_unusable`                             | 1 passed, 0 failed |
 
 Suites:
 
-| Suite | Result |
-| --- | --- |
-| `rdf::shacl::tests::` | 40 passed, 0 failed |
+| Suite                         | Result              |
+| ----------------------------- | ------------------- |
+| `rdf::shacl::tests::`         | 40 passed, 0 failed |
 | `rdf::ontology::plan_tests::` | 14 passed, 0 failed |
 
 Formatting: `cargo fmt --all -- --check` clean.

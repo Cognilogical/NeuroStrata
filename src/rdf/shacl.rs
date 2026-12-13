@@ -98,6 +98,7 @@ pub fn validate_rdf_with_ontobug(
 /// Validate RDF data against a ShExC schema using ontobug/rudof.
 ///
 /// `shape_map` is a compact shape-map string such as `<http://ex/a>@<http://ex/Shape>`.
+#[allow(dead_code)] // Public ShEx surface consumed by external fixture harnesses.
 pub fn validate_shex_with_ontobug(
     data: &str,
     shexc: &str,
@@ -468,7 +469,8 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
                 triples.push(format!("ns:focus ns:stale_after \"{}\"^^xsd:integer .", u));
             } else if let Some(n) = sa.as_f64() {
                 // Preserve finite f64 rather than silently dropping it (#731).
-                // Non-finite values are rejected by omitting projection (fail closed).
+                // Non-finite values emit no triple: the shapes admit absence
+                // (`sh:minCount 0`), so omission is not a rejection path.
                 if n.is_finite() {
                     emit_f64(&mut triples, "stale_after", n);
                 }
@@ -492,6 +494,9 @@ pub fn project_memory_payload_to_turtle(payload: &MemoryPayload) -> String {
         // is omitted so W3C SHACL minCount rejects it; the legacy has_source
         // check rejects it too. Non-empty object sources are preserved as their
         // JSON representation (real provenance) rather than a placeholder.
+        // `has_source` is a function of `metadata.source` alone, so when the
+        // key is absent it is always false: there is no separate structured
+        // fallback to project.
         if let Some(src_val) = meta.get("source") {
             if let Some(s) = src_val.as_str().filter(|s| !s.trim().is_empty()) {
                 emit_str(&mut triples, "source", s);
@@ -1453,9 +1458,20 @@ mod tests {
             "null source must be omitted: {ttl}"
         );
         let v = validate_memory(&payload);
+        // Legacy provenance keeps the supply-vs-fix distinction: a present but
+        // unusable source says "must be non-blank".
         assert!(
-            v.iter().any(|vi| vi.field == "metadata.source"),
-            "a null source must be rejected: {:?}",
+            v.iter().any(|vi| vi.field == "metadata.source"
+                && vi.why == "source must be non-blank for a rule"),
+            "the legacy non-blank message must survive: {:?}",
+            v
+        );
+        // The W3C minCount message also fires because the unusable value is
+        // omitted from the projection; it does not replace the legacy message.
+        assert!(
+            v.iter().any(|vi| vi.field == "metadata.source"
+                && vi.why.contains("source is required for a rule")),
+            "the W3C required message is expected for an omitted source: {:?}",
             v
         );
     }
@@ -1672,7 +1688,7 @@ ns:CriticalityShape a sh:NodeShape ;
     fn projection_does_not_fabricate_source_placeholder_for_unusable_source() {
         // #707 D-P2-1: present-but-unusable provenance must not be projected as
         // the fabricated "structured-source" placeholder; W3C SHACL must reject.
-        let blank = MemoryPayload {
+        let base = MemoryPayload {
             content: "r".to_string(),
             user_id: "u".to_string(),
             memory_type: "rule".to_string(),
@@ -1681,29 +1697,50 @@ ns:CriticalityShape a sh:NodeShape ;
             location_lines: "".to_string(),
             metadata: json!({"source": "   "}),
         };
-        let ttl = project_memory_payload_to_turtle(&blank);
-        assert!(
-            !ttl.contains("structured-source"),
-            "fabricated placeholder must not be emitted: {ttl}"
-        );
-        assert!(
-            !ttl.contains("ns:source"),
-            "unusable source must be omitted: {ttl}"
-        );
-        let v = validate_memory(&blank);
-        assert!(
-            v.iter().any(|x| x.field == "metadata.source"),
-            "blank source must be rejected: {v:?}"
-        );
+        // Every unusable shape: blank string, null, number, bool, array, empty
+        // object. Omission by fall-through must be pinned for each.
+        for unusable in [
+            json!("   "),
+            json!(null),
+            json!(42),
+            json!(true),
+            json!(["a"]),
+            json!({}),
+        ] {
+            let payload = MemoryPayload {
+                metadata: json!({ "source": unusable }),
+                ..base.clone()
+            };
+            let ttl = project_memory_payload_to_turtle(&payload);
+            assert!(
+                !ttl.contains("structured-source"),
+                "fabricated placeholder must not be emitted for {unusable}: {ttl}"
+            );
+            assert!(
+                !ttl.contains("ns:source"),
+                "unusable source {unusable} must be omitted: {ttl}"
+            );
+            let v = validate_memory(&payload);
+            assert!(
+                v.iter().any(|x| x.field == "metadata.source"),
+                "unusable source {unusable} must be rejected: {v:?}"
+            );
+        }
 
         let missing = MemoryPayload {
             metadata: json!({"enforcement": "ENFORCED"}),
-            ..blank.clone()
+            ..base
         };
         let ttl_missing = project_memory_payload_to_turtle(&missing);
         assert!(
             !ttl_missing.contains("structured-source"),
             "missing source must not fabricate placeholder: {ttl_missing}"
+        );
+        // `has_source` reads only `metadata.source`, so the removed fallback
+        // branch was unreachable when the key is absent.
+        assert!(
+            !ttl_missing.contains("ns:source"),
+            "missing source must not project ns:source: {ttl_missing}"
         );
         let v_missing = validate_memory(&missing);
         assert!(
@@ -1785,10 +1822,12 @@ ns:CriticalityShape a sh:NodeShape ;
     }
 
     #[test]
-    fn finite_f64_stale_after_is_rejected_by_w3c_shape() {
-        // Projection preserves finite f64 as xsd:decimal, but the shipped
-        // StaleAfterPropertyShape only admits xsd:string or xsd:integer, so the
-        // value must fail validation (fail closed), not pass silently.
+    fn finite_f64_stale_after_is_rejected_not_dropped() {
+        // The honest claim: a finite f64 is projected as xsd:decimal so the
+        // stale_after validator rejects it, instead of silently dropping it.
+        // The rejection comes from the provenance parser (integer epoch or
+        // RFC3339 only), not from StaleAfterPropertyShape, which is not
+        // attached to any targeted node shape in the shipped shapes graph.
         let payload = MemoryPayload {
             content: "f".to_string(),
             user_id: "u".to_string(),
@@ -1805,9 +1844,63 @@ ns:CriticalityShape a sh:NodeShape ;
         );
         let v = validate_memory(&payload);
         assert!(
-            v.iter().any(|x| x.field.ends_with("stale_after")),
-            "xsd:decimal stale_after must be rejected by the string/integer shape: {v:?}"
+            v.iter().any(|x| x.field == "stale_after"
+                && x.why
+                    == "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch"),
+            "the exact provenance rejection message must fire: {v:?}"
         );
+    }
+
+    #[test]
+    fn stale_after_projection_matrix_is_explicit() {
+        // R4: every JSON arm is pinned: projected arms emit one typed triple,
+        // fall-through arms omit it. Omission is only safe for malformed values
+        // because the provenance validator still rejects them.
+        let payload = |value: serde_json::Value| MemoryPayload {
+            content: "f".to_string(),
+            user_id: "u".to_string(),
+            memory_type: "fact".to_string(),
+            agent_name: None,
+            location: "".to_string(),
+            location_lines: "".to_string(),
+            metadata: json!({ "stale_after": value }),
+        };
+        for (value, expected) in [
+            (json!("2026-01-01T00:00:00Z"), "\"2026-01-01T00:00:00Z\""),
+            (json!("1767225600"), "\"1767225600\""),
+            (json!(-5), "\"-5\"^^xsd:integer"),
+            (json!(42), "\"42\"^^xsd:integer"),
+            (json!(1.5), "\"1.5\"^^xsd:decimal"),
+        ] {
+            let ttl = project_memory_payload_to_turtle(&payload(value.clone()));
+            assert!(
+                ttl.contains(&format!("ns:stale_after {expected}")),
+                "{value} must project as {expected}: {ttl}"
+            );
+        }
+        for value in [json!(null), json!(true), json!(["a"]), json!({"k": "v"})] {
+            let p = payload(value.clone());
+            let ttl = project_memory_payload_to_turtle(&p);
+            assert!(
+                !ttl.contains("ns:stale_after"),
+                "{value} must be omitted from projection: {ttl}"
+            );
+            let v = validate_memory(&p);
+            if value.is_null() {
+                // Null means absent, and the shapes admit absence.
+                assert!(
+                    !v.iter().any(|x| x.field == "stale_after"),
+                    "null stale_after is absent, not a violation: {v:?}"
+                );
+            } else {
+                assert!(
+                    v.iter().any(|x| x.field == "stale_after"
+                        && x.why
+                            == "stale_after must be an RFC3339 timestamp or a non-negative Unix epoch"),
+                    "malformed {value} must still be rejected: {v:?}"
+                );
+            }
+        }
     }
 
     #[test]

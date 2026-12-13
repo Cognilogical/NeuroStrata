@@ -122,9 +122,15 @@ impl DomainVocabulary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VocabularySelectionError {
     UnknownDomain(String),
-    BudgetExhausted { visited: usize, max_nodes: usize },
+    BudgetExhausted {
+        visited: usize,
+        max_nodes: usize,
+    },
     EmptyVocabulary(String),
+    // Part of the public error surface; producers live outside this binary.
+    #[allow(dead_code)]
     MalformedIri(String),
+    #[allow(dead_code)]
     UnknownDatatype(String),
 }
 
@@ -888,6 +894,7 @@ impl OntologyIndex {
     }
 
     /// Get all broader concepts (ancestors) for a concept, excluding the concept itself.
+    #[allow(dead_code)] // Exercised by unit tests; part of the query surface.
     pub fn concept_broader_of(&self, slug: &str) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         let mut queue = VecDeque::new();
@@ -912,6 +919,7 @@ impl OntologyIndex {
     }
 
     /// Get all narrower concepts (descendants) for a concept, excluding the concept itself.
+    #[allow(dead_code)] // Exercised by unit tests; part of the query surface.
     pub fn concept_narrower_of(&self, slug: &str) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         let mut queue = VecDeque::new();
@@ -1515,11 +1523,8 @@ impl OntologyIndex {
         let memory_type = payload.memory_type.clone();
         for shape in &self.shacl_shapes {
             // Match shape to memory_type via targetClass (ns:Rule, ns:Procedure, ns:Task, etc.)
-            let shape_match = shape.target_class.as_deref().map_or(false, |tc| {
-                let tail = tc
-                    .rsplit(|c| c == '/' || c == '#' || c == ':')
-                    .next()
-                    .unwrap_or(tc);
+            let shape_match = shape.target_class.as_deref().is_some_and(|tc| {
+                let tail = tc.rsplit(['/', '#', ':']).next().unwrap_or(tc);
                 memory_type == tail || memory_type.eq_ignore_ascii_case(tail)
             });
 
@@ -1530,7 +1535,7 @@ impl OntologyIndex {
             if shape
                 .target_class
                 .as_deref()
-                .map_or(false, |tc| tc.ends_with("Memory"))
+                .is_some_and(|tc| tc.ends_with("Memory"))
                 || shape_match
             {
                 for (path, _) in &shape.property_constraints {
@@ -1856,7 +1861,7 @@ fn parse_retract_triples(retract: &[String]) -> Result<Vec<oxrdf::Triple>, Ontol
 
 fn triples_to_turtle(triples: &[oxrdf::Triple]) -> Result<String, OntologyPlanError> {
     let mut sorted = triples.to_vec();
-    sorted.sort_by(|a, b| nt_triple(a).cmp(&nt_triple(b)));
+    sorted.sort_by_key(nt_triple);
     sorted.dedup_by(|a, b| nt_triple(a) == nt_triple(b));
     let mut writer = oxttl::TurtleSerializer::new().for_writer(Vec::new());
     for t in &sorted {
@@ -1928,12 +1933,25 @@ fn certified_closure_with_limit(
             ReasoningProfile::OwlRl,
         )
         .map_err(|e| OntologyPlanError::Reasoning(e.to_string()))?;
-    if cert.truncated {
-        return Err(OntologyPlanError::Reasoning(
-            "OWL-RL materialization truncated: closure incomplete".to_string(),
-        ));
+    if let Some(err) = closure_truncation_error(&cert) {
+        return Err(err);
     }
     Ok(cert)
+}
+
+/// Fail-closed truncation guard for a certified closure.
+///
+/// The producer currently folds an exhausted audit-work budget into
+/// `truncated`, but both explicit flags are checked so a future split of the
+/// signals cannot silently fail open.
+fn closure_truncation_error(cert: &MaterializationCertificate) -> Option<OntologyPlanError> {
+    if cert.truncated || cert.audit_work_budget_exhausted {
+        Some(OntologyPlanError::Reasoning(
+            "OWL-RL materialization truncated: closure incomplete".to_string(),
+        ))
+    } else {
+        None
+    }
 }
 
 fn shacl_summaries(
@@ -1957,9 +1975,9 @@ fn shacl_summaries(
     Ok((report.conforms, violations))
 }
 
-fn subject_iri(s: &oxrdf::Subject) -> Option<String> {
+fn subject_iri(s: &oxrdf::NamedOrBlankNode) -> Option<String> {
     match s {
-        oxrdf::Subject::NamedNode(n) => Some(n.as_str().to_string()),
+        oxrdf::NamedOrBlankNode::NamedNode(n) => Some(n.as_str().to_string()),
         _ => None,
     }
 }
@@ -2293,32 +2311,44 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn cert_with_flags(
+        truncated: bool,
+        audit_work_budget_exhausted: bool,
+    ) -> MaterializationCertificate {
+        MaterializationCertificate {
+            inferred_triples: Vec::new(),
+            certificate: crate::rdf::reasoning::DerivationCertificate::default(),
+            inference_graph: String::new(),
+            inferred_nquads: Vec::new(),
+            rdf_star_annotations: Vec::new(),
+            truncated,
+            audit_work_budget_exhausted,
+        }
+    }
+
     #[test]
-    fn certified_closure_rejects_explicit_truncation_flag() {
-        // #718 P1-1 residual: consumer must fail closed on cert.truncated, not
-        // only on preflight cap errors.
-        let base = vec![
-            oxrdf::Triple::new(
-                oxrdf::NamedNode::new_unchecked("http://ex.org/A"),
-                oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
-                oxrdf::NamedNode::new_unchecked("http://ex.org/B"),
-            ),
-            oxrdf::Triple::new(
-                oxrdf::NamedNode::new_unchecked("http://ex.org/B"),
-                oxrdf::NamedNode::new_unchecked("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
-                oxrdf::NamedNode::new_unchecked("http://ex.org/C"),
-            ),
-        ];
-        // max_inferred_triples=0 forces truncation when any inference exists.
-        let err = certified_closure_with_limit(&base, "test/ns", 0).unwrap_err();
-        match err {
-            OntologyPlanError::Reasoning(msg) => {
-                assert!(
-                    msg.contains("truncated") || msg.contains("inferred triple count"),
-                    "must fail closed on truncation/cap: {msg}"
-                )
-            }
-            other => panic!("expected fail-closed truncation/cap rejection, got {other:?}"),
+    fn truncation_guard_fails_closed_on_each_explicit_flag() {
+        // #718 P1-1 residual: the guard must key on the explicit certificate
+        // flags, not on the inferred-cap error path. Each flag is driven alone
+        // and the exact consumer message is asserted.
+        const EXACT: &str = "OWL-RL materialization truncated: closure incomplete";
+
+        match closure_truncation_error(&cert_with_flags(true, false)) {
+            Some(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
+            other => panic!("truncated=true must fail closed, got {other:?}"),
+        }
+        match closure_truncation_error(&cert_with_flags(false, true)) {
+            Some(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
+            other => panic!("audit_work_budget_exhausted=true must fail closed, got {other:?}"),
+        }
+        assert!(
+            closure_truncation_error(&cert_with_flags(false, false)).is_none(),
+            "a complete closure must pass the guard"
+        );
+        // Dual flag: still exactly one Reasoning error.
+        match closure_truncation_error(&cert_with_flags(true, true)) {
+            Some(OntologyPlanError::Reasoning(msg)) => assert_eq!(msg, EXACT),
+            other => panic!("dual flag must fail closed, got {other:?}"),
         }
     }
 
@@ -3320,15 +3350,11 @@ ns:CustomRuleDomainShape a sh:NodeShape ;
             .collect();
         // distinct same-field+different-why retained (AND-merge, not OR-collapse)
         assert!(
-            domain_reasons
-                .iter()
-                .any(|w| *w == "custom domain required"),
+            domain_reasons.contains(&"custom domain required"),
             "first reason missing: {domain_reasons:?}"
         );
         assert!(
-            domain_reasons
-                .iter()
-                .any(|w| *w == "custom domain required (second)"),
+            domain_reasons.contains(&"custom domain required (second)"),
             "second distinct reason missing: {domain_reasons:?}"
         );
         // no exact duplicate (same field+same why) doubled
