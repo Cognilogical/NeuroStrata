@@ -281,7 +281,7 @@ fn materialize(
         .map_err(|e| anyhow::anyhow!("certified materialization failed: {e}"))?;
     if certified.truncated {
         bail!(
-            "certified materialization incomplete: post-pass budget exhausted (inferred {} triples, profile {})",
+            "certified materialization incomplete: inferred budget exhausted (inferred {} triples, profile {})",
             certified.inferred_triples.len(),
             profile.as_str()
         );
@@ -866,7 +866,7 @@ mod tests {
         .unwrap_err();
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("incomplete") && msg.contains("post-pass budget exhausted"),
+            msg.contains("incomplete") && msg.contains("inferred budget exhausted"),
             "competency must bail on truncated closure before query eval: {msg}"
         );
         // Discriminator: error is the materialization bail, not query execution.

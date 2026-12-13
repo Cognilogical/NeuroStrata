@@ -767,9 +767,10 @@ pub struct MaterializationCertificate {
     /// `<< s p o >> ns:derivedByRule "rule" .` and
     /// `<< s p o >> ns:certificateHash "sha256" .`
     pub rdf_star_annotations: Vec<String>,
-    /// True when a bounded post-pass stopped early because the inferred budget
-    /// was exhausted. The returned triples are in-budget and certified, but the
-    /// closure is incomplete and must not be presented as a full closure.
+    /// True when a bounded materialization phase stopped early because the
+    /// inferred budget was exhausted. The returned triples are in-budget and
+    /// certified, but the closure is incomplete and must not be presented as a
+    /// full closure.
     pub truncated: bool,
 }
 
@@ -1002,6 +1003,38 @@ impl AuditGraph {
             by_pred,
             by_subject,
             base_nts,
+        }
+    }
+
+    /// Append one triple to the incremental graph (indexes updated in O(1)).
+    fn push_triple(&mut self, t: oxrdf::Triple) {
+        let i = self.all.len();
+        self.by_pred
+            .entry(t.predicate.as_str().to_string())
+            .or_default()
+            .push(i);
+        self.by_subject
+            .entry(t.subject.clone())
+            .or_default()
+            .push(i);
+        self.all.push(t);
+    }
+
+    /// Remove the last triple appended by `push_triple`. Panics on empty graph.
+    fn pop_triple(&mut self) {
+        let Some(t) = self.all.pop() else {
+            return;
+        };
+        let i = self.all.len();
+        if let Some(v) = self.by_pred.get_mut(t.predicate.as_str()) {
+            if v.last() == Some(&i) {
+                v.pop();
+            }
+        }
+        if let Some(v) = self.by_subject.get_mut(&t.subject) {
+            if v.last() == Some(&i) {
+                v.pop();
+            }
         }
     }
 
@@ -3539,6 +3572,7 @@ impl ReasoningAdapter {
             .collect();
         inferred.sort_by_key(nt_triple);
         inferred.dedup();
+        let mut truncated = main_phase_truncated;
         if main_phase_truncated {
             // #718/#746: truncate to a deterministic, proof-closed in-budget prefix
             // (fail-closed) instead of erroring. A blind prefix can include triples
@@ -3548,23 +3582,39 @@ impl ReasoningAdapter {
             let mut kept: Vec<oxrdf::Triple> = Vec::with_capacity(max_inferred_triples);
             let mut kept_set: HashSet<String> = HashSet::new();
             let mut pending: Vec<oxrdf::Triple> = inferred;
+            // Incremental graph holds base + kept; candidates are pushed/popped so
+            // we never rebuild indexes per candidate (P1 #746 / neurostrata-5a5g).
+            let mut audit_graph =
+                AuditGraph::new_with_base(base_triples.to_vec(), base_triples.to_vec());
+            // Bounded work guarantees prompt termination on adversarial/large
+            // over-budget closures while preserving a deterministic proof-closed
+            // prefix. When the budget is exhausted we stop selecting and mark the
+            // result truncated (fail-closed).
+            let mut audit_work: usize = 0;
+            let max_audit_work: usize = max_inferred_triples.saturating_mul(256).max(4096);
+            let mut work_budget_exhausted = false;
             let mut progress = true;
-            while progress && kept.len() < max_inferred_triples {
+            while progress && kept.len() < max_inferred_triples && !work_budget_exhausted {
                 progress = false;
                 let mut next_pending: Vec<oxrdf::Triple> = Vec::new();
-                for t in pending {
-                    if kept.len() >= max_inferred_triples {
+                for t in std::mem::take(&mut pending) {
+                    if kept.len() >= max_inferred_triples || work_budget_exhausted {
                         break;
                     }
                     let nt = nt_triple(&t);
                     if kept_set.contains(&nt) {
                         continue;
                     }
-                    let mut audit_triples = base_triples.to_vec();
-                    audit_triples.extend(kept.iter().cloned());
-                    audit_triples.push(t.clone());
-                    let g = AuditGraph::new_with_base(audit_triples, base_triples.to_vec());
-                    if audit_step(&g, &t).is_some() {
+                    audit_work = audit_work.saturating_add(1);
+                    if audit_work > max_audit_work {
+                        work_budget_exhausted = true;
+                        break;
+                    }
+                    audit_graph.push_triple(t.clone());
+                    let certifiable = audit_step(&audit_graph, &t).is_some();
+                    audit_graph.pop_triple();
+                    if certifiable {
+                        audit_graph.push_triple(t.clone());
                         kept_set.insert(nt);
                         kept.push(t);
                         progress = true;
@@ -3572,7 +3622,12 @@ impl ReasoningAdapter {
                         next_pending.push(t);
                     }
                 }
-                pending = next_pending;
+                if !work_budget_exhausted {
+                    pending = next_pending;
+                }
+            }
+            if work_budget_exhausted {
+                truncated = true;
             }
             inferred = kept;
         }
@@ -3581,7 +3636,6 @@ impl ReasoningAdapter {
         // emit these entailments, so inject the missing conclusions at a fixed
         // point and let the audit certify them. The RDFS profile excludes every
         // OWL-only rule, so the post-pass runs for OWL RL only.
-        let mut truncated = main_phase_truncated;
         // Skip post-pass when main phase already truncated: prefix is bounded and
         // proof-closed; post-pass would add non-prefix work.
         if !truncated && profile == ReasoningProfile::OwlRl {
@@ -6527,5 +6581,51 @@ mod tests {
         // Persisted certificate must verify independently.
         verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base)
             .expect("persisted cert must verify for 130-member oneOf");
+    }
+
+    #[test]
+    fn bounded_work_large_over_budget_closure_terminates_promptly_with_proof_closed_prefix() {
+        // P1 #746 / neurostrata-5a5g: a transitive chain yields O(n^2) inferred
+        // triples. With a small cap the main closure is over budget and the
+        // greedy prefix selector must not rebuild audit indexes per candidate.
+        // This synthetic case must terminate promptly and return a deterministic,
+        // proof-closed truncated prefix.
+        let n: usize = 120;
+        let p = oxrdf::NamedNode::new_unchecked("http://ex.org/p");
+        let rdf_type =
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+        let owl_trans =
+            oxrdf::NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#TransitiveProperty");
+        let mut base: Vec<oxrdf::Triple> = Vec::with_capacity(n + 1);
+        base.push(oxrdf::Triple::new(p.clone(), rdf_type, owl_trans));
+        for i in 0..n {
+            base.push(oxrdf::Triple::new(
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/n{i}")),
+                p.clone(),
+                oxrdf::NamedNode::new_unchecked(format!("http://ex.org/n{}", i + 1)),
+            ));
+        }
+        let adapter = ReasoningAdapter::new();
+        let start = std::time::Instant::now();
+        let out = adapter
+            .materialize_owl2_rl_with_proofs(&base, "urn:test:bounded", 32, ReasoningProfile::OwlRl)
+            .expect("over-budget closure must return certified truncated prefix");
+        let elapsed = start.elapsed();
+        assert!(out.truncated, "over-budget closure must be truncated");
+        assert!(
+            out.inferred_triples.len() <= 32,
+            "prefix must respect cap: {}",
+            out.inferred_triples.len()
+        );
+        assert!(
+            !out.certificate.steps.is_empty(),
+            "expected some certifiable prefix triples"
+        );
+        verify_persisted_certificate(&out.certificate, &out.inferred_triples, &base)
+            .expect("truncated prefix must be proof-closed");
+        assert!(
+            elapsed.as_secs() < 10,
+            "bounded work must terminate promptly, took {elapsed:?}"
+        );
     }
 }
