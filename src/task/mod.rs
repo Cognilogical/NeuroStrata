@@ -8225,13 +8225,27 @@ pub async fn handle_task_update(
         // A same-status note (or a plain progress note) is history, not a
         // transition: this is where the Breath prompt lands (section 6.5).
         _ if note.is_some() || rename_note.is_some() => {
-            let mut hist_ctx = ctx.clone();
-            if note.is_none() {
-                hist_ctx.reason = rename_note.clone().unwrap_or_default();
+            // A note and a rename are two separate facts: record each, so the
+            // rename stays recoverable beside the caller's note instead of
+            // being dropped when both arrive together.
+            for reason in [note.clone(), rename_note.clone()].into_iter().flatten() {
+                let mut hist_ctx = ctx.clone();
+                hist_ctx.reason = reason;
+                task = annotate(&task, &hist_ctx);
             }
-            task = annotate(&task, &hist_ctx);
         }
         _ => {}
+    }
+
+    // A rename that rides a status transition is still history: `apply`
+    // records only the caller's note (or none), so annotate the rename fact
+    // beside it rather than losing it from Working Memory.
+    if transition.is_some() {
+        if let Some(reason) = rename_note.clone() {
+            let mut hist_ctx = ctx.clone();
+            hist_ctx.reason = reason;
+            task = annotate(&task, &hist_ctx);
+        }
     }
 
     // content IS the title (section 1.1), and the vector is the embedded
@@ -18004,6 +18018,118 @@ exit 0
                     .contains("Fix LadybugDB"),
             "history keeps both titles: {:?}",
             history[0]["note"]
+        );
+    }
+
+    #[tokio::test]
+    async fn task_update_with_a_note_and_a_rename_keeps_both_in_history() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "old title", 2).await;
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "session_id": "ses_a",
+                "title": "new title",
+                "note": "progress: half done",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        let _parsed: Value = serde_json::from_str(&reply).expect("json reply");
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let history = payload.metadata["task"]["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2, "one entry per fact: {history:?}");
+        let notes: Vec<&str> = history.iter().filter_map(|e| e["note"].as_str()).collect();
+        assert_eq!(
+            notes,
+            vec!["progress: half done", "renamed: 'old title' -> 'new title'"],
+            "the caller's note is first, the rename follows"
+        );
+        assert_eq!(
+            latest_task_note(&payload).as_deref(),
+            Some("progress: half done"),
+            "the automatic rename note never shadows the caller's note"
+        );
+    }
+
+    /// A rename that rides a status transition is history too: the transition
+    /// entry keeps the caller's note, and the rename is annotated beside it.
+    #[tokio::test]
+    async fn task_update_with_a_note_a_rename_and_a_transition_keeps_every_fact() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "old title", 2).await;
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "title": "new title",
+                "status": "blocked",
+                "note": "waiting on review",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        assert_eq!(payload.metadata["task"]["status"], "blocked");
+        let history = payload.metadata["task"]["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2, "one entry per fact: {history:?}");
+        assert_eq!(history[0]["from"], "open");
+        assert_eq!(history[0]["to"], "blocked");
+        assert_eq!(history[0]["note"], "waiting on review");
+        assert_eq!(history[1]["from"], "blocked");
+        assert_eq!(history[1]["to"], "blocked");
+        assert_eq!(
+            history[1]["note"], "renamed: 'old title' -> 'new title'",
+            "the rename survives the transition arm"
+        );
+        assert_eq!(
+            latest_task_note(&payload).as_deref(),
+            Some("waiting on review"),
+            "the caller's note is what the task still reports"
+        );
+    }
+
+    /// The same transition without a caller's note still records the rename:
+    /// the transition entry carries an empty note and the rename follows.
+    #[tokio::test]
+    async fn task_update_with_a_rename_and_a_transition_without_a_note_records_the_rename() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "old title", 2).await;
+
+        let reply = handle_task_update(
+            json!({
+                "namespace": "MyProj",
+                "id": id,
+                "title": "new title",
+                "status": "in_progress",
+            }),
+            emb(),
+            store.clone(),
+        )
+        .await;
+        assert!(!reply.starts_with("ERROR"), "{reply}");
+
+        let (_, payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+        let history = payload.metadata["task"]["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2, "one entry per fact: {history:?}");
+        assert_eq!(history[0]["from"], "open");
+        assert_eq!(history[0]["to"], "in_progress");
+        assert_eq!(history[0]["note"], "", "no caller note was supplied");
+        assert_eq!(
+            history[1]["note"], "renamed: 'old title' -> 'new title'",
+            "the rename is not dropped when it is the only note"
+        );
+        assert_eq!(
+            latest_task_note(&payload),
+            None,
+            "a rename is automatic, not a caller note"
         );
     }
 
