@@ -5074,12 +5074,31 @@ pub async fn build_task_graph_context(
     vector: &[f32],
     payload: &MemoryPayload,
 ) -> (Value, String) {
+    build_task_graph_context_with_delivery(store, namespace, task_id, vector, payload, None).await
+}
+
+/// As [`build_task_graph_context`], but rules the session already holds do not
+/// consume the reply budget. Otherwise a rule deferred by the cap is deferred
+/// again on every later call: the earlier rules still use the whole budget
+/// before `leave_out_delivered` can take them out (#746 review finding 1).
+pub async fn build_task_graph_context_with_delivery(
+    store: &Arc<dyn VectorStore>,
+    namespace: &str,
+    task_id: &str,
+    vector: &[f32],
+    payload: &MemoryPayload,
+    delivered_scope: Option<(
+        &crate::context::delivered::DeliveredLedger,
+        &crate::context::delivered::SessionScope,
+    )>,
+) -> (Value, String) {
     let golden_rules = collect_golden_rules(store, namespace, None).await;
     let mut golden_json = Vec::new();
     let mut golden_lines: Vec<String> = Vec::new();
     let mut golden_snippet_len = 240usize;
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut golden_bytes: usize = 0;
+    let mut shown_fresh: usize = 0;
 
     for r in &golden_rules {
         // Whole, not a snippet: a session is sent a rule once, so a cut copy
@@ -5087,15 +5106,25 @@ pub async fn build_task_graph_context(
         let presented =
             crate::rdf::provenance::decorate_content(&r.payload.content, &r.payload.metadata);
         let rule_bytes = presented.as_bytes().len();
-        let first = golden_json.is_empty();
-        if !first && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES {
+        let held = delivered_scope.is_some_and(|(ledger, scope)| {
+            ledger.is_delivered(
+                scope,
+                &crate::context::delivered::delivery_key(&r.id, &presented),
+            )
+        });
+        if !held
+            && shown_fresh > 0
+            && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES
+        {
             // Defer whole rule: exclude from this call's hit set (no partial leak)
             // but do NOT record delivery keys so a later call can send it whole.
             seen_ids.insert(r.id.clone());
             continue;
         }
-        // Fail-open: one oversized first rule is still shown whole.
-        golden_bytes = golden_bytes.saturating_add(rule_bytes);
+        if !held {
+            golden_bytes = golden_bytes.saturating_add(rule_bytes);
+            shown_fresh += 1;
+        }
         seen_ids.insert(r.id.clone());
         let mut entry = json!({
             "id": r.id,
@@ -6636,8 +6665,15 @@ pub async fn task_create_with_delivery(
     {
         Ok((id, mut payload)) => {
             let vector = emb.embed(&payload.content).await.unwrap_or_default();
-            let (mut hits_json, subagent_prompt) =
-                build_task_graph_context(&store, &namespace, &id, &vector, &payload).await;
+            let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery(
+                &store,
+                &namespace,
+                &id,
+                &vector,
+                &payload,
+                reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+            )
+            .await;
             // Re-read the freshest row under the task claim lock so a
             // concurrent create/update cannot be overwritten mid-context-build.
             let claim_mutex = claim_lock(&id);
@@ -7834,8 +7870,15 @@ pub async fn task_claim_with_delivery(
     // BEFORE the single save, while _claim_guard is still held, so a
     // concurrent claim cannot observe a row without the injection.
 
-    let (mut hits_json, subagent_prompt) =
-        build_task_graph_context(&store, &namespace, &id, &vector, &task.payload).await;
+    let (mut hits_json, subagent_prompt) = build_task_graph_context_with_delivery(
+        &store,
+        &namespace,
+        &id,
+        &vector,
+        &task.payload,
+        reply_scope.as_ref().map(|rc| (delivered, &rc.scope)),
+    )
+    .await;
     {
         let obj = task_obj_mut(&mut task.payload);
         obj.insert(
@@ -31182,6 +31225,105 @@ exit 0
                 "only shown rules marked delivered; id={id}"
             );
         }
+    }
+
+    /// Review #746 finding 1: a rule deferred by the reply budget must arrive
+    /// whole on a later call once the rules ahead of it are already held by
+    /// the session. Counting their bytes against the cap starves it forever.
+    #[tokio::test]
+    async fn deferred_golden_rule_arrives_whole_once_earlier_rules_are_delivered() {
+        use crate::context::delivered::{delivery_key, DeliveredLedger, EpochStart, SessionScope};
+        let store = temp_store().await;
+        store.init("probe").await.expect("init probe");
+        let big = "D".repeat(3000);
+        for (id, n) in [("gr-a", 1u8), ("gr-b", 2u8), ("gr-c", 3u8)] {
+            store
+                .upsert(
+                    "probe",
+                    id,
+                    vec![0.1f32; 4],
+                    MemoryPayload {
+                        content: format!("{n}:{big}"),
+                        user_id: "owner".to_string(),
+                        memory_type: "rule".to_string(),
+                        agent_name: None,
+                        location: String::new(),
+                        location_lines: String::new(),
+                        metadata: json!({"pinned": true, "access_count": 0}),
+                    },
+                )
+                .await
+                .expect("seed golden rule");
+        }
+        let payload = MemoryPayload {
+            content: "implement feature".to_string(),
+            user_id: "owner".to_string(),
+            memory_type: "task".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: json!({}),
+        };
+        let shown_ids = |ctx: &Value| -> Vec<String> {
+            ctx["golden_rules"]
+                .as_array()
+                .expect("golden_rules array")
+                .iter()
+                .filter_map(|g| g["id"].as_str().map(str::to_owned))
+                .collect()
+        };
+
+        let (first, _) = build_task_graph_context_with_delivery(
+            &store,
+            "probe",
+            "task-1",
+            &[0.1f32; 4],
+            &payload,
+            None,
+        )
+        .await;
+        let first_ids = shown_ids(&first);
+        assert!(
+            !first_ids.contains(&"gr-c".to_string()),
+            "gr-c must be deferred first: {first_ids:?}"
+        );
+
+        let ledger = DeliveredLedger::default();
+        let scope = SessionScope::new("probe", "s1", None);
+        ledger.begin_session_epoch(&scope, EpochStart::Startup);
+        let keys: Vec<String> = first["golden_rules"]
+            .as_array()
+            .expect("golden_rules array")
+            .iter()
+            .map(|g| delivery_key(g["id"].as_str().unwrap(), g["snippet"].as_str().unwrap()))
+            .collect();
+        ledger.record(&scope, Some(ledger.epoch(&scope)), Some("r1"), false, &keys);
+
+        let (second, _) = build_task_graph_context_with_delivery(
+            &store,
+            "probe",
+            "task-1",
+            &[0.1f32; 4],
+            &payload,
+            Some((&ledger, &scope)),
+        )
+        .await;
+        let second_ids = shown_ids(&second);
+        assert!(
+            second_ids.contains(&"gr-c".to_string()),
+            "gr-c must get its turn: {second_ids:?}"
+        );
+        let whole = second["golden_rules"]
+            .as_array()
+            .expect("golden_rules array")
+            .iter()
+            .find(|g| g["id"].as_str() == Some("gr-c"))
+            .expect("gr-c row");
+        assert_eq!(
+            whole["snippet"].as_str().unwrap(),
+            format!("3:{big}"),
+            "whole rule, not a cut"
+        );
     }
 
     // Task 13 P1-4: no edges -> no action; with edge -> T_SEED_EXPAND; ids do
