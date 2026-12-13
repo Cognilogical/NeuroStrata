@@ -241,11 +241,36 @@ fn rows_by_id<'a>(
     Ok(rows)
 }
 
+/// The stored id a qualified id reads from when no row carries that id itself:
+/// `LadybugStore::resolve_legacy_alias` for a caller already inside a turn.
+/// `legacy_alias_in_conn` is the writer's form and refuses protected rows,
+/// which a read must still find.
+fn legacy_alias_for_read(conn: &Connection, namespace: &str, id: &str) -> Result<Option<String>> {
+    if let Some((scoped_namespace, generation, _)) = split_scoped_id(id) {
+        if scoped_namespace == namespace && generation_is_closed(conn, namespace, generation)? {
+            return Ok(None);
+        }
+    }
+    let canonical_id =
+        crate::parser::ingest::qualified_id(namespace, logical_path_in_namespace(id, namespace));
+    if legacy_alias_exists(conn, &canonical_id)? {
+        let query = format!(
+            "MATCH (a:LegacyIdAlias {{canonical_id: '{}'}}) RETURN a.id",
+            escape_ladybug_string(&canonical_id)
+        );
+        if let Some(row) = conn.query(&query)?.next() {
+            return Ok(Some(format!("{}", row.row_result()?[0])));
+        }
+    }
+    exact_prefixed_bare_row(conn, namespace, id)
+}
+
 /// Brings rows picked in an earlier store turn up to date: each gets its
 /// current payload, and a row that is gone is dropped. So is a row that
 /// `rejections` now turns away for a reason that did not hold when it was
 /// picked; a reason that already held then was waived by the stage that
-/// picked it.
+/// picked it. Only eligibility is judged again: score and evidence still say
+/// why the row was picked.
 fn recheck_rows<const N: usize>(
     conn: &Connection,
     namespace: &str,
@@ -260,7 +285,7 @@ fn recheck_rows<const N: usize>(
             Some(payload) => payload,
             // A lexical hit can carry the id a legacy row is known by.
             None => {
-                let Some(stored_id) = legacy_alias_in_conn(conn, namespace, &row.id)? else {
+                let Some(stored_id) = legacy_alias_for_read(conn, namespace, &row.id)? else {
                     continue;
                 };
                 let Some(payload) =
@@ -52303,9 +52328,10 @@ eurostrata\src\daemon.rs",
             let into_second = || u64::from(chrono::Utc::now().timestamp_subsec_millis());
             tokio::time::sleep(Duration::from_millis((1850 - into_second()) % 1000)).await;
             let (found, _) = search_with_a_write_behind_it(&store, 2, move |conn| {
-                std::thread::sleep(Duration::from_millis(
-                    1000 - u64::from(chrono::Utc::now().timestamp_subsec_millis()),
-                ));
+                // Capped below the read budget, for a machine so slow that the
+                // second already rolled over.
+                let left = 1000 - u64::from(chrono::Utc::now().timestamp_subsec_millis());
+                std::thread::sleep(Duration::from_millis(left.min(160)));
                 conn.query(&format!(
                     "MATCH (m:Memory {{id: 'seed'}}) SET m.metadata = '{{\"valid_to\": {}}}'",
                     chrono::Utc::now().timestamp()
@@ -52346,6 +52372,35 @@ eurostrata\src\daemon.rs",
                 .await
                 .unwrap();
             assert_eq!(found_ids(&found), ["probe::1::src/a.rs"]);
+        }
+
+        /// A lexical hit can name a legacy row by its qualified id. Rechecking
+        /// must find that row as `get` does, also when it is private.
+        #[tokio::test]
+        async fn a_recheck_finds_a_private_row_through_its_legacy_alias() {
+            let (_dir, store) = searchable_store().await;
+            store
+                .write_with_deadline("seeding", |conn| {
+                    conn.query("CREATE (:Memory {id: 'src/a.rs', namespace: 'probe', content: 'current', user_id: 'owner', memory_type: 'fact', agent_name: '', location: '', location_lines: '', metadata: '{\"eligibility\": \"private\"}'})")?;
+                    conn.query("CREATE (:LegacyIdAlias {canonical_id: 'probe::src/a.rs', id: 'src/a.rs', namespace: 'probe'})")?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let picked = ["probe::src/a.rs", "probe::src/gone.rs", "gone"]
+                .map(|id| SearchResult {
+                    id: id.to_string(),
+                    score: 0.0,
+                    payload: search_row("fact", "stale", json!({})),
+                    evidence: None,
+                })
+                .to_vec();
+            let kept = store
+                .with_conn(move |conn| recheck_rows(conn, "probe", picked, |_, _| [false]))
+                .await
+                .unwrap();
+            assert_eq!(found_ids(&kept), ["probe::src/a.rs"]);
+            assert_eq!(kept[0].payload.content, "current");
         }
 
         /// The server checks access on the payload a search hands back, so the
