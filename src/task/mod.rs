@@ -1855,47 +1855,53 @@ pub async fn collect_golden_rules(
 }
 
 /// Numeric-aware id tie-break (e.g. `rule-2` < `rule-10`).
+/// Total order: numeric value first, then total-run length, then raw bytes.
 fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
-    let mut ai = a.as_bytes().iter().peekable();
-    let mut bi = b.as_bytes().iter().peekable();
-    loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
-            (Some(ac), Some(bc)) => {
-                if ac.is_ascii_digit() && bc.is_ascii_digit() {
-                    let mut an: u64 = 0;
-                    let mut bn: u64 = 0;
-                    while let Some(&d) = ai.peek() {
-                        if !d.is_ascii_digit() {
-                            break;
-                        }
-                        an = an.saturating_mul(10).saturating_add((d - b'0') as u64);
-                        ai.next();
-                    }
-                    while let Some(&d) = bi.peek() {
-                        if !d.is_ascii_digit() {
-                            break;
-                        }
-                        bn = bn.saturating_mul(10).saturating_add((d - b'0') as u64);
-                        bi.next();
-                    }
-                    match an.cmp(&bn) {
-                        std::cmp::Ordering::Equal => continue,
-                        other => return other,
-                    }
-                } else {
-                    ai.next();
-                    bi.next();
-                    match ac.cmp(&bc) {
-                        std::cmp::Ordering::Equal => continue,
-                        other => return other,
-                    }
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        let (ac, bc) = (ab[i], bb[j]);
+        if ac.is_ascii_digit() && bc.is_ascii_digit() {
+            let (i0, j0) = (i, j);
+            while i < ab.len() && ab[i] == b'0' {
+                i += 1;
+            }
+            while j < bb.len() && bb[j] == b'0' {
+                j += 1;
+            }
+            let (nz_i, nz_j) = (i, j);
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let (len_i, len_j) = (i - nz_i, j - nz_j);
+            match len_i
+                .cmp(&len_j)
+                .then_with(|| ab[nz_i..i].cmp(&bb[nz_j..j]))
+            {
+                std::cmp::Ordering::Equal => {}
+                other => return other,
+            }
+            // Numerically equal (e.g. 1 vs 01, or all-zeros runs): tie-break by
+            // total run length so distinct strings never compare Equal.
+            match (i - i0).cmp(&(j - j0)) {
+                std::cmp::Ordering::Equal => {}
+                other => return other,
+            }
+        } else {
+            match ac.cmp(&bc) {
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
                 }
+                other => return other,
             }
         }
     }
+    ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
 /// [`collect_golden_rules`] for a caller that must not take a failed read for
@@ -5169,11 +5175,11 @@ pub async fn build_task_graph_context_with_delivery(
             .unwrap_or_default()
             .to_owned();
         let rule_bytes = final_snippet.as_bytes().len();
+        let meta_key =
+            crate::context::delivered::delivery_key(&r.id, &metadata_fingerprint(&entry));
+        let snippet_key = crate::context::delivered::delivery_key(&r.id, &final_snippet);
         let held = delivered_scope.is_some_and(|(ledger, scope)| {
-            ledger.is_delivered(
-                scope,
-                &crate::context::delivered::delivery_key(&r.id, &final_snippet),
-            )
+            ledger.is_delivered(scope, &meta_key) || ledger.is_delivered(scope, &snippet_key)
         });
         if held {
             // Already delivered in this session/epoch: keep in prompt (subagent
@@ -5680,17 +5686,15 @@ fn leave_out_delivered(
     use crate::context::delivered::{delivery_key, plan_once, DeliveryItem};
     let field = |row: &Value, key: &str| row[key].as_str().unwrap_or_default().to_string();
     // The other two memory lists repeat rows of `items`.
+    // Compare on mode-independent metadata fingerprint so short->full mode
+    // switches do not look like content changes.
     let items: Vec<DeliveryItem> = ["golden_rules", "items"]
         .iter()
         .filter_map(|list| context[*list].as_array())
         .flatten()
         .map(|row| DeliveryItem {
             id: field(row, "id"),
-            content: if full_rows {
-                full_row_text(row)
-            } else {
-                short_row_text(row)
-            },
+            content: metadata_fingerprint(row),
         })
         .collect();
     let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
@@ -5701,11 +5705,13 @@ fn leave_out_delivered(
             rows.retain(|row| !held.contains(&field(row, "id").as_str()));
             for row in rows.iter() {
                 let id = field(row, "id");
-                // The text alone is what a file touch keys a memory on, so a
-                // rule sent whole here is not sent again there.
-                keys.push(delivery_key(&id, &field(row, "snippet")));
+                // Mode-independent fingerprint for metadata-change detection.
+                keys.push(delivery_key(&id, &metadata_fingerprint(row)));
+                // Record only keys for the form actually sent.
                 if full_rows {
-                    // A full row also delivers what a short row shows.
+                    keys.push(delivery_key(&id, &full_row_text(row)));
+                } else {
+                    keys.push(delivery_key(&id, &field(row, "snippet")));
                     keys.push(delivery_key(&id, &short_row_text(row)));
                 }
             }
@@ -5731,6 +5737,21 @@ fn leave_out_delivered(
 /// What a short row is keyed on: every field it shows.
 fn short_row_text(row: &Value) -> String {
     crate::did::canonicalize_json_value(&slim_row(row)).to_string()
+}
+
+/// Mode-independent fingerprint for metadata/content change detection.
+/// Ignores `access_count` (changes on every read) and mode shape.
+fn metadata_fingerprint(row: &Value) -> String {
+    let mut metadata = row["metadata"].clone();
+    if let Some(obj) = metadata.as_object_mut() {
+        obj.remove("access_count");
+    }
+    crate::did::canonicalize_json_value(&json!({
+        "content": row.get("content").and_then(|v| v.as_str()).unwrap_or_default(),
+        "snippet": row.get("snippet").and_then(|v| v.as_str()).unwrap_or_default(),
+        "metadata": metadata,
+    }))
+    .to_string()
 }
 
 /// What a full row is keyed on: the short row and its metadata, whatever the
@@ -6867,27 +6888,31 @@ pub async fn task_create_with_delivery(
                                         if existing.contains(&id) {
                                             continue;
                                         }
+                                        let meta_key = crate::context::delivered::delivery_key(
+                                            &id,
+                                            &metadata_fingerprint(row),
+                                        );
                                         let full_key = crate::context::delivered::delivery_key(
                                             &id,
                                             &full_row_text(row),
                                         );
-                                        let full_already = reply_scope.as_ref().is_some_and(|rc| {
-                                            delivered.is_delivered(&rc.scope, &full_key)
-                                        });
-                                        if full_already {
-                                            continue;
-                                        }
-                                        resend_ids.insert(id.clone());
-                                        k.push(crate::context::delivered::delivery_key(
+                                        let snippet_key = crate::context::delivered::delivery_key(
                                             &id,
                                             row.get("snippet")
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or_default(),
-                                        ));
-                                        k.push(crate::context::delivered::delivery_key(
-                                            &id,
-                                            &short_row_text(row),
-                                        ));
+                                        );
+                                        let already = reply_scope.as_ref().is_some_and(|rc| {
+                                            delivered.is_delivered(&rc.scope, &meta_key)
+                                                || delivered.is_delivered(&rc.scope, &full_key)
+                                                || delivered.is_delivered(&rc.scope, &snippet_key)
+                                        });
+                                        if already {
+                                            continue;
+                                        }
+                                        resend_ids.insert(id.clone());
+                                        // Record only keys for the form actually sent (full row).
+                                        k.push(meta_key);
                                         k.push(full_key);
                                     }
                                 } else {
@@ -8289,27 +8314,31 @@ pub async fn task_claim_with_delivery(
                                 if existing.contains(&id) {
                                     continue;
                                 }
+                                let meta_key = crate::context::delivered::delivery_key(
+                                    &id,
+                                    &metadata_fingerprint(row),
+                                );
                                 let full_key = crate::context::delivered::delivery_key(
                                     &id,
                                     &full_row_text(row),
                                 );
-                                let full_already = reply_scope
-                                    .as_ref()
-                                    .is_some_and(|rc| delivered.is_delivered(&rc.scope, &full_key));
-                                if full_already {
-                                    continue;
-                                }
-                                resend_ids.insert(id.clone());
-                                k.push(crate::context::delivered::delivery_key(
+                                let snippet_key = crate::context::delivered::delivery_key(
                                     &id,
                                     row.get("snippet")
                                         .and_then(|v| v.as_str())
                                         .unwrap_or_default(),
-                                ));
-                                k.push(crate::context::delivered::delivery_key(
-                                    &id,
-                                    &short_row_text(row),
-                                ));
+                                );
+                                let already = reply_scope.as_ref().is_some_and(|rc| {
+                                    delivered.is_delivered(&rc.scope, &meta_key)
+                                        || delivered.is_delivered(&rc.scope, &full_key)
+                                        || delivered.is_delivered(&rc.scope, &snippet_key)
+                                });
+                                if already {
+                                    continue;
+                                }
+                                resend_ids.insert(id.clone());
+                                // Record only keys for the form actually sent (full row).
+                                k.push(meta_key);
                                 k.push(full_key);
                             }
                         } else {
@@ -31747,6 +31776,97 @@ exit 0
                 "shown rule {id} missing from prompt"
             );
         }
+    }
+
+    #[test]
+    fn natural_cmp_id_is_total_for_leading_zeros_and_large_runs() {
+        use std::cmp::Ordering;
+        assert_eq!(natural_cmp_id("rule-2", "rule-10"), Ordering::Less);
+        assert_eq!(natural_cmp_id("rule-01", "rule-1"), Ordering::Greater);
+        assert_eq!(natural_cmp_id("rule-001", "rule-01"), Ordering::Greater);
+        assert_eq!(natural_cmp_id("rule-1", "rule-1"), Ordering::Equal);
+        // >u64 digit run: must not compare Equal for distinct strings.
+        let a = "r-99999999999999999999999999999999";
+        let b = "r-99999999999999999999999999999998";
+        assert_eq!(natural_cmp_id(a, b), Ordering::Greater);
+        assert_ne!(natural_cmp_id("x-01", "x-1"), Ordering::Equal);
+    }
+
+    /// Handler-level: short->full mode switch must not resend unchanged held rule.
+    #[tokio::test]
+    async fn task_create_short_to_full_unchanged_does_not_resend_golden_rule() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let first = once_call(&store, &ledger, None, main.clone()).await;
+        let (sent, held) = sent_and_held(&first);
+        assert!(sent.contains(&"rule-1"));
+        assert!(held.is_empty());
+        let second = once_call(
+            &store,
+            &ledger,
+            None,
+            json!({"session_id":"s1","include_metadata":true}),
+        )
+        .await;
+        let (sent2, held2) = sent_and_held(&second);
+        assert!(
+            !sent2.contains(&"rule-1"),
+            "short->full unchanged must not resend: sent={sent2:?} held={held2:?}"
+        );
+        assert!(held2.contains(&"rule-1"));
+        assert!(
+            !sent2.contains(&"fact-1"),
+            "unchanged fact must not resend: sent={sent2:?} held={held2:?}"
+        );
+        assert!(held2.contains(&"fact-1"));
+    }
+
+    /// Handler-level: full->full unchanged must not resend.
+    #[tokio::test]
+    async fn task_create_full_to_full_unchanged_does_not_resend_golden_rule() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id":"s1","include_metadata":true});
+        let first = once_call(&store, &ledger, None, main.clone()).await;
+        let (sent, held) = sent_and_held(&first);
+        assert!(sent.contains(&"rule-1"));
+        assert!(held.is_empty());
+        let second = once_call(&store, &ledger, None, main).await;
+        let (sent2, held2) = sent_and_held(&second);
+        assert!(
+            !sent2.contains(&"rule-1"),
+            "full->full unchanged must not resend: sent={sent2:?} held={held2:?}"
+        );
+        assert!(held2.contains(&"rule-1"));
+    }
+
+    /// Handler-level: full->full metadata change must resend exactly once.
+    #[tokio::test]
+    async fn task_create_full_to_full_metadata_change_resends_once() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id":"s1","include_metadata":true});
+        let first = once_call(&store, &ledger, None, main.clone()).await;
+        let (sent, _held) = sent_and_held(&first);
+        assert!(sent.contains(&"rule-1"));
+        // Mutate rule metadata/content so fingerprint changes.
+        let pinned = json!({"pinned": true, "rev": 2});
+        seed_once(&store, "rule-1", "rule", &long_rule("v2"), pinned).await;
+        let second = once_call(&store, &ledger, None, main.clone()).await;
+        let (sent2, held2) = sent_and_held(&second);
+        assert!(
+            sent2.contains(&"rule-1"),
+            "metadata change must resend rule-1: sent={sent2:?} held={held2:?}"
+        );
+        // Third call unchanged: no resend.
+        let third = once_call(&store, &ledger, None, main).await;
+        let (sent3, held3) = sent_and_held(&third);
+        assert!(
+            !sent3.contains(&"rule-1"),
+            "after resend, unchanged must not resend: sent={sent3:?} held={held3:?}"
+        );
+        assert!(held3.contains(&"rule-1"));
     }
 
     /// F2 (#764 review): short→full mode switch must not resend held rules.
