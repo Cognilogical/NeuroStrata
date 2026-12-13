@@ -5701,20 +5701,29 @@ function wsGoldenRules(
   return rules
 }
 
-function wsTier0IsManifestOnly(tier0Text: string): boolean {
-  return tier0Text.includes('[NeuroStrata Golden Rule Manifest]')
-}
-
 /** Tier 0: immortal Golden Rules only; zero volatile counters or task fields. */
 export function renderWorkingSetTier0Prefix(
   state: WorkingSetState,
   activeSession?: ActiveSessionState | null
-): { text: string; usedBytes: number; fingerprint: string } {
+): {
+  text: string
+  usedBytes: number
+  fingerprint: string
+  goldenFingerprint: string
+  manifestOnly: boolean
+} {
   const parent = wsRecord(activeSession) ?? {}
   const open = `${WORKING_SET_TIER0_OPEN}\n`
   const close = `${WORKING_SET_TIER0_CLOSE}\n`
   const rules = wsGoldenRules(state, parent)
   const handoff = wsHandoffLine(parent)
+  const goldenFingerprint = wsSha(
+    rules
+      .map((rule) =>
+        wsGoldenProjection({ id: rule.id } as WorkingSetNode, rule.summary)
+      )
+      .join('')
+  )
   const projections = rules.map((rule) =>
     wsGoldenProjection(
       { id: rule.id } as WorkingSetNode,
@@ -5722,7 +5731,9 @@ export function renderWorkingSetTier0Prefix(
     )
   )
   let body = handoff + projections.join('')
+  let manifestOnly = false
   if (Buffer.byteLength(open + body + close) > WORKING_SET_TIER0_MAX_BYTES) {
+    manifestOnly = true
     // J-5/J-14/J-18(b): keep manifest ahead of/with a truncated handoff.
     const idsHash = wsSha(
       rules
@@ -5754,7 +5765,13 @@ export function renderWorkingSetTier0Prefix(
     }
   }
   const text = open + body + close
-  return { text, usedBytes: Buffer.byteLength(text), fingerprint: wsSha(text) }
+  return {
+    text,
+    usedBytes: Buffer.byteLength(text),
+    fingerprint: wsSha(text),
+    goldenFingerprint,
+    manifestOnly
+  }
 }
 
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
@@ -9005,6 +9022,7 @@ export async function sessionContextHandler(
     if (!cycle.changed) return
     let deliveredState: WorkingSetState | null = null
     let deliveredGoldenFingerprint: string | null = null
+    let deliveredFrameFingerprint: string | null = null
     if (Array.isArray(event.system) && Array.isArray(event.messages)) {
       const state = await loadWorkingSet(scope)
       const tier0 = renderWorkingSetTier0Prefix(state, active)
@@ -9019,10 +9037,12 @@ export async function sessionContextHandler(
       // not record delivery that did not happen (V2 never delivers the full
       // frame; only tier0 carries golden rules). A manifest-only tier-0 (over
       // cap) omits rule text, so do not persist a full golden mark for it.
-      if (tier0Changed && !wsTier0IsManifestOnly(tier0.text)) {
+      if (tier0Changed && !tier0.manifestOnly) {
         deliveredState = state
-        deliveredGoldenFingerprint =
-          renderWorkingSetFrame(state, active).goldenFingerprint
+        // Bind to the exact delivered tier-0 text (not full-frame/reloaded).
+        deliveredGoldenFingerprint = tier0.goldenFingerprint
+        deliveredFrameFingerprint =
+          typeof cycle.fingerprint === 'string' ? cycle.fingerprint : null
       }
     } else {
       if (
@@ -9033,17 +9053,18 @@ export async function sessionContextHandler(
         event.additionalContext = ''
       }
       if (!upsertWorkingSetFrame(event, cycle.frame)) return
+      // Bind the persisted mark to the frame actually delivered (cycle.frame).
       deliveredState = await loadWorkingSet(scope)
-      // Bind the persisted mark to the text actually rendered from the
-      // reloaded state (not the pre-reload cycle fingerprint).
       deliveredGoldenFingerprint =
-        renderWorkingSetFrame(deliveredState, active).goldenFingerprint
+        typeof cycle.goldenFingerprint === 'string' ? cycle.goldenFingerprint : null
+      deliveredFrameFingerprint =
+        typeof cycle.fingerprint === 'string' ? cycle.fingerprint : null
     }
     // Record in-memory delivery marks only when this call demonstrably
     // delivered (a no-op V2 insertion must not claim delivery).
-    if (deliveredState) {
+    if (deliveredState && typeof deliveredFrameFingerprint === 'string') {
       sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch
-      rememberWorkingSetInjection(scope, cycle.fingerprint)
+      rememberWorkingSetInjection(scope, deliveredFrameFingerprint)
     }
     // The frame was delivered: record which rules it carried, or the next
     // call sends the Golden Rules all over again (#670 P2-6).
@@ -9303,41 +9324,71 @@ function diffHeaderPath(line: string, marker: '---' | '+++'): string | null {
 }
 
 function isUnifiedHunkHeader(line: string): boolean {
-  return /^@@+ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@+/.test(line)
+  return /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@(?: .*)?$/.test(line)
 }
 function isDiffIndexLine(line: string): boolean {
-  return /^index [0-9a-f]+\.\.[0-9a-f]+(?: [0-7]{6,})?(?:\s|$)/.test(line)
+  return /^index [0-9a-f]{4,}\.\.[0-9a-f]{4,}(?: [0-7]{6})?$/.test(line)
+}
+function isDiffGitHeader(line: string): boolean {
+  return /^diff --git ("?(?:a|b)\/.+?"?) ("?(?:a|b)\/.+?"?)$/.test(line)
+}
+function isDiffModeLine(line: string): boolean {
+  return /^(?:(?:old|new) mode [0-7]{6,}|(?:new|deleted) file mode [0-7]{6,})$/.test(
+    line
+  )
+}
+function isDiffSimilarityLine(line: string): boolean {
+  return /^(?:similarity|dissimilarity) index (?:100|[1-9]?\d)%$/.test(line)
+}
+function isDiffNameStatusLine(line: string): boolean {
+  return /^(?:(?:rename|copy) (?:from|to) \S.+)$/.test(line)
+}
+function hasPatchStructure(lines: string[]): boolean {
+  let markers = 0
+  for (const line of lines) {
+    if (patchMarkerPath(line) !== null) markers++
+    if (isUnifiedHunkHeader(line)) return true
+    if (/^@@( .*)?$/.test(line)) return true
+    if (line === '*** End Patch') return true
+    if (/^diff --git \S+ \S+/.test(line)) return true
+  }
+  return markers >= 2
 }
 
 /** Every file a patch names: each `*** Update/Add/Delete File:` header and
- *  `*** Move to:` target inside a `*** Begin Patch` envelope, or a unified
- *  diff's paired `--- a/` / `+++ b/` headers. A `---/+++` pair is accepted
- *  only when anchored in real patch structure (a following real `@@` hunk
- *  header, or preceding diff metadata such as `diff --git` / a real `index`
- *  line / mode lines). Marker lines outside a patch envelope and unanchored
- *  header-shaped decoys are not mistaken for files. */
+ *  `*** Move to:` target inside a real `*** Begin Patch`/`*** End Patch`
+ *  envelope (exact lines), or a raw patch fragment whose first non-empty line
+ *  is a patch marker and that contains patch structure; or a unified diff's
+ *  paired `--- a/` / `+++ b/` headers anchored by a real `@@` hunk header or
+ *  real diff metadata. Decoys/prose are not mistaken for files. */
 function extractPatchPaths(raw: unknown): string[] {
   if (typeof raw !== 'string') return []
   const lines = raw.split(/\r?\n/u)
   const paths: string[] = []
   let inPatchEnvelope = false
+  const firstNonEmpty = lines.findIndex((l) => l.trim() !== '')
+  const begin = lines.indexOf('*** Begin Patch')
+  const end = lines.lastIndexOf('*** End Patch')
+  const hasEnvelopePair = begin >= 0 && end > begin
+  const rawFragment =
+    !hasEnvelopePair &&
+    begin < 0 &&
+    firstNonEmpty >= 0 &&
+    patchMarkerPath(lines[firstNonEmpty]) !== null &&
+    (hasPatchStructure(lines) ||
+      lines.slice(firstNonEmpty + 1).some((l) => /^[+-]/.test(l) || /^@@/.test(l)))
   for (let i = 0; i < lines.length; i++) {
-    if (lines[i].startsWith('*** Begin Patch')) {
-      inPatchEnvelope = true
+    if (lines[i] === '*** Begin Patch') {
+      if (hasEnvelopePair) inPatchEnvelope = true
       continue
     }
-    if (lines[i].startsWith('*** End Patch')) {
-      inPatchEnvelope = false
+    if (lines[i] === '*** End Patch') {
+      if (inPatchEnvelope) inPatchEnvelope = false
       continue
     }
     const marker = patchMarkerPath(lines[i])
     if (marker !== null) {
-      // Accept markers inside an explicit envelope, or a raw patch fragment
-      // whose first non-empty line is itself a patch marker (no envelope).
-      const rawPatchFragment =
-        !inPatchEnvelope &&
-        lines.findIndex((l) => l.trim() !== '') === i
-      if (inPatchEnvelope || rawPatchFragment) {
+      if (inPatchEnvelope || rawFragment) {
         const path = cleanPatchPath(marker)
         if (path) paths.push(path)
       }
@@ -9351,18 +9402,11 @@ function extractPatchPaths(raw: unknown): string[] {
     const next = i + 2 < lines.length ? lines[i + 2] : ''
     const anchored =
       isUnifiedHunkHeader(next) ||
-      prev.startsWith('diff --git ') ||
+      isDiffGitHeader(prev) ||
       isDiffIndexLine(prev) ||
-      prev.startsWith('old mode ') ||
-      prev.startsWith('new mode ') ||
-      prev.startsWith('new file mode ') ||
-      prev.startsWith('deleted file mode ') ||
-      prev.startsWith('similarity index ') ||
-      prev.startsWith('dissimilarity index ') ||
-      prev.startsWith('rename from ') ||
-      prev.startsWith('rename to ') ||
-      prev.startsWith('copy from ') ||
-      prev.startsWith('copy to ') ||
+      isDiffModeLine(prev) ||
+      isDiffSimilarityLine(prev) ||
+      isDiffNameStatusLine(prev) ||
       prev === '*** Begin Patch'
     if (!anchored) continue
     const fromRaw = cleanPatchPath(from)

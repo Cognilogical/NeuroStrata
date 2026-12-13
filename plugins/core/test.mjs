@@ -2703,6 +2703,66 @@ describe('extractFilePaths', () => {
     ].join('\n')
     assert.deepEqual(extractFilePaths({ patchText: text }), [])
   })
+  it('rejects decoy pair anchored by invalid index line shapes', () => {
+    for (const prev of [
+      'index abcdef1..abcdef2 trailing prose here',
+      'index a..b 100644',
+      'index 1..2'
+    ]) {
+      const diff = [prev, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [], prev)
+    }
+  })
+  it('rejects decoy pair anchored by bare diff metadata prefixes', () => {
+    for (const prev of ['diff --git', 'diff --git foo', 'old mode', 'copy to ']) {
+      const diff = [prev, '--- a/evil.ts', '+++ b/evil.ts', '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [], prev)
+    }
+  })
+  it('rejects decoy pair with invalid hunk headers', () => {
+    for (const hunk of [
+      '@@@ -1,1 +1,1 @@@',
+      '@@ -1 +1 @@trailing-junk',
+      '@@ -1 +1',
+      '@@ junk @@'
+    ]) {
+      const diff = ['--- a/evil.ts', '+++ b/evil.ts', hunk, '+x'].join('\n')
+      assert.deepEqual(extractFilePaths({ diff }), [], hunk)
+    }
+  })
+  it('requires real Begin/End envelope pair (no suffix, no unpaired begin)', () => {
+    const suffixBegin = [
+      '*** Begin Patch please',
+      '*** Update File: a/evil.ts',
+      '*** End Patch'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: suffixBegin }), [])
+    const noEnd = ['*** Begin Patch', '*** Update File: a/evil.ts'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: noEnd }), [])
+  })
+  it('accepts raw multi-file Codex fragment without envelope (N2 recall)', () => {
+    const frag = [
+      '*** Update File: src/a.ts',
+      '@@ -1 +1 @@',
+      '-a',
+      '+b',
+      '*** Add File: src/b.ts',
+      '+hello'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: frag }), ['src/a.ts', 'src/b.ts'])
+  })
+  it('rejects single marker line with no patch structure (N2 prose mint)', () => {
+    const text = '*** Update File: plugins/core/index.ts'
+    assert.deepEqual(extractFilePaths({ patchText: text }), [])
+  })
+  it('positive controls: valid hunk/index/envelope anchor real paths', () => {
+    const hunk = ['--- a/src/x.ts', '+++ b/src/x.ts', '@@ -1,1 +1,1 @@', '-a', '+b'].join('\n')
+    assert.deepEqual(extractFilePaths({ diff: hunk }), ['src/x.ts'])
+    const idx = ['index abcdef1..abcdef2 100644', '--- a/src/y.ts', '+++ b/src/y.ts', '+x'].join('\n')
+    assert.deepEqual(extractFilePaths({ diff: idx }), ['src/y.ts'])
+    const env = ['*** Begin Patch', '*** Update File: src/z.ts', '*** End Patch'].join('\n')
+    assert.deepEqual(extractFilePaths({ patchText: env }), ['src/z.ts'])
+  })
   it('strips git header timestamps and prefixes from diff paths', () => {
     const diff = [
       '--- a/src/x.ts\t2026-01-01 00:00:00.000000000 +0000',

@@ -703,6 +703,8 @@ export declare function renderWorkingSetTier0Prefix(state: WorkingSetState, acti
     text: string;
     usedBytes: number;
     fingerprint: string;
+    goldenFingerprint: string;
+    manifestOnly: boolean;
 };
 /** Tier 2: volatile task/roots/young/edges/stubs; never invalidates tier 0. */
 export declare function renderWorkingSetDeltaFrame(state: WorkingSetState, activeSession?: ActiveSessionState | null, options?: {
