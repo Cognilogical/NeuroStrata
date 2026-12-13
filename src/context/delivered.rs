@@ -31,9 +31,12 @@ impl EpochStart {
 }
 
 /// One delivery scope. A subagent (`agent_id` set) has its own context, so it
-/// is its own scope.
+/// is its own scope. A session id is trusted only within one identity: the
+/// same id sent by another principal is another scope.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionScope {
+    /// Private, so only [`SessionScope::new`] sets it, from the request.
+    principal: Option<String>,
     pub namespace: String,
     pub session_id: String,
     pub agent_id: Option<String>,
@@ -42,8 +45,11 @@ pub struct SessionScope {
 impl SessionScope {
     /// Case variants of a namespace share one scope, so a lifecycle report
     /// resets what a file touch recorded however each resolved the name.
+    /// The principal is the one the current request runs as, `None` outside
+    /// a request, so every caller gets it without passing it.
     pub fn new(namespace: &str, session_id: &str, agent_id: Option<&str>) -> Self {
         Self {
+            principal: crate::server::request_principal(),
             namespace: namespace.to_lowercase(),
             session_id: session_id.to_string(),
             agent_id: agent_id.map(String::from),
@@ -401,6 +407,7 @@ impl DeliveredLedger {
             .keys()
             .filter(|s| {
                 s.agent_id.is_some()
+                    && s.principal == scope.principal
                     && s.namespace == scope.namespace
                     && s.session_id == scope.session_id
             })
@@ -626,6 +633,37 @@ mod tests {
         let l = DeliveredLedger::new(8);
         l.mark_delivered(&scope("s1", None), &keys("m1#a"));
         assert!(!l.is_delivered(&scope("s2", None), "m1#a"));
+    }
+
+    /// Two principals that send one session id hold separate sets, and one's
+    /// clear leaves the other's session and subagents alone.
+    #[test]
+    fn one_session_id_under_two_principals_is_two_scopes() {
+        use crate::server::as_principal;
+        let l = DeliveredLedger::new(8);
+        let of = |who: &str, agent: Option<&str>| as_principal(who, || scope("s1", agent));
+        let opens = |who: &str| {
+            let args = serde_json::json!({"session_id": "s1"});
+            as_principal(who, || l.open_reply(&args, "ns"))
+        };
+        l.begin_session_epoch(&of("alice", None), EpochStart::Startup);
+        assert!(opens("bob").is_none(), "only alice's start was reported");
+        let (opened, _) = opens("alice").unwrap();
+        assert_eq!(opened, of("alice", None));
+
+        l.begin_session_epoch(&of("bob", None), EpochStart::Startup);
+        l.mark_delivered(&of("bob", None), &keys("m1#a"));
+        assert!(!l.is_delivered(&of("alice", None), "m1#a"));
+
+        for agent in [None, Some("a1")] {
+            l.mark_delivered(&of("alice", agent), &keys("m1#a"));
+        }
+        l.begin_session_epoch(&of("bob", None), EpochStart::Clear);
+        l.end_session(&of("bob", None));
+        for agent in [None, Some("a1")] {
+            assert!(l.is_delivered(&of("alice", agent), "m1#a"), "{agent:?}");
+        }
+        assert!(opens("alice").is_some());
     }
 
     #[test]

@@ -16,6 +16,7 @@ All notable changes to the NeuroStrata project will be documented in this file.
 
 ### Fixed
 
+- **What a session already received is kept per principal (`src/context/delivered.rs`, `src/daemon.rs`, #778).** A call that named another principal's `session_id` could mark memories as sent to that session, and its later replies left them out. The same id under another principal is now its own session in the delivered ledger. With one principal, nothing changes.
 - **Session start shows the active task's real handoff note (`src/task/mod.rs`, `src/task/session_events.rs`).** The handoff line skips notes the daemon writes by itself, such as `claim`, and a note saved with `neurostrata_task_update` reaches `.NeuroStrata/active_session.json` at once. Work on one task no longer replaces the handoff of another task the file names.
 
 ---

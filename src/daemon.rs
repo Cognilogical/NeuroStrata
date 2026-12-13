@@ -3104,7 +3104,10 @@ async fn handle_http_session_event(
         .as_deref()
         .filter(|ns| crate::server::check_namespace_arg(ns).is_ok())
     {
-        crate::task::session_events::begin_recall_epoch(&event, namespace, &state.delivered);
+        // As the caller, like a tool call: both must reach the same scope.
+        crate::server::as_principal(&principal, || {
+            crate::task::session_events::begin_recall_epoch(&event, namespace, &state.delivered)
+        });
     }
     // A session the plugin does not report on (a child, another folder):
     // its recall epoch starts over and nothing else is applied.
@@ -5474,14 +5477,20 @@ mod tests {
     /// leaves another session alone; a case variant of the stored namespace
     /// reaches the same scope.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
     async fn a_session_event_resets_the_ledger_file_touch_reads() {
         use crate::context::delivered::{EpochStart, SessionScope};
         use axum::response::IntoResponse;
         let root = scratch_root("session-event-ledger");
         std::fs::create_dir_all(&root).unwrap();
         let state = caller_path_state(&root, vec![]).await;
-        // As file_touch_plan builds it for memories stored under "NS".
-        let scope = |session: &str, agent: Option<&str>| SessionScope::new("NS", session, agent);
+        // As file_touch_plan builds it for memories stored under "NS", in a
+        // request without a principal header.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let caller = request_authenticated_principal(&axum::http::HeaderMap::new());
+        let scope = |session: &str, agent: Option<&str>| {
+            crate::server::as_principal(&caller, || SessionScope::new("NS", session, agent))
+        };
         let key = vec!["m1#abc".to_string()];
         for s in [
             scope("s1", None),
@@ -5522,6 +5531,94 @@ mod tests {
         .into_response();
         assert_eq!(reply.status(), axum::http::StatusCode::OK);
         assert!(!state.delivered.is_delivered(&scope("s2", None), "m1#abc"));
+    }
+
+    /// Over both routes and a real store: one principal's calls and reports
+    /// share what a session received, and another principal's calls with the
+    /// same session id neither use it nor change it.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // current-thread runtime; no task here re-takes it
+    async fn a_session_id_is_shared_by_both_routes_of_one_principal_only() {
+        let root = scratch_root("ledger-per-principal");
+        std::fs::create_dir_all(&root).unwrap();
+        let store: Arc<dyn crate::traits::VectorStore> = Arc::new(
+            crate::store::LadybugStore::for_testing(root.join("db"), 8).expect("open the store"),
+        );
+        store.init("ns").await.expect("init the namespace");
+        let rule = crate::traits::MemoryPayload {
+            content: "rule a".to_string(),
+            user_id: "test".to_string(),
+            memory_type: "rule".to_string(),
+            agent_name: None,
+            location: String::new(),
+            location_lines: String::new(),
+            metadata: serde_json::json!({"governs": ["src/a.rs"]}),
+        };
+        store
+            .upsert("ns", "rule:a", vec![0.1; 8], rule)
+            .await
+            .expect("seed the rule");
+        let state = state_with_store(&root, vec![], store).await;
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // An admin daemon accepts the principal the header names.
+        let _strict = crate::rebac::tests::EnvGuard::unset("NEUROSTRATA_STRICT_REBAC");
+        let _admin = crate::rebac::tests::EnvGuard::set("NEUROSTRATA_PRINCIPAL", "admin");
+        let headers = |who: &'static str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                "x-neurostrata-principal",
+                axum::http::HeaderValue::from_static(who),
+            );
+            headers
+        };
+        let report = |who: &'static str, reason: &str| {
+            let event = serde_json::json!({
+                "namespace": "ns", "session_id": "s1", "folder": "/elsewhere",
+                "kind": "start", "reason": reason, "recall_only": true
+            });
+            handle_http_session_event(State(state.clone()), headers(who), Json(event))
+        };
+        // The ids one file touch sends, over POST /mcp.
+        let touch = |who: &'static str| {
+            let call = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "neurostrata_context_plan", "arguments": {
+                        "namespace": "ns", "trigger": "file_touch",
+                        "files": ["src/a.rs"], "session_id": "s1"
+                    }
+                }
+            });
+            let reply = handle_mcp(State(state.clone()), headers(who), Json(call));
+            async move {
+                let body = axum::body::to_bytes(reply.await.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let text = reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("a tool reply: {reply}"));
+                let plan: serde_json::Value = serde_json::from_str(text).unwrap();
+                plan["files"][0]["memories"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("the file's memories: {plan}"))
+                    .iter()
+                    .map(|m| m["id"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let _ = report("alice", "startup").await;
+        assert_eq!(touch("alice").await, ["rule:a"], "first touch");
+        assert!(touch("alice").await.is_empty(), "alice has it");
+        assert_eq!(touch("bob").await, ["rule:a"], "bob never got it");
+        assert!(touch("bob").await.is_empty(), "bob has it");
+
+        let _ = report("bob", "clear").await;
+        assert!(touch("alice").await.is_empty(), "alice did not clear");
+        assert_eq!(touch("bob").await, ["rule:a"], "bob's clear was used");
+
+        let _ = report("alice", "clear").await;
+        assert_eq!(touch("alice").await, ["rule:a"], "alice's clear was used");
     }
 
     /// F-10 wiring pin: `auth_middleware` creates the memory guard for
