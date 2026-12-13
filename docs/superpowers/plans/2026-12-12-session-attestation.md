@@ -31,7 +31,7 @@
 ### Task 1: HMAC helper and session-file attestation write
 
 **Files:**
-- Modify `<feature-worktree>/src/task/mod.rs` — new helper module/function near `persist_session_file_dropping_stale` (~2519); add `session_attestation` field to the object it writes.
+- Modify `<feature-worktree>/src/task/mod.rs` — new helper module/function near `persist_session_file_dropping_stale`; add `session_attestation` field to the object it writes.
 - Test: `<feature-worktree>/src/task/mod.rs` (`mod tests`).
 
 **Interfaces:**
@@ -59,7 +59,7 @@ HMAC-SHA256 by hand with `Sha256`: block size 64, key = trimmed bytes of `crate:
 
 - [x] **Step 4: Wire the write**
 
-In `persist_session_file_dropping_stale` (`src/task/mod.rs:2519`), compute the attestation for the file's namespace/session/root and insert top-level `session_attestation`; if a `sessions` map is written, also insert `sessions[session].attestation`. A failure to compute must leave the field absent (never a placeholder), and the persisted file must remain otherwise byte-compatible.
+In `persist_session_file_dropping_stale` (`src/task/mod.rs`), compute the attestation for the file's namespace/session/root and insert top-level `session_attestation`; if a `sessions` map is written, also insert `sessions[session].attestation`. A failure to compute must leave the field absent (never a placeholder), and the persisted file must remain otherwise byte-compatible.
 
 - [x] **Step 5: Run Task 1 tests + session-file regressions**
 
@@ -72,11 +72,11 @@ Focused evidence at the final code head: 8 targeted `#746` tests passed and the 
 ### Task 2: Fail-closed verification in End/Compact gates
 
 **Files:**
-- Modify `<feature-worktree>/src/task/session_events.rs` — `session_evidenced_in_root` (~225), End identity gate (~350-358), `mod tests` (~2480-2575).
+- Modify `<feature-worktree>/src/task/session_events.rs` — `session_file_evidence`, `session_evidenced_in_root`, the End identity gate, and `mod tests`.
 - Test: same file.
 
 **Interfaces:**
-- Consumes: `super::session_attestation::verify_session_attestation` (or the exact path chosen in Task 1), `resolve_session_root_dir`, resolved namespace, `session_evidenced_in_root(&root, &session)` signature unchanged.
+- Consumes: `super::verify_session_attestation`, `resolve_session_root_dir`, the mutation's resolved namespace (`expected_namespace`), and `session_evidenced_in_root(root, expected_namespace, session)`.
 
 - [x] **Step 1: Write failing tests** (names and assertions from spec section "Discriminating tests" items 1-6). Seed a victim claim with `seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW)`; write a planted session file with no attestation; assert End reply refused and victim claim live. For the success case, write the file through the persistence path so it carries a real attestation.
 
@@ -84,7 +84,7 @@ Focused evidence at the final code head: 8 targeted `#746` tests passed and the 
 
 - [x] **Step 3: Implement verification** (single-parse `SessionFileEvidence`; unreadable/unparseable file fails closed, CF1)
 
-`session_evidenced_in_root` keeps its structural checks, then additionally requires `verify_session_attestation(&namespace, session, &canonical_root, presented)` where `namespace` is resolved from the file (falling back to the caller's resolved namespace only if the file omits it) and `canonical_root` is `root.to_string_lossy()` normalized the same way as the writer. In the End identity gate replace `!session_evidenced_in_root(&root, session)` with the now-attested call; no other bypass changes.
+`session_file_evidence` keeps its structural checks (the file names the session), then requires a non-empty `expected_namespace` and an exact match between the file's `namespace` and it; any mismatch fails closed as `NamedButUnattested` (a file-supplied namespace is never trusted, preventing cross-namespace replay). It then requires `verify_session_attestation(expected_namespace, session, &canonical_root, presented)`, with `canonical_root` normalized the same way as the writer. The End identity gate keeps the attested `session_evidenced_in_root(root, expected_namespace, session)` call; no other bypass changes.
 
 - [x] **Step 4: Run Task 2 + session-event regressions**
 
