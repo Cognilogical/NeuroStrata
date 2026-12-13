@@ -429,10 +429,20 @@ fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Op
     };
     // A repeat end may record the current cycle's reason: a stored end from a
     // previous cycle must not supersede the current one (#672 F16).
-    // A row whose fields are its only record still gets the end recorded:
-    // the reconciled claim is written as an object, not silently dropped.
+    // The reconciled claim is the authority for "current cycle". A terminal
+    // Completed end is never overwritten (it belongs to the completed cycle);
+    // non-terminal ends may be refreshed by a later same-cycle end reason.
     // An end `read_claim` merely synthesised from the moves is provisional:
     // the caller's explicit reason supersedes it.
+    if claim
+        .ended
+        .as_ref()
+        .is_some_and(|e| e.reason == EndReason::Completed)
+    {
+        return;
+    }
+    // A row whose fields are its only record still gets the end recorded:
+    // the reconciled claim is written as an object, not silently dropped.
     end_claim(&mut claim, reason, at, by, None);
     task.insert(
         "claim".into(),
@@ -663,6 +673,30 @@ pub fn end_claim(
     by: Option<Holder>,
     note: Option<String>,
 ) {
+    if let Some(existing) = &claim.ended {
+        // A repeat end may record the current cycle's reason: a stored end from a
+        // previous cycle must not supersede the current one (#672 F16).
+        // Completed is terminal for its cycle.
+        if existing.reason == EndReason::Completed {
+            return;
+        }
+        // Cycle discriminator: an end stamped before the current claim was
+        // established belongs to a previous cycle and must not be overwritten.
+        if let (Some(claimed_at), ended_at) = (&claim.claimed_at, existing.at.as_str()) {
+            let claimed_ts = chrono::DateTime::parse_from_rfc3339(claimed_at)
+                .ok()
+                .map(|t| t.timestamp());
+            let ended_ts = chrono::DateTime::parse_from_rfc3339(ended_at)
+                .ok()
+                .map(|t| t.timestamp());
+            if let (Some(claimed_ts), Some(ended_ts)) = (claimed_ts, ended_ts) {
+                if ended_ts < claimed_ts {
+                    return;
+                }
+            }
+        }
+        let _ = at; // current cycle: overwrite allowed
+    }
     claim.ended = Some(Ended {
         reason,
         at: at.into(),
@@ -741,23 +775,29 @@ pub fn view_of(task: Option<&Value>, now: i64) -> Value {
     // Claim liveness governs active statuses (#678): a live claim protects its
     // holder even when the task is blocked/open. Done rows do not report a live
     // claim (terminal rows are not holder-gated by liveness in the view).
-    let status = task
-        .and_then(|t| {
-            t.get("status").and_then(Value::as_str).or_else(|| {
+    // Dual-source read: top-level status wins over nested task.status.
+    let status = task.and_then(|t| {
+        t.get("status")
+            .and_then(Value::as_str)
+            .or_else(|| {
                 t.get("task")
                     .and_then(|x| x.get("status"))
                     .and_then(Value::as_str)
             })
-        })
-        .and_then(Status::parse);
+            .and_then(Status::parse)
+    });
     let st = state(&c, updated_at_of(task, now), now);
-    let st = if status == Some(Status::Done) {
-        match st {
+    let st = match status {
+        Some(Status::Done) => match st {
             KernelClaimState::Live => KernelClaimState::Stale,
             other => other,
-        }
-    } else {
-        st
+        },
+        Some(Status::Open) | Some(Status::InProgress) | Some(Status::Blocked) => st,
+        // Fail closed: missing/unparseable status must not report a live claim.
+        None => match st {
+            KernelClaimState::Live => KernelClaimState::Stale,
+            other => other,
+        },
     };
     let mut view = claim_view(&c, st);
     if let Some(obj) = view.as_object_mut() {
@@ -1814,6 +1854,61 @@ mod tests {
         // claim object: the holder and its end stay readable, not dropped.
         assert_eq!(legacy["claim"]["holder"]["session_id"], "S");
         assert_eq!(legacy["claim"]["ended"]["reason"], "released");
+    }
+
+    #[test]
+    fn completed_end_is_not_overwritten_by_stale_cycle_end() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        end_held(&mut task, EndReason::Completed, &ts(20));
+        assert_eq!(task["claim"]["ended"]["reason"], "completed");
+        // A stale/release after completion must not clobber the completed cycle end (F16).
+        end_held(&mut task, EndReason::Released, &ts(30));
+        assert_eq!(task["claim"]["ended"]["reason"], "completed");
+    }
+
+    #[test]
+    fn previous_cycle_end_does_not_supersede_current_cycle() {
+        let mut c = claim(10); // claimed_at = ts(10), this cycle
+                               // Simulate a stale end record from a previous cycle (ended before this claim started).
+        c.ended = Some(Ended {
+            reason: EndReason::SessionEnded,
+            at: ts(100), // older than claimed_at
+            by: None,
+            note: None,
+        });
+        // Current cycle end attempt must not overwrite the previous-cycle end marker.
+        end_claim(&mut c, EndReason::Released, &ts(0), None, None);
+        assert_eq!(c.ended.as_ref().unwrap().reason, EndReason::SessionEnded);
+    }
+
+    #[test]
+    fn view_of_fails_closed_on_none_or_unparseable_status() {
+        // Live claim but missing status -> fail closed (not live).
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        let v = view_of(Some(&Value::Object(task.clone())), NOW);
+        assert_eq!(v["live"], false, "missing status must fail closed: {v}");
+
+        // Unparseable status -> fail closed.
+        task.insert("status".into(), json!("bogus"));
+        let v = view_of(Some(&Value::Object(task.clone())), NOW);
+        assert_eq!(v["live"], false, "unparseable status must fail closed: {v}");
+    }
+
+    #[test]
+    fn view_of_uses_dual_source_status_precedence() {
+        // Nested task.status is used when top-level is absent.
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        task.insert("task".into(), json!({"status": "in_progress"}));
+        let v = view_of(Some(&Value::Object(task.clone())), NOW);
+        assert_eq!(v["live"], true, "nested in_progress should be live: {v}");
+
+        // Top-level status wins over nested.
+        task.insert("status".into(), json!("done"));
+        let v = view_of(Some(&Value::Object(task.clone())), NOW);
+        assert_eq!(v["live"], false, "top-level done wins over nested: {v}");
     }
 
     #[test]
