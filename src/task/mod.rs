@@ -1854,6 +1854,50 @@ pub async fn collect_golden_rules(
     golden_rules_among(global_rows, proj_rows)
 }
 
+/// Numeric-aware id tie-break (e.g. `rule-2` < `rule-10`).
+fn natural_cmp_id(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut ai = a.as_bytes().iter().peekable();
+    let mut bi = b.as_bytes().iter().peekable();
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ac), Some(bc)) => {
+                if ac.is_ascii_digit() && bc.is_ascii_digit() {
+                    let mut an: u64 = 0;
+                    let mut bn: u64 = 0;
+                    while let Some(&d) = ai.peek() {
+                        if !d.is_ascii_digit() {
+                            break;
+                        }
+                        an = an.saturating_mul(10).saturating_add((d - b'0') as u64);
+                        ai.next();
+                    }
+                    while let Some(&d) = bi.peek() {
+                        if !d.is_ascii_digit() {
+                            break;
+                        }
+                        bn = bn.saturating_mul(10).saturating_add((d - b'0') as u64);
+                        bi.next();
+                    }
+                    match an.cmp(&bn) {
+                        std::cmp::Ordering::Equal => continue,
+                        other => return other,
+                    }
+                } else {
+                    ai.next();
+                    bi.next();
+                    match ac.cmp(&bc) {
+                        std::cmp::Ordering::Equal => continue,
+                        other => return other,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// [`collect_golden_rules`] for a caller that must not take a failed read for
 /// "no rules": the first failed read's error.
 async fn try_collect_golden_rules(
@@ -1921,7 +1965,7 @@ fn golden_rules_among(
             .cmp(&a_pin)
             .then_with(|| b_not_guard.cmp(&a_not_guard))
             .then_with(|| b_cnt.cmp(&a_cnt))
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| natural_cmp_id(&a.id, &b.id))
     });
     let mut seen_content: HashSet<String> = HashSet::new();
     out.retain(|r| seen_content.insert(r.payload.content.trim().to_string()));
@@ -5104,6 +5148,7 @@ pub async fn build_task_graph_context_with_delivery(
     let mut shown_fresh: usize = 0;
     let mut shown_golden: Vec<&SearchResult> = Vec::new();
     let mut held_golden_ids: Vec<String> = Vec::new();
+    let mut held_golden_json: Vec<Value> = Vec::new();
 
     for r in &golden_rules {
         // Whole, not a snippet: a session is sent a rule once, so a cut copy
@@ -5131,16 +5176,29 @@ pub async fn build_task_graph_context_with_delivery(
             )
         });
         if held {
-            // Already delivered in this session/epoch: skip emission and budget.
-            // leave_out_delivered cannot see un-emitted rows, so record the id
-            // in the context for the caller's already_delivered list.
+            // Already delivered in this session/epoch: keep in prompt (subagent
+            // block must stay complete) but do not consume reply budget. Omit
+            // from golden_json so mode-switch builder checks see it as not resent
+            // (F2). Stale-epoch restore / full-row resend paths merge
+            // held_golden_rules_snapshot back.
             held_golden_ids.push(r.id.clone());
+            held_golden_json.push(entry.clone());
             seen_ids.insert(r.id.clone());
+            let snippet: String = r.payload.content.chars().take(240).collect();
+            let line_presented =
+                crate::rdf::provenance::decorate_content(&snippet, &r.payload.metadata);
+            golden_lines.push(format!(
+                "  - [GOLDEN {}] `{}`: {}",
+                r.payload.memory_type,
+                r.id,
+                line_presented.replace('\n', " ")
+            ));
             continue;
         }
         if shown_fresh > 0 && golden_bytes.saturating_add(rule_bytes) > TASK_GOLDEN_RULE_MAX_BYTES {
-            // Defer whole rule: exclude from this call's hit set (no partial leak)
-            // but do NOT record delivery keys so a later call can send it whole.
+            // Defer whole rule: exclude from this call's delivered context AND
+            // prompt (no partial leak), and do NOT record delivery keys so a
+            // later call can send it whole once budget is free.
             seen_ids.insert(r.id.clone());
             continue;
         }
@@ -5415,6 +5473,9 @@ pub async fn build_task_graph_context_with_delivery(
     if !held_golden_ids.is_empty() {
         auto_retrieved_context["already_delivered"] = json!(held_golden_ids);
         auto_retrieved_context["already_delivered_note"] = json!(ALREADY_DELIVERED_NOTE);
+    }
+    if !held_golden_json.is_empty() {
+        auto_retrieved_context["held_golden_rules_snapshot"] = json!(held_golden_json);
     }
 
     let mut bridges_prompt = conceptual_bridges
@@ -6728,7 +6789,7 @@ pub async fn task_create_with_delivery(
             // No await from planning through record: hold turn so overlapping replies
             // cannot plan against the same undelivered keys.
             let _turn = delivered.reply_turn();
-            let keys = reply_scope
+            let mut keys = reply_scope
                 .as_ref()
                 .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
             #[cfg(test)]
@@ -6738,17 +6799,145 @@ pub async fn task_create_with_delivery(
             let stale_epoch = reply_scope
                 .as_ref()
                 .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
-            let hits_for_reply = if stale_epoch {
+            let mut hits_for_reply = if stale_epoch {
+                let mut restored = full_context_snapshot.clone();
+                // Stale epoch: nothing was delivered in the new epoch, so restore
+                // full context including golden rules the builder omitted as held.
+                if let Some(obj) = restored.as_object_mut() {
+                    obj.remove("already_delivered");
+                    obj.remove("already_delivered_note");
+                    if let Some(held) = obj.remove("held_golden_rules_snapshot") {
+                        if let (Some(golden), Some(held_arr)) =
+                            (obj.get_mut("golden_rules"), held.as_array())
+                        {
+                            if let Some(golden_arr) = golden.as_array_mut() {
+                                let existing: std::collections::HashSet<String> = golden_arr
+                                    .iter()
+                                    .filter_map(|v| {
+                                        v.get("id").and_then(|x| x.as_str()).map(str::to_owned)
+                                    })
+                                    .collect();
+                                let mut merged: Vec<Value> = held_arr
+                                    .iter()
+                                    .filter(|v| {
+                                        v.get("id")
+                                            .and_then(|x| x.as_str())
+                                            .map(|id| !existing.contains(id))
+                                            .unwrap_or(true)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                merged.append(golden_arr);
+                                *golden_arr = merged;
+                            }
+                        }
+                    }
+                }
                 if full_rows {
-                    full_context_snapshot.clone()
+                    restored
                 } else {
-                    trimmed_graph_context(&full_context_snapshot)
+                    trimmed_graph_context(&restored)
                 }
             } else if full_rows {
-                hits_json
+                // Full-row request: resend snippet-held golden rules only when the
+                // full row was not delivered before (short->full mode switch). If the
+                // full-row key is already delivered, keep held (full->full).
+                let mut restored = hits_json;
+                if let Some(obj) = restored.as_object_mut() {
+                    if let Some(held) = obj.remove("held_golden_rules_snapshot") {
+                        if let (Some(golden), Some(held_arr)) =
+                            (obj.get_mut("golden_rules"), held.as_array())
+                        {
+                            if let Some(golden_arr) = golden.as_array_mut() {
+                                let existing: std::collections::HashSet<String> = golden_arr
+                                    .iter()
+                                    .filter_map(|v| {
+                                        v.get("id").and_then(|x| x.as_str()).map(str::to_owned)
+                                    })
+                                    .collect();
+                                let mut resend_ids: std::collections::HashSet<String> =
+                                    std::collections::HashSet::new();
+                                if let Some(ref mut k) = keys {
+                                    for row in held_arr.iter() {
+                                        let id = row
+                                            .get("id")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or_default()
+                                            .to_string();
+                                        if existing.contains(&id) {
+                                            continue;
+                                        }
+                                        let full_key = crate::context::delivered::delivery_key(
+                                            &id,
+                                            &full_row_text(row),
+                                        );
+                                        let full_already = reply_scope.as_ref().is_some_and(|rc| {
+                                            delivered.is_delivered(&rc.scope, &full_key)
+                                        });
+                                        if full_already {
+                                            continue;
+                                        }
+                                        resend_ids.insert(id.clone());
+                                        k.push(crate::context::delivered::delivery_key(
+                                            &id,
+                                            row.get("snippet")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or_default(),
+                                        ));
+                                        k.push(crate::context::delivered::delivery_key(
+                                            &id,
+                                            &short_row_text(row),
+                                        ));
+                                        k.push(full_key);
+                                    }
+                                } else {
+                                    for row in held_arr.iter() {
+                                        if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
+                                            if !existing.contains(id) {
+                                                resend_ids.insert(id.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut merged: Vec<Value> = held_arr
+                                    .iter()
+                                    .filter(|v| {
+                                        v.get("id")
+                                            .and_then(|x| x.as_str())
+                                            .map(|id| resend_ids.contains(id))
+                                            .unwrap_or(false)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                merged.append(golden_arr);
+                                *golden_arr = merged;
+                                if !resend_ids.is_empty() {
+                                    if let Some(ad) = obj
+                                        .get_mut("already_delivered")
+                                        .and_then(|v| v.as_array_mut())
+                                    {
+                                        ad.retain(|v| {
+                                            v.as_str()
+                                                .map(|s| !resend_ids.contains(s))
+                                                .unwrap_or(true)
+                                        });
+                                        if ad.is_empty() {
+                                            obj.remove("already_delivered");
+                                            obj.remove("already_delivered_note");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                restored
             } else {
                 trimmed_graph_context(&hits_json)
             };
+            if let Some(obj) = hits_for_reply.as_object_mut() {
+                obj.remove("held_golden_rules_snapshot");
+            }
             let reply = encode(&json!({
                 "id": id,
                 "namespace": namespace,
@@ -8025,7 +8214,7 @@ pub async fn task_claim_with_delivery(
     // No await from planning through record: hold turn so overlapping replies
     // cannot plan against the same undelivered keys.
     let _turn = delivered.reply_turn();
-    let keys = reply_scope
+    let mut keys = reply_scope
         .as_ref()
         .map(|rc| leave_out_delivered(&mut hits_json, full_rows, delivered, &rc.scope));
     #[cfg(test)]
@@ -8036,17 +8225,140 @@ pub async fn task_claim_with_delivery(
         || reply_scope
             .as_ref()
             .is_some_and(|rc| delivered.epoch(&rc.scope) != rc.epoch);
-    reply["auto_retrieved_context"] = if stale_epoch {
+    let mut ctx = if stale_epoch {
+        let mut restored = full_context_snapshot;
+        // Stale epoch: nothing was delivered in the new epoch, so restore
+        // full context including golden rules the builder omitted as held.
+        if let Some(obj) = restored.as_object_mut() {
+            obj.remove("already_delivered");
+            obj.remove("already_delivered_note");
+            if let Some(held) = obj.remove("held_golden_rules_snapshot") {
+                if let (Some(golden), Some(held_arr)) =
+                    (obj.get_mut("golden_rules"), held.as_array())
+                {
+                    if let Some(golden_arr) = golden.as_array_mut() {
+                        let existing: std::collections::HashSet<String> = golden_arr
+                            .iter()
+                            .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
+                            .collect();
+                        let mut merged: Vec<Value> = held_arr
+                            .iter()
+                            .filter(|v| {
+                                v.get("id")
+                                    .and_then(|x| x.as_str())
+                                    .map(|id| !existing.contains(id))
+                                    .unwrap_or(true)
+                            })
+                            .cloned()
+                            .collect();
+                        merged.append(golden_arr);
+                        *golden_arr = merged;
+                    }
+                }
+            }
+        }
         if full_rows {
-            full_context_snapshot
+            restored
         } else {
-            trimmed_graph_context(&full_context_snapshot)
+            trimmed_graph_context(&restored)
         }
     } else if full_rows {
-        hits_json
+        // Full-row request: resend snippet-held golden rules only when the
+        // full row was not delivered before (short->full mode switch). If the
+        // full-row key is already delivered, keep held (full->full).
+        let mut restored = hits_json;
+        if let Some(obj) = restored.as_object_mut() {
+            if let Some(held) = obj.remove("held_golden_rules_snapshot") {
+                if let (Some(golden), Some(held_arr)) =
+                    (obj.get_mut("golden_rules"), held.as_array())
+                {
+                    if let Some(golden_arr) = golden.as_array_mut() {
+                        let existing: std::collections::HashSet<String> = golden_arr
+                            .iter()
+                            .filter_map(|v| v.get("id").and_then(|x| x.as_str()).map(str::to_owned))
+                            .collect();
+                        let mut resend_ids: std::collections::HashSet<String> =
+                            std::collections::HashSet::new();
+                        if let Some(ref mut k) = keys {
+                            for row in held_arr.iter() {
+                                let id = row
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                if existing.contains(&id) {
+                                    continue;
+                                }
+                                let full_key = crate::context::delivered::delivery_key(
+                                    &id,
+                                    &full_row_text(row),
+                                );
+                                let full_already = reply_scope
+                                    .as_ref()
+                                    .is_some_and(|rc| delivered.is_delivered(&rc.scope, &full_key));
+                                if full_already {
+                                    continue;
+                                }
+                                resend_ids.insert(id.clone());
+                                k.push(crate::context::delivered::delivery_key(
+                                    &id,
+                                    row.get("snippet")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or_default(),
+                                ));
+                                k.push(crate::context::delivered::delivery_key(
+                                    &id,
+                                    &short_row_text(row),
+                                ));
+                                k.push(full_key);
+                            }
+                        } else {
+                            for row in held_arr.iter() {
+                                if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
+                                    if !existing.contains(id) {
+                                        resend_ids.insert(id.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        let mut merged: Vec<Value> = held_arr
+                            .iter()
+                            .filter(|v| {
+                                v.get("id")
+                                    .and_then(|x| x.as_str())
+                                    .map(|id| resend_ids.contains(id))
+                                    .unwrap_or(false)
+                            })
+                            .cloned()
+                            .collect();
+                        merged.append(golden_arr);
+                        *golden_arr = merged;
+                        if !resend_ids.is_empty() {
+                            if let Some(ad) = obj
+                                .get_mut("already_delivered")
+                                .and_then(|v| v.as_array_mut())
+                            {
+                                ad.retain(|v| {
+                                    v.as_str().map(|s| !resend_ids.contains(s)).unwrap_or(true)
+                                });
+                                if ad.is_empty() {
+                                    obj.remove("already_delivered");
+                                    obj.remove("already_delivered_note");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        restored
     } else {
         trimmed_graph_context(&hits_json)
     };
+    if let Some(obj) = ctx.as_object_mut() {
+        obj.remove("held_golden_rules_snapshot");
+    }
+    reply["auto_retrieved_context"] = ctx;
     let reply = encode(&reply);
     if !stale_epoch {
         if let Some((rc, keys)) = reply_scope.zip(keys) {
