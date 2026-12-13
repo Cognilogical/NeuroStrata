@@ -186,14 +186,21 @@ struct SearchRowFilter {
 
 impl SearchRowFilter {
     fn excludes(self, payload: &MemoryPayload, now: i64) -> bool {
+        self.reasons(payload, now).contains(&true)
+    }
+
+    /// Each reason on its own, for a recheck that must see a new one appear.
+    fn reasons(self, payload: &MemoryPayload, now: i64) -> [bool; 6] {
         let metadata = &payload.metadata;
-        is_retired_at(metadata, now)
-            || (!self.include_archived && is_archived(metadata))
-            || is_mesh_conflicting(metadata)
-            || crate::registry::is_registry_row(metadata)
-            || (!self.include_tasks && payload.memory_type == "task")
-            || (!self.include_code_ast
-                && (payload.memory_type == "code_ast" || payload.memory_type == "doc_section"))
+        [
+            is_retired_at(metadata, now),
+            !self.include_archived && is_archived(metadata),
+            is_mesh_conflicting(metadata),
+            crate::registry::is_registry_row(metadata),
+            !self.include_tasks && payload.memory_type == "task",
+            !self.include_code_ast
+                && (payload.memory_type == "code_ast" || payload.memory_type == "doc_section"),
+        ]
     }
 }
 
@@ -1036,8 +1043,15 @@ async fn search_inner(
                     metadata,
                     ..
                 } = &row.payload;
+                let [retired, archived, conflicting, registry, task, code] =
+                    row_filter.reasons(&row.payload, at);
                 [
-                    row_filter.excludes(&row.payload, at),
+                    retired,
+                    archived,
+                    conflicting,
+                    registry,
+                    task,
+                    code,
                     STRUCTURAL_MEMORY_TYPES.contains(&memory_type.as_str()),
                     !domain_keys.is_empty()
                         && !crate::domain::domain_keys(metadata)
@@ -1049,10 +1063,12 @@ async fn search_inner(
             let picked_count = all_primaries_with_exact.len();
             let all_primaries_with_exact =
                 recheck_rows(conn, &namespace, all_primaries_with_exact, rejections)?;
-            let lost_a_row = all_primaries_with_exact.len() < picked_count;
+            let mut lost_a_row = all_primaries_with_exact.len() < picked_count;
             // Stubs name no stored row, so there is nothing to look up.
             inferred_results.retain(|row| !row.payload.content.is_empty());
+            let inferred_count = inferred_results.len();
             let inferred_results = recheck_rows(conn, &namespace, inferred_results, rejections)?;
+            lost_a_row |= inferred_results.len() < inferred_count;
 
             let primary_rank_by_id: std::collections::HashMap<String, usize> =
                 all_primaries_with_exact
