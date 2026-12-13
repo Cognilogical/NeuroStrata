@@ -23691,8 +23691,9 @@ exit 0
     }
 
     /// The `sessions` map with each entry's non-deterministic `updated_at`
-    /// field removed, so assertions compare only the deterministic claim
-    /// fields (`task_id`, `status`, `task_ids`).
+    /// field and its daemon `attestation` removed, so assertions compare only
+    /// the deterministic claim fields (`task_id`, `status`, `task_ids`).
+    /// Attestation itself is asserted by the dedicated attestation tests.
     fn sessions_shape(file: &Value) -> Value {
         let mut out = Map::new();
         if let Some(sessions) = file.get("sessions").and_then(Value::as_object) {
@@ -23700,6 +23701,7 @@ exit 0
                 let mut entry = entry.as_object().cloned().unwrap_or_default();
                 entry.remove("updated_at");
                 entry.remove("task_updated_at");
+                entry.remove("attestation");
                 out.insert(session.clone(), Value::Object(entry));
             }
         }
