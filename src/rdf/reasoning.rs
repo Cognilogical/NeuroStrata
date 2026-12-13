@@ -2612,7 +2612,15 @@ fn same_as_post_pass(
             let entry = by_subject
                 .entry(key)
                 .or_insert_with(|| (t.subject.clone(), Vec::new()));
-            if !entry.1.iter().any(|v| v == &y) {
+            let mut seen = false;
+            for v in &entry.1 {
+                charge_same_as_work(work)?;
+                if v == &y {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
                 entry.1.push(y);
             }
         }
@@ -2670,7 +2678,15 @@ fn same_as_post_pass(
             let entry = by_object
                 .entry(key)
                 .or_insert_with(|| (t.object.clone(), Vec::new()));
-            if !entry.1.iter().any(|v| v == &t.subject) {
+            let mut seen = false;
+            for v in &entry.1 {
+                charge_same_as_work(work)?;
+                if v == &t.subject {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
                 entry.1.push(t.subject.clone());
             }
         }
@@ -3402,6 +3418,72 @@ pub const MAX_BASE_TRIPLES: usize = 50_000;
 /// audit/materialization and boundary tests (single source of truth).
 pub const MAX_PRP_SPO2_CHAIN_DEPTH: usize = 256;
 
+/// Pre-flight bound on the upstream reasoner's functional-property joins.
+///
+/// `Reasoner::reason_full()` implements prp-fp/prp-ifp: it emits `owl:sameAs`
+/// for every pair of values on one functional-property subject, and for every
+/// pair of subjects sharing an inverse-functional-property value. Those cross
+/// products are materialized in full before any inferred cap is consulted, so
+/// a small base can drive O(n^2) allocation. Count the cross products first and
+/// fail closed before constructing the reasoner.
+fn preflight_functional_cross_product(
+    base_triples: &[oxrdf::Triple],
+    max_inferred_triples: usize,
+) -> Result<(), ReasoningMaterializeError> {
+    let mut functional: BTreeSet<String> = BTreeSet::new();
+    let mut inverse_functional: BTreeSet<String> = BTreeSet::new();
+    for t in base_triples {
+        if t.predicate.as_str() != RDF_TYPE {
+            continue;
+        }
+        if t.object == named_term(OWL_FUNCTIONAL_PROPERTY) {
+            functional.insert(nb_iri(&t.subject).to_owned());
+        } else if t.object == named_term(OWL_INVERSE_FUNCTIONAL_PROPERTY) {
+            inverse_functional.insert(nb_iri(&t.subject).to_owned());
+        }
+    }
+    if functional.is_empty() && inverse_functional.is_empty() {
+        return Ok(());
+    }
+
+    // prp-fp joins on (property, subject) and prp-ifp on (property, value).
+    // Keying by subject alone would merge distinct properties and over-count.
+    let mut values_by_subject: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    let mut subjects_by_value: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for t in base_triples {
+        let p = t.predicate.as_str();
+        if functional.contains(p) {
+            values_by_subject
+                .entry((p.to_owned(), nt_subject(&t.subject)))
+                .or_default()
+                .insert(nt_term(&t.object));
+        }
+        if inverse_functional.contains(p) {
+            subjects_by_value
+                .entry((p.to_owned(), nt_term(&t.object)))
+                .or_default()
+                .insert(nt_subject(&t.subject));
+        }
+    }
+
+    let mut total_pairs: usize = 0;
+    for groups in [&values_by_subject, &subjects_by_value] {
+        for values in groups.values() {
+            let n = values.len();
+            // reasonable's from_join emits ordered (y1,y2) and (y2,y1) plus
+            // reflexive pairs, so the emitted count is n^2, not n*(n-1)/2.
+            total_pairs = total_pairs.saturating_add(n.saturating_mul(n));
+            if total_pairs > max_inferred_triples {
+                return Err(ReasoningMaterializeError::InferredLimitExceeded {
+                    max: max_inferred_triples,
+                    actual: total_pairs,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ReasoningAdapter {
     /// Materialize the DataFrog OWL 2 RL closure over `base_triples` and return
     /// every inferred triple together with a proof-carrying certificate.
@@ -3427,6 +3509,10 @@ impl ReasoningAdapter {
                 actual: base_triples.len(),
             });
         }
+        // The upstream reasoner materializes prp-fp/prp-ifp cross products in
+        // full before any cap is consulted. The RDFS profile filters them only
+        // after reason_full(), so every profile needs this guard.
+        preflight_functional_cross_product(base_triples, max_inferred_triples)?;
         let base_nt: HashSet<String> = base_triples.iter().map(nt_triple).collect();
 
         // Single load + single full materialization. Re-deriving the closure
@@ -4114,6 +4200,78 @@ mod tests {
             err.to_string().contains("exceeds maximum"),
             "unexpected error"
         );
+    }
+
+    #[test]
+    fn materialize_owl2_rl_rejects_functional_cross_product_before_reasoning() {
+        // prp-fp emits sameAs for every value pair on one subject. A 5,000-value
+        // group would allocate ~12.5M triples inside reason_full() before the
+        // inferred cap was consulted. The pre-flight guard must reject first.
+        let mut base = vec![ex_tb(
+            "http://ex.org/p",
+            RDF_TYPE,
+            "http://www.w3.org/2002/07/owl#FunctionalProperty",
+        )];
+        for i in 0..5_000usize {
+            let value = format!("http://ex.org/v{i}");
+            base.push(ex_tb("http://ex.org/x", "http://ex.org/p", &value));
+        }
+        let adapter = ReasoningAdapter::new();
+        let err = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::OwlRl)
+            .expect_err("oversized functional group must fail closed before reason_full()");
+        assert_eq!(
+            err.to_string(),
+            "inferred triple count 25000000 exceeds max_inferred_triples 50000"
+        );
+    }
+
+    #[test]
+    fn preflight_functional_cross_product_accumulates_across_groups() {
+        // Three groups of five values produce 25 directed pairs each. No
+        // single group exceeds a cap of 25, but the accumulated count reaches
+        // 50 on the second group: the guard must sum across groups and fail
+        // fast rather than let reason_full() materialize them all.
+        let mut base = Vec::new();
+        for p in 0..3 {
+            let prop = format!("http://ex.org/p{p}");
+            base.push(ex_tb(
+                &prop,
+                RDF_TYPE,
+                "http://www.w3.org/2002/07/owl#FunctionalProperty",
+            ));
+            for i in 0..5 {
+                let value = format!("http://ex.org/v{p}_{i}");
+                base.push(ex_tb("http://ex.org/x", &prop, &value));
+            }
+        }
+        let err = preflight_functional_cross_product(&base, 25)
+            .expect_err("cross products must accumulate across groups");
+        assert_eq!(
+            err.to_string(),
+            "inferred triple count 50 exceeds max_inferred_triples 25"
+        );
+    }
+
+    #[test]
+    fn materialize_rdfs_rejects_functional_cross_product_before_reasoning() {
+        // reason_full() materializes prp-fp pairs for every profile; the RDFS
+        // filter only prunes the output afterwards. The guard must also run
+        // for Rdfs or an RDFS request with the same input still OOMs.
+        let mut base = vec![ex_tb(
+            "http://ex.org/p",
+            RDF_TYPE,
+            "http://www.w3.org/2002/07/owl#FunctionalProperty",
+        )];
+        for i in 0..5_000usize {
+            let value = format!("http://ex.org/v{i}");
+            base.push(ex_tb("http://ex.org/x", "http://ex.org/p", &value));
+        }
+        let adapter = ReasoningAdapter::new();
+        let err = adapter
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 50_000, ReasoningProfile::Rdfs)
+            .expect_err("RDFS profile must also reject before reason_full()");
+        assert!(err.to_string().contains("inferred triple count"), "{err}");
     }
 
     #[test]
@@ -5471,12 +5629,13 @@ mod tests {
 
     #[test]
     fn same_as_global_work_budget_fails_closed_across_fixpoint_rounds() {
-        // #648 P1-2 / #672: one post-pass call is under the global work budget,
-        // but a second call that re-pays the same scans/pair generation on the
-        // same shared counter (as the fixpoint does across rounds) must fail
-        // closed (InferredLimitExceeded), never loop unboundedly.
+        // #648 P1-2 / #672 / #718 P1-2: e2e materialize→certify fail-closed.
+        // A pathological graph that exhausts the global sameAs work budget must
+        // fail closed as InferredLimitExceeded (no partial certificate returned).
+        // Keep base under the 50k base limit so the work-budget (not base-limit)
+        // is the exercised fail-closed path.
         let mut base: Vec<oxrdf::Triple> = Vec::new();
-        for i in 0..35_000usize {
+        for i in 0..15_000usize {
             let p = format!("http://ex.org/p{i}");
             let x = format!("http://ex.org/x{i}");
             let a = format!("http://ex.org/a{i}");
@@ -5485,22 +5644,37 @@ mod tests {
             base.push(ex_tb(&x, &p, &a));
             base.push(ex_tb(&x, &p, &b));
         }
-        let graph = AuditGraph::new_with_base(base.clone(), base.clone());
-        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
-        let mut work = 0usize;
-        let (_out, _truncated) =
-            same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
-                .expect("first pass is under global work budget");
-        assert!(
-            work > 0 && work <= MAX_SAME_AS_WORK_OPS,
-            "first round should consume work but stay under budget: {work}"
-        );
-        let err = same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
-            .expect_err("second pass must fail closed when shared global budget is exhausted");
+        let err = ReasoningAdapter::new()
+            .materialize_owl2_rl_with_proofs(&base, "test/ns", 500_000, ReasoningProfile::OwlRl)
+            .expect_err("exhausted global work budget must fail closed through materialize");
         match err {
             ReasoningMaterializeError::InferredLimitExceeded { max, actual } => {
                 assert_eq!(max, MAX_SAME_AS_WORK_OPS);
                 assert!(actual > MAX_SAME_AS_WORK_OPS);
+            }
+            other => panic!("expected InferredLimitExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn same_as_dedup_scan_charges_work_budget() {
+        // #707 P1-2: dedup membership scans must charge global work budget.
+        let base = vec![
+            ex_tb("http://ex.org/p", RDF_TYPE, OWL_FUNCTIONAL_PROPERTY),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/a"),
+            ex_tb("http://ex.org/x", "http://ex.org/p", "http://ex.org/b"),
+        ];
+        let graph = AuditGraph::new_with_base(base.clone(), base.clone());
+        let existing: HashSet<String> = base.iter().map(nt_triple).collect();
+        // Leave almost no budget: per-triple charges + dedup comparisons must exceed it.
+        let mut work = MAX_SAME_AS_WORK_OPS - 5;
+        let err = same_as_post_pass(&graph, &existing, 500_000, 500_000, 0, &mut work)
+            .expect_err("dedup scan work must be charged and fail closed at budget");
+        match err {
+            ReasoningMaterializeError::InferredLimitExceeded { max, .. } => {
+                assert_eq!(max, MAX_SAME_AS_WORK_OPS);
             }
             other => panic!("expected InferredLimitExceeded, got {other:?}"),
         }
