@@ -33705,13 +33705,14 @@ mod context_plan_tests {
                 corrupt_downgraded: false,
             };
             if *ended {
-                crate::task::claim::end_claim(
+                let outcome = crate::task::claim::end_claim(
                     &mut c,
                     crate::task::claim::EndReason::SessionEnded,
                     &now,
                     None,
                     None,
                 );
+                assert_eq!(outcome, crate::task::claim::EndOutcome::Recorded);
             }
             crate::task::claim::write_claim(&mut task, &c, Some("agent"));
             store
