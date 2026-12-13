@@ -10476,7 +10476,7 @@ function writeLifecycleEntry(
 
 /**
  * SessionEnd (`end`) and PreCompact (`compact`): asks the daemon to write the
- * handoff note on the session's tasks, and on `end` to end its claims. A
+ * handoff on the task being worked on, and on `end` to end its claims. A
  * Claude `/clear` end first records itself under its Claude process, so the
  * start that follows can take its claims over. Never throws.
  */
