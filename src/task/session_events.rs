@@ -961,6 +961,9 @@ async fn note_session_tasks(
                     "handoff end suppressed by cycle guard; existing end kept"
                 );
             }
+            // The handoff proceeds regardless: the session's end is what
+            // clears the lease, and the end record is history. A suppressed
+            // end keeps the previous record without changing the handoff.
             claim::write_claim(task_obj_mut(&mut noted.payload), &held, None);
         }
         keep_legacy_lease(&task, &mut noted);

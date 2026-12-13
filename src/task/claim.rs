@@ -123,12 +123,22 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
             Ok(mut claim) => match field {
                 // No holder in the fields: a live object was released.
                 None => {
+                    // Only a readable sighting can date the release: an empty
+                    // or unparseable stamp would be stored forever and lock
+                    // the claim against every later end.
+                    let at = claim
+                        .seen_at
+                        .clone()
+                        .filter(|s| parse_rfc3339_instant(s).is_some());
                     if claim.ended.is_none() {
-                        let at = claim.seen_at.clone().unwrap_or_default();
-                        if end_claim(&mut claim, EndReason::Released, &at, None, None)
-                            == EndOutcome::Suppressed
-                        {
-                            tracing::debug!("synthesised release suppressed; claim kept");
+                        if let Some(at) = at {
+                            // No surrounding mutation: the claim is returned
+                            // as read, so a suppressed outcome is inert.
+                            let outcome =
+                                end_claim(&mut claim, EndReason::Released, &at, None, None);
+                            if outcome == EndOutcome::Suppressed {
+                                tracing::debug!("synthesised release suppressed; claim kept");
+                            }
                         }
                     }
                     return Some(claim);
@@ -151,17 +161,37 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
                 Some(s) => {
                     // A holder the object still names as live was replaced
                     // by the fields' holder; when is unknown, so its last
-                    // sighting stands in, as for a release above.
-                    let ended = claim.ended.take().unwrap_or_else(|| Ended {
-                        reason: EndReason::TakenOver,
-                        at: claim.seen_at.clone().unwrap_or_default(),
-                        by: Some(Holder {
-                            session_id: s.to_string(),
-                            agent_id: None,
-                        }),
-                        note: None,
+                    // readable clock stands in (never an empty stamp).
+                    let clock = claim
+                        .seen_at
+                        .clone()
+                        .filter(|t| parse_rfc3339_instant(t).is_some())
+                        .or_else(|| {
+                            claim
+                                .claimed_at
+                                .clone()
+                                .filter(|t| parse_rfc3339_instant(t).is_some())
+                        })
+                        .or_else(|| {
+                            task.get("updated_at")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .filter(|t| parse_rfc3339_instant(t).is_some())
+                        });
+                    let ended = claim.ended.take().or_else(|| {
+                        clock.map(|at| Ended {
+                            reason: EndReason::TakenOver,
+                            at,
+                            by: Some(Holder {
+                                session_id: s.to_string(),
+                                agent_id: None,
+                            }),
+                            note: None,
+                        })
                     });
-                    archive(&mut claim, ended);
+                    if let Some(ended) = ended {
+                        archive(&mut claim, ended);
+                    }
                     history = claim.history;
                 }
             },
@@ -435,10 +465,8 @@ fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Op
     // previous cycle must not supersede the current one (#672 F16).
     // end_claim applies the cycle discriminator (stale previous-cycle ends do
     // not block the current cycle; stale incoming ends do not supersede it).
-    // An end `read_claim` merely synthesised from the moves is provisional:
-    // the caller's explicit reason supersedes it.
-    // A row whose fields are its only record still gets the end recorded:
-    // the reconciled claim is written as an object, not silently dropped.
+    // An end `read_claim` merely synthesised from the fields is provisional:
+    // the caller's explicit reason supersedes it when it is recordable.
     let outcome = end_claim(&mut claim, reason, at, by, None);
     if outcome == EndOutcome::Suppressed {
         tracing::debug!(
@@ -446,8 +474,10 @@ fn end_object(task: &mut Map<String, Value>, reason: EndReason, at: &str, by: Op
             "claim end suppressed by cycle guard; reconciled claim kept"
         );
     }
-    // Persist the reconciled object even when the end was suppressed (P2-3):
-    // the cycle guard's decision must be visible, not silently dropped.
+    // Persisting is outcome-independent: the reconciled claim is the authority
+    // (a suppressed explicit end leaves it unchanged, and a provisional
+    // release synthesised by read_claim carries a readable stamp, never ""),
+    // so the guard's decision is visible instead of silently dropped.
     task.insert(
         "claim".into(),
         serde_json::to_value(&claim).expect("claim serializes"),
@@ -675,6 +705,10 @@ fn parse_rfc3339_instant(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset
 
 /// What [`end_claim`] did: an end was recorded, or a guard suppressed it.
 /// Returned (and `#[must_use]`) so callers cannot silently drop an end.
+///
+/// `Suppressed` guarantees no end was written; it does not roll back a
+/// caller's surrounding mutation. Each call site documents why its mutation
+/// is outcome-independent or how it handles the outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum EndOutcome {
@@ -689,8 +723,12 @@ pub enum EndOutcome {
 /// the current cycle (instants are compared at full RFC3339 precision, not
 /// whole seconds). A previous-cycle stored end never blocks the current
 /// cycle's end, and a previous-cycle incoming end never supersedes it.
+///
 /// With a stored end, any missing or unparseable stamp fails closed: the
-/// stored end is preserved. A row with no stored end still records (legacy).
+/// stored end is preserved. With no stored end, a parseable incoming stamp is
+/// recorded (a legacy row without `claimed_at` included), but an unparseable
+/// one is suppressed: recording it would create an end that no later call
+/// could read, locking the claim.
 pub fn end_claim(
     claim: &mut Claim,
     reason: EndReason,
@@ -720,10 +758,18 @@ pub fn end_claim(
         if !existing_is_previous_cycle && existing_reason == Some(EndReason::Completed) {
             return EndOutcome::Suppressed;
         }
-    } else if let (Some(claimed), Some(incoming)) = (claimed, incoming) {
-        // No stored end (legacy row): record, but never a previous-cycle end.
-        if incoming < claimed {
+    } else {
+        // No stored end. An unparseable stamp would be stored verbatim and,
+        // being unreadable, would suppress every later end: never record one.
+        let Some(incoming) = incoming else {
             return EndOutcome::Suppressed;
+        };
+        // A legacy row without `claimed_at` still records a parseable stamp.
+        if let Some(claimed) = claimed {
+            // Never record a previous-cycle end.
+            if incoming < claimed {
+                return EndOutcome::Suppressed;
+            }
         }
     }
     claim.ended = Some(Ended {
@@ -1888,7 +1934,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_end_is_not_overwritten_by_stale_cycle_end() {
+    fn same_cycle_completed_end_is_terminal() {
         let mut task = Map::new();
         write_claim(&mut task, &claim(100), Some("me")); // claimed_at = ts(100)
         end_held(&mut task, EndReason::Completed, &ts(50)); // same-cycle completion
@@ -2028,9 +2074,11 @@ mod tests {
             by: None,
             note: None,
         });
-        // Equal instants are the current cycle: Completed stays terminal.
+        // Equal instants are the current cycle: Completed stays terminal. The
+        // incoming stamp is after claimed_at, so a `<=` previous-cycle rule
+        // would overwrite and fail this assertion.
         assert_eq!(
-            end_claim(&mut c, EndReason::Released, &ts(0), None, None),
+            end_claim(&mut c, EndReason::Released, &ts(9), None, None),
             EndOutcome::Suppressed
         );
         assert_eq!(c.ended.as_ref().unwrap().reason, EndReason::Completed);
@@ -2046,6 +2094,83 @@ mod tests {
     }
 
     #[test]
+    fn no_stored_end_never_records_an_unparseable_stamp() {
+        let mut c = claim(10);
+        assert_eq!(
+            end_claim(&mut c, EndReason::Released, "", None, None),
+            EndOutcome::Suppressed
+        );
+        assert!(c.ended.is_none(), "empty stamp must not be stored");
+        assert_eq!(
+            end_claim(&mut c, EndReason::Released, "not-a-timestamp", None, None),
+            EndOutcome::Suppressed
+        );
+        assert!(c.ended.is_none(), "garbage stamp must not be stored");
+        // A later legitimate end is not locked out.
+        assert_eq!(
+            end_claim(&mut c, EndReason::Completed, &ts(0), None, None),
+            EndOutcome::Recorded
+        );
+        assert_eq!(c.ended.unwrap().reason, EndReason::Completed);
+    }
+
+    #[test]
+    fn no_stored_end_and_no_claimed_at_records_a_parseable_stamp() {
+        // Legacy allowance: without an anchor, a readable stamp still records.
+        let mut c = claim(10);
+        c.claimed_at = None;
+        assert_eq!(
+            end_claim(&mut c, EndReason::Released, &ts(0), None, None),
+            EndOutcome::Recorded
+        );
+    }
+
+    #[test]
+    fn read_claim_fabricates_no_end_without_a_readable_clock() {
+        for seen in [None, Some("not a time".to_string())] {
+            let mut c = claim(10);
+            c.seen_at = seen;
+            let mut task = Map::new();
+            write_claim(&mut task, &c, None);
+            // No holder in the fields: the object looks released.
+            task.remove("session_id");
+            let read = read_claim(&Value::Object(task)).unwrap();
+            assert!(
+                read.ended.is_none(),
+                "no readable seen_at must not become Ended{{at: \"\"}}: {:?}",
+                read.ended
+            );
+        }
+    }
+
+    #[test]
+    fn read_claim_archives_no_end_without_a_readable_clock() {
+        let mut c = claim(10);
+        c.seen_at = None;
+        c.claimed_at = None;
+        let mut task = Map::new();
+        write_claim(&mut task, &c, Some("me"));
+        // Another holder claimed through the fields, replacing A.
+        task.insert("session_id".into(), json!("B"));
+        let read = read_claim(&Value::Object(task)).unwrap();
+        assert_eq!(read.holder, holder("B"));
+        assert!(read.history.is_empty(), "{:?}", read.history);
+    }
+
+    #[test]
+    fn end_object_keeps_the_reconciled_release_when_the_explicit_end_is_suppressed() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), None);
+        task.remove("session_id");
+        // read_claim dates a release from seen_at; the unparseable explicit
+        // end is suppressed and must not replace it with an empty stamp.
+        end_held(&mut task, EndReason::Completed, "");
+        let stored = read_claim(&Value::Object(task)).unwrap().ended.unwrap();
+        assert_eq!(stored.reason, EndReason::Released);
+        assert_eq!(stored.at, ts(10));
+    }
+
+    #[test]
     fn view_of_fails_closed_when_top_level_status_is_not_a_string() {
         let mut task = Map::new();
         write_claim(&mut task, &claim(10), Some("me"));
@@ -2057,6 +2182,17 @@ mod tests {
             v["live"], false,
             "non-string top-level must fail closed: {v}"
         );
+    }
+
+    #[test]
+    fn view_of_fails_closed_when_top_level_status_is_a_bogus_string() {
+        let mut task = Map::new();
+        write_claim(&mut task, &claim(10), Some("me"));
+        // A present but unparseable top-level status must not fall back.
+        task.insert("status".into(), json!("not-a-status"));
+        task.insert("task".into(), json!({"status": "in_progress"}));
+        let v = view_of(Some(&Value::Object(task)), NOW);
+        assert_eq!(v["live"], false, "bogus top-level must fail closed: {v}");
     }
 
     #[test]

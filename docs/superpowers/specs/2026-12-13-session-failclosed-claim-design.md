@@ -31,15 +31,29 @@ A claim's current cycle starts at `claimed_at`.
 - An incoming end from a previous cycle never supersedes the current end.
 - With a stored end, a missing or unparseable `claimed_at`, stored end stamp,
   or incoming stamp fails closed: the stored end is preserved.
-- A row with no stored end (legacy fields-only row) still records its end.
+- With no stored end, a parseable incoming stamp is recorded (including a
+  legacy row without `claimed_at`); an unparseable incoming stamp is
+  suppressed, because storing it would create an end no later call could read
+  and would lock the claim forever.
+- `read_claim` synthesises an end only from a readable clock: a missing or
+  unparseable `seen_at`/`claimed_at` produces no `Ended { at: "" }`.
 
 ### Explicit outcome (`claim::EndOutcome`, `src/task/claim.rs:680`)
 `end_claim` returns `#[must_use] EndOutcome { Recorded, Suppressed }`.
-Production callers handle it: `end_object` logs a suppression and always
-persists the reconciled claim object; `read_claim`'s synthesised release,
-explicit takeover (`src/task/mod.rs:7354`), and the session handoff
-(`src/task/session_events.rs:864`) log when suppressed. Test call sites discard
-it explicitly (`let _ =`) or assert it.
+`Suppressed` guarantees no end was written; it does not roll back a caller's
+surrounding mutation. Per call site:
+- `read_claim`'s synthesised release: no other mutation; a suppressed outcome
+  leaves the claim as read.
+- `end_object`: persists the reconciled claim object regardless. That is
+  outcome-independent because the reconciled object is the authority (the
+  suppressed explicit end leaves it unchanged, and a provisional release has a
+  readable stamp).
+- Explicit takeover (`src/task/mod.rs`): the holder replacement proceeds
+  regardless; the kernel decision grants it and the end record is history that
+  `replace_holder` archives.
+- Session handoff (`src/task/session_events.rs`): the handoff proceeds
+  regardless; the session's end clears the lease and the end record is history.
+Test call sites discard it explicitly (`let _ =`) or assert it.
 
 ### Fail-closed claim view (`claim::view_of`, `src/task/claim.rs:790`)
 - A present top-level `status` is authoritative: a non-string or unparseable
@@ -54,20 +68,34 @@ it explicitly (`let _ =`) or assert it.
 | Previous-cycle stored end does not block | `previous_cycle_stale_end_does_not_block_current_cycle_end` |
 | Previous-cycle stored `Completed` does not block | `previous_cycle_completed_stale_end_does_not_block_current_cycle_end` |
 | Previous-cycle incoming end does not supersede | `incoming_previous_cycle_end_does_not_supersede_current_cycle_end` |
-| Same-cycle `Completed` stays terminal | `completed_end_is_not_overwritten_by_stale_cycle_end` |
+| Same-cycle `Completed` stays terminal | `same_cycle_completed_end_is_terminal` |
 | Full-instant precision (same second) | `end_compares_full_instants_not_whole_seconds` |
-| Equality is same-cycle | `end_exactly_at_claimed_at_is_same_cycle` |
+| Equality is same-cycle (discriminates `<=`) | `end_exactly_at_claimed_at_is_same_cycle` |
 | Fail closed: missing `claimed_at` | `end_fails_closed_when_claimed_at_is_missing` |
 | Fail closed: unparseable `claimed_at` | `end_fails_closed_when_claimed_at_is_unparseable` |
 | Fail closed: unparseable incoming stamp | `end_fails_closed_when_incoming_stamp_is_unparseable` |
 | Fail closed: unparseable stored stamp | `end_fails_closed_when_stored_end_stamp_is_unparseable` |
 | Suppression is observable and inert | `suppressed_end_leaves_state_unchanged_and_is_distinguishable` |
+| No stored end never stores empty/garbage | `no_stored_end_never_records_an_unparseable_stamp` |
+| Legacy no-anchor row still records | `no_stored_end_and_no_claimed_at_records_a_parseable_stamp` |
+| No fabricated end without a clock | `read_claim_fabricates_no_end_without_a_readable_clock` |
+| No fabricated archived end | `read_claim_archives_no_end_without_a_readable_clock` |
+| Persist-on-suppression representation | `end_object_keeps_the_reconciled_release_when_the_explicit_end_is_suppressed` |
 | Non-string top-level status fails closed | `view_of_fails_closed_when_top_level_status_is_not_a_string` |
+| Bogus-string top-level status fails closed | `view_of_fails_closed_when_top_level_status_is_a_bogus_string` |
 | Nested status only when top-level absent | `view_of_falls_back_to_nested_only_when_top_level_is_absent` |
 | Missing/unparseable status fails closed | `view_of_fails_closed_on_none_or_unparseable_status` |
 | Top-level wins over nested | `view_of_uses_dual_source_status_precedence` |
 
-RED evidence was captured by temporarily reverting the precision comparison to
-whole seconds and the view to the nested fallback: the precision and non-string
-tests failed; 3 of 4 fail-closed tests failed against fail-open logic (the
-unparseable-incoming shape was already guarded at the prior head).
+RED evidence: against the previous head `f67c1896`, all four fail-closed stamp
+tests fail. An earlier note said "3 of 4" because that measurement came from an
+intermediate local revert, not from `f67c1896`. The precision test fails under a
+whole-second comparison and the non-string view tests fail under the nested
+fallback.
+
+## Residual design notes (accepted, documented)
+- `claimed_at` is the record's own cycle anchor; there is no independent check
+  of it. A wrong anchor can only misclassify which cycle an end belongs to.
+- A bad `claimed_at` beside a stored end makes `end_claim` suppress while that
+  state persists. Repair is via holder replacement or the revive path; this is
+  a deliberate fail-closed choice, not a lock without escape.

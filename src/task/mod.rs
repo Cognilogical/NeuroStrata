@@ -8173,6 +8173,9 @@ pub(crate) async fn claim_into(
                     );
                 }
             }
+            // The holder replacement proceeds regardless: the kernel decision
+            // grants it, and the end record is history that replace_holder
+            // archives. A suppressed end therefore changes no authority.
             claim::replace_holder(&mut c, holder, &at, reason);
             c.legacy = false;
             c
