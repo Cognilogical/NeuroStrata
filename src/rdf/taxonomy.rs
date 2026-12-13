@@ -1188,6 +1188,22 @@ async fn list_taxonomy_rows_by_type(
     store.list(namespace, None, Some(memory_type)).await
 }
 
+async fn load_active_rows(
+    store: &LadybugStore,
+    namespace: &str,
+    now_ts: i64,
+) -> Result<Vec<(String, MemoryPayload)>, String> {
+    let records = store
+        .list(namespace, None, None)
+        .await
+        .map_err(|e| format!("failed to list namespace '{namespace}': {e}"))?;
+    Ok(records
+        .into_iter()
+        .filter(|r| is_active_non_conflicting(&r.payload, now_ts))
+        .map(|r| (r.id, r.payload))
+        .collect())
+}
+
 async fn load_active_rows_and_edges(
     store: &LadybugStore,
     namespace: &str,
@@ -1206,15 +1222,7 @@ async fn load_active_rows_and_edges(
             .unwrap_or_else(|e| e.into_inner());
         map.entry(namespace.to_string()).or_default().full_reads += 1;
     }
-    let records = store
-        .list(namespace, None, None)
-        .await
-        .map_err(|e| format!("failed to list namespace '{namespace}': {e}"))?;
-    let active_rows: Vec<(String, MemoryPayload)> = records
-        .into_iter()
-        .filter(|r| is_active_non_conflicting(&r.payload, now_ts))
-        .map(|r| (r.id, r.payload))
-        .collect();
+    let active_rows = load_active_rows(store, namespace, now_ts).await?;
     let active_edges = store
         .list_edges(namespace)
         .await
@@ -1799,7 +1807,9 @@ async fn execute_upsert_concept(
         .map_err(|e| format!("failed to init store for '{namespace}': {e}"))?;
 
     let now_ts = chrono::Utc::now().timestamp();
-    let (active_rows, _active_edges) = load_active_rows_and_edges(store, namespace, now_ts).await?;
+    // Pre-write validation only needs active row payloads (interface/action
+    // names), not the full edge set. Avoid the extra edge scan here.
+    let active_rows = load_active_rows(store, namespace, now_ts).await?;
 
     let implemented_interfaces = req.implemented_interfaces.clone().unwrap_or_default();
     if !implemented_interfaces.is_empty() {

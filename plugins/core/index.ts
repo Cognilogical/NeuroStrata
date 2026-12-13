@@ -7448,9 +7448,6 @@ const PENDING_PREFETCH_MAX = 64
  *  from the session holding the most entries, so a quiet session's single
  *  undelivered recall survives a busy session's flood. */
 const PENDING_PREFETCH_TOTAL_MAX = 512
-/** Rotates across sessions when the aggregate bound bites, so one busy
- *  session cannot repeatedly evict another session's undelivered recall. */
-let pendingPrefetchEvictCursor = 0
 
 /** The session a pending touch belongs to; a sessionless touch is its own. */
 function pendingSessionId(session: TouchSession): string {
@@ -7486,26 +7483,50 @@ function setPendingPrefetch(
   }
   while (own > PENDING_PREFETCH_MAX) {
     for (const [otherKey, other] of pendingPrefetchDeliveries) {
+      if (otherKey === key) continue
       if (pendingSessionId(other.session) === sid) {
         pendingPrefetchDeliveries.delete(otherKey)
         own--
         break
       }
     }
+    if (own > PENDING_PREFETCH_MAX) break
   }
   while (pendingPrefetchDeliveries.size > PENDING_PREFETCH_TOTAL_MAX) {
-    // Drop each session's oldest pending touch, rotating across sessions so
-    // every session keeps most of its undelivered recalls.
+    // Evict from the session holding the most entries so a quiet session's
+    // single undelivered recall survives a busy session's flood. Never evict
+    // a session's last remaining entry or the just-inserted key.
     const oldestBySession = new Map<string, string>()
-    for (const [key, entry] of pendingPrefetchDeliveries) {
-      const entrySid = pendingSessionId(entry.session)
-      if (!oldestBySession.has(entrySid)) oldestBySession.set(entrySid, key)
+    const countBySession = new Map<string, number>()
+    for (const [candidateKey, candidate] of pendingPrefetchDeliveries) {
+      const entrySid = pendingSessionId(candidate.session)
+      countBySession.set(entrySid, (countBySession.get(entrySid) ?? 0) + 1)
+      if (!oldestBySession.has(entrySid))
+        oldestBySession.set(entrySid, candidateKey)
     }
-    if (oldestBySession.size === 0) break
-    const victims = [...oldestBySession.values()]
-    pendingPrefetchDeliveries.delete(
-      victims[pendingPrefetchEvictCursor++ % victims.length]
-    )
+    let victimKey: string | undefined
+    let victimCount = 1
+    for (const [entrySid, oldestKey] of oldestBySession) {
+      if (oldestKey === key) continue
+      const count = countBySession.get(entrySid) ?? 0
+      if (count <= 1) continue
+      if (count > victimCount) {
+        victimKey = oldestKey
+        victimCount = count
+      }
+    }
+    if (!victimKey) {
+      // Every other session holds only its last entry; drop the oldest
+      // non-just-inserted entry to enforce the aggregate bound.
+      for (const [candidateKey] of pendingPrefetchDeliveries) {
+        if (candidateKey !== key) {
+          victimKey = candidateKey
+          break
+        }
+      }
+    }
+    if (!victimKey) break
+    pendingPrefetchDeliveries.delete(victimKey)
   }
 }
 
@@ -8744,7 +8765,6 @@ export function resetState(): void {
   mutationsByScope.clear()
   cachedTaskInjection.clear()
   pendingPrefetchDeliveries.clear()
-  pendingPrefetchEvictCursor = 0
   beforeHandledTouches.clear()
   openCodeSessionStream = false
   sessionParents.clear()

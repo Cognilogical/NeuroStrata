@@ -432,7 +432,17 @@ impl LayaOnnxProvider {
                     None
                 }
                 Ok(mut b) => match b.commit_from_file(&model_path) {
-                    Ok(s) => Some(Arc::new(std::sync::Mutex::new(s))),
+                    Ok(s) => {
+                        let declared = laya_declared_input_width(&s);
+                        if let Err(reason) = validate_laya_model_shape(s.inputs().len(), declared) {
+                            return Err(anyhow!(
+                                "Laya bundle model.onnx at {} has unsupported input shape: {}",
+                                model_path.display(),
+                                reason
+                            ));
+                        }
+                        Some(Arc::new(std::sync::Mutex::new(s)))
+                    }
                     Err(e) => {
                         tracing::warn!(
                             "LayaOnnx failed to commit model from {}: {e}",
@@ -959,6 +969,17 @@ impl JudgmentProvider for LayaOnnxProvider {
         let is_stub_model = self.is_stub_model;
         let temperature = self.temperature;
         let tokenizer = self.tokenizer.clone();
+
+        // Defense-in-depth: a serving provider must never run inference on a
+        // model whose declared input width is unsupported/missing. load() and
+        // ensure_ready() validate this, but judge_duplicates must not silently
+        // normalize a concrete unsupported width to the default path.
+        if let Some(session_arc_check) = &session_arc {
+            let session = session_arc_check.lock().unwrap_or_else(|e| e.into_inner());
+            let declared = laya_declared_input_width(&session);
+            validate_laya_model_shape(session.inputs().len(), declared)
+                .map_err(|reason| anyhow!("Laya model input shape is unsupported: {reason}"))?;
+        }
 
         let judgments = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -1490,6 +1511,37 @@ mod tests {
             p.model_version(),
             "0.4.14-bridge",
             "serving must report the manifest's declared bundle_version, not a fabricated one"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P1: a real width-3 ONNX artifact must not load as a Ready serving provider.
+    #[tokio::test]
+    async fn laya_load_rejects_real_width3_artifact() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let dir = std::env::temp_dir().join(format!("ns-laya-width3-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({"embedder_id": "laya", "model_version": "v-width3"});
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("model.onnx"),
+            crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0),
+        )
+        .unwrap();
+        let res = LayaOnnxProvider::load(&dir, sem);
+        assert!(
+            res.is_err(),
+            "width-3 model must not load as a serving provider"
+        );
+        let msg = res.err().unwrap().to_string();
+        assert!(msg.contains("input width 3"), "must name bad width: {msg}");
+        assert!(
+            msg.contains("not a supported Laya feature width"),
+            "must explain rejection: {msg}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2457,14 +2509,29 @@ fn ensure_ready_probe_count(path: &Path) -> usize {
     counts.get(path).copied().unwrap_or(0)
 }
 
-/// A model artifact is usable only when it declares exactly one input of a
+/// Declared input width classification for the session's first input.
+///
+/// Distinguishes a dynamic/symbolic tensor dimension (usable by inference via
+/// its default width) from a missing or non-tensor shape (not a usable Laya
+/// pair-feature input and must not be reported Ready).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeclaredInputWidth {
+    /// Tensor-shaped input whose last dimension is dynamic/unknown.
+    Symbolic,
+    /// Tensor-shaped input with a concrete last dimension.
+    Concrete(usize),
+    /// No usable tensor shape (non-tensor input, missing shape, empty/rank-0).
+    Missing,
+}
+
+/// A model artifact is usable only when it declares exactly one tensor input of a
 /// supported Laya feature width: "some valid ONNX graph" is not enough.
-/// `None` is a symbolic/unknown shape, which inference treats as width 6; a
-/// concrete unsupported width (e.g. 3) must fail rather than be normalized
-/// to 6 by `laya_input_width` and misreported as Ready.
+/// A symbolic/unknown dimension is accepted (inference defaults to width 6); a
+/// concrete unsupported width (e.g. 3) or a missing/non-tensor shape must fail
+/// rather than be normalized/defaulted and misreported as Ready.
 fn validate_laya_model_shape(
     input_count: usize,
-    declared_width: Option<usize>,
+    declared_width: DeclaredInputWidth,
 ) -> Result<(), String> {
     if input_count != 1 {
         return Err(format!(
@@ -2472,65 +2539,74 @@ fn validate_laya_model_shape(
         ));
     }
     match declared_width {
-        None => Ok(()),
-        Some(width) if width == 2 || width == 6 => Ok(()),
-        Some(width) => Err(format!(
+        DeclaredInputWidth::Symbolic => Ok(()),
+        DeclaredInputWidth::Concrete(width) if width == 2 || width == 6 => Ok(()),
+        DeclaredInputWidth::Concrete(width) => Err(format!(
             "input width {width} is not a supported Laya feature width (2 or 6)"
         )),
+        DeclaredInputWidth::Missing => Err(
+            "model input is missing a usable tensor shape (non-tensor, empty, or rank-0)"
+                .to_string(),
+        ),
     }
 }
 
 /// Declared last-dimension width of the session's first input, including
-/// widths the inference path cannot use. `None` means symbolic/unknown;
-/// readiness must not reject such a graph (inference defaults to width 6).
-fn laya_declared_input_width(session: &Session) -> Option<usize> {
-    session
-        .inputs()
-        .first()
-        .and_then(|i| i.dtype().tensor_shape())
-        .and_then(|shape| shape.last().copied())
-        .and_then(|d| usize::try_from(d).ok())
+/// widths the inference path cannot use. Symbolic dynamic dims are reported as
+/// `Symbolic`; missing/non-tensor/empty shapes as `Missing`.
+fn laya_declared_input_width(session: &Session) -> DeclaredInputWidth {
+    let Some(input) = session.inputs().first() else {
+        return DeclaredInputWidth::Missing;
+    };
+    let Some(shape) = input.dtype().tensor_shape() else {
+        return DeclaredInputWidth::Missing;
+    };
+    let Some(last) = shape.last().copied() else {
+        return DeclaredInputWidth::Missing;
+    };
+    if last < 0 {
+        DeclaredInputWidth::Symbolic
+    } else {
+        match usize::try_from(last) {
+            Ok(width) => DeclaredInputWidth::Concrete(width),
+            Err(_) => DeclaredInputWidth::Missing,
+        }
+    }
 }
 
-/// Last ONNX artifact probe, keyed by path and file identity (length +
-/// modified time). Opening a full ORT session is the expensive part of a
-/// readiness check; an unchanged artifact must not pay it again, while a
-/// replaced artifact changes its identity and is probed afresh.
+/// Last ONNX artifact probe, keyed by path and content identity (SHA-256 of
+/// the bytes already read). Opening a full ORT session is the expensive part
+/// of a readiness check; an unchanged artifact must not pay it again, while a
+/// replaced artifact changes its identity and is probed afresh. Only successful
+/// probes are cached: a transient load failure must not become a permanent
+/// verdict until the artifact content actually changes.
 #[derive(Default)]
 struct ArtifactProbeCache {
-    entries: std::sync::Mutex<
-        std::collections::HashMap<
-            std::path::PathBuf,
-            (u64, Option<std::time::SystemTime>, Result<(), String>),
-        >,
-    >,
+    entries: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
 }
 
 impl ArtifactProbeCache {
-    async fn probe<F, Fut>(
-        &self,
-        path: &Path,
-        identity: (u64, Option<std::time::SystemTime>),
-        probe: F,
-    ) -> Result<(), String>
+    async fn probe<F, Fut>(&self, path: &Path, identity: String, probe: F) -> Result<(), String>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<(), String>>,
     {
         let cached = {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries.get(path).and_then(|(len, modified, result)| {
-                ((*len, *modified) == identity).then(|| result.clone())
-            })
+            entries
+                .get(path)
+                .is_some_and(|cached_id| cached_id == &identity)
         };
-        if let Some(result) = cached {
-            return result;
+        if cached {
+            return Ok(());
         }
         let result = probe().await;
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(path.to_path_buf(), (identity.0, identity.1, result.clone()));
+        if result.is_ok() {
+            self.entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path.to_path_buf(), identity);
+        }
         result
     }
 }
@@ -2583,14 +2659,14 @@ impl LearningRuntimeManager {
                     }
                     // Non-stub bytes still prove nothing: readiness must rest
                     // on semantic validity, so actually open the artifact with
-                    // ORT. The probe is cached per artifact identity: a full
-                    // session load is the cost, not the stat.
-                    let identity = (
-                        bytes.len() as u64,
-                        std::fs::metadata(&model_artifact)
-                            .and_then(|m| m.modified())
-                            .ok(),
-                    );
+                    // ORT. The probe is cached per artifact content identity: a
+                    // full session load is the cost, not the stat.
+                    let identity = {
+                        use sha2::{Digest, Sha256};
+                        let mut hasher = Sha256::new();
+                        hasher.update(&bytes);
+                        hex::encode(hasher.finalize())
+                    };
                     let probe = artifact_probe_cache()
                         .probe(&model_artifact, identity, || {
                             let artifact = model_artifact.clone();
@@ -2674,15 +2750,18 @@ mod ensure_ready_tests {
 
     #[test]
     fn validate_laya_model_shape_requires_one_supported_input() {
-        assert!(validate_laya_model_shape(1, Some(2)).is_ok());
-        assert!(validate_laya_model_shape(1, Some(6)).is_ok());
-        let err = validate_laya_model_shape(2, Some(6)).unwrap_err();
+        assert!(validate_laya_model_shape(1, DeclaredInputWidth::Concrete(2)).is_ok());
+        assert!(validate_laya_model_shape(1, DeclaredInputWidth::Concrete(6)).is_ok());
+        let err = validate_laya_model_shape(2, DeclaredInputWidth::Concrete(6)).unwrap_err();
         assert!(err.contains("exactly one model input"), "{err}");
-        let err = validate_laya_model_shape(1, Some(3)).unwrap_err();
+        let err = validate_laya_model_shape(1, DeclaredInputWidth::Concrete(3)).unwrap_err();
         assert!(err.contains("input width 3"), "{err}");
-        // A symbolic/unknown width is inferred at 6; readiness must not
+        // A symbolic/dynamic width is inferred at 6; readiness must not
         // reject a graph it can actually run.
-        assert!(validate_laya_model_shape(1, None).is_ok());
+        assert!(validate_laya_model_shape(1, DeclaredInputWidth::Symbolic).is_ok());
+        // Missing/non-tensor shape is not a usable Laya input.
+        let err = validate_laya_model_shape(1, DeclaredInputWidth::Missing).unwrap_err();
+        assert!(err.contains("missing a usable tensor shape"), "{err}");
     }
 
     #[tokio::test]
@@ -2801,6 +2880,31 @@ mod ensure_ready_tests {
                 "reason must say the artifact is unloadable, got {reason}"
             ),
             Ready => panic!("512 non-ONNX bytes must never report Ready"),
+        }
+    }
+
+    /// A real ONNX graph with a concrete but unsupported input width must not
+    /// be reported Ready (P1/P2: width validation must reach the serving path).
+    #[tokio::test]
+    async fn learning_runtime_manager_ensure_ready_degrades_on_unsupported_input_width() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&cache).unwrap();
+        let model = crate::learning::trainer::build_linear_onnx(&[1.0, 2.0, 3.0], 0.0);
+        std::fs::write(cache.join("model.onnx"), model).unwrap();
+        let mgr = LearningRuntimeManager::new(LearningPaths::new(tmp.path()));
+        match mgr.ensure_ready().await {
+            Degraded { reason } => {
+                assert!(
+                    reason.contains("input width 3"),
+                    "reason must name the unsupported width, got {reason}"
+                );
+                assert!(
+                    reason.contains("not a supported Laya feature width"),
+                    "reason must explain rejection, got {reason}"
+                );
+            }
+            Ready => panic!("width-3 model must never report Ready"),
         }
     }
 

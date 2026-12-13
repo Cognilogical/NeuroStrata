@@ -1964,7 +1964,8 @@ describe('file touch through context_plan', () => {
         'aggregate bound is 512 across all sessions'
       )
       // Each session keeps its most recent undelivered recall: eviction
-      // rotates, so a flood from one session cannot steal another's recall.
+      // takes from the largest holder, so a flood cannot steal another
+      // session's only/most-recent recall.
       for (const [sid, recall] of lastRecalls) {
         await restorePrefetchDelivery('pref-ns', [recall])
         const back = counters.contextPlanArgs.at(-1)
@@ -1973,6 +1974,46 @@ describe('file touch through context_plan', () => {
       }
     } finally {
       for (const sid of sessions) incrementSessionEpoch(sid)
+      server.close()
+      resetModuleState()
+    }
+  })
+
+  it('keeps a quiet session single recall when a flood hits the aggregate cap', async () => {
+    const { server, counters } = await touchDaemon()
+    try {
+      // Quiet session records one recall first; then other sessions flood the
+      // aggregate cap. Eviction must take from the largest holder and never a
+      // session's last entry, so the quiet session's only recall survives.
+      const [quietRecall] = await prefetchMemoriesForFiles(
+        'pref-ns',
+        ['src/quiet.ts'],
+        { sessionId: 'quiet' }
+      )
+      assert.ok(quietRecall)
+      for (let s = 0; s < 8; s++) {
+        for (let i = 0; i < 64; i++) {
+          await prefetchMemoriesForFiles('pref-ns', [`src/f-${s}-${i}.ts`], {
+            sessionId: `flood-${s}`,
+          })
+        }
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        512,
+        'aggregate bound is 512 across all sessions'
+      )
+      await restorePrefetchDelivery('pref-ns', [quietRecall])
+      const back = counters.contextPlanArgs.at(-1)
+      assert.equal(back.session_id, 'quiet')
+      assert.deepEqual(
+        back.forget_request,
+        [quietRecall.request],
+        'quiet session single recall must survive flood eviction'
+      )
+    } finally {
+      incrementSessionEpoch('quiet')
+      for (let s = 0; s < 8; s++) incrementSessionEpoch(`flood-${s}`)
       server.close()
       resetModuleState()
     }
