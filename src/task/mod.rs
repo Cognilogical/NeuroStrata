@@ -5694,7 +5694,14 @@ fn leave_out_delivered(
         .flatten()
         .map(|row| DeliveryItem {
             id: field(row, "id"),
-            content: metadata_fingerprint(row),
+            // A full row is held by its metadata fingerprint (mode-independent,
+            // so a metadata change is a resend and a mere re-read is not); a
+            // short row by every field it shows.
+            content: if full_rows {
+                metadata_fingerprint(row)
+            } else {
+                short_row_text(row)
+            },
         })
         .collect();
     let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
@@ -5705,14 +5712,14 @@ fn leave_out_delivered(
             rows.retain(|row| !held.contains(&field(row, "id").as_str()));
             for row in rows.iter() {
                 let id = field(row, "id");
-                // Mode-independent fingerprint for metadata-change detection.
-                keys.push(delivery_key(&id, &metadata_fingerprint(row)));
-                // Record only keys for the form actually sent.
+                // The text alone is what a file touch keys a memory on, so a
+                // rule sent whole here is not sent again there.
+                keys.push(delivery_key(&id, &field(row, "snippet")));
                 if full_rows {
-                    keys.push(delivery_key(&id, &full_row_text(row)));
-                } else {
-                    keys.push(delivery_key(&id, &field(row, "snippet")));
+                    // A full row also delivers what a short row shows, and its
+                    // full form.
                     keys.push(delivery_key(&id, &short_row_text(row)));
+                    keys.push(delivery_key(&id, &full_row_text(row)));
                 }
             }
         }
@@ -5739,16 +5746,28 @@ fn short_row_text(row: &Value) -> String {
     crate::did::canonicalize_json_value(&slim_row(row)).to_string()
 }
 
-/// Mode-independent fingerprint for metadata/content change detection.
-/// Ignores `access_count` (changes on every read) and mode shape.
+/// Mode-independent identity of a memory row: id, type, location and metadata
+/// without `access_count` (which every read changes). A builder `entry` and the
+/// canonical store row carry the same fields, so one memory fingerprints equal
+/// whichever shape it arrives in; absent fields read as `""` / `{}`.
 fn metadata_fingerprint(row: &Value) -> String {
-    let mut metadata = row["metadata"].clone();
+    let text = |key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut metadata = match row.get("metadata") {
+        Some(v) if v.is_object() => v.clone(),
+        _ => json!({}),
+    };
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("access_count");
     }
     crate::did::canonicalize_json_value(&json!({
-        "content": row.get("content").and_then(|v| v.as_str()).unwrap_or_default(),
-        "snippet": row.get("snippet").and_then(|v| v.as_str()).unwrap_or_default(),
+        "id": text("id"),
+        "memory_type": text("memory_type"),
+        "location": text("location"),
         "metadata": metadata,
     }))
     .to_string()
@@ -6896,16 +6915,14 @@ pub async fn task_create_with_delivery(
                                             &id,
                                             &full_row_text(row),
                                         );
-                                        let snippet_key = crate::context::delivered::delivery_key(
-                                            &id,
-                                            row.get("snippet")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or_default(),
-                                        );
+                                        // The decision is the fingerprint alone: a mode switch is not a
+
+                                        // content change (short rows never record it), and any metadata
+
+                                        // change makes it miss.
+
                                         let already = reply_scope.as_ref().is_some_and(|rc| {
                                             delivered.is_delivered(&rc.scope, &meta_key)
-                                                || delivered.is_delivered(&rc.scope, &full_key)
-                                                || delivered.is_delivered(&rc.scope, &snippet_key)
                                         });
                                         if already {
                                             continue;
@@ -8322,17 +8339,15 @@ pub async fn task_claim_with_delivery(
                                     &id,
                                     &full_row_text(row),
                                 );
-                                let snippet_key = crate::context::delivered::delivery_key(
-                                    &id,
-                                    row.get("snippet")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or_default(),
-                                );
-                                let already = reply_scope.as_ref().is_some_and(|rc| {
-                                    delivered.is_delivered(&rc.scope, &meta_key)
-                                        || delivered.is_delivered(&rc.scope, &full_key)
-                                        || delivered.is_delivered(&rc.scope, &snippet_key)
-                                });
+                                // The decision is the fingerprint alone: a mode switch is not a
+
+                                // content change (short rows never record it), and any metadata
+
+                                // change makes it miss.
+
+                                let already = reply_scope
+                                    .as_ref()
+                                    .is_some_and(|rc| delivered.is_delivered(&rc.scope, &meta_key));
                                 if already {
                                     continue;
                                 }
@@ -31792,16 +31807,53 @@ exit 0
         assert_ne!(natural_cmp_id("x-01", "x-1"), Ordering::Equal);
     }
 
-    /// Handler-level: short->full mode switch must not resend unchanged held rule.
+    /// F2 (#764 review): the fingerprint is the identity of a memory, not of
+    /// the shape it arrived in: a builder entry and the canonical row agree,
+    /// absent fields read as empty ones, and a real change is seen.
+    #[test]
+    fn metadata_fingerprint_is_shape_independent() {
+        let entry = json!({
+            "id": "m1", "memory_type": "rule", "location": "src/a.rs",
+            "snippet": "decorated text",
+            "metadata": {"pinned": true, "access_count": 3},
+            "deprecation_banner": null,
+        });
+        let row = json!({
+            "id": "m1", "memory_type": "rule", "location": "src/a.rs",
+            "content": "raw text", "snippet": "raw text",
+            "metadata": {"pinned": true, "access_count": 9},
+        });
+        assert_eq!(
+            metadata_fingerprint(&entry),
+            metadata_fingerprint(&row),
+            "one memory must fingerprint equal across builder and store shapes"
+        );
+        let bare = json!({"id": "m2", "metadata": null});
+        let empty = json!({"id": "m2", "memory_type": "", "location": "", "metadata": {}});
+        assert_eq!(metadata_fingerprint(&bare), metadata_fingerprint(&empty));
+        let changed = json!({
+            "id": "m1", "memory_type": "rule", "location": "src/a.rs",
+            "metadata": {"pinned": true, "scope": "moved"},
+        });
+        assert_ne!(metadata_fingerprint(&entry), metadata_fingerprint(&changed));
+        let moved = json!({
+            "id": "m1", "memory_type": "rule", "location": "src/b.rs",
+            "metadata": {"pinned": true},
+        });
+        assert_ne!(metadata_fingerprint(&entry), metadata_fingerprint(&moved));
+    }
+
+    /// P1 (#764 audit): after a short delivery, a metadata-only change must
+    /// resend on the full call. Before the fix the short snippet key suppressed it.
     #[tokio::test]
-    async fn task_create_short_to_full_unchanged_does_not_resend_golden_rule() {
+    async fn task_create_short_then_full_metadata_only_change_resends() {
         let store = once_store().await;
         let ledger = started_ledger();
         let main = json!({"session_id": "s1"});
-        let first = once_call(&store, &ledger, None, main.clone()).await;
-        let (sent, held) = sent_and_held(&first);
-        assert!(sent.contains(&"rule-1"));
-        assert!(held.is_empty());
+        once_call(&store, &ledger, None, main.clone()).await;
+        let (vector, mut row) = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
+        row.metadata["scope"] = json!("moved");
+        store.upsert("OnceNs", "fact-1", vector, row).await.unwrap();
         let second = once_call(
             &store,
             &ledger,
@@ -31809,17 +31861,62 @@ exit 0
             json!({"session_id":"s1","include_metadata":true}),
         )
         .await;
-        let (sent2, held2) = sent_and_held(&second);
+        let (sent2, _held2) = sent_and_held(&second);
         assert!(
-            !sent2.contains(&"rule-1"),
-            "short->full unchanged must not resend: sent={sent2:?} held={held2:?}"
+            sent2.contains(&"fact-1"),
+            "metadata-only change must resend after short delivery: sent={sent2:?}"
         );
-        assert!(held2.contains(&"rule-1"));
+    }
+
+    /// P1 (#764 audit): same witness on the claim handler.
+    #[tokio::test]
+    async fn task_claim_short_then_full_metadata_only_change_resends() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let created = once_call(&store, &ledger, None, main.clone()).await;
+        let task_id = created["id"].as_str().unwrap().to_string();
+        release_for_real_claim(&store, &task_id).await;
+        let (vector, mut row) = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
+        row.metadata["scope"] = json!("moved");
+        store.upsert("OnceNs", "fact-1", vector, row).await.unwrap();
+        let claimed = once_call(
+            &store,
+            &ledger,
+            Some(&task_id),
+            json!({"session_id":"s1","include_metadata":true}),
+        )
+        .await;
+        let (sent, _held) = sent_and_held(&claimed);
         assert!(
-            !sent2.contains(&"fact-1"),
-            "unchanged fact must not resend: sent={sent2:?} held={held2:?}"
+            sent.contains(&"fact-1"),
+            "claim: metadata-only change must resend after short delivery: sent={sent:?}"
         );
-        assert!(held2.contains(&"fact-1"));
+    }
+
+    /// P3 (#764 audit): a full delivery still records the snippet key the
+    /// file-touch consumer reads.
+    #[tokio::test]
+    async fn full_mode_delivery_records_snippet_key_for_file_touch() {
+        use crate::context::delivered::{delivery_key, SessionScope};
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let scope = SessionScope::new("OnceNs", "s1", None);
+        let reply = once_call(
+            &store,
+            &ledger,
+            None,
+            json!({"session_id":"s1","include_metadata":true}),
+        )
+        .await;
+        let snippet = sent_row(&reply, "rule-1")["snippet"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            ledger.is_delivered(&scope, &delivery_key("rule-1", &snippet)),
+            "full delivery must record the snippet key"
+        );
     }
 
     /// Handler-level: full->full unchanged must not resend.
