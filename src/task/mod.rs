@@ -5166,6 +5166,7 @@ pub async fn build_task_graph_context_with_delivery(
             "memory_type": r.payload.memory_type,
             "location": r.payload.location,
             "snippet": presented,
+            "_content_digest": content_digest(&r.payload.content),
             "metadata": r.payload.metadata,
         });
         crate::rdf::provenance::attach_presentation(&mut entry, &r.payload.metadata, "snippet");
@@ -5301,6 +5302,9 @@ pub async fn build_task_graph_context_with_delivery(
             "memory_type": r.payload.memory_type,
             "location": r.payload.location,
             "snippet": presented,
+            // Content identity survives the snippet cap; stripped from the
+            // reply, it only feeds the delivery fingerprint.
+            "_content_digest": content_digest(&r.payload.content),
             "metadata": r.payload.metadata,
             "calls": calls,
             "imports": imports,
@@ -5627,6 +5631,21 @@ fn slim_row(row: &Value) -> Value {
 /// sources, source identity) and made one claim reply 61,337 characters. `include_metadata: true` returns the full
 /// context. The prompt block returned as `subagent_prompt_injection` is the
 /// same either way.
+/// Drops fields the delivery plan needs but the agent must never see.
+fn strip_internal_context_fields(context: &mut Value) {
+    if let Some(obj) = context.as_object_mut() {
+        for key in CONTEXT_MEMORY_LISTS {
+            if let Some(rows) = obj.get_mut(key).and_then(Value::as_array_mut) {
+                for row in rows {
+                    if let Some(row) = row.as_object_mut() {
+                        row.remove("_content_digest");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn trimmed_graph_context(context: &Value) -> Value {
     let mut out = context.clone();
     if let Some(obj) = out.as_object_mut() {
@@ -5695,14 +5714,9 @@ fn leave_out_delivered(
         .flatten()
         .map(|row| DeliveryItem {
             id: field(row, "id"),
-            // A full row is held by its metadata fingerprint (mode-independent,
-            // so a metadata change is a resend and a mere re-read is not); a
-            // short row by every field it shows.
-            content: if full_rows {
-                metadata_fingerprint(row)
-            } else {
-                short_row_text(row)
-            },
+            // Mode-independent identity: unchanged rows stay held across a
+            // short/full switch, while content or metadata changes miss.
+            content: metadata_fingerprint(row),
         })
         .collect();
     let plan = plan_once(ledger, Some(scope), &items, usize::MAX);
@@ -5771,13 +5785,27 @@ fn metadata_fingerprint(row: &Value) -> String {
     if let Some(obj) = metadata.as_object_mut() {
         obj.remove("access_count");
     }
-    let shown = if row.get("content").is_some_and(Value::is_string) {
-        text("content")
-    } else {
-        text("snippet")
+    // An entry carries the digest of the whole content (its snippet is
+    // capped); a canonical row carries the content itself, raw: a prefix is
+    // presentation added to a snippet, never part of the stored content.
+    let content = match row.get("_content_digest").and_then(Value::as_str) {
+        Some(digest) => digest.to_string(),
+        None => {
+            let from_snippet = !row.get("content").is_some_and(Value::is_string);
+            let shown = if from_snippet {
+                text("snippet")
+            } else {
+                text("content")
+            };
+            let prefix = crate::rdf::provenance::presentation_prefix(&metadata);
+            let raw = if from_snippet {
+                shown.strip_prefix(&prefix).unwrap_or(&shown)
+            } else {
+                &shown
+            };
+            content_digest(raw)
+        }
     };
-    let prefix = crate::rdf::provenance::presentation_prefix(&metadata);
-    let content = shown.strip_prefix(&prefix).unwrap_or(&shown);
     crate::did::canonicalize_json_value(&json!({
         "memory_type": text("memory_type"),
         "location": text("location"),
@@ -5785,6 +5813,15 @@ fn metadata_fingerprint(row: &Value) -> String {
         "content": content,
     }))
     .to_string()
+}
+
+/// Identity of a memory's whole content, independent of how much of it a
+/// reply shape shows.
+fn content_digest(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 /// What a full row is keyed on: the short row and its metadata, whatever the
@@ -6929,10 +6966,9 @@ pub async fn task_create_with_delivery(
                                             &id,
                                             &full_row_text(row),
                                         );
-                                        // The decision is the fingerprint alone: a mode switch is not a
-                                        // content change (short rows never record it), and any metadata
-                                        // change makes it miss.
-
+                                        // The decision is the fingerprint alone: it
+                                        // suppresses an unchanged resend, while content
+                                        // or metadata changes miss.
                                         let already = reply_scope.as_ref().is_some_and(|rc| {
                                             delivered.is_delivered(&rc.scope, &meta_key)
                                         });
@@ -6992,6 +7028,7 @@ pub async fn task_create_with_delivery(
             if let Some(obj) = hits_for_reply.as_object_mut() {
                 obj.remove("held_golden_rules_snapshot");
             }
+            strip_internal_context_fields(&mut hits_for_reply);
             let reply = encode(&json!({
                 "id": id,
                 "namespace": namespace,
@@ -8351,10 +8388,9 @@ pub async fn task_claim_with_delivery(
                                     &id,
                                     &full_row_text(row),
                                 );
-                                // The decision is the fingerprint alone: a mode switch is not a
-                                // content change (short rows never record it), and any metadata
-                                // change makes it miss.
-
+                                // The decision is the fingerprint alone: it
+                                // suppresses an unchanged resend, while content or
+                                // metadata changes miss.
                                 let already = reply_scope
                                     .as_ref()
                                     .is_some_and(|rc| delivered.is_delivered(&rc.scope, &meta_key));
@@ -8412,6 +8448,7 @@ pub async fn task_claim_with_delivery(
     if let Some(obj) = ctx.as_object_mut() {
         obj.remove("held_golden_rules_snapshot");
     }
+    strip_internal_context_fields(&mut ctx);
     reply["auto_retrieved_context"] = ctx;
     let reply = encode(&reply);
     if !stale_epoch {
@@ -31878,6 +31915,33 @@ exit 0
             metadata_fingerprint(&row),
             metadata_fingerprint(&meta_changed)
         );
+        // Raw content may itself begin with the presentation banner. The
+        // snippet is decorated, so only its added prefix is stripped; the
+        // canonical content stays byte-for-byte raw and they still agree.
+        let banner_metadata = json!({
+            "deprecation": {"status": "deprecated", "reason": "retired"},
+        });
+        let prefix = crate::rdf::provenance::presentation_prefix(&banner_metadata);
+        assert!(!prefix.is_empty(), "the fixture needs a real banner");
+        let raw = format!("{prefix}a rule whose content begins with the banner");
+        let banner_entry = json!({
+            "id": "rule-1",
+            "memory_type": "rule",
+            "location": "src/a.rs",
+            "snippet": crate::rdf::provenance::decorate_content(&raw, &banner_metadata),
+            "metadata": banner_metadata.clone(),
+        });
+        let banner_row = json!({
+            "content": raw,
+            "memory_type": "rule",
+            "location": "src/a.rs",
+            "metadata": banner_metadata,
+        });
+        assert_eq!(
+            metadata_fingerprint(&banner_entry),
+            metadata_fingerprint(&banner_row),
+            "a canonical content that starts with the banner must fingerprint like its decorated snippet"
+        );
     }
 
     /// P1 (#764 audit): a Golden Rule delivered short must be resent on the
@@ -31974,6 +32038,32 @@ exit 0
             "full->full unchanged must not resend: sent={sent2:?} held={held2:?}"
         );
         assert!(held2.contains(&"rule-1"));
+    }
+
+    /// P1 (#764 review): a short delivery is held on the whole-content
+    /// fingerprint, not on the capped snippet, so a change past the cap
+    /// resends the item while an unchanged Golden Rule stays held.
+    #[tokio::test]
+    async fn task_create_short_delivery_resends_a_tail_content_change() {
+        let store = once_store().await;
+        let ledger = started_ledger();
+        let main = json!({"session_id": "s1"});
+        let head = "h".repeat(140);
+        let (vector, mut row) = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
+        row.content = format!("{head}{}", "a".repeat(60));
+        store.upsert("OnceNs", "fact-1", vector, row).await.unwrap();
+        once_call(&store, &ledger, None, main.clone()).await;
+
+        // Same metadata, same first 140 chars: only the tail past the cap
+        // changes.
+        let (vector, mut row) = store.get("OnceNs", "fact-1").await.unwrap().unwrap();
+        let changed = format!("{head}{}", "b".repeat(60));
+        assert_eq!(row.content.chars().take(140).collect::<String>(), head);
+        row.content = changed;
+        store.upsert("OnceNs", "fact-1", vector, row).await.unwrap();
+
+        let reply = once_call(&store, &ledger, None, main).await;
+        assert_eq!(sent_and_held(&reply), (vec!["fact-1"], vec!["rule-1"]));
     }
 
     /// F2 (#764 review): handler-level short→full with nothing changed must
