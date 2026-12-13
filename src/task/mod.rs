@@ -5620,17 +5620,6 @@ fn slim_row(row: &Value) -> Value {
     Value::Object(out)
 }
 
-/// The context `task_claim` and `task_create` answer with by default: the
-/// same keys, each memory row cut to id, type, location and snippet (plus a
-/// deprecation or not-definition banner when the row has one), and, when
-/// anything was cut, a `note` saying how to get more. The symbol names agents
-/// were seen using keep the field names and shapes the memory's metadata
-/// stores them under: a code row's `symbol` (a string) and a rule or fact's
-/// `refs` entries that name both a file and a symbol (`{file, symbol}`
-/// objects). The full rows carry every memory's metadata (calls lists, edge
-/// sources, source identity) and made one claim reply 61,337 characters. `include_metadata: true` returns the full
-/// context. The prompt block returned as `subagent_prompt_injection` is the
-/// same either way.
 /// Drops fields the delivery plan needs but the agent must never see.
 fn strip_internal_context_fields(context: &mut Value) {
     if let Some(obj) = context.as_object_mut() {
@@ -5646,6 +5635,17 @@ fn strip_internal_context_fields(context: &mut Value) {
     }
 }
 
+/// The context `task_claim` and `task_create` answer with by default: the
+/// same keys, each memory row cut to id, type, location and snippet (plus a
+/// deprecation or not-definition banner when the row has one), and, when
+/// anything was cut, a `note` saying how to get more. The symbol names agents
+/// were seen using keep the field names and shapes the memory's metadata
+/// stores them under: a code row's `symbol` (a string) and a rule or fact's
+/// `refs` entries that name both a file and a symbol (`{file, symbol}`
+/// objects). The full rows carry every memory's metadata (calls lists, edge
+/// sources, source identity) and made one claim reply 61,337 characters. `include_metadata: true` returns the full
+/// context. The prompt block returned as `subagent_prompt_injection` is the
+/// same either way.
 fn trimmed_graph_context(context: &Value) -> Value {
     let mut out = context.clone();
     if let Some(obj) = out.as_object_mut() {
@@ -32062,8 +32062,17 @@ exit 0
         row.content = changed;
         store.upsert("OnceNs", "fact-1", vector, row).await.unwrap();
 
-        let reply = once_call(&store, &ledger, None, main).await;
+        let reply = once_call(&store, &ledger, None, main.clone()).await;
         assert_eq!(sent_and_held(&reply), (vec!["fact-1"], vec!["rule-1"]));
+        assert_no_internal_fields(&reply);
+        let full = once_call(
+            &store,
+            &ledger,
+            None,
+            json!({"session_id": "s1", "include_metadata": true}),
+        )
+        .await;
+        assert_no_internal_fields(&full);
     }
 
     /// F2 (#764 review): handler-level short→full with nothing changed must
@@ -32426,6 +32435,19 @@ exit 0
         let note = ctx["already_delivered_note"].as_str().unwrap_or_default();
         assert_eq!(note.contains("neurostrata_get_memory"), !held.is_empty());
         (sent, held)
+    }
+
+    /// No delivery-plan bookkeeping may reach the agent.
+    fn assert_no_internal_fields(reply: &Value) {
+        let ctx = &reply["auto_retrieved_context"];
+        for list in CONTEXT_MEMORY_LISTS {
+            for row in ctx[list].as_array().into_iter().flatten() {
+                assert!(
+                    row.get("_content_digest").is_none(),
+                    "{list} leaked an internal field: {row}"
+                );
+            }
+        }
     }
 
     /// The row a reply sent for memory `id`.
