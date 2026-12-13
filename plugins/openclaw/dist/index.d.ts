@@ -814,6 +814,11 @@ export declare function workingSetInjection(scope: WorkingSetScope, cycle: {
     sessionStart?: boolean;
     subagent?: boolean;
 }): Promise<string>;
+/**
+ * Write only the injection fingerprints inside the session file lock, so a
+ * parallel hook's roots and touches survive.
+ */
+export declare function persistInjectionMarks(scope: WorkingSetScope, golden: string, last: string | null, fallback: WorkingSetState): Promise<void>;
 export declare function isReadOnlyInspectionTool(name: string): boolean;
 export declare function isSubagentTool(name: string): boolean;
 /**

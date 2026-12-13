@@ -173,6 +173,7 @@ import {
   cachedSubagentPromptByTask,
   PREFETCH_MAX_CHARS,
   sessionContextHandler,
+  persistInjectionMarks,
   recordSessionParent,
   sessionOwnParent,
   readActiveTaskId,
@@ -2640,13 +2641,22 @@ describe('extractFilePaths', () => {
   })
   it('pairs diff headers: a `+++ b/` content line is not a file (#666 V18)', () => {
     const diff = [
+      'diff --git a/src/real.ts b/src/real.ts',
       '--- a/src/real.ts',
       '+++ b/src/real.ts',
+      '@@ -1 +1 @@',
+      '+ok',
       '+++ b/evil.ts',
+      'diff --git a/src/gone.ts b/src/gone.ts',
       '--- a/src/gone.ts',
       '+++ /dev/null',
+      '@@ -1 +1 @@',
+      '-bye',
+      'diff --git a/src/new.ts b/src/new.ts',
       '--- /dev/null',
-      '+++ b/src/new.ts'
+      '+++ b/src/new.ts',
+      '@@ -0,0 +1 @@',
+      '+hi'
     ].join('\n')
     assert.deepEqual(extractFilePaths({ diff }), [
       'src/real.ts',
@@ -2654,10 +2664,25 @@ describe('extractFilePaths', () => {
       'src/new.ts'
     ])
   })
+  it('does not mint files from paired ---/+++ content decoys without patch structure', () => {
+    const diff = [
+      'some log output:',
+      '--- a/evil.ts',
+      '+++ b/evil.ts',
+      'not a real hunk follows',
+      '--- /dev/null',
+      '+++ b/also-evil.ts',
+      'still not a diff'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [])
+  })
   it('strips git header timestamps and prefixes from diff paths', () => {
     const diff = [
       '--- a/src/x.ts\t2026-01-01 00:00:00.000000000 +0000',
-      '+++ b/src/x.ts\t2026-01-01 00:00:00.000000000 +0000'
+      '+++ b/src/x.ts\t2026-01-01 00:00:00.000000000 +0000',
+      '@@ -1 +1 @@',
+      '-a',
+      '+b'
     ].join('\n')
     assert.deepEqual(extractFilePaths({ diff }), ['src/x.ts'])
   })
@@ -2701,7 +2726,7 @@ describe('extractFilePaths', () => {
       assert.deepEqual(found, [], JSON.stringify(text.slice(0, 14)))
       assert.ok(elapsed < 2_000, `${text.slice(0, 14)} took ${elapsed}ms`)
     }
-    const padded = `--- ${' '.repeat(n)}src/a.ts\n+++ ${' '.repeat(n)}src/a.ts`
+    const padded = `--- ${' '.repeat(n)}src/a.ts\n+++ ${' '.repeat(n)}src/a.ts\n@@ -1 +1 @@`
     assert.deepEqual(extractFilePaths({ diff: padded }), ['src/a.ts'])
   })
   it('prefers a named path over patch text, and finds nothing in a shell command', () => {
@@ -10544,6 +10569,92 @@ describe('working-set GC hook, recall, and fail-soft integration', () => {
       assert.notEqual(
         changed.messages[1].content[0].text,
         first.messages[1].content[0].text
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('V2 no-op tier-0 insertion does not persist the golden mark', async () => {
+    const root = canonicalTempDir('ns-core-ws-v2-noop-golden-')
+    try {
+      const scope = wsScope(root)
+      const parentPath = wsParent(root, wsState(scope))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: false, injectReminder: false }
+      }
+      const first = {
+        sessionID: scope.sessionId,
+        system: [{ type: 'text', text: 'host system' }],
+        messages: [OpenCodeMessage.user('hello')]
+      }
+      await sessionContextHandler(first, config)
+      const afterFirst = await loadWorkingSet(scope)
+      assert.notEqual(afterFirst.golden_injected_fingerprint, '0'.repeat(64))
+
+      // Force a re-evaluation (cycle.changed=true) while keeping the event
+      // content identical, so the V2 upserts are no-ops.
+      resetModuleState()
+      const parent = JSON.parse(readFileSync(parentPath, 'utf8'))
+      parent.working_set.golden_injected_fingerprint = '0'.repeat(64)
+      parent.working_set.last_injected_fingerprint = '0'.repeat(64)
+      writeFileSync(parentPath, JSON.stringify(parent, null, 2))
+
+      const noop = {
+        sessionID: scope.sessionId,
+        system: [...first.system],
+        messages: [...first.messages]
+      }
+      await sessionContextHandler(noop, config)
+      const afterNoop = await loadWorkingSet(scope)
+      assert.equal(
+        afterNoop.golden_injected_fingerprint,
+        '0'.repeat(64),
+        'no-op V2 tier-0 insertion must not persist the golden mark'
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+      resetModuleState()
+    }
+  })
+
+  it('reports lock/state failure (not validation) when persistInjectionMarks cannot run', async () => {
+    const root = canonicalTempDir('ns-core-ws-mark-lock-fail-')
+    try {
+      mkdirSync(join(root, '.git'), { recursive: true })
+      const scope = wsScope(root)
+      wsParent(root, wsState(scope))
+      // Make the state dir unsafe (symlink outside project root) so
+      // mutateSessionFileLocked refuses before running the mutator.
+      rmSync(join(root, '.NeuroStrata'), { recursive: true, force: true })
+      symlinkSync('/tmp', join(root, '.NeuroStrata'))
+      const warnings = []
+      const origError = console.error
+      console.error = (...args) => warnings.push(args.join(' '))
+      try {
+        await persistInjectionMarks(
+          scope,
+          'f'.repeat(64),
+          null,
+          wsState(scope)
+        )
+      } finally {
+        console.error = origError
+      }
+      assert.ok(
+        warnings.some((w) =>
+          w.includes(
+            'could not be persisted because the session state could not be locked/read'
+          )
+        ),
+        `expected lock/read wording, got: ${warnings.join('\n')}`
+      )
+      assert.ok(
+        !warnings.some((w) => w.includes('rejected by working-set validation')),
+        `must not mislabel as validation rejection: ${warnings.join('\n')}`
       )
     } finally {
       rmSync(root, { recursive: true, force: true })

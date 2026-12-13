@@ -6893,7 +6893,7 @@ async function workingSetInjectionInner(
  * Write only the injection fingerprints inside the session file lock, so a
  * parallel hook's roots and touches survive.
  */
-async function persistInjectionMarks(
+export async function persistInjectionMarks(
   scope: WorkingSetScope,
   golden: string,
   last: string | null,
@@ -6915,11 +6915,13 @@ async function persistInjectionMarks(
   // (lock not acquired, state dir refused, or an invalid state) leaves a
   // sent frame unmarked, so it is named instead of silently retried: the
   // failure mode is a duplicate resend, never a lost rule (#706 F2).
+  let ran = false
   let validated = false
   const persisted = mutateSessionFileLocked(
     active.projectRoot,
     join(active.projectRoot, '.NeuroStrata', 'active_session.json'),
     (current) => {
+      ran = true
       const parent = current ?? {}
       const base = (parent.working_set ?? fallback) as WorkingSetState
       const next = wsValidateState(
@@ -6937,7 +6939,12 @@ async function persistInjectionMarks(
     },
     WORKING_SET_MAX_ACTIVE_SESSION_BYTES
   )
-  if (!validated)
+  if (!ran)
+    warnSessionFile(
+      `persistInjectionMarks:unavailable:${active.projectRoot}`,
+      'Golden Rule injection marks could not be persisted because the session state could not be locked/read; the rules may be sent again.'
+    )
+  else if (!validated)
     warnSessionFile(
       `persistInjectionMarks:invalid:${active.projectRoot}`,
       'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.'
@@ -8999,10 +9006,14 @@ export async function sessionContextHandler(
       const delta = renderWorkingSetDeltaFrame(state, active, {
         omitImmortalRules: true
       })
-      upsertWorkingSetSystemPrefix(event.system, tier0.text)
+      const tier0Changed = upsertWorkingSetSystemPrefix(event.system, tier0.text)
       event.messages = projectWorkingSetMessages(event.messages, state).messages
       upsertWorkingSetMessageTailDelta(event.messages, delta.text)
-      deliveredState = state
+      // Persist the golden mark only when this call demonstrably delivered the
+      // tier-0 text that carries the golden rules. A no-op tier-0 insertion must
+      // not record delivery that did not happen (V2 never delivers the full
+      // frame; only tier0 carries golden rules).
+      if (tier0Changed) deliveredState = state
     } else {
       if (
         !Array.isArray(event.context) &&
@@ -9275,9 +9286,10 @@ function diffHeaderPath(line: string, marker: '---' | '+++'): string | null {
 
 /** Every file a patch names: each `*** Update/Add/Delete File:` header and
  *  `*** Move to:` target, or a unified diff's paired `--- a/` / `+++ b/`
- *  headers. A `+++ b/` line is only a header when its `--- a/` partner
- *  directly precedes it, so patch content that merely starts with that text
- *  is not mistaken for a file. */
+ *  headers. A `---/+++` pair is accepted only when anchored in real patch
+ *  structure (a following `@@` hunk, or preceding diff metadata such as
+ *  `diff --git` / `index` / mode lines), so paired content decoys are not
+ *  mistaken for files. */
 function extractPatchPaths(raw: unknown): string[] {
   if (typeof raw !== 'string') return []
   const lines = raw.split(/\r?\n/u)
@@ -9293,6 +9305,24 @@ function extractPatchPaths(raw: unknown): string[] {
     const to =
       i + 1 < lines.length ? diffHeaderPath(lines[i + 1], '+++') : null
     if (from === null || to === null) continue
+    const prev = i > 0 ? lines[i - 1] : ''
+    const next = i + 2 < lines.length ? lines[i + 2] : ''
+    const anchored =
+      next.startsWith('@@') ||
+      prev.startsWith('diff --git ') ||
+      prev.startsWith('index ') ||
+      prev.startsWith('old mode ') ||
+      prev.startsWith('new mode ') ||
+      prev.startsWith('new file mode ') ||
+      prev.startsWith('deleted file mode ') ||
+      prev.startsWith('similarity index ') ||
+      prev.startsWith('dissimilarity index ') ||
+      prev.startsWith('rename from ') ||
+      prev.startsWith('rename to ') ||
+      prev.startsWith('copy from ') ||
+      prev.startsWith('copy to ') ||
+      prev === '*** Begin Patch'
+    if (!anchored) continue
     const fromPath = stripDiffHeaderPrefix(cleanPatchPath(from))
     const toPath = stripDiffHeaderPrefix(cleanPatchPath(to))
     // `/dev/null` is the absence of a side (an add or a delete), not a file.
