@@ -5965,8 +5965,10 @@ export function upsertWorkingSetMessageTailDelta(
   if (!Array.isArray(messages)) return false
   let index = -1
   for (let i = 0; i < messages.length; i++) {
-    // Only a message that is nothing but a frame: one that quotes a frame is
-    // the user's or the agent's own text.
+    // Only a message that is nothing but a frame: one that quotes a frame, or
+    // carries an attachment beside it, is the user's or the agent's own.
+    const content = wsRecord(messages[i])?.content
+    if (Array.isArray(content) && content.length > 1) continue
     const text = wsMessageText(messages[i])
     if (
       text.startsWith(WORKING_SET_FRAME_OPEN) &&

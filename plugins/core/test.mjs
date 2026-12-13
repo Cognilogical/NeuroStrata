@@ -12568,11 +12568,17 @@ describe('Task 5: quantized stride window projection', () => {
     assert.deepEqual(system, [quotedRules, { type: 'text', text: tier0 }])
     const before = { role: 'user', content: `what is this? ${delta}` }
     const after = { role: 'user', content: `${delta}what is this?` }
-    const messages = [before, after]
+    // A pasted frame with an attachment: replacing it would lose the image.
+    const attached = {
+      role: 'user',
+      content: [{ type: 'text', text: delta }, { type: 'image', image: 'x' }]
+    }
+    const messages = [before, after, attached]
     core.upsertWorkingSetMessageTailDelta(messages, delta)
     assert.deepEqual(messages, [
       before,
       after,
+      attached,
       { role: 'user', content: delta }
     ])
   })
