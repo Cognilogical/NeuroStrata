@@ -78,6 +78,10 @@ pub struct Claim {
     pub branch: Option<String>,
     #[serde(default)]
     pub claimed_at: Option<String>,
+    /// When the holder last claimed the task again: `claimed_at` keeps the
+    /// first time, and this says which of its tasks it turned to last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_claimed_at: Option<String>,
     #[serde(default)]
     pub seen_at: Option<String>,
     #[serde(default)]
@@ -180,6 +184,7 @@ pub fn read_claim(task: &Value) -> Option<Claim> {
         worktree: view.worktree.map(str::to_string),
         branch: view.branch.map(str::to_string),
         claimed_at: None,
+        last_claimed_at: None,
         seen_at: None,
         ended: None,
         last_end: None,
@@ -714,6 +719,7 @@ pub fn replace_holder(claim: &mut Claim, new: Holder, at: &str, reason: EndReaso
 fn install(claim: &mut Claim, holder: Holder, at: &str) {
     claim.holder = holder;
     claim.claimed_at = Some(at.into());
+    claim.last_claimed_at = None;
     claim.seen_at = Some(at.into());
     claim.ended = None;
     claim.last_end = None;
@@ -896,6 +902,7 @@ mod tests {
             worktree: Some("/w".into()),
             branch: Some("b".into()),
             claimed_at: Some(ts(seen_ago)),
+            last_claimed_at: None,
             seen_at: Some(ts(seen_ago)),
             ended: None,
             last_end: None,

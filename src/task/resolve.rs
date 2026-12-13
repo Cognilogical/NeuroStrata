@@ -436,6 +436,7 @@ mod tests {
             worktree: Some(FOLDER.into()),
             branch: None,
             claimed_at: Some(claimed_at.into()),
+            last_claimed_at: None,
             seen_at: Some(claimed_at.into()),
             ended: None,
             last_end: None,

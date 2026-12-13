@@ -7166,7 +7166,15 @@ pub(crate) async fn claim_into(
             // A legacy claim has no seen_at to renew: it keeps main's rule
             // until a write makes it a claim object.
             let due = !held.legacy && claim::seen_at_due(&held, now);
-            if !(revive || due || backfilled) {
+            // A repeat claim turns the holder back to this task. A subagent's
+            // call on its session's task says nothing about the session.
+            let again = !held.legacy
+                && held.holder.agent_id == holder.agent_id
+                && held.last_claimed_at.as_ref().or(held.claimed_at.as_ref()) != Some(&at);
+            if again {
+                held.last_claimed_at = Some(at.clone());
+            }
+            if !(revive || due || backfilled || again) {
                 return Ok(ClaimOutcome::Held {
                     wrote: false,
                     scope,
@@ -7178,7 +7186,9 @@ pub(crate) async fn claim_into(
                 held.claimed_at = Some(at.clone());
                 held.legacy = false;
             }
-            claim::revive(&mut held, &at);
+            if revive || due || backfilled {
+                claim::revive(&mut held, &at);
+            }
             held.branch = branch;
             held.worktree = worktree;
             claim::write_claim(obj, &held, None);
@@ -7347,6 +7357,7 @@ pub(crate) async fn claim_into(
         // carries on from when it was claimed.
         Some(mut c) if !c.legacy && c.ended.is_none() && c.holder.session_id == session => {
             claim::revive(&mut c, &at);
+            c.last_claimed_at = Some(at);
             c
         }
         Some(mut c) => {
@@ -7374,6 +7385,7 @@ pub(crate) async fn claim_into(
             worktree: None,
             branch: None,
             claimed_at: Some(at.clone()),
+            last_claimed_at: None,
             seen_at: Some(at),
             ended: None,
             last_end: None,
@@ -21293,6 +21305,8 @@ exit 0
             "{task}"
         );
         assert_eq!(task["claim"]["claimed_at"], before["claim"]["claimed_at"]);
+        // The session itself did not turn back to the task.
+        assert!(task["claim"].get("last_claimed_at").is_none(), "{task}");
     }
 
     #[tokio::test]
@@ -22338,6 +22352,11 @@ exit 0
         assert_eq!(reply["claim"]["assignee"], "agent-ses_a", "{reply}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["claim"]["seen_at"], recent, "renewed too soon: {task}");
+        assert_eq!(task["claim"]["claimed_at"], claimed_at, "{task}");
+        assert!(
+            secs_ago(&task["claim"]["last_claimed_at"]) < 60,
+            "the repeat claim is not recorded: {task}"
+        );
 
         let due = stamp_secs_ago(super::claim::SEEN_AT_REFRESH_SECS + 100);
         edit_task(&store, &id, |t| t["claim"]["seen_at"] = due.clone()).await;

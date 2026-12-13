@@ -33592,6 +33592,7 @@ mod context_plan_tests {
                 worktree: Some(root.to_string_lossy().into_owned()),
                 branch: None,
                 claimed_at: Some(now.clone()),
+                last_claimed_at: None,
                 seen_at: Some(now.clone()),
                 ended: None,
                 last_end: None,

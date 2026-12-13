@@ -778,7 +778,12 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
             .filter_map(|h| h.get("at").and_then(Value::as_str).and_then(stamp_epoch))
             .filter(|noted_at| !is_later(*noted_at))
             .max();
-        noted.max(c.claimed_at.as_deref().and_then(stamp_epoch))
+        let claimed = [&c.claimed_at, &c.last_claimed_at]
+            .into_iter()
+            .filter_map(|t| t.as_deref().and_then(stamp_epoch))
+            .filter(|claimed_at| !is_later(*claimed_at))
+            .max();
+        noted.max(claimed)
     };
     rows.iter()
         .filter_map(|row| {
@@ -826,13 +831,16 @@ async fn note_session_tasks(
     event_at: Option<i64>,
     did: &mut Outcome,
 ) {
-    let rows = match in_progress_tasks(store, namespace, now).await {
+    let mut rows = match in_progress_tasks(store, namespace, now).await {
         Ok(rows) => rows,
         Err(e) => return did.failed.push(e),
     };
     let root_str = root.to_string_lossy();
     let at = utc(now);
     let target = worked_on(&rows, session, &at);
+    // The handoff first: a harness that exits can drop the request after the
+    // first write, and the rest lands only when the report is sent again.
+    rows.sort_by_key(|row| target.as_deref() != Some(row.id.as_str()));
     for row in rows {
         let is_target = target.as_deref() == Some(row.id.as_str());
         if held_claim(&row_task(&row), session).is_none() || !(end || is_target) {
@@ -1348,6 +1356,7 @@ mod tests {
             worktree: worktree.map(str::to_string),
             branch: None,
             claimed_at: Some(at.clone()),
+            last_claimed_at: None,
             seen_at: Some(at),
             ended: None,
             last_end: None,
@@ -2858,6 +2867,49 @@ mod tests {
         assert!(handoff(&task_of(&f.store, "t-old").await).contains("Wrote the lexer"));
     }
 
+    async fn claim_again(f: &Fixture, id: &str, at: i64) {
+        let (mut task, vector) = load_task(&f.store, NS, id).await.unwrap();
+        let obj = task_obj_mut(&mut task.payload);
+        let mut c = claim::read_claim(&Value::Object(obj.clone())).unwrap();
+        c.last_claimed_at = Some(utc(at));
+        claim::write_claim(obj, &c, None);
+        save_task(&f.store, NS, id, vector, task.payload)
+            .await
+            .unwrap();
+    }
+
+    /// Claiming a held task again makes it the one worked on, as after a
+    /// resume; a repeat claim made after the event does not count.
+    #[tokio::test]
+    async fn a_repeat_claim_makes_its_task_the_one_worked_on() {
+        let f = fixture().await;
+        seed(&f.store, "t-a", ("ses-a", None), &f.root(), NOW - 90).await;
+        seed(&f.store, "t-b", ("ses-a", None), &f.root(), NOW - 60).await;
+        claim_again(&f, "t-a", NOW - 30).await;
+        claim_again(&f, "t-b", NOW + 30).await;
+        let compact = report(&f, "compact", "ses-a", "Wrote the parser", NOW);
+        send(&f, compact, NOW + 60).await;
+        assert!(handoff(&task_of(&f.store, "t-a").await).contains("Wrote the parser"));
+        assert_eq!(handoff(&task_of(&f.store, "t-b").await), "");
+    }
+
+    /// A harness that exits can cut the report off after the first write, so
+    /// that write is the one that carries the handoff.
+    #[tokio::test]
+    async fn an_end_writes_the_task_worked_on_first() {
+        for target in ["t-1", "t-2", "t-3"] {
+            let f = fixture().await;
+            for id in ["t-1", "t-2", "t-3"] {
+                seed(&f.store, id, ("ses-a", None), &f.root(), NOW - 60).await;
+            }
+            agent_note(&f, target, "ses-a", NOW).await;
+            let end = report(&f, "end", "ses-a", "Wrote the parser", NOW + 5);
+            let reply = send(&f, end, NOW + 5).await;
+            assert_eq!(reply["did"].as_array().unwrap().len(), 3, "{reply}");
+            assert_eq!(reply["did"][0]["task_id"], target, "{reply}");
+        }
+    }
+
     /// A compaction report delivered late goes to the task worked on when the
     /// session compacted, not to one it claimed or wrote on since.
     #[tokio::test]
@@ -3186,6 +3238,7 @@ mod tests {
             worktree: worktree.map(str::to_string),
             branch: None,
             claimed_at: Some(utc(now - 100)),
+            last_claimed_at: None,
             seen_at: Some(utc(now - 10)),
             ended: None,
             last_end: None,
