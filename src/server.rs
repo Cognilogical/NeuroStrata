@@ -7852,27 +7852,11 @@ async fn get_snapshot_reading_with_delivery(
         // set would miss.
         const MAX_DOCTOR_GEN_ATTEMPTS: usize = 8;
         let mut last_err: Option<String> = None;
-        if full_read {
-            // The snapshot already loaded the whole namespace; there is no row
-            // read to bracket here, so take one snapshot (no fake back-to-back
-            // compare with no rows between).
-            match store.active_generation_snapshot(namespace).await {
-                Ok(gens) => {
-                    doctor_active_generations = Some(
-                        gens.into_iter()
-                            .map(|(_, generation, _)| generation)
-                            .collect(),
-                    );
-                    doctor_ran = true;
-                    doctor_read_failed = false;
-                }
-                Err(e) => {
-                    tracing::warn!("doctor pass skipped for '{namespace}': {e}");
-                    doctor_ran = false;
-                    doctor_read_failed = true;
-                }
-            }
-        } else {
+        {
+            // Always reload rows inside a before/after snapshot bracket. Even in
+            // full_read mode the snapshot rows were loaded earlier, so a single
+            // post-read snapshot cannot prove those rows match the generation
+            // state (an ingest can publish between row read and snapshot).
             let mut bracketed: Option<(Vec<SearchResult>, std::collections::HashSet<u64>)> = None;
             for _ in 0..MAX_DOCTOR_GEN_ATTEMPTS {
                 let gen_before = match store.active_generation_snapshot(namespace).await {
@@ -7882,8 +7866,6 @@ async fn get_snapshot_reading_with_delivery(
                         break;
                     }
                 };
-                // Always read a full row set inside the generation bracket so the
-                // rows and active_generations are consistent (same as precheck).
                 let rows_res = snapshot_full_rows(&store, namespace, include_archived)
                     .await
                     .map(|(mut rows, _)| {
@@ -7943,10 +7925,12 @@ async fn get_snapshot_reading_with_delivery(
     // delta) does not depend on generation classification, so an unstable
     // bracket must skip its own section rather than the whole report (#714).
     if trigger {
-        let rows: Option<&[SearchResult]> = if full_read {
+        let rows: Option<&[SearchResult]> = if let Some(bracketed) = doctor_rows_vec.as_deref() {
+            Some(bracketed)
+        } else if full_read {
             Some(all_memories.as_slice())
         } else {
-            doctor_rows_vec.as_deref()
+            None
         };
         let targets = match (rows, doctor_active_generations.as_ref()) {
             (Some(rows), Some(active_generations)) => {
