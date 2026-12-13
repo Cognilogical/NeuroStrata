@@ -324,12 +324,18 @@ async fn session_authorized_for_mutation(
     // Parse once (#746 P2-8): avoid triple read/parse and duplicated predicate drift.
     let evidence = session_file_evidence(root, namespace, session);
     let p = principal.trim();
-    let privileged = p == "admin" || p == "owner";
+    // The authenticated session principal is the holder itself: a legacy,
+    // expired, or unreadable file must not lock it out of the held-claim path
+    // below (the End identity gate accepts it too). Admin/owner are exempt for
+    // the same reason. Anonymous callers still fail closed on a file that names
+    // (or may name) this session (#746 CF1/P2-8, Codex P2).
+    let privileged = p == "admin" || p == "owner" || p == session;
     // A planted/legacy/cross-namespace or present-but-unusable session file that
     // names (or may name) this session must fail closed for anonymous callers
     // (#746 CF1/P2-8). Only the no-file / not-named cross-worktree case may fall
-    // back to the held-claim DB path. Admin/owner may still act through the
-    // held-claim path when the file is unusable, merely unattested, or not named.
+    // back to the held-claim DB path. Admin/owner/session may still act through
+    // the held-claim path when the file is unusable, merely unattested, or not
+    // named.
     match evidence {
         SessionFileEvidence::Unusable | SessionFileEvidence::NamedButUnattested if !privileged => {
             return Ok(false)
@@ -2895,6 +2901,51 @@ mod tests {
         assert_eq!(reply["ok"], json!(true), "{reply}");
         assert_eq!(reply["skipped"], json!(null), "{reply}");
         assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
+    }
+
+    /// #746 P2: the authenticated session principal is the holder itself, so an
+    /// unreadable file must not lock it out of ending its own live claim. The
+    /// held-claim check still runs; only the file-evidence gate is bypassed.
+    #[tokio::test]
+    async fn end_allows_session_principal_through_held_claim_on_unusable_session_file() {
+        let f = fixture().await;
+        seed(&f.store, "t-holder", ("ses-holder", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(ns_dir.join("active_session.json"), b"{not json").unwrap();
+        let body = event("end", "ses-holder", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "ses-holder",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        assert!(claim_of(&f.store, "t-holder").await.ended.is_some());
+    }
+
+    /// #746 P2: same fallback for an expired attestation; expiry bounds the
+    /// bytes, not the authenticated holder's live claim.
+    #[tokio::test]
+    async fn end_allows_session_principal_through_held_claim_on_expired_attestation() {
+        let f = fixture().await;
+        seed(&f.store, "t-holder2", ("ses-holder2", None), &f.root(), NOW).await;
+        let expired =
+            chrono::Utc::now().timestamp() - super::super::SESSION_ATTESTATION_TTL_SECS - 1;
+        write_attested_session_file_at(&f.root(), NS, "ses-holder2", expired);
+        let body = event("end", "ses-holder2", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "ses-holder2",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        assert!(claim_of(&f.store, "t-holder2").await.ended.is_some());
     }
 
     /// #746 A2: legacy unattested file fails closed even when victim has a held claim.
