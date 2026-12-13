@@ -4,7 +4,7 @@
 **Date:** 2026-12-13
 **Spec:** `docs/superpowers/specs/2026-12-13-pr-775-plugin-delivery.md`
 **Branch / base:** `issue-746-cluster2-wpa` off `66ad15f6` (= official `origin/main`)
-**Worktree:** `/var/tmp/ns-746-kw3c`
+**Worktree:** `<feature-worktree>`
 
 ## Constraints (binding)
 
@@ -19,8 +19,9 @@
     `github-cli`, `hermes`, `openclaw`, `opencode`
   - `bash scripts/check-plugin-dist-drift.sh`
 - Dist bundles are rebuilt from source and committed; never hand-edited.
-- Commits `--no-verify`, message contains `Refs #746`. No merge, no thread
-  resolution, no panel-closure claim.
+- Normal hooks and gates must pass for every commit and push; do not bypass
+  them. Commit messages contain `Refs #746`. No merge, no thread resolution,
+  no panel-closure claim.
 
 ## Files (exact)
 
@@ -108,7 +109,7 @@
       `opencode` → fail 0 each.
 - [x] `bash scripts/check-plugin-dist-drift.sh` → `Plugin dist bundles are up to date.`
 - [x] `cargo fmt --check` (flock `/var/tmp/ns-cargo.lock.13`,
-      `CARGO_TARGET_DIR=/var/tmp/ns-746-kw3c-target`, `ulimit -v 20000000`) → OK.
+      `CARGO_TARGET_DIR=<target-dir>`, `ulimit -v 20000000`) → OK.
 
 ### 6. Out of scope
 

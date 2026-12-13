@@ -4,7 +4,7 @@
 **Date:** 2026-12-13
 **Task:** PR #775 remediation lane (namespace `NeuroStrata`)
 **Branch / base:** `issue-746-cluster2-wpa` off `66ad15f6` (= official `origin/main`)
-**Worktree:** `/var/tmp/ns-746-kw3c`
+**Worktree:** `<feature-worktree>`
 
 ## Purpose
 
