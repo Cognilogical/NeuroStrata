@@ -679,9 +679,44 @@ mod tests {
         assert!(err.to_string().contains("exceed the"), "{err}");
     }
 
+    /// Retry budget for a concurrent hit-count write. The store's write-queue
+    /// wait is 250 ms, so 16 attempts (15 sleeps of at most 100 ms, about
+    /// 1.5 s) cover several queue waits; the wall-clock budget keeps a
+    /// pathological sequence from running for minutes even while attempts
+    /// remain.
+    const HIT_COUNT_RETRY_ATTEMPTS: u32 = 16;
+    const HIT_COUNT_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Backoff before one retry: linear in the attempt, capped at 100 ms, plus
+    /// a per-slot offset so the 25 writers do not retry in lockstep. The cap
+    /// covers the slot term too, so every delay stays within 10–100 ms.
+    fn hit_count_retry_backoff(attempt: u32, slot: u32) -> std::time::Duration {
+        let backoff_ms = (u64::from(attempt) * 10 + u64::from(slot) * 3).min(100);
+        std::time::Duration::from_millis(backoff_ms)
+    }
+
+    /// The retry decision: only a busy error that is provably pre-dispatch may
+    /// be retried, and only while both the attempt and wall-clock budgets hold.
+    fn hit_count_retry_delay(
+        attempt: u32,
+        slot: u32,
+        elapsed: std::time::Duration,
+        err: &anyhow::Error,
+    ) -> Option<std::time::Duration> {
+        (attempt < HIT_COUNT_RETRY_ATTEMPTS
+            && elapsed < HIT_COUNT_RETRY_BUDGET
+            && crate::store::ladybug::is_store_busy_pre_dispatch(err))
+        .then(|| hit_count_retry_backoff(attempt, slot))
+    }
+
     /// Concurrent firings of the same rule must not lose increments: the
     /// store's read-modify-write is one write turn, not a separate get and
     /// upsert.
+    ///
+    /// Contention is retried only when the store reports the busy failure
+    /// happened before dispatch (nothing was sent), so this asserts
+    /// exactly-once counting, not single-attempt admission: a retry re-runs
+    /// the increment only after proving it could not have been applied.
     #[tokio::test]
     async fn concurrent_hit_counts_are_not_lost() {
         use crate::guard::testkit::StubEmbedder;
@@ -719,26 +754,27 @@ mod tests {
         for slot in 0..25u32 {
             let evaluator = evaluator.clone();
             handles.push(tokio::spawn(async move {
-                // Retry only the typed pre-dispatch StoreBusy condition. The write-queue
-                // wait timed out before any statement ran (dispatched=false), so no
-                // increment was applied and re-reading + re-applying is exactly one
-                // count. The backoff is offset per task so the 25 writers do not retry
-                // in lockstep. Any other error, or exhausting the budget, still fails
-                // loudly.
+                // Retry only a busy error that is provably pre-dispatch: nothing was
+                // dispatched, so no increment was applied and re-applying this
+                // non-idempotent read-modify-write still counts the firing once. A
+                // post-dispatch busy error may have landed and is returned, never
+                // retried. The per-slot offset keeps the 25 writers from retrying in
+                // lockstep; the attempt and wall-clock budgets bound the loop. Any
+                // other error still fails loudly.
+                let started = tokio::time::Instant::now();
                 let mut attempts = 0u32;
                 loop {
                     attempts += 1;
                     match evaluator.increment_hit_count("rule-concurrent").await {
                         Ok(()) => return Ok::<(), anyhow::Error>(()),
-                        Err(err)
-                            if attempts < 16
-                                && crate::store::ladybug::is_store_busy_pre_dispatch(&err) =>
-                        {
-                            let backoff_ms =
-                                u64::from((attempts * 10).min(100)) + u64::from(slot) * 3;
-                            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        Err(err) => {
+                            let Some(delay) =
+                                hit_count_retry_delay(attempts, slot, started.elapsed(), &err)
+                            else {
+                                return Err(err);
+                            };
+                            tokio::time::sleep(delay).await;
                         }
-                        Err(err) => return Err(err),
                     }
                 }
             }));
@@ -761,6 +797,57 @@ mod tests {
             "every concurrent firing is counted exactly once"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The retry gate is discriminating, not merely "busy": a post-dispatch
+    /// busy error is ambiguous for this non-idempotent read-modify-write and
+    /// must surface, the attempt and wall-clock budgets must both stop it, and
+    /// every backoff must stay inside the stated 10–100 ms range.
+    #[test]
+    fn hit_count_retry_gate_is_pre_dispatch_and_bounded() {
+        use crate::store::ladybug::store_busy_error_for_test;
+        use std::time::Duration;
+
+        let pre = store_busy_error_for_test(
+            "recording a guard rule hit",
+            Duration::from_millis(5),
+            false,
+        );
+        let post =
+            store_busy_error_for_test("recording a guard rule hit", Duration::from_millis(5), true);
+        let other = anyhow::anyhow!("a real failure");
+
+        assert!(
+            hit_count_retry_delay(1, 0, Duration::ZERO, &pre).is_some(),
+            "pre-dispatch busy is safe to retry"
+        );
+        assert!(
+            hit_count_retry_delay(1, 0, Duration::ZERO, &post).is_none(),
+            "post-dispatch busy may have landed; retrying would overcount"
+        );
+        assert!(
+            hit_count_retry_delay(1, 0, Duration::ZERO, &other).is_none(),
+            "a non-busy failure is never retried"
+        );
+        assert!(
+            hit_count_retry_delay(HIT_COUNT_RETRY_ATTEMPTS, 0, Duration::ZERO, &pre).is_none(),
+            "the attempt budget is exhausted"
+        );
+        assert!(
+            hit_count_retry_delay(1, 0, HIT_COUNT_RETRY_BUDGET, &pre).is_none(),
+            "the wall-clock budget is exhausted"
+        );
+
+        let delays: Vec<u64> = (1..=HIT_COUNT_RETRY_ATTEMPTS)
+            .flat_map(|attempt| (0..25).map(move |slot| (attempt, slot)))
+            .map(|(attempt, slot)| hit_count_retry_backoff(attempt, slot).as_millis() as u64)
+            .collect();
+        assert_eq!(delays.iter().copied().min(), Some(10));
+        assert_eq!(
+            delays.iter().copied().max(),
+            Some(100),
+            "the cap covers the slot offset too"
+        );
     }
 
     /// Sizing probe: 3,000 rules must still be listed and converted well
