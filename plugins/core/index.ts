@@ -9213,9 +9213,58 @@ function consumePendingRecall(
 
 /** Strip a git header's quoting, `a/`/`b/` prefix and tab-separated timestamp. */
 function cleanPatchPath(value: string): string {
-  let path = value.replace(/\t.*$/u, '').trim()
-  if (path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1)
-  return path.replace(/^[ab]\//u, '')
+  const tab = value.indexOf('\t')
+  let path = (tab === -1 ? value : value.slice(0, tab)).trim()
+  if (path.length >= 2 && path.startsWith('"') && path.endsWith('"'))
+    path = path.slice(1, -1)
+  if (path.startsWith('a/') || path.startsWith('b/')) path = path.slice(2)
+  return path
+}
+
+function isPatchSpace(ch: string | undefined): boolean {
+  return ch !== undefined && /\s/u.test(ch)
+}
+
+/** Index of the first non-space at or after `start`. A per-character scan,
+ *  so adversarial padding costs one step per character, never backtracking. */
+function skipPatchSpaces(value: string, start: number): number {
+  let i = start
+  while (i < value.length && isPatchSpace(value[i])) i++
+  return i
+}
+
+/** The path of a `*** Update/Add/Delete File:` or `*** Move to:` line, or
+ *  null when the line is not one. */
+function patchMarkerPath(line: string): string | null {
+  if (!line.startsWith('***')) return null
+  let i = skipPatchSpaces(line, 3)
+  if (i === 3) return null
+  const wordStart = i
+  while (i < line.length && !isPatchSpace(line[i])) i++
+  const word = line.slice(wordStart, i)
+  if (
+    word !== 'Update' &&
+    word !== 'Add' &&
+    word !== 'Delete' &&
+    word !== 'Move'
+  )
+    return null
+  const secondStart = skipPatchSpaces(line, i)
+  i = secondStart
+  while (i < line.length && !isPatchSpace(line[i]) && line[i] !== ':') i++
+  const second = line.slice(secondStart, i)
+  if (word === 'Move' ? second !== 'to' : second !== 'File') return null
+  if (line[i] !== ':') return null
+  i = skipPatchSpaces(line, i + 1)
+  return i < line.length ? line.slice(i) : null
+}
+
+/** The path of a `--- ` or `+++ ` diff header line, or null. */
+function diffHeaderPath(line: string, marker: '---' | '+++'): string | null {
+  if (!line.startsWith(marker)) return null
+  const i = skipPatchSpaces(line, 3)
+  if (i === 3) return null
+  return i < line.length ? line.slice(i) : null
 }
 
 /** Every file a patch names: each `*** Update/Add/Delete File:` header and
@@ -9228,19 +9277,18 @@ function extractPatchPaths(raw: unknown): string[] {
   const lines = raw.split(/\r?\n/u)
   const paths: string[] = []
   for (let i = 0; i < lines.length; i++) {
-    const marker = lines[i].match(
-      /^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+)$/u
-    )
-    if (marker) {
-      const path = cleanPatchPath(marker[1])
+    const marker = patchMarkerPath(lines[i])
+    if (marker !== null) {
+      const path = cleanPatchPath(marker)
       if (path) paths.push(path)
       continue
     }
-    const from = lines[i].match(/^---\s+(.+)$/u)
-    const to = i + 1 < lines.length ? lines[i + 1].match(/^\+\+\+\s+(.+)$/u) : null
-    if (!from || !to) continue
-    const fromPath = cleanPatchPath(from[1])
-    const toPath = cleanPatchPath(to[1])
+    const from = diffHeaderPath(lines[i], '---')
+    const to =
+      i + 1 < lines.length ? diffHeaderPath(lines[i + 1], '+++') : null
+    if (from === null || to === null) continue
+    const fromPath = cleanPatchPath(from)
+    const toPath = cleanPatchPath(to)
     // `/dev/null` is the absence of a side (an add or a delete), not a file.
     if (fromPath && fromPath !== '/dev/null') paths.push(fromPath)
     if (toPath && toPath !== '/dev/null') paths.push(toPath)

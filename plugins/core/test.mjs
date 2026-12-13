@@ -2661,6 +2661,24 @@ describe('extractFilePaths', () => {
     ].join('\n')
     assert.deepEqual(extractFilePaths({ diff }), ['src/x.ts'])
   })
+  it('parses adversarial padding in linear time (ReDoS regression)', () => {
+    const n = 200_000
+    for (const text of [
+      '\t'.repeat(n),
+      `*** Move to:${' '.repeat(n)}`,
+      `--- ${' '.repeat(n)}`,
+      `+++ ${' '.repeat(n)}`,
+      `*** Update${' '.repeat(n)}File:`
+    ]) {
+      const started = Date.now()
+      const found = extractFilePaths({ diff: text })
+      const elapsed = Date.now() - started
+      assert.deepEqual(found, [], JSON.stringify(text.slice(0, 14)))
+      assert.ok(elapsed < 2_000, `${text.slice(0, 14)} took ${elapsed}ms`)
+    }
+    const padded = `--- ${' '.repeat(n)}src/a.ts\n+++ ${' '.repeat(n)}src/a.ts`
+    assert.deepEqual(extractFilePaths({ diff: padded }), ['src/a.ts'])
+  })
   it('prefers a named path over patch text, and finds nothing in a shell command', () => {
     assert.deepEqual(
       extractFilePaths({
