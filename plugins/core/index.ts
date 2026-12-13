@@ -6696,6 +6696,7 @@ export async function runWorkingSetToolCycle(input: {
   outputIsText: boolean
   isError: boolean
   advanceTurn: boolean
+  subagent?: boolean
 }): Promise<{
   replacementText: string | null
   frame: string
@@ -6785,7 +6786,9 @@ export async function runWorkingSetToolCycle(input: {
       final.fingerprint !== beforeInjected
     : final.fingerprint !== beforeInjected ||
       final.fingerprint !== beforeFingerprint
-  if (changed && !input.advanceTurn) {
+  // A subagent shares its parent's session file: recording the mark here
+  // would tell the main agent that its still-owed rule was already sent.
+  if (changed && !input.advanceTurn && !input.subagent) {
     final.state.last_injected_fingerprint = final.fingerprint
     rememberWorkingSetInjection(scope, final.fingerprint)
   }
@@ -6852,11 +6855,17 @@ async function workingSetInjectionInner(
   const full = renderWorkingSetFrame(state, parent)
   // Send the cycle's own frame only with the rules fingerprint of that very
   // text, so what is marked sent is always what was sent.
+  // A cycle's fingerprints are caller-supplied: accept only the HEX64 shape
+  // the persisted marks use, so an arbitrary string can never be marked sent.
+  // (A crafted HEX64 mark is still trusted: the session file is the caller's
+  // own storage and carries no integrity secret.)
   const useCycle =
     typeof cycle.frame === 'string' &&
     cycle.frame !== '' &&
     typeof cycle.fingerprint === 'string' &&
-    typeof cycle.goldenFingerprint === 'string'
+    HEX64.test(cycle.fingerprint) &&
+    typeof cycle.goldenFingerprint === 'string' &&
+    HEX64.test(cycle.goldenFingerprint)
   const fullText = useCycle ? cycle.frame! : full.text
   const fullFingerprint = useCycle ? cycle.fingerprint! : full.fingerprint
   const golden = useCycle ? cycle.goldenFingerprint! : full.goldenFingerprint
@@ -6891,11 +6900,22 @@ async function persistInjectionMarks(
   fallback: WorkingSetState
 ): Promise<void> {
   const active = wsScope(scope)
-  if (active === null || isHomeWithoutGit(active.projectRoot)) return
+  if (active === null) return
+  if (isHomeWithoutGit(active.projectRoot)) {
+    // `~/.NeuroStrata` belongs to SynapticMesh: nothing is written there, so
+    // the mark is lost and the rules will be resent. Say so instead of
+    // letting the frame go out as if it had been recorded (#670 P2-1).
+    warnSessionFile(
+      `persistInjectionMarks:home:${active.projectRoot}`,
+      `${active.projectRoot} is the home folder without a project marker; Golden Rule injection marks were not persisted and the rules may be sent again.`
+    )
+    return
+  }
   // Synchronous: the write is done before this returns. A false result
   // (lock not acquired, state dir refused, or an invalid state) leaves a
   // sent frame unmarked, so it is named instead of silently retried: the
   // failure mode is a duplicate resend, never a lost rule (#706 F2).
+  let validated = false
   const persisted = mutateSessionFileLocked(
     active.projectRoot,
     join(active.projectRoot, '.NeuroStrata', 'active_session.json'),
@@ -6911,12 +6931,18 @@ async function persistInjectionMarks(
         active
       )
       if (next === null) return parent
+      validated = true
       parent.working_set = next
       return parent
     },
     WORKING_SET_MAX_ACTIVE_SESSION_BYTES
   )
-  if (!persisted)
+  if (!validated)
+    warnSessionFile(
+      `persistInjectionMarks:invalid:${active.projectRoot}`,
+      'Golden Rule injection marks were rejected by working-set validation; the rules may be sent again.'
+    )
+  else if (!persisted)
     warnSessionFile(
       `persistInjectionMarks:${active.projectRoot}`,
       'Golden Rule injection marks were not persisted; the rules may be sent again.'
@@ -6952,6 +6978,22 @@ export function isReadOnlyInspectionTool(name: string): boolean {
 
 export function isSubagentTool(name: string): boolean {
   return SUBAGENT_TOOLS.has(name)
+}
+
+/**
+ * Whether a hook event comes from a subagent. A subagent shares its parent's
+ * session id, so a missed signal lets it take the only copy of a changed rule
+ * and the main agent never sees it. Every field the hosts are known to send is
+ * consulted; a false positive only costs the main agent one resend, while a
+ * false negative loses a rule.
+ */
+export function isSubagentEvent(event: any): boolean {
+  if (!event || typeof event !== 'object') return false
+  if (asString(event.agent_id) ?? asString(event.agentId)) return true
+  if (event.subagent === true || event.is_subagent === true) return true
+  if (asString(event.parent_tool_use_id) ?? asString(event.parentToolUseId))
+    return true
+  return !!(asString(event.subagent_type) ?? asString(event.subagentType))
 }
 
 export function isCodeExecTool(name: string): boolean {
@@ -8950,6 +8992,7 @@ export async function sessionContextHandler(
   try {
     const cycle = await runWorkingSetContextCycle(scope)
     if (!cycle.changed) return
+    let deliveredState: WorkingSetState | null = null
     if (Array.isArray(event.system) && Array.isArray(event.messages)) {
       const state = await loadWorkingSet(scope)
       const tier0 = renderWorkingSetTier0Prefix(state, active)
@@ -8959,6 +9002,7 @@ export async function sessionContextHandler(
       upsertWorkingSetSystemPrefix(event.system, tier0.text)
       event.messages = projectWorkingSetMessages(event.messages, state).messages
       upsertWorkingSetMessageTailDelta(event.messages, delta.text)
+      deliveredState = state
     } else {
       if (
         !Array.isArray(event.context) &&
@@ -8968,9 +9012,19 @@ export async function sessionContextHandler(
         event.additionalContext = ''
       }
       if (!upsertWorkingSetFrame(event, cycle.frame)) return
+      deliveredState = await loadWorkingSet(scope)
     }
     sessionEpochState(sessionId).baselineInjectedEpoch = scope.epoch
     rememberWorkingSetInjection(scope, cycle.fingerprint)
+    // The frame was delivered: record which rules it carried, or the next
+    // call sends the Golden Rules all over again (#670 P2-6).
+    if (deliveredState && typeof cycle.goldenFingerprint === 'string')
+      await persistInjectionMarks(
+        scope,
+        cycle.goldenFingerprint,
+        null,
+        deliveredState
+      )
   } catch {
     // Working-set injection is advisory; never block the host context hook.
   }
@@ -9157,15 +9211,41 @@ function consumePendingRecall(
   return shifted
 }
 
+/** Strip a git header's quoting, `a/`/`b/` prefix and tab-separated timestamp. */
+function cleanPatchPath(value: string): string {
+  let path = value.replace(/\t.*$/u, '').trim()
+  if (path.startsWith('"') && path.endsWith('"')) path = path.slice(1, -1)
+  return path.replace(/^[ab]\//u, '')
+}
+
 /** Every file a patch names: each `*** Update/Add/Delete File:` header and
- *  `*** Move to:` target, or a unified diff's `--- a/` / `+++ b/` headers. */
+ *  `*** Move to:` target, or a unified diff's paired `--- a/` / `+++ b/`
+ *  headers. A `+++ b/` line is only a header when its `--- a/` partner
+ *  directly precedes it, so patch content that merely starts with that text
+ *  is not mistaken for a file. */
 function extractPatchPaths(raw: unknown): string[] {
   if (typeof raw !== 'string') return []
-  const paths = [
-    ...raw.matchAll(
-      /^(?:\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*|---\s+a\/|\+\+\+\s+b\/)([^\r\n]+)/gm
+  const lines = raw.split(/\r?\n/u)
+  const paths: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const marker = lines[i].match(
+      /^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s*(.+)$/u
     )
-  ].map((m) => m[1].trim())
+    if (marker) {
+      const path = cleanPatchPath(marker[1])
+      if (path) paths.push(path)
+      continue
+    }
+    const from = lines[i].match(/^---\s+(.+)$/u)
+    const to = i + 1 < lines.length ? lines[i + 1].match(/^\+\+\+\s+(.+)$/u) : null
+    if (!from || !to) continue
+    const fromPath = cleanPatchPath(from[1])
+    const toPath = cleanPatchPath(to[1])
+    // `/dev/null` is the absence of a side (an add or a delete), not a file.
+    if (fromPath && fromPath !== '/dev/null') paths.push(fromPath)
+    if (toPath && toPath !== '/dev/null') paths.push(toPath)
+    i++
+  }
   return [...new Set(paths)].filter(Boolean)
 }
 

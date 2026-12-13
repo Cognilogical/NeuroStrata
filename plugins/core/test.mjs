@@ -160,6 +160,7 @@ import {
   isFileTouchTool,
   isMutatingTool,
   isSubagentTool,
+  isSubagentEvent,
   isCodeExecTool,
   adapterStatus,
   pendingRecallBlocks,
@@ -1165,6 +1166,23 @@ describe('is*Tool predicates', () => {
     assert.equal(isSubagentTool('task'), true)
     assert.equal(isSubagentTool('Task'), true)
     assert.equal(isSubagentTool('read'), false)
+  })
+  it('isSubagentEvent reads every host signal, not one field (#670 P2-5)', () => {
+    for (const event of [
+      { agent_id: 'a' },
+      { agentId: 'a' },
+      { subagent: true },
+      { is_subagent: true },
+      { parent_tool_use_id: 'call-1' },
+      { parentToolUseId: 'call-1' },
+      { subagent_type: 'explore' },
+      { subagentType: 'explore' }
+    ])
+      assert.equal(isSubagentEvent(event), true, JSON.stringify(event))
+    assert.equal(isSubagentEvent({}), false)
+    assert.equal(isSubagentEvent(null), false)
+    // An agent type alone is what a main agent can carry too: not proof.
+    assert.equal(isSubagentEvent({ agent_type: 'general-purpose' }), false)
   })
   it('isCodeExecTool execute true, write false', () => {
     assert.equal(isCodeExecTool('execute'), true)
@@ -2619,6 +2637,29 @@ describe('extractFilePaths', () => {
       '+b'
     ].join('\n')
     assert.deepEqual(extractFilePaths({ diff }), ['src/a.rs'])
+  })
+  it('pairs diff headers: a `+++ b/` content line is not a file (#666 V18)', () => {
+    const diff = [
+      '--- a/src/real.ts',
+      '+++ b/src/real.ts',
+      '+++ b/evil.ts',
+      '--- a/src/gone.ts',
+      '+++ /dev/null',
+      '--- /dev/null',
+      '+++ b/src/new.ts'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), [
+      'src/real.ts',
+      'src/gone.ts',
+      'src/new.ts'
+    ])
+  })
+  it('strips git header timestamps and prefixes from diff paths', () => {
+    const diff = [
+      '--- a/src/x.ts\t2026-01-01 00:00:00.000000000 +0000',
+      '+++ b/src/x.ts\t2026-01-01 00:00:00.000000000 +0000'
+    ].join('\n')
+    assert.deepEqual(extractFilePaths({ diff }), ['src/x.ts'])
   })
   it('prefers a named path over patch text, and finds nothing in a shell command', () => {
     assert.deepEqual(
@@ -6597,6 +6638,7 @@ export function resolveHookProjectDir(harness, event) {
 }
 export const readHarnessConfig = () => ({});
 export const usableNamespace = () => undefined;
+export function isSubagentEvent() { return false; }
 export async function initialize() {}
 export async function onTurnEnd() {}
 export async function handleHookEvent() {
@@ -6787,6 +6829,7 @@ export async function runWorkingSetToolCycle(args) {
 export function resolveHookProjectDir(_harness, event) { return event.cwd ?? process.cwd() }
 export function readHarnessConfig() { return {} }
 export function usableNamespace() { return undefined }
+export function isSubagentEvent() { return false }
 export async function initialize() {}
 export async function onTurnEnd() {}
 export default {}
@@ -6999,6 +7042,32 @@ describe('Task 1.1: sessionContextHandler / sessionCompactionHandler epoch behav
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
       resetClientForTesting()
+    }
+  })
+})
+
+describe('sessionContextHandler golden mark', () => {
+  it('records the Golden Rule mark for a non-V2 context event (#670 P2-6)', async () => {
+    const root = canonicalTempDir('ns-core-ctx-mark-')
+    try {
+      const scope = wsScope(root)
+      const path = wsParent(root, wsState(scope))
+      const config = {
+        projectRoot: root,
+        namespace: 'NeuroStrata',
+        intentDetection: { enabled: true, injectReminder: true }
+      }
+      const ev = { sessionID: scope.sessionId }
+      await sessionContextHandler(ev, config)
+      assert.match(ev.additionalContext, /always claim first/)
+      const saved = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.match(saved.golden_injected_fingerprint, /^[0-9a-f]{64}$/)
+      assert.notEqual(saved.golden_injected_fingerprint, '0'.repeat(64))
+      const mod = await import('./dist/index.js')
+      const next = await mod.workingSetInjection(scope, { changed: true })
+      assert.ok(!next.includes('always claim first'))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
     }
   })
 })
@@ -11963,7 +12032,7 @@ describe('golden rules once per epoch: workingSetInjection', () => {
     const path = wsParent(root, wsState(scope, { roots }))
     return { root, scope, path }
   }
-  const toolCycle = (scope, eventId) =>
+  const toolCycle = (scope, eventId, subagent = false) =>
     runWorkingSetToolCycle({
       scope,
       eventId,
@@ -11972,7 +12041,8 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       rawText: 'ok\n',
       outputIsText: true,
       isError: false,
-      advanceTurn: false
+      advanceTurn: false,
+      subagent
     })
 
   it('golden: sends the rules once, then frames without them', async () => {
@@ -12111,6 +12181,78 @@ describe('golden rules once per epoch: workingSetInjection', () => {
       assert.equal(saved.golden_injected_fingerprint, 'b'.repeat(64))
       const next = await mod.workingSetInjection(scope, { changed: false })
       assert.match(next, /never skip the gate/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('subagent tool cycles never mark the frame injected (#670 P2-2)', async () => {
+    const { root, scope, path } = setup('ns-gr-submark-')
+    try {
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const sub = await toolCycle(scope, 'sub-1', true)
+      assert.equal(sub.changed, true)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(
+        after.last_injected_fingerprint,
+        before.last_injected_fingerprint
+      )
+      const main = await toolCycle(scope, 'main-1')
+      const final = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.equal(final.last_injected_fingerprint, main.fingerprint)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a cycle with non-HEX64 fingerprints is re-rendered, never marked (#670 P3-1)', async () => {
+    const { root, scope, path } = setup('ns-gr-badfp-')
+    try {
+      const mod = await import('./dist/index.js')
+      const before = JSON.parse(readFileSync(path, 'utf8')).working_set
+      const text = await mod.workingSetInjection(scope, {
+        changed: true,
+        frame: 'FORGED FRAME',
+        fingerprint: 'not-a-hash',
+        goldenFingerprint: 'also-not-a-hash'
+      })
+      assert.ok(!text.includes('FORGED FRAME'))
+      assert.match(text, /always claim first/)
+      const after = JSON.parse(readFileSync(path, 'utf8')).working_set
+      assert.match(after.golden_injected_fingerprint, /^[0-9a-f]{64}$/)
+      assert.notEqual(
+        after.golden_injected_fingerprint,
+        before.golden_injected_fingerprint
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('golden: a rejected mark write warns instead of failing silently (#670 P2-1)', async () => {
+    const { root, scope, path } = setup('ns-gr-loud-')
+    try {
+      const mod = await import('./dist/index.js')
+      const parent = JSON.parse(readFileSync(path, 'utf8'))
+      parent.working_set.epoch = 999
+      writeFileSync(path, JSON.stringify(parent))
+      const errors = []
+      const original = console.error
+      console.error = (...args) => {
+        errors.push(args.map((a) => String(a)).join(' '))
+      }
+      try {
+        const text = await mod.workingSetInjection(scope, { changed: true })
+        assert.match(text, /always claim first/)
+      } finally {
+        console.error = original
+      }
+      assert.ok(
+        errors.some((line) =>
+          line.includes('rejected by working-set validation')
+        ),
+        errors.join('\n')
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
