@@ -541,15 +541,10 @@ impl Handoff<'_> {
     }
 }
 
-/// A handoff note without its time, `(reason, body)`: the note reads
+/// A handoff note split as `(reason, stamp, body)`: the note reads
 /// `handoff (<reason>, <utc>): <body>`, and `<utc>` is [`utc`]'s stamp —
-/// sized from `utc(0)`, not an example date (P3-12) — so a replay of one
-/// report reads the same at any time. The stamp must really parse.
-fn untimed_handoff(note: &str) -> Option<(&str, &str)> {
-    handoff_parts(note).map(|(reason, _, body)| (reason, body))
-}
-
-/// A handoff note split as `(reason, stamp, body)`.
+/// sized from `utc(0)`, not an example date (P3-12). The stamp must really
+/// parse.
 fn handoff_parts(note: &str) -> Option<(&str, &str, &str)> {
     let rest = note.strip_prefix("handoff (")?;
     let stamp_len = utc(0).len();
@@ -598,20 +593,20 @@ pub(super) fn handoff_entry(task: &Value) -> Option<&Value> {
 
 /// Whether a handoff note carries the session's last message.
 fn has_message(note: &str) -> bool {
-    untimed_handoff(note).is_some_and(|(_, body)| body.contains(". Last message: "))
+    handoff_parts(note).is_some_and(|(_, _, body)| body.contains(". Last message: "))
 }
 
 /// Whether `note`, about an event at `now`, takes the place of the task's
-/// latest handoff. Not when it repeats it, when it is the older of the two (a
-/// queued report sent late), or when only the stored one has a last message
-/// (OpenCode's reports never have one).
+/// latest handoff. Not when it is the same report sent again (a later event
+/// with the same text still counts, and moves the time), when it is the older
+/// of the two (a queued report sent late), or when only the stored one has a
+/// last message (OpenCode's reports never have one).
 fn replaces_handoff(task: &Value, session: &str, note: &str, now: i64) -> bool {
     let Some(stored) = handoff_entry(task) else {
         return true;
     };
     let text = stored.get("note").and_then(Value::as_str).unwrap_or("");
-    let repeats = stored.get("session").and_then(Value::as_str) == Some(session)
-        && untimed_handoff(text) == untimed_handoff(note);
+    let repeats = stored.get("session").and_then(Value::as_str) == Some(session) && text == note;
     let newer = handoff_parts(text)
         .and_then(|(_, stamp, _)| stamp_epoch(stamp))
         .is_some_and(|at| at > now);
@@ -2289,12 +2284,25 @@ mod tests {
         seed(&f.store, "t-held", ("ses-a", None), &f.root(), NOW).await;
         let mut compact = event("compact", "ses-a", &f.root());
         compact["excerpt"] = json!("Wrote the parser");
+        compact["occurred_at"] = json!(utc(NOW + 5));
         send(&f, compact.clone(), NOW + 5).await;
         let again = send(&f, compact.clone(), NOW + 9).await;
         assert_eq!(again["did"], json!([]), "{again}");
         assert_eq!(handoff_count(&task_of(&f.store, "t-held").await), 1);
+        // A later compaction with the same text moves the handoff's time, so
+        // a report from between the two cannot replace it.
+        compact["occurred_at"] = json!(utc(NOW + 15));
+        send(&f, compact.clone(), NOW + 15).await;
+        let mut late = event("compact", "ses-a", &f.root());
+        late["excerpt"] = json!("Read the spec");
+        late["occurred_at"] = json!(utc(NOW + 10));
+        send(&f, late, NOW + 16).await;
+        let task = task_of(&f.store, "t-held").await;
+        assert_eq!(task["last_handoff"]["at"], json!(utc(NOW + 15)), "{task}");
+        assert!(handoff(&task).contains("Wrote the parser"), "{task}");
         // A later compaction with news is written.
         compact["excerpt"] = json!("Wrote the lexer");
+        compact["occurred_at"] = json!(utc(NOW + 20));
         send(&f, compact, NOW + 20).await;
         let task = task_of(&f.store, "t-held").await;
         assert_eq!(handoff_count(&task), 1);
@@ -2302,8 +2310,10 @@ mod tests {
 
         let stale = NOW - gate::STALE_AFTER_SECS - 10;
         seed(&f.store, "t-stale", ("ses-s", None), &f.root(), stale).await;
-        send(&f, event("end", "ses-s", &f.root()), NOW).await;
-        let again = send(&f, event("end", "ses-s", &f.root()), NOW + 3).await;
+        let mut end = event("end", "ses-s", &f.root());
+        end["occurred_at"] = json!(utc(NOW));
+        send(&f, end.clone(), NOW).await;
+        let again = send(&f, end, NOW + 3).await;
         assert_eq!(again["did"], json!([]), "{again}");
         let task = task_of(&f.store, "t-stale").await;
         assert_eq!(handoff_count(&task), 1, "{:?}", notes(&task));
