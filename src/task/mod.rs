@@ -1425,7 +1425,12 @@ pub fn task_summary(id: &str, payload: &MemoryPayload, with_history: bool) -> Va
         "priority": field("priority"),
         "task_type": field("task_type"),
         "assignee": holder.assignee,
-        "session_id": holder.session_id,
+        "session_id": Value::Null,
+        "session_token": holder
+            .session_id
+            .map(claim::opaque_session_token)
+            .map(Value::String)
+            .unwrap_or(Value::Null),
         "branch": holder.branch,
         "worktree": holder.worktree,
         "labels": field("labels"),
@@ -20014,7 +20019,10 @@ exit 0
         let task = &reply["task"];
         assert_eq!(task["status"], json!("in_progress"), "{reply}");
         assert_eq!(task["assignee"], json!("agent-a"), "{reply}");
-        assert_eq!(task["session_id"], json!("ses_a"), "{reply}");
+        assert!(
+            task["session_id"].is_null(),
+            "session_id must be redacted: {reply}"
+        );
         // The claim plus seven notes; the latest five come back, newest last.
         assert_eq!(task["history_count"], json!(8), "{reply}");
         let notes = task["history"].as_array().expect("history");
@@ -20756,6 +20764,125 @@ exit 0
         );
     }
 
+    /// The published contract must keep naming the bound and both flags, and
+    /// the bound is exactly 2048 bytes at a UTF-8 char boundary: 2048 passes
+    /// whole, one more is cut and flagged.
+    #[tokio::test]
+    async fn related_rulings_contract_names_truncation_bound_and_flags() {
+        const CONTRACT: &str = include_str!("../../docs/features-api/mcp-and-http-api.md");
+        for needle in [
+            "bounded to 2048 bytes (UTF-8 char boundary)",
+            "title_truncated: true",
+            "note_truncated: true",
+        ] {
+            assert!(
+                CONTRACT.contains(needle),
+                "API contract no longer names {needle:?}"
+            );
+        }
+        const SERVER: &str = include_str!("../server.rs");
+        for needle in [
+            "bounded to 2048 bytes (UTF-8 char boundary)",
+            "title_truncated/note_truncated true",
+        ] {
+            assert!(
+                SERVER.contains(needle),
+                "tool description no longer names {needle:?}"
+            );
+        }
+
+        let store = store_with_namespace("MyProj").await;
+        let reader = create_related_task(&store, "reader", json!({ "labels": ["y"] })).await;
+        let exact = create_related_task(&store, "exact", json!({ "labels": ["y"] })).await;
+        let over = create_related_task(&store, "over", json!({ "labels": ["y"] })).await;
+        let set_title = |id: &str, len: usize| {
+            let store = store.clone();
+            let id = id.to_string();
+            async move {
+                let (vector, mut payload) = store.get("MyProj", &id).await.unwrap().unwrap();
+                payload.content = "t".repeat(len);
+                store.upsert("MyProj", &id, vector, payload).await.unwrap();
+            }
+        };
+        set_title(&exact, 2048).await;
+        set_title(&over, 2049).await;
+        let prefix = "Owner: decided ";
+        let exact_note = format!("{prefix}{}", "n".repeat(2048 - prefix.len()));
+        add_dated_note(&store, &exact, &exact_note, 1).await;
+        // 2049 bytes whose last char straddles the bound: the cut must back up
+        // to 2047, never split the two-byte char.
+        let over_note = format!("{prefix}{}é", "n".repeat(2047 - prefix.len()));
+        assert_eq!(over_note.len(), 2049);
+        add_dated_note(&store, &over, &over_note, 0).await;
+
+        let read: Value = serde_json::from_str(
+            &handle_task_get(
+                json!({ "id": reader, "namespace": "MyProj" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        let entry = |id: &str| {
+            read["related_rulings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["task_id"] == json!(id))
+                .cloned()
+                .unwrap_or_else(|| panic!("no ruling for {id}: {read}"))
+        };
+        let whole = entry(&exact);
+        assert_eq!(whole["title"].as_str().unwrap().len(), 2048, "{whole}");
+        assert_eq!(whole["note"].as_str().unwrap().len(), 2048, "{whole}");
+        assert!(whole.get("title_truncated").is_none(), "{whole}");
+        assert!(whole.get("note_truncated").is_none(), "{whole}");
+
+        let cut = entry(&over);
+        assert_eq!(cut["title"].as_str().unwrap().len(), 2048, "{cut}");
+        assert_eq!(cut["title_truncated"], true, "{cut}");
+        assert_eq!(cut["note"].as_str().unwrap().len(), 2047, "{cut}");
+        assert_eq!(cut["note_truncated"], true, "{cut}");
+    }
+
+    /// A conflict marker left in a shipped doc is debris, not content: fail
+    /// the build rather than publish it.
+    #[test]
+    fn shipped_docs_have_no_conflict_markers() {
+        fn visit(dir: &std::path::Path, offenders: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("read docs dir") {
+                let path = entry.expect("docs entry").path();
+                if path.is_dir() {
+                    visit(&path, offenders);
+                    continue;
+                }
+                if !matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("md") | Some("json") | Some("toml")
+                ) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("read shipped doc");
+                for (n, line) in text.lines().enumerate() {
+                    let trimmed = line.trim_end();
+                    if line.starts_with("<<<<<<<")
+                        || line.starts_with(">>>>>>>")
+                        || trimmed == "======="
+                    {
+                        offenders.push(format!("{}:{}: {line}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+        let mut offenders = Vec::new();
+        visit(&root, &mut offenders);
+        assert!(
+            offenders.is_empty(),
+            "conflict markers in shipped docs: {offenders:#?}"
+        );
+    }
+
     fn decision_ids(reply: &Value) -> Vec<String> {
         reply["task_decisions"]
             .as_array()
@@ -21054,25 +21181,11 @@ exit 0
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
         }
-        // F2: sessionless callers cannot bypass a live other-held claim. Default
-        // to the holder session when the test did not specify one. An explicit
-        // null means "no session" (used by sessionless-bypass tests).
+        // Missing or explicit null session_id => no session (sessionless-bypass
+        // tests rely on this). Callers that need holder authority pass session_id
+        // explicitly.
         if args.get("session_id").is_some_and(Value::is_null) {
             args.as_object_mut().unwrap().remove("session_id");
-        } else if args.get("session_id").is_none() {
-            if let Ok((task, _)) = load_task(store, "MyProj", id).await {
-                if let Some(sid) = task
-                    .payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("claim"))
-                    .and_then(|c| c.get("holder"))
-                    .and_then(|h| h.get("session_id"))
-                    .and_then(Value::as_str)
-                {
-                    args["session_id"] = json!(sid);
-                }
-            }
         }
         handle_task_update(args, emb(), store.clone()).await
     }
@@ -21087,25 +21200,11 @@ exit 0
         for (k, v) in extra.as_object().unwrap() {
             args[k] = v.clone();
         }
-        // F2: sessionless callers cannot bypass a live other-held claim. Default
-        // to the holder session when the test did not specify one. An explicit
-        // null means "no session" (used by sessionless-bypass tests).
+        // Missing or explicit null session_id => no session (sessionless-bypass
+        // tests rely on this). Callers that need holder authority pass session_id
+        // explicitly.
         if args.get("session_id").is_some_and(Value::is_null) {
             args.as_object_mut().unwrap().remove("session_id");
-        } else if args.get("session_id").is_none() {
-            if let Ok((task, _)) = load_task(store, "MyProj", id).await {
-                if let Some(sid) = task
-                    .payload
-                    .metadata
-                    .get("task")
-                    .and_then(|t| t.get("claim"))
-                    .and_then(|c| c.get("holder"))
-                    .and_then(|h| h.get("session_id"))
-                    .and_then(Value::as_str)
-                {
-                    args["session_id"] = json!(sid);
-                }
-            }
         }
         handle_task_complete(args, emb(), store.clone(), None, quiet_bus()).await
     }
@@ -21604,6 +21703,39 @@ exit 0
         assert_eq!(stored_task(&store, &other).await["status"], "blocked");
     }
 
+    #[tokio::test]
+    async fn missing_session_id_does_not_default_to_holder_for_update_or_complete() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        claim_as(&store, &id, "ses_a").await;
+
+        // Missing session_id means no session: a holder-gated status change must be refused.
+        let refused = update_with(&store, &id, json!({ "status": "blocked", "note": "x" })).await;
+        assert!(
+            refused.contains("is held by") || refused.contains("holder"),
+            "missing session_id must not default to holder: {refused}"
+        );
+        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
+
+        let err = complete_with(&store, &id, json!({}))
+            .await
+            .expect_err("missing session_id must not default to holder for complete");
+        assert!(
+            err.contains("is held by") || err.contains("holder"),
+            "missing session_id must not default to holder: {err}"
+        );
+        assert_eq!(stored_task(&store, &id).await["status"], "in_progress");
+
+        // Explicit holder session still works.
+        let ok = update_with(
+            &store,
+            &id,
+            json!({ "status": "blocked", "note": "x", "session_id": "ses_a" }),
+        )
+        .await;
+        assert!(ok.contains("\"status\": \"blocked\""), "{ok}");
+    }
+
     /// An OpenCode subagent runs as a child session with an id of its own.
     /// Sent as the plugin stamps it (the top session as session_id, the
     /// child as agent_id), its status change and completion on its parent's
@@ -21757,7 +21889,12 @@ exit 0
         assert_eq!(lease["history"], json!([]), "{task}");
         assert_eq!(task["session_id"], "ses_a");
         assert_eq!(task["assignee"], "agent-a");
-        assert_eq!(reply["claim"]["holder"]["session_id"], "ses_a", "{reply}");
+        assert!(
+            reply["claim"]["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {reply}"
+        );
+        assert_eq!(reply["claim"]["holder"]["agent_id"], Value::Null, "{reply}");
+        assert_eq!(reply["claim"]["assignee"], "agent-a", "{reply}");
         assert_eq!(reply["claim"]["live"], true, "{reply}");
     }
 
@@ -22048,7 +22185,11 @@ exit 0
         claim_as(&store, &id, "ses_a").await;
         let read = read_task(&store, &id).await;
         let lease = &read["claim"];
-        assert_eq!(lease["holder"]["session_id"], "ses_a", "{read}");
+        assert!(
+            lease["holder"].get("session_id").is_none(),
+            "holder session_id must not be disclosed: {read}"
+        );
+        assert_eq!(lease["holder"]["agent_id"], Value::Null, "{read}");
         assert_eq!(lease["live"], true, "{read}");
         assert_eq!(lease["claimed_at"], lease["seen_at"], "{read}");
         assert!(lease["ended"].is_null(), "{read}");
@@ -22071,6 +22212,42 @@ exit 0
         assert_eq!(read["claim"]["ended"]["reason"], "released", "{read}");
     }
 
+    #[tokio::test]
+    async fn task_get_redacts_holder_session_id_from_claim_and_summary() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let claimed: Value = serde_json::from_str(
+            &handle_task_claim(
+                json!({ "namespace": "MyProj", "id": id, "assignee": "agent-a", "session_id": "ses_a", "agent_id": "sub-1" }),
+                store.clone(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(claimed["task"]["status"], "in_progress", "{claimed}");
+
+        let read = read_task(&store, &id).await;
+        assert!(
+            read["claim"]["holder"].get("session_id").is_none(),
+            "claim holder session_id leaked: {read}"
+        );
+        assert_eq!(read["claim"]["holder"]["agent_id"], "sub-1", "{read}");
+        assert!(
+            read["task"]["session_id"].is_null(),
+            "task summary session_id must be redacted: {read}"
+        );
+        let token = read["task"]["session_token"]
+            .as_str()
+            .expect("session_token must be present for session-aware selection");
+        assert_eq!(token, crate::task::claim::opaque_session_token("ses_a"));
+        assert_ne!(token, "ses_a", "session_token must not be raw session id");
+        assert_eq!(read["claim"]["live"], true, "{read}");
+        assert!(read["claim"]["claimed_at"].is_string(), "{read}");
+        assert!(read["claim"]["seen_at"].is_string(), "{read}");
+        assert_eq!(read["task"]["assignee"], "agent-a", "{read}");
+        assert_eq!(read["task"]["history_count"], 1, "{read}");
+    }
+
     /// The holder's repeat claim renews `seen_at`, at most once per
     /// `SEEN_AT_REFRESH_SECS`, and never moves `claimed_at`.
     #[tokio::test]
@@ -22087,7 +22264,12 @@ exit 0
         .await;
         let reply: Value = serde_json::from_str(&claim_as(&store, &id, "ses_a").await).unwrap();
         assert_eq!(reply["note"], "already claimed by this session", "{reply}");
-        assert_eq!(reply["claim"]["holder"]["session_id"], "ses_a", "{reply}");
+        assert!(
+            reply["claim"]["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {reply}"
+        );
+        assert_eq!(reply["claim"]["holder"]["agent_id"], Value::Null, "{reply}");
+        assert_eq!(reply["claim"]["assignee"], "agent-ses_a", "{reply}");
         let task = stored_task(&store, &id).await;
         assert_eq!(task["claim"]["seen_at"], recent, "renewed too soon: {task}");
 
@@ -22127,7 +22309,16 @@ exit 0
             repeat["note"], "already claimed by this session",
             "{repeat}"
         );
-        assert_eq!(repeat["claim"]["holder"]["session_id"], "ses_a", "{repeat}");
+        assert!(
+            repeat["claim"]["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {repeat}"
+        );
+        assert_eq!(
+            repeat["claim"]["holder"]["agent_id"],
+            Value::Null,
+            "{repeat}"
+        );
+        assert_eq!(repeat["claim"]["assignee"], "agent-a", "{repeat}");
         assert_eq!(stored_task(&store, &id).await, before);
 
         let refused = claim_as(&store, &id, "ses_b").await;
@@ -22188,10 +22379,16 @@ exit 0
             repeat["note"], "already claimed by this session",
             "{repeat}"
         );
-        assert_eq!(repeat["claim"]["holder"]["session_id"], "ses_c", "{repeat}");
-        assert_eq!(
-            repeat["claim"]["history"][0]["holder"]["session_id"],
-            "ses_a"
+        assert!(
+            repeat["claim"]["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {repeat}"
+        );
+        assert_eq!(repeat["claim"]["assignee"], "agent-c", "{repeat}");
+        assert!(
+            repeat["claim"]["history"][0]["holder"]
+                .get("session_id")
+                .is_none(),
+            "the reply must not disclose a history holder's session id: {repeat}"
         );
     }
 
@@ -22235,7 +22432,11 @@ exit 0
         })
         .await;
         let read = read_task(&store, &id).await;
-        assert_eq!(read["claim"]["holder"]["session_id"], "ses_a", "{read}");
+        assert!(
+            read["claim"]["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {read}"
+        );
+        assert_eq!(read["claim"]["holder"]["agent_id"], Value::Null, "{read}");
         assert_eq!(read["claim"]["live"], false, "{read}");
     }
 
@@ -22306,10 +22507,14 @@ exit 0
         assert_eq!(task["session_id"], "unknown", "{takeover} {task}");
         let read = read_task(&store, &id).await;
         let lease = &read["claim"];
-        assert_eq!(lease["holder"]["session_id"], "unknown", "{read}");
-        assert_eq!(
-            lease["history"][0]["holder"]["session_id"], "ses_a",
-            "{read}"
+        assert!(
+            lease["holder"].get("session_id").is_none(),
+            "the reply must not disclose the holder's session id: {read}"
+        );
+        assert_eq!(lease["assignee"], "agent-unknown", "{read}");
+        assert!(
+            lease["history"][0]["holder"].get("session_id").is_none(),
+            "the reply must not disclose a history holder's session id: {read}"
         );
         assert_eq!(lease["history"][0]["ended"]["reason"], "stale", "{read}");
 
@@ -25988,6 +26193,7 @@ exit 0
             &store,
             &id,
             json!({
+                "session_id": "ses_a",
                 "memory": {
                     "content": "governs the old module",
                     "memory_type": "rule",
@@ -26034,6 +26240,7 @@ exit 0
             &store,
             &id,
             json!({
+                "session_id": "ses_a",
                 "memory": {
                     "content": "governs the foreign old module",
                     "memory_type": "rule",
@@ -26061,6 +26268,7 @@ exit 0
             &store,
             &id,
             json!({
+                "session_id": "ses_a",
                 "memory": {
                     "content": "governs a row that does not exist",
                     "memory_type": "rule",
@@ -30073,7 +30281,10 @@ exit 0
         let row = &lean["tasks"][0];
         assert_eq!(row["id"], json!(task_id), "{lean}");
         assert_eq!(row["status"], json!("in_progress"), "{lean}");
-        assert_eq!(row["session_id"], json!("ses_lean"), "{lean}");
+        assert!(
+            row["session_id"].is_null(),
+            "the listing must not disclose the holder's session id: {lean}"
+        );
         assert!(
             row.get("subagent_prompt_injection").is_none(),
             "the lean listing must not build the block: {lean}"

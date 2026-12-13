@@ -8234,6 +8234,21 @@ export function extractRepoFilePaths(promptText: string): string[] {
 export const cachedTaskInjection: Map<string, string | null> = new Map()
 export const cachedSubagentPromptByTask = cachedTaskInjection
 
+function opaqueSessionToken(sessionId: string): string {
+  return `sid:${createHash('sha256').update(`neurostrata:session:v1:${sessionId}`).digest('hex').slice(0, 16)}`
+}
+
+function sessionMatches(
+  recSession: string | null,
+  recSessionToken: string | null,
+  activeSessionId: string | null
+): boolean {
+  if (!activeSessionId) return false
+  if (recSession && recSession === activeSessionId) return true
+  if (recSessionToken && recSessionToken === opaqueSessionToken(activeSessionId)) return true
+  return false
+}
+
 /**
  * Resolve the active task from the daemon (fail-soft). Caches activeTaskId,
  * activeSessionId and cachedTaskInjection.
@@ -8294,8 +8309,11 @@ export async function resolveActiveTaskFromDaemon(
       const claim = asRecord(rec.claim)
       const recSession =
         asString(rec.session_id) ?? asString(claim.session_id) ?? null
+      const recSessionToken =
+        asString(rec.session_token) ?? asString(claim.session_token) ?? null
       const recWorktree =
         asString(rec.worktree) ?? asString(claim.worktree) ?? null
+      const sameSession = sessionMatches(recSession, recSessionToken, activeSessionId)
       // Strict specificity: an explicit preference wins, then the current
       // session+worktree, then session, then worktree, then any in_progress.
       // A task owned by another session must never hijack this session.
@@ -8303,12 +8321,12 @@ export async function resolveActiveTaskFromDaemon(
       if (preferredTaskId && recId === preferredTaskId) rank = 5
       else if (
         activeSessionId &&
-        recSession === activeSessionId &&
+        sameSession &&
         recWorktree &&
         recWorktree === projectRoot
       )
         rank = 4
-      else if (activeSessionId && recSession === activeSessionId) rank = 3
+      else if (activeSessionId && sameSession) rank = 3
       else if (recWorktree && recWorktree === projectRoot) rank = 2
       if (rank > targetRank) {
         target = rec
@@ -8329,17 +8347,20 @@ export async function resolveActiveTaskFromDaemon(
       const claim = asRecord(target.claim)
       const sessionId =
         asString(target.session_id) ?? asString(claim.session_id) ?? null
+      const sessionToken =
+        asString(target.session_token) ?? asString(claim.session_token) ?? null
       const promptInjection = asString(target.subagent_prompt_injection) ?? null
       if (taskId) {
         if (!preferredTaskId || taskId === preferredTaskId) {
           activeTaskId = taskId
-          if (
-            !activeSessionId ||
-            sessionId === activeSessionId ||
-            preferredTaskId
-          ) {
+          // Never store an opaque token as the active session id; keep the real
+          // session id for MCP calls. Adopt a raw id only when present
+          // (non-redacted); preferredTaskId may intentionally switch sessions.
+          if (sessionId && (!activeSessionId || sessionId === activeSessionId || preferredTaskId)) {
             activeSessionId = sessionId
           }
+          // When server redacts session_id (null) but provides a matching
+          // session_token, keep existing activeSessionId unchanged.
         }
         cacheInjection(taskId, promptInjection)
       }

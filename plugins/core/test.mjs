@@ -7685,6 +7685,45 @@ describe('resolveActiveTaskFromDaemon session/worktree scoping', () => {
     })
   })
 
+  it('matches redacted session rows via opaque session_token (no raw session_id leak)', async () => {
+    const { createHash } = await import('node:crypto')
+    const tokenFor = (sid) =>
+      `sid:${createHash('sha256').update(`neurostrata:session:v1:${sid}`).digest('hex').slice(0, 16)}`
+    const tasks = [
+      {
+        id: 'foreign-same-worktree',
+        session_id: null,
+        session_token: tokenFor('ses-other'),
+        worktree: root,
+        status: 'in_progress',
+        subagent_prompt_injection: 'FOREIGN'
+      },
+      {
+        id: 'mine-redacted',
+        session_id: null,
+        session_token: tokenFor('ses-mine'),
+        worktree: '/tmp/other-wt',
+        status: 'in_progress',
+        subagent_prompt_injection: 'MINE'
+      }
+    ]
+    await withDaemon(tasks, async () => {
+      await seedSession('ses-mine')
+      const res = await resolveActiveTaskFromDaemon('scope-ns')
+      assert.equal(
+        res.taskId,
+        'mine-redacted',
+        'opaque session_token must preserve session-aware selection'
+      )
+      assert.equal(res.promptInjection, 'MINE')
+      assert.equal(
+        getTrackingState().activeSessionId,
+        'ses-mine',
+        'raw active session id must not be replaced by token'
+      )
+    })
+  })
+
   it('never lets a fallback task from a different session hijack a known session', async () => {
     const tasks = [
       { id: 'foreign-1', session_id: 'ses-other', status: 'in_progress' },
