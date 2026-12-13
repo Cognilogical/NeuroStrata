@@ -3107,7 +3107,9 @@ fn persist_session_file_dropping_stale(
     // timestamp guard keeps its entry because it may be a claim that landed
     // during the scan (#517): a sheltered entry is retained but UNATTESTED
     // until a locked recheck proves it live. A no-active-task persist has no
-    // authoritative winner, so no session is live and every attestation drops.
+    // authoritative winner, so nothing is attested by rank alone: the top-level
+    // value is kept only for a scan-proven-live session, and only scan-proven
+    // live per-session entries keep theirs; every other attestation drops.
     // (#746 A-N2/A-N3/A-N4/A-N5/C-1)
     let canonical_root = session_attestation_canonical_root(project_root);
     let active_holder: Option<String> = active_task.and_then(|(_, payload)| {
