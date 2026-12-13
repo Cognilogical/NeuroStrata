@@ -42,18 +42,23 @@ pub async fn normalize_and_precheck_namespace(
     let mut memories = None;
     let mut active_generations = None;
     for _ in 0..MAX_GENERATION_BRACKET_ATTEMPTS {
-        let gen_before = store
+        // Snapshot rows are sorted by the store reader; sort defensively so
+        // equality stays order-independent rather than depending on the
+        // engine's row order.
+        let mut gen_before = store
             .active_generation_snapshot(namespace)
             .await
             .map_err(|e| e.to_string())?;
+        gen_before.sort();
         let rows = store
             .list(namespace, None, None)
             .await
             .map_err(|e| e.to_string())?;
-        let gen_after = store
+        let mut gen_after = store
             .active_generation_snapshot(namespace)
             .await
             .map_err(|e| e.to_string())?;
+        gen_after.sort();
         if gen_before == gen_after {
             memories = Some(rows);
             active_generations = Some(

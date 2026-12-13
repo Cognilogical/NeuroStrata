@@ -500,9 +500,14 @@ impl VectorStore for MockStore {
         {
             return Ok(scripted);
         }
+        // Fallback for tests that only script the generation set: derive a
+        // positive version from the generation so a row never looks corrupt.
+        // ABA-sensitive tests script exact snapshot rows instead.
         let gens = self.active_generations(_namespace).await?;
-        let mut out: Vec<(String, u64, u64)> =
-            gens.into_iter().map(|g| (String::new(), g, 0)).collect();
+        let mut out: Vec<(String, u64, u64)> = gens
+            .into_iter()
+            .map(|g| (String::new(), g, g.max(1)))
+            .collect();
         out.sort();
         Ok(out)
     }

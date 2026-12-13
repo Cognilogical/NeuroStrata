@@ -29,6 +29,7 @@ use crate::events::{
 use crate::traits::MemoryPayload;
 use async_trait::async_trait;
 use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The `memory_type` that marks a row as a guard audit record rather than a
 /// memory, so a reader can find the trail without guessing from the content.
@@ -48,6 +49,15 @@ const GUARD_EVENT_ID_PREFIX: &str = "guard_event";
 const GUARD_EVENT_QUARANTINE_TYPE: &str = "guard_event_quarantine";
 const GUARD_EVENT_QUARANTINE_PREFIX: &str = "guard_event_quarantine";
 
+/// The `memory_type` and id segment of the row that records a dropped audit
+/// delivery whose pulse namespace disagrees with the subscriber's context.
+/// The row is written under the context namespace (the store the subscriber
+/// was actually handed) and names both namespaces in its metadata, so the
+/// divergence is recoverable without ever filing an audit row under the wrong
+/// owner.
+const GUARD_EVENT_DROP_TYPE: &str = "guard_event_drop";
+const GUARD_EVENT_DROP_PREFIX: &str = "guard_event_drop";
+
 /// The `user_id` a machine-written row carries. `system` is the same value the
 /// rest of the codebase writes for rows no user authored.
 const SYSTEM_USER_ID: &str = "system";
@@ -61,13 +71,89 @@ const SYSTEM_USER_ID: &str = "system";
 /// a call on the dispatcher's task.
 pub struct GuardEventLog {
     dimensions: usize,
+    /// Namespace-mismatch drops this instance durably recorded. The evidence
+    /// row is the durable half; the counter is the countable half, so an
+    /// operator can see a drop happened even before scanning the store.
+    namespace_mismatch_drops: AtomicU64,
 }
 
 impl GuardEventLog {
     /// `dimensions` is the same width the daemon built the store with, so the
     /// audit row's zero vector is the width the engine will accept.
     pub fn new(dimensions: usize) -> Self {
-        Self { dimensions }
+        Self {
+            dimensions,
+            namespace_mismatch_drops: AtomicU64::new(0),
+        }
+    }
+
+    /// How many namespace-mismatch drops this instance recorded as durable
+    /// evidence. A retry that finds the row an earlier attempt committed does
+    /// not count twice.
+    pub fn namespace_mismatch_drops(&self) -> u64 {
+        self.namespace_mismatch_drops.load(Ordering::SeqCst)
+    }
+
+    /// Record why a delivery was dropped and only then let the caller ack it.
+    ///
+    /// A pulse/context namespace mismatch is permanent, so returning an error
+    /// would retry the same divergent pair forever; but acking with no record
+    /// would leave the audit trail with a hole and no operator signal. The
+    /// evidence row lives under the context namespace -- the store the
+    /// subscriber was handed -- and its metadata names both namespaces, the
+    /// trace, the action and the verdict. A store failure is returned (the
+    /// entry stays pending) unless an earlier attempt already committed the
+    /// identical row, which is the idempotent replay case.
+    async fn record_namespace_mismatch_drop(
+        &self,
+        ctx: &SubscriberContext<'_>,
+        pulse_namespace: &str,
+        trace_id: &str,
+        action_type: &str,
+        payload_hash: u32,
+        verdict: &str,
+        rule_ids_triggered: &[String],
+    ) -> Result<(), SubscriberError> {
+        let namespace = ctx.namespace;
+        let delivery = crate::events::current_delivery();
+        let id = drop_evidence_id(namespace, delivery);
+        let payload = drop_evidence_payload(
+            namespace,
+            pulse_namespace,
+            trace_id,
+            action_type,
+            payload_hash,
+            verdict,
+            rule_ids_triggered,
+            ctx.ts,
+        );
+        tracing::error!(
+            namespace = namespace,
+            pulse_namespace = pulse_namespace,
+            id = %id,
+            trace_id = trace_id,
+            action_type = action_type,
+            verdict = verdict,
+            "guard_event_log: namespace mismatch; recording drop evidence under the context namespace"
+        );
+        match ctx
+            .store
+            .append_record(namespace, &id, vec![0.0; self.dimensions], payload.clone())
+            .await
+        {
+            Ok(()) => {
+                self.namespace_mismatch_drops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(error) => match ctx.store.get(namespace, &id).await {
+                Ok(Some((_, found))) if same_payload(&found, &payload, GUARD_EVENT_DROP_TYPE) => {
+                    // The row was already committed by an earlier attempt whose
+                    // append was abandoned; ack without double counting.
+                    Ok(())
+                }
+                _ => Err(error),
+            },
+        }
     }
 
     /// Record that a durable audit id holds a row that is not the delivered
@@ -166,25 +252,78 @@ fn quarantine_payload(
     }
 }
 
+/// The id of the row that records a dropped namespace-mismatched delivery.
+///
+/// A durable delivery gets the deterministic outbox identity, so a retry can
+/// only find -- never duplicate -- the evidence an earlier attempt committed.
+/// A lossy delivery has no retry and keeps a fresh v4.
+fn drop_evidence_id(namespace: &str, delivery: Option<DurableDelivery>) -> String {
+    match durable_audit_identity(delivery) {
+        Some((generation, seq)) => {
+            format!("{namespace}::{GUARD_EVENT_DROP_PREFIX}::{generation}::{seq}")
+        }
+        None => format!(
+            "{namespace}::{GUARD_EVENT_DROP_PREFIX}::{}",
+            uuid::Uuid::new_v4()
+        ),
+    }
+}
+
+/// The row that makes a namespace-mismatch drop durable and diagnosable. It is
+/// written under the context namespace and names both namespaces, so an
+/// operator can see the routing divergence that caused the drop.
+#[allow(clippy::too_many_arguments)]
+fn drop_evidence_payload(
+    context_namespace: &str,
+    pulse_namespace: &str,
+    trace_id: &str,
+    action_type: &str,
+    payload_hash: u32,
+    verdict: &str,
+    rule_ids_triggered: &[String],
+    ts: i64,
+) -> MemoryPayload {
+    MemoryPayload {
+        content: format!(
+            "guard_event drop: namespace mismatch for trace {trace_id} (action {action_type}, verdict {verdict}); pulse namespace '{pulse_namespace}' does not match context namespace '{context_namespace}'"
+        ),
+        user_id: SYSTEM_USER_ID.to_string(),
+        memory_type: GUARD_EVENT_DROP_TYPE.to_string(),
+        agent_name: Some("thalamic_bus".to_string()),
+        location: String::new(),
+        location_lines: String::new(),
+        metadata: json!({
+            "drop_reason": "namespace_mismatch",
+            "trace_id": trace_id,
+            "action_type": action_type,
+            "payload_hash": payload_hash,
+            "verdict": verdict,
+            "rule_ids_triggered": rule_ids_triggered,
+            "pulse_namespace": pulse_namespace,
+            "context_namespace": context_namespace,
+            "ts": ts,
+            "namespace": context_namespace,
+            "source": "thalamic_bus:guard_event_log",
+        }),
+    }
+}
+
 /// Whether a row found under the deterministic quarantine id is the quarantine
 /// a retry would write. Compares the whole payload, not a checklist of routing
 /// fields: a lookalike that agrees on every field the checklist named but
 /// carries other text is a collision, not the prior quarantine (#714 P2-8).
 fn same_quarantine(found: &MemoryPayload, expected: &MemoryPayload) -> bool {
-    // The store materializes the facet fields on every write, so compare
-    // through the same normalizer rather than requiring the raw object.
+    same_payload(found, expected, GUARD_EVENT_QUARANTINE_TYPE)
+}
+
+/// Whole-payload equality through the store's facet normalizer for one row
+/// type. The store materializes facet fields on every write, so raw objects
+/// must not be compared directly.
+fn same_payload(found: &MemoryPayload, expected: &MemoryPayload, memory_type: &str) -> bool {
     let mut found_metadata = found.metadata.clone();
     let mut expected_metadata = expected.metadata.clone();
-    crate::domain::materialize_facets_bitemporal(
-        GUARD_EVENT_QUARANTINE_TYPE,
-        &mut found_metadata,
-        0,
-    );
-    crate::domain::materialize_facets_bitemporal(
-        GUARD_EVENT_QUARANTINE_TYPE,
-        &mut expected_metadata,
-        0,
-    );
+    crate::domain::materialize_facets_bitemporal(memory_type, &mut found_metadata, 0);
+    crate::domain::materialize_facets_bitemporal(memory_type, &mut expected_metadata, 0);
     found.content == expected.content
         && found.user_id == expected.user_id
         && found.memory_type == expected.memory_type
@@ -228,10 +367,16 @@ impl MemorySubscriber for GuardEventLog {
         // permanent mismatch: retrying cannot make the namespaces agree, so ack
         // the delivery after a loud log instead of looping forever.
         if namespace.as_str() != ctx.namespace {
-            tracing::error!(
-                "guard_event_log: permanent namespace mismatch (no-retry): pulse namespace '{namespace}' does not match subscriber context '{}'; dropping audit record",
-                ctx.namespace
-            );
+            self.record_namespace_mismatch_drop(
+                ctx,
+                namespace,
+                trace_id,
+                action_type,
+                *payload_hash,
+                verdict,
+                rule_ids_triggered,
+            )
+            .await?;
             return Ok(());
         }
 
@@ -1393,13 +1538,15 @@ mod tests {
 
     /// The pulse's namespace is what the dispatcher puts on the context; a
     /// divergence means the subscriber was wired to the wrong store. Retrying
-    /// cannot fix a permanent mismatch, so the handler must ack (no-retry) and
-    /// never file the row under a namespace the call never named.
+    /// cannot fix a permanent mismatch, so the handler acks (no-retry) after
+    /// recording the evidence under the context namespace -- and files nothing
+    /// under the namespace the call never named.
     #[tokio::test]
-    async fn a_pulse_namespace_that_differs_from_the_context_is_refused() {
+    async fn a_pulse_namespace_that_differs_from_the_context_is_acked_with_evidence() {
         let store = crate::guard::testkit::MockStore::new();
         let ctx = SubscriberContext::new(&store, "context-ns", 1);
-        let result = GuardEventLog::new(TEST_DIMENSIONS)
+        let sub = GuardEventLog::new(TEST_DIMENSIONS);
+        let result = sub
             .handle(
                 &guarded("pulse-ns", "trace-ns"),
                 &RecursionToken::root(),
@@ -1410,7 +1557,46 @@ mod tests {
             result.is_ok(),
             "a mismatched namespace is permanent/no-retry (acked), not an infinite retry: {result:?}"
         );
-        assert_eq!(store.upsert_calls(), 0, "and nothing is written");
+        assert_eq!(sub.namespace_mismatch_drops(), 1);
+        assert!(
+            store
+                .list("pulse-ns", None, None)
+                .await
+                .expect("the pulse namespace is readable")
+                .is_empty(),
+            "nothing is filed under the namespace the call never named"
+        );
+        let rows = store
+            .list("context-ns", None, None)
+            .await
+            .expect("the context namespace is readable");
+        assert_eq!(rows.len(), 1, "one evidence row, no audit row");
+        assert_eq!(rows[0].payload.memory_type, GUARD_EVENT_DROP_TYPE);
+    }
+
+    /// The evidence is the ack's precondition: when the store cannot take it,
+    /// the delivery stays pending (Err) rather than being acked with a hole in
+    /// the audit trail.
+    #[tokio::test]
+    async fn namespace_mismatch_is_not_acked_when_evidence_cannot_be_written() {
+        let mock = crate::guard::testkit::MockStore::new();
+        // `append_record` proves the id free with `get`; a failing read means
+        // neither the write nor the read-back can happen.
+        mock.set_get_fails(true);
+        let ctx = crate::events::SubscriberContext::new(&mock, "ctx-ns", 123);
+        let sub = GuardEventLog::new(4);
+        let token = crate::events::RecursionToken::root();
+        let res = crate::events::with_delivery(
+            Some(audit_delivery(77, 32)),
+            sub.handle(&guarded("pulse-ns", "t2"), &token, &ctx),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "without durable evidence the mismatch must not be acked: {res:?}"
+        );
+        assert_eq!(sub.namespace_mismatch_drops(), 0, "nothing was recorded");
+        assert_eq!(mock.upsert_calls(), 0, "no write was attempted");
     }
 
     /// The quarantine id is deterministic, so the retry's read-back can land
@@ -1506,11 +1692,12 @@ mod tests {
         );
     }
 
-    /// #664 P2-7: a pulse/context namespace mismatch is a permanent routing
-    /// poison, not a transient failure. Returning Err would loop forever on a
-    /// retry-facing durable path; the handler must ack (Ok) and write nothing.
+    /// #664 P2-7 / panel P1: a pulse/context namespace mismatch is a permanent
+    /// routing poison, so the handler acks instead of retrying forever -- but
+    /// only after recording countable, durable evidence under the context
+    /// namespace. The normal audit row is never filed under the wrong owner.
     #[tokio::test]
-    async fn namespace_mismatch_is_permanent_no_retry() {
+    async fn namespace_mismatch_acks_after_recording_drop_evidence() {
         let mock = crate::guard::testkit::MockStore::new();
         let ctx = crate::events::SubscriberContext::new(&mock, "ctx-ns", 123);
         let pulse = ThalamicPulse::GuardedActionFired {
@@ -1518,17 +1705,58 @@ mod tests {
             action_type: "shell".to_string(),
             payload_hash: 1,
             verdict: "deny".to_string(),
-            rule_ids_triggered: vec![],
+            rule_ids_triggered: vec!["rule.no-rm-rf".to_string()],
             namespace: "pulse-ns".to_string(),
         };
         let sub = GuardEventLog::new(4);
         let token = crate::events::RecursionToken::root();
-        let res = sub.handle(&pulse, &token, &ctx).await;
+        let delivery = audit_delivery(77, 31);
+        let res =
+            crate::events::with_delivery(Some(delivery), sub.handle(&pulse, &token, &ctx)).await;
         assert!(
             res.is_ok(),
             "namespace mismatch must be permanent/no-retry (Ok), got: {res:?}"
         );
-        assert_eq!(mock.upsert_calls(), 0, "must not write across namespaces");
+
+        let id = "ctx-ns::guard_event_drop::77::31";
+        let (_, row) = mock
+            .get("ctx-ns", id)
+            .await
+            .expect("the evidence is readable")
+            .expect("the drop evidence is durable");
+        assert_eq!(row.memory_type, GUARD_EVENT_DROP_TYPE);
+        assert!(
+            row.content.contains("pulse-ns") && row.content.contains("ctx-ns"),
+            "the evidence names both namespaces: {}",
+            row.content
+        );
+        let metadata = mock.metadata_of("ctx-ns", id).expect("the metadata");
+        assert_eq!(metadata["drop_reason"], json!("namespace_mismatch"));
+        assert_eq!(metadata["trace_id"], json!("t1"));
+        assert_eq!(metadata["action_type"], json!("shell"));
+        assert_eq!(metadata["payload_hash"], json!(1));
+        assert_eq!(metadata["verdict"], json!("deny"));
+        assert_eq!(metadata["pulse_namespace"], json!("pulse-ns"));
+        assert_eq!(metadata["context_namespace"], json!("ctx-ns"));
+        assert_eq!(metadata["rule_ids_triggered"], json!(["rule.no-rm-rf"]));
+        assert_eq!(sub.namespace_mismatch_drops(), 1);
+        assert!(
+            mock.metadata_of("pulse-ns", id).is_none(),
+            "nothing is filed under the namespace the call never named"
+        );
+        assert_eq!(
+            mock.upsert_calls(),
+            1,
+            "exactly one evidence row; no normal audit row"
+        );
+
+        // A retry (the bus may redeliver before the offset advances) finds the
+        // evidence already committed: it acks without a second row or count.
+        let retry =
+            crate::events::with_delivery(Some(delivery), sub.handle(&pulse, &token, &ctx)).await;
+        assert!(retry.is_ok(), "the replay is acked: {retry:?}");
+        assert_eq!(sub.namespace_mismatch_drops(), 1, "not double counted");
+        assert_eq!(mock.upsert_calls(), 1, "and no second row");
     }
 
     /// The other half of the comparison: a retry that finds the exact

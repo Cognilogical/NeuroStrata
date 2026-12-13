@@ -828,16 +828,20 @@ pub trait VectorStore: Send + Sync + AsAny {
     /// `(source_key, active_generation, publication_version)`. Unlike
     /// [`active_generations`], the publication version distinguishes an
     /// A→B→A pointer flip that restores the same active generation number.
-    /// Stores without staged ingestion return an empty snapshot.
-    async fn active_generation_snapshot(&self, namespace: &str) -> Result<Vec<(String, u64, u64)>> {
-        let mut rows: Vec<(String, u64, u64)> = self
-            .active_generations(namespace)
-            .await?
-            .into_iter()
-            .map(|g| (String::new(), g, 0))
-            .collect();
-        rows.sort();
-        Ok(rows)
+    ///
+    /// Fails closed by default. A store that cannot report a row-pinned
+    /// snapshot must not let a bracket pass with synthesized version-0 rows,
+    /// because that silently disables the ABA check. A store with no staged
+    /// ingestion that genuinely has no generations overrides this and returns
+    /// an empty snapshot explicitly.
+    async fn active_generation_snapshot(
+        &self,
+        _namespace: &str,
+    ) -> Result<Vec<(String, u64, u64)>> {
+        Err(anyhow::anyhow!(
+            "active_generation_snapshot is not supported by this store: a generation-bracketed \
+             read fails closed instead of synthesizing version-0 rows"
+        ))
     }
 
     /// The ids of every node in `generation`. A storage-level primitive for
@@ -1203,6 +1207,103 @@ mod tests {
     /// them and adds the rule-honesty fields (A6); v4 adds `procedure` and
     /// keeps every relation as it was; v5 adds the fact `topology` field,
     /// which is a field and not a relation; v6 adds the fact `attempt` and `domain_registry` fields.
+    /// A store that does not override the row-pinned snapshot must fail the
+    /// bracket closed: synthesizing version-0 rows would silently disable the
+    /// A→B→A detection, so the default is an explicit error.
+    #[tokio::test]
+    async fn active_generation_snapshot_default_fails_closed() {
+        struct SnapshotlessStore;
+        impl AsAny for SnapshotlessStore {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        #[async_trait::async_trait]
+        impl VectorStore for SnapshotlessStore {
+            async fn delete(&self, _namespace: &str, _id: &str) -> Result<()> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn clear_ingested(&self, _namespace: &str) -> Result<()> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn relink_edges(&self, _namespace: &str, _source_key: &str) -> Result<usize> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn get(
+                &self,
+                _namespace: &str,
+                _id: &str,
+            ) -> Result<Option<(Vec<f32>, MemoryPayload)>> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn relocate(&self, _id: &str, _from: &str, _to: &str) -> Result<RelocateOutcome> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn list_namespaces(&self) -> Result<Vec<String>> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn increment_access_count(&self, _namespace: &str, _id: &str) -> Result<()> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn export_database(&self, _dir: &str) -> Result<()> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn checkpoint(&self) -> Result<()> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn init(&self, _namespace: &str) -> Result<()> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn upsert(
+                &self,
+                _namespace: &str,
+                _id: &str,
+                _vector: Vec<f32>,
+                _payload: MemoryPayload,
+            ) -> Result<UpsertReport> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn search(
+                &self,
+                _namespace: &str,
+                _vector: Vec<f32>,
+                _limit: usize,
+                _include_tasks: bool,
+                _include_archived: bool,
+            ) -> Result<Vec<SearchResult>> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn list(
+                &self,
+                _namespace: &str,
+                _user_id: Option<&str>,
+                _memory_type: Option<&str>,
+            ) -> Result<Vec<SearchResult>> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+            async fn export_graph(
+                &self,
+                _include_retired: bool,
+                _include_archived: bool,
+                _project_contexts: &HashMap<String, PathBuf>,
+                _anchor_override: Option<&crate::source_context::ScopedAnchorOverride>,
+            ) -> Result<serde_json::Value> {
+                unreachable!("the default snapshot must not touch the store")
+            }
+        }
+
+        let error = SnapshotlessStore
+            .active_generation_snapshot("ns")
+            .await
+            .expect_err("a store without a row-pinned snapshot must fail the bracket");
+        assert!(
+            error
+                .to_string()
+                .contains("active_generation_snapshot is not supported"),
+            "unexpected error: {error}"
+        );
+    }
+
     #[test]
     fn memory_vocabulary_v7_parses_and_has_exact_relations() {
         let v = memory_vocabulary();
