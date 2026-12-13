@@ -7495,7 +7495,8 @@ function setPendingPrefetch(
   while (pendingPrefetchDeliveries.size > PENDING_PREFETCH_TOTAL_MAX) {
     // Evict from the session holding the most entries so a quiet session's
     // single undelivered recall survives a busy session's flood. Never evict
-    // a session's last remaining entry or the just-inserted key.
+    // any session's last remaining entry. If every other session is already
+    // at its last entry, refuse the incoming insert instead of stealing one.
     const oldestBySession = new Map<string, string>()
     const countBySession = new Map<string, number>()
     for (const [candidateKey, candidate] of pendingPrefetchDeliveries) {
@@ -7516,16 +7517,11 @@ function setPendingPrefetch(
       }
     }
     if (!victimKey) {
-      // Every other session holds only its last entry; drop the oldest
-      // non-just-inserted entry to enforce the aggregate bound.
-      for (const [candidateKey] of pendingPrefetchDeliveries) {
-        if (candidateKey !== key) {
-          victimKey = candidateKey
-          break
-        }
-      }
+      // No session holds a spare entry: drop the just-inserted key so the
+      // aggregate bound holds without evicting any session's last recall.
+      pendingPrefetchDeliveries.delete(key)
+      break
     }
-    if (!victimKey) break
     pendingPrefetchDeliveries.delete(victimKey)
   }
 }

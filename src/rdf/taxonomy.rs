@@ -2189,7 +2189,13 @@ async fn execute_upsert_concept(
 
     store.refresh_ontology(namespace).await;
 
-    let (post_rows, post_edges) = load_active_rows_and_edges(store, namespace, now_ts).await?;
+    let (post_rows, post_edges) = load_active_rows_and_edges(store, namespace, now_ts)
+        .await
+        .map_err(|e| {
+            format!(
+                "concept '{slug}' committed (concept_id={new_id}) but post-commit hydration failed: {e}; write already succeeded — do not retry blindly"
+            )
+        })?;
     let view = build_principal_taxonomy_view(&post_rows, &post_edges, principal);
     let hydrated = view.concepts.get(&slug).cloned().ok_or_else(|| {
         format!(
@@ -9877,6 +9883,80 @@ mod tests {
         assert!(
             err.contains("failed to list edges"),
             "error should identify the edge scan failure: {err}"
+        );
+    }
+
+    /// #746 P2: post-commit hydration failure must not be reported as a write
+    /// failure. The concept row is already committed; the error must say so and
+    /// tell callers not to retry blindly.
+    #[tokio::test]
+    async fn upsert_concept_post_commit_hydration_failure_reports_committed_write() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = LadybugStore::for_testing(&tmp.path().join("db"), 4).expect("store");
+        let embedder = DummyEmbedder(4);
+        let ns = "tax-hydration-ns";
+        store.init(ns).await.expect("init");
+
+        execute_taxonomy(
+            &store,
+            &embedder,
+            TaxonomyRequest {
+                operation: "upsert_concept".to_string(),
+                namespace: ns.to_string(),
+                slug: Some("seed-concept".to_string()),
+                pref_label: Some("Seed".to_string()),
+                definition: Some("Seed definition".to_string()),
+                ..Default::default()
+            },
+            &sec("alice"),
+        )
+        .await
+        .expect("seed upsert");
+
+        store
+            .with_conn(|conn| {
+                conn.query("DROP TABLE RELATES_TO")?;
+                Ok(())
+            })
+            .await
+            .expect("drop relation table");
+
+        let err = execute_taxonomy(
+            &store,
+            &embedder,
+            TaxonomyRequest {
+                operation: "upsert_concept".to_string(),
+                namespace: ns.to_string(),
+                slug: Some("committed-but-unhydrated".to_string()),
+                pref_label: Some("Committed But Unhydrated".to_string()),
+                definition: Some("Write committed before hydration scan.".to_string()),
+                ..Default::default()
+            },
+            &sec("alice"),
+        )
+        .await
+        .expect_err("post-commit hydration failure must surface");
+        assert!(
+            err.contains("committed") && err.contains("post-commit hydration failed"),
+            "error must distinguish committed write from hydration failure: {err}"
+        );
+        assert!(
+            err.contains("do not retry blindly"),
+            "error must warn against blind retry: {err}"
+        );
+        assert!(
+            err.contains("concept_id="),
+            "error must include committed concept id: {err}"
+        );
+
+        let rows = load_active_rows(&store, ns, chrono::Utc::now().timestamp())
+            .await
+            .expect("rows-only load should still work");
+        assert!(
+            rows.iter()
+                .any(|(id, _)| id == &concept_row_id(ns, "committed-but-unhydrated", 1)),
+            "concept row must exist despite hydration failure: {:?}",
+            rows.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>()
         );
     }
 

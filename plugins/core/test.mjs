@@ -2019,6 +2019,54 @@ describe('file touch through context_plan', () => {
     }
   })
 
+  it('refuses an incoming insert when every session holds only its last entry', async () => {
+    const { server, counters } = await touchDaemon()
+    const sessions = Array.from({ length: 513 }, (_, i) => `solo-${i}`)
+    try {
+      const recalls = []
+      for (const sid of sessions) {
+        const [recall] = await prefetchMemoriesForFiles(
+          'pref-ns',
+          [`src/${sid}.ts`],
+          { sessionId: sid }
+        )
+        recalls.push([sid, recall])
+      }
+      assert.equal(
+        pendingPrefetchCountForTesting(),
+        512,
+        'aggregate bound holds without evicting any last entry'
+      )
+      // Every existing session's last (only) recall must survive; the refused
+      // incoming insert is the 513th session's only entry.
+      let restored = 0
+      for (const [sid, recall] of recalls) {
+        const before = counters.contextPlanArgs.length
+        await restorePrefetchDelivery('pref-ns', [recall])
+        const after = counters.contextPlanArgs.length
+        if (after > before) {
+          const back = counters.contextPlanArgs.at(-1)
+          assert.equal(back.session_id, sid, `wrong session restored for ${sid}`)
+          assert.deepEqual(back.forget_request, [recall.request])
+          restored++
+        }
+      }
+      assert.equal(restored, 512, 'exactly the 512 existing last entries survive')
+      const refused = recalls.at(-1)
+      const before = counters.contextPlanArgs.length
+      await restorePrefetchDelivery('pref-ns', [refused[1]])
+      assert.equal(
+        counters.contextPlanArgs.length,
+        before,
+        `incoming singleton must be refused, not evict another session: ${refused[0]}`
+      )
+    } finally {
+      for (const sid of sessions) incrementSessionEpoch(sid)
+      server.close()
+      resetModuleState()
+    }
+  })
+
   it('sends every touched file in one file_touch call, in the session', async () => {
     const { server, counters } = await touchDaemon()
     try {
