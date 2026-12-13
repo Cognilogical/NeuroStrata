@@ -641,15 +641,36 @@ impl Trainer {
                     }
                     None
                 });
+            // A legacy scalar row observes one feature; addressing it as a
+            // six-feature vector asserts five zeros the data never showed. A
+            // scalar-only dataset stays on that homogeneous scalar path, but a
+            // dataset that also carries real rows must not be fitted as if the
+            // missing features were observed zeros: fit the real rows alone and
+            // record the excluded count.
+            let real_training_rows = training_examples
+                .iter()
+                .filter(|ex| ex.features.is_some())
+                .count();
+            let mixed_training_schema = from_dataset
+                && real_training_rows > 0
+                && real_training_rows < training_examples.len();
+            let legacy_rows_excluded = if mixed_training_schema {
+                training_examples.len() - real_training_rows
+            } else {
+                0
+            };
+            // A dataset calibration needs a held-out eval partition: without
+            // one there is no evidence the fitted model generalizes, so the
+            // tier must stay proxy. `unwrap_or(true)` granted it blind.
             let all_rows_have_real_features = from_dataset
                 && training_examples.iter().all(|ex| ex.features.is_some())
-                && held_out_eval_raw
-                    .as_ref()
-                    .map(|rows| rows.iter().all(|ex| ex.features.is_some()))
-                    .unwrap_or(true);
+                && held_out_eval_raw.as_ref().is_some_and(|rows| {
+                    !rows.is_empty() && rows.iter().all(|ex| ex.features.is_some())
+                });
             let effective_examples: Vec<([f32; 6], bool)> = if from_dataset {
                 training_examples
                     .iter()
+                    .filter(|ex| !mixed_training_schema || ex.features.is_some())
                     .map(|ex| (example_to_features(ex), ex.label))
                     .collect()
             } else {
@@ -695,11 +716,14 @@ impl Trainer {
                 "pair_count": effective_examples.len(),
                 "source": if all_rows_have_real_features {
                     "builtin_logistic_regression_v1"
+                } else if mixed_training_schema {
+                    "builtin_logistic_regression_v1_real_rows_only"
                 } else if from_dataset {
                     "builtin_scalar_similarity_proxy"
                 } else {
                     "builtin_proxy_fixture"
                 },
+                "legacy_rows_excluded": legacy_rows_excluded,
             });
             let calibration_json = serde_json::to_string_pretty(&calibration)?;
             std::fs::write(cand_dir.join("calibration.json"), &calibration_json)?;
@@ -711,6 +735,7 @@ impl Trainer {
                 "embedder_id": "laya",
                 "model_version": version,
                 "calibration_tier": if all_rows_have_real_features { "DatasetCalibrated" } else { "ProxyInternal" },
+                "legacy_rows_excluded": legacy_rows_excluded,
                 "temperature": fitted_temp,
                 "pair_count": effective_examples.len(),
                 "model_sha256": model_sha256,
@@ -1533,5 +1558,105 @@ mod tests {
         assert!(calibration["bias"].as_f64().is_some());
         let temperature = calibration["temperature"].as_f64().unwrap();
         assert!(temperature > 0.0);
+    }
+
+    /// A held-out eval partition is the evidence that makes a dataset
+    /// calibration; with none present the bundle must not claim
+    /// `DatasetCalibrated` (the old `unwrap_or(true)` granted it blind).
+    #[tokio::test]
+    async fn real_rows_without_held_out_eval_stay_proxy_tier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&model_cache).unwrap();
+        let dataset = tmp.path().join("dataset").join("v6.0.0");
+        std::fs::create_dir_all(&dataset).unwrap();
+        std::fs::write(
+            dataset.join("train.jsonl"),
+            "{\"features\":[0.9,0.9,0.8,0.9,0.9,1.0],\"label\":true}\n{\"features\":[0.1,0.05,0.02,0.1,0.4,0.0],\"label\":false}\n",
+        )
+        .unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("/nonexistent/python"),
+            laya_train: PathBuf::from("/nonexistent/laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        t.train_candidate(&"v6.0.0".to_string()).await.unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(model_cache.join("candidates/v6.0.0/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest["calibration_tier"], "ProxyInternal",
+            "no held-out eval means no calibration evidence"
+        );
+    }
+
+    /// The positive half of the same gate: real train rows plus a real
+    /// held-out eval partition still certify the full pair schema.
+    #[tokio::test]
+    async fn real_rows_with_real_held_out_eval_are_dataset_calibrated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&model_cache).unwrap();
+        let dataset = tmp.path().join("dataset").join("v7.0.0");
+        std::fs::create_dir_all(&dataset).unwrap();
+        std::fs::write(
+            dataset.join("train.jsonl"),
+            "{\"features\":[0.9,0.9,0.8,0.9,0.9,1.0],\"label\":true}\n{\"features\":[0.1,0.05,0.02,0.1,0.4,0.0],\"label\":false}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dataset.join("eval.jsonl"),
+            "{\"features\":[0.8,0.8,0.7,0.8,0.8,1.0],\"label\":true}\n{\"features\":[0.2,0.1,0.1,0.2,0.5,0.0],\"label\":false}\n",
+        )
+        .unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("/nonexistent/python"),
+            laya_train: PathBuf::from("/nonexistent/laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        t.train_candidate(&"v7.0.0".to_string()).await.unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(model_cache.join("candidates/v7.0.0/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest["calibration_tier"], "DatasetCalibrated");
+    }
+
+    /// A mixed dataset must not train legacy scalar rows as six-feature
+    /// vectors with five fabricated zeros: only the real rows are fitted, and
+    /// the excluded count is recorded.
+    #[tokio::test]
+    async fn mixed_feature_and_score_rows_fit_only_real_features() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model_cache = tmp.path().join(".cache").join("laya");
+        std::fs::create_dir_all(&model_cache).unwrap();
+        let dataset = tmp.path().join("dataset").join("v8.0.0");
+        std::fs::create_dir_all(&dataset).unwrap();
+        std::fs::write(
+            dataset.join("train.jsonl"),
+            "{\"features\":[0.9,0.9,0.8,0.9,0.9,1.0],\"label\":true}\n{\"features\":[0.1,0.05,0.02,0.1,0.4,0.0],\"label\":false}\n{\"score\":0.5,\"label\":true}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dataset.join("eval.jsonl"),
+            "{\"features\":[0.8,0.8,0.7,0.8,0.8,1.0],\"label\":true}\n{\"features\":[0.2,0.1,0.1,0.2,0.5,0.0],\"label\":false}\n",
+        )
+        .unwrap();
+        let t = Trainer::new(Arc::new(LocalTrainingRuntime {
+            python: PathBuf::from("/nonexistent/python"),
+            laya_train: PathBuf::from("/nonexistent/laya-train"),
+            model_cache: model_cache.clone(),
+        }));
+        t.train_candidate(&"v8.0.0".to_string()).await.unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(model_cache.join("candidates/v8.0.0/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest["pair_count"], 2,
+            "legacy scalar rows must not be trained as fabricated six-feature zeros"
+        );
+        assert_eq!(manifest["legacy_rows_excluded"], 1);
     }
 }

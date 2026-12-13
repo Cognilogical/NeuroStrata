@@ -446,7 +446,8 @@ impl LayaOnnxProvider {
 
         let state = match (&inference_session, &calibration) {
             (Some(_), _) => crate::judgment::RuntimeState::Ready,
-            (None, Some(_)) => crate::judgment::RuntimeState::Ready, // calibrated linear mode
+            // Calibrated linear mode: a real scoring path, but no opened graph.
+            (None, Some(_)) => crate::judgment::RuntimeState::Degraded,
             (None, None) => crate::judgment::RuntimeState::Unavailable,
         };
 
@@ -911,11 +912,13 @@ impl JudgmentProvider for LayaOnnxProvider {
             return Ok(Vec::new());
         }
 
-        // Fail-closed: Ready requires a real session or explicit calibration;
-        // never return fabricated judgments otherwise.
-        if self.state() != crate::judgment::RuntimeState::Ready
-            || (self.inference_session().is_none() && self.calibration.is_none())
-        {
+        // Fail-closed: Ready requires a real session; Degraded is allowed only
+        // for an explicit calibration (linear scoring), never for fabricated
+        // judgments.
+        let state = self.state();
+        let usable = state == crate::judgment::RuntimeState::Ready
+            || (state == crate::judgment::RuntimeState::Degraded && self.calibration.is_some());
+        if !usable || (self.inference_session().is_none() && self.calibration.is_none()) {
             anyhow::bail!("Laya inference unavailable (model not loaded and no calibration)");
         }
         // Bound concurrent inference: owned semaphore permit.
@@ -1067,12 +1070,12 @@ impl JudgmentProvider for LayaOnnxProvider {
     }
 
     /// Health check - verify the provider is operational.
-    /// Honest readiness: Ready state plus a real inference session or explicit
-    /// calibration; a stub model is healthy only with calibration weights.
+    /// Health is neural readiness: only an opened ONNX session (Ready) is
+    /// healthy. A Degraded provider may still score linearly, but reporting it
+    /// healthy would hide that no graph was probed.
     async fn health_check(&self) -> Result<bool> {
         let is_healthy = self.state() == crate::judgment::RuntimeState::Ready
-            && (self.inference_session().is_some() || self.calibration.is_some())
-            && (!self.is_stub_model || self.calibration.is_some());
+            && self.inference_session().is_some();
         // Model identity is part of the health record: a green health
         // check for the wrong bundle is an operator-visible failure.
         tracing::debug!(
@@ -2039,9 +2042,12 @@ mod tests {
         );
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let p = LayaOnnxProvider::load(&dir, sem).expect("calibrated stub bundle loads");
-        assert_eq!(p.state(), RuntimeState::Ready);
+        assert_eq!(p.state(), RuntimeState::Degraded);
         assert!(p.has_calibration());
-        assert!(p.health_check().await.unwrap());
+        assert!(
+            !p.health_check().await.unwrap(),
+            "a stub without an opened ONNX session is not healthy"
+        );
         assert!(p.is_stub_model());
         assert_eq!(p.temperature(), 1.5, "calibration temperature wins");
         assert!(!p.may_block(Some("v1"), true));
@@ -2071,8 +2077,8 @@ mod tests {
         let p = LayaOnnxProvider::load(&dir, sem).expect("calibrated bundle loads");
         assert_eq!(
             p.state(),
-            RuntimeState::Ready,
-            "linear calibration can score"
+            RuntimeState::Degraded,
+            "linear calibration can score, but without a probed graph it is degraded, not Ready"
         );
         assert!(p.has_calibration());
         assert!(
@@ -2403,6 +2409,10 @@ pub struct LocalTrainingRuntime {
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeState {
     Ready,
+    /// Usable scoring path without an opened ONNX session (explicit linear
+    /// calibration or a recognized stub): it can score, but no neural graph
+    /// was probed, so it is not Ready and not healthy.
+    Degraded,
     Provisioning,
     Unavailable,
 }
