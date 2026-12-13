@@ -758,8 +758,11 @@ async fn in_progress_tasks(
 /// whose work its last message is not about. On a tie (a handover moves every
 /// claim at once) the task with the latest handoff wins, then the id. A claim
 /// this same event already ended still counts, so a report sent again after a
-/// failed write picks the same task.
+/// failed write picks the same task. A report can arrive late, so a claim or a
+/// note made after its event does not count.
 fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
+    let event_at = stamp_epoch(at);
+    let is_later = |t: i64| event_at.is_some_and(|event| t > event);
     let last_act = |task: &Value, c: &claim::Claim| {
         let noted = task
             .get("history")
@@ -773,6 +776,7 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
                         .is_some_and(|n| !super::is_automatic_note(h, n))
             })
             .filter_map(|h| h.get("at").and_then(Value::as_str).and_then(stamp_epoch))
+            .filter(|noted_at| !is_later(*noted_at))
             .max();
         noted.max(c.claimed_at.as_deref().and_then(stamp_epoch))
     };
@@ -784,6 +788,11 @@ fn worked_on(rows: &[SearchResult], session: &str, at: &str) -> Option<String> {
                     && c.ended
                         .as_ref()
                         .is_none_or(|e| e.reason == EndReason::SessionEnded && e.at == at)
+                    && !c
+                        .claimed_at
+                        .as_deref()
+                        .and_then(stamp_epoch)
+                        .is_some_and(is_later)
             })?;
             let handoff_at = handoff_entry(task)
                 .and_then(|h| h.get("at"))
@@ -2847,6 +2856,37 @@ mod tests {
         }
         assert_eq!(handoff(&task_of(&f.store, "t-new").await), "");
         assert!(handoff(&task_of(&f.store, "t-old").await).contains("Wrote the lexer"));
+    }
+
+    /// A compaction report delivered late goes to the task worked on when the
+    /// session compacted, not to one it claimed or wrote on since.
+    #[tokio::test]
+    async fn a_late_report_goes_to_the_task_worked_on_at_its_event() {
+        let f = fixture().await;
+        seed(
+            &f.store,
+            "t-noted-since",
+            ("ses-a", None),
+            &f.root(),
+            NOW - 90,
+        )
+        .await;
+        seed(&f.store, "t-then", ("ses-a", None), &f.root(), NOW - 60).await;
+        seed(
+            &f.store,
+            "t-claimed-since",
+            ("ses-a", None),
+            &f.root(),
+            NOW + 30,
+        )
+        .await;
+        agent_note(&f, "t-noted-since", "ses-a", NOW + 40).await;
+        let compact = report(&f, "compact", "ses-a", "Wrote the parser", NOW);
+        send(&f, compact, NOW + 60).await;
+        assert!(handoff(&task_of(&f.store, "t-then").await).contains("Wrote the parser"));
+        for id in ["t-noted-since", "t-claimed-since"] {
+            assert_eq!(handoff(&task_of(&f.store, id).await), "", "{id}");
+        }
     }
 
     #[tokio::test]
