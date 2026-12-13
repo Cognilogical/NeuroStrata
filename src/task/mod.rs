@@ -8574,10 +8574,16 @@ pub async fn task_get_with_delivery(
         .unwrap_or_default();
     if let Some(obj) = summary.as_object_mut() {
         if !include_history && notes.len() > TASK_GET_RECENT_NOTES {
-            obj.insert(
-                "history".to_string(),
-                json!(notes[notes.len() - TASK_GET_RECENT_NOTES..]),
-            );
+            let (cut, recent) = notes.split_at(notes.len() - TASK_GET_RECENT_NOTES);
+            // An older version kept the handoff in the history, where the cut
+            // would hide it.
+            let cut_off = session_events::handoff_entry(&Value::Object(obj.clone()))
+                .filter(|h| cut.contains(h) && !recent.contains(h))
+                .cloned();
+            if let Some(handoff) = cut_off {
+                obj.insert(session_events::LAST_HANDOFF.to_string(), handoff);
+            }
+            obj.insert("history".to_string(), json!(recent));
         }
         obj.insert("history_count".to_string(), json!(notes.len()));
     }
@@ -22282,6 +22288,37 @@ exit 0
         assert_eq!(read["claim"]["assignee"], "agent-v", "{read}");
         assert!(task.get("claim").is_none(), "{task}");
         assert!(task.get("session_id").is_none(), "{task}");
+    }
+
+    /// An older version wrote the handoff into the history, which task_get cuts.
+    #[tokio::test]
+    async fn task_get_shows_an_old_handoff_the_cut_history_leaves_out() {
+        let store = store_with_namespace("MyProj").await;
+        let id = create_task(&store, "MyProj", "the work", 2).await;
+        let note = |text: String| {
+            handle_task_update(
+                json!({ "namespace": "MyProj", "id": id, "note": text }),
+                emb(),
+                store.clone(),
+            )
+        };
+        let old = "handoff (compact, 2026-12-09T10:00:00Z): Last message: Read the spec.";
+        note(old.to_string()).await;
+        for n in 1..TASK_GET_RECENT_NOTES {
+            note(format!("note {n}")).await;
+        }
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["task"]["history"][0]["note"], old, "{read}");
+        assert!(read["task"].get("last_handoff").is_none(), "{read}");
+
+        note("one more".to_string()).await;
+        let read = read_task(&store, &id).await;
+        assert_eq!(read["task"]["last_handoff"]["note"], old, "{read}");
+        assert_eq!(
+            read["task"]["history"].as_array().unwrap().len(),
+            TASK_GET_RECENT_NOTES,
+            "{read}"
+        );
     }
 
     #[tokio::test]

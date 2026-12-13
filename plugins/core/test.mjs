@@ -13443,7 +13443,11 @@ describe('session start, end and compaction reports', () => {
         JSON.stringify({ type: 'assistant', message: { content: text } })
       writeFileSync(
         path,
-        [said('Wrote the parser'), said('No response requested.')].join('\n')
+        [
+          said('Read the spec'),
+          said('Wrote the parser'),
+          said('No response requested.')
+        ].join('\n')
       )
       assert.equal(lastAssistantExcerpt(path), 'Wrote the parser')
     } finally {

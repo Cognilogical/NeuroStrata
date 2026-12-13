@@ -584,7 +584,7 @@ pub(super) fn is_lifecycle_note(note: &str) -> bool {
 
 /// A task's latest automatic handoff: its [`LAST_HANDOFF`] field, else the
 /// newest one an older version wrote into the history.
-fn handoff_entry(task: &Value) -> Option<&Value> {
+pub(super) fn handoff_entry(task: &Value) -> Option<&Value> {
     task.get(LAST_HANDOFF)
         .filter(|h| h.is_object())
         .or_else(|| {
