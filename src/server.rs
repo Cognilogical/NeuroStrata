@@ -34999,6 +34999,9 @@ mod snapshot_narrow_read_tests {
         inner: LadybugStore,
         full_lists: AtomicUsize,
         fail_full_lists: std::sync::atomic::AtomicBool,
+        /// The next N whole-namespace listings fail, then succeed. Lets a test
+        /// script a transient row-read failure followed by recovery.
+        fail_full_lists_remaining: AtomicUsize,
         fail_unqualified: std::sync::atomic::AtomicBool,
         /// When set, every `active_generations` read alternates between two
         /// sets, so the doctor's generation bracket never settles.
@@ -35072,6 +35075,22 @@ mod snapshot_narrow_read_tests {
                     .push("row");
                 if self.fail_full_lists.load(Ordering::SeqCst) {
                     anyhow::bail!("injected whole-namespace list failure");
+                }
+                // Decrement only when > 0 so a scripted transient failure
+                // does not wrap the counter into a permanent failure.
+                let mut remaining = self.fail_full_lists_remaining.load(Ordering::SeqCst);
+                while remaining > 0 {
+                    match self.fail_full_lists_remaining.compare_exchange(
+                        remaining,
+                        remaining - 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            anyhow::bail!("injected transient whole-namespace list failure");
+                        }
+                        Err(observed) => remaining = observed,
+                    }
                 }
             }
             self.inner.list(ns, u, mt).await
@@ -35190,6 +35209,7 @@ mod snapshot_narrow_read_tests {
             inner,
             full_lists: AtomicUsize::new(0),
             fail_full_lists: std::sync::atomic::AtomicBool::new(false),
+            fail_full_lists_remaining: AtomicUsize::new(0),
             fail_unqualified: std::sync::atomic::AtomicBool::new(false),
             flip_generations: std::sync::atomic::AtomicBool::new(false),
             fail_snapshots: std::sync::atomic::AtomicBool::new(false),
@@ -35364,6 +35384,106 @@ mod snapshot_narrow_read_tests {
             json!("0.0.1"),
             "the version is not advanced either"
         );
+    }
+
+    /// A transient row-read failure followed by generation churn must report
+    /// the terminal cause (the bracket never settled), not the earlier row-read
+    /// error that recovered. The safety outcome is the same either way; the
+    /// diagnosis is not.
+    #[tokio::test]
+    async fn a_recovered_row_read_then_unstable_bracket_reports_instability_not_row_read() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await; // 20th session triggers doctor
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        // First attempt: row read fails (transient). Later attempts: row reads
+        // succeed but the generation set keeps moving, so the bracket never
+        // settles. The terminal cause is instability, not the recovered read.
+        store.fail_full_lists_remaining.store(1, Ordering::SeqCst);
+        store.flip_generations.store(true, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers although the bracket never settled");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            reply.contains("target section skipped: active-generation bracket did not settle"),
+            "the terminal cause is instability: {reply}"
+        );
+        assert!(
+            !reply.contains("target section skipped: row read failed"),
+            "a recovered row-read error must not be reported as the terminal cause: {reply}"
+        );
+        assert!(
+            reply.contains("after 8 attempt(s) and 8 row read(s); doctor state not advanced"),
+            "the report names the bounded attempts and that state did not advance: {reply}"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(state["session_counter"], json!(19), "state unadvanced");
+        assert_eq!(
+            state["last_run_ts"],
+            json!(last_run_ts),
+            "not recorded as run"
+        );
+    }
+
+    /// A transient row-read failure recovers inside the bounded bracket: the
+    /// next attempt reads successfully, the generation pair is stable, and the
+    /// doctor runs instead of skipping the target section.
+    #[tokio::test]
+    async fn a_transient_row_read_failure_recovers_inside_the_doctor_bracket() {
+        let inner = test_store().await;
+        let last_run_ts = chrono::Utc::now().timestamp() - 3_600;
+        put_registry(&inner, 19, last_run_ts).await; // 20th session triggers doctor
+        let rid = crate::registry::registry_row_id(NS);
+        let (_, mut registry) = inner.get(NS, &rid).await.unwrap().expect("the registry");
+        registry.metadata["doctor_state"]["last_run_version"] = json!("0.0.1");
+        put(&inner, &rid, registry).await;
+        seed_mixed(&inner, 6).await;
+
+        let store = wrap_counting(inner);
+        store.fail_full_lists_remaining.store(1, Ordering::SeqCst);
+        let dyn_store: Arc<dyn VectorStore> = store.clone();
+        let reply = handle_get_snapshot(json!({ "namespace": NS }), dyn_store.clone())
+            .await
+            .expect("the snapshot answers after a transient row-read failure");
+
+        assert!(reply.contains("DOCTOR REPORT:"), "{reply}");
+        assert!(
+            !reply.contains("target section skipped"),
+            "a recovered transient row-read failure must not skip the target section: {reply}"
+        );
+        assert!(
+            reply.contains("probe::src/hot.rs#functions:hot@cc"),
+            "the doctor classified the rows after recovery: {reply}"
+        );
+        assert_eq!(
+            store.full_lists.load(Ordering::SeqCst),
+            2,
+            "one failed read, then one successful bracketed read"
+        );
+
+        let (_, registry) = dyn_store
+            .get(NS, &rid)
+            .await
+            .unwrap()
+            .expect("the registry row");
+        let state = &registry.metadata["doctor_state"];
+        assert_eq!(state["session_counter"], json!(20), "doctor ran");
+        assert_ne!(state["last_run_ts"], json!(last_run_ts), "recorded as run");
     }
 
     /// A publish between the full-read row load and the post-read generation

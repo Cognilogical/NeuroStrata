@@ -1710,6 +1710,46 @@ mod tests {
         );
     }
 
+    /// A deterministic drop id that already holds a row for a *different* drop
+    /// must not be acked as this one. Only `ts` is excluded from comparison;
+    /// an identity field difference (here `trace_id`) is a collision to
+    /// surface, not evidence to swallow.
+    #[tokio::test]
+    async fn a_replayed_drop_evidence_with_a_different_identity_field_is_not_acked() {
+        let store = crate::guard::testkit::MockStore::new();
+        let delivery = audit_delivery(79, 46);
+        let pulse = guarded("pulse-ns", "trace-real");
+        let token = RecursionToken::root();
+        let ctx = SubscriberContext::new(&store, "context-ns", 1_700_000_000);
+
+        // Plant a row at the deterministic drop-evidence id but for a different
+        // trace. The id is the same (same delivery identity), the identity is not.
+        let id = drop_evidence_id("context-ns", Some(delivery));
+        let wrong = drop_evidence_payload(
+            "context-ns",
+            "pulse-ns",
+            "trace-WRONG",
+            "semantic_guard",
+            0,
+            "allow",
+            &[],
+            1_700_000_000,
+        );
+        store
+            .append_record("context-ns", &id, vec![0.0; TEST_DIMENSIONS], wrong)
+            .await
+            .expect("plant the colliding row");
+
+        let sub = GuardEventLog::new(TEST_DIMENSIONS);
+        let res =
+            crate::events::with_delivery(Some(delivery), sub.handle(&pulse, &token, &ctx)).await;
+        assert!(
+            res.is_err(),
+            "a row that differs in an identity field must not be acked as this drop: {res:?}"
+        );
+        assert_eq!(sub.namespace_mismatch_drops(), 0, "no drop was recorded");
+    }
+
     /// Two content-identical lossy drops are two observations. This is the
     /// discriminating half of the lossy-identity argument: a deterministic id
     /// derived from the pulse fields (the only inputs a lossy delivery has)
@@ -1754,13 +1794,46 @@ mod tests {
             sub.count_drop(&format!("ctx-ns::guard_event_drop::1::{i}"));
         }
         assert_eq!(sub.namespace_mismatch_drops(), total as u64);
-        let counted = sub.counted_drops.lock().unwrap();
-        assert_eq!(counted.seen.len(), MAX_COUNTED_DROPS);
-        assert_eq!(counted.order.len(), MAX_COUNTED_DROPS);
-        assert!(!counted.seen.contains("ctx-ns::guard_event_drop::1::0"));
-        assert!(counted
-            .seen
-            .contains(&format!("ctx-ns::guard_event_drop::1::{}", total - 1)));
+        {
+            let counted = sub.counted_drops.lock().unwrap();
+            assert_eq!(counted.seen.len(), MAX_COUNTED_DROPS);
+            assert_eq!(counted.order.len(), MAX_COUNTED_DROPS);
+            // FIFO boundary: the oldest 16 were evicted, the rest remain in order.
+            assert!(!counted.seen.contains("ctx-ns::guard_event_drop::1::0"));
+            assert!(!counted.seen.contains("ctx-ns::guard_event_drop::1::15"));
+            assert!(counted.seen.contains("ctx-ns::guard_event_drop::1::16"));
+            assert!(counted
+                .seen
+                .contains(&format!("ctx-ns::guard_event_drop::1::{}", total - 1)));
+            assert_eq!(
+                counted.order.front().cloned(),
+                Some("ctx-ns::guard_event_drop::1::16".to_string()),
+                "the oldest retained id is the first one not evicted"
+            );
+            assert_eq!(
+                counted.order.back().cloned(),
+                Some(format!("ctx-ns::guard_event_drop::1::{}", total - 1)),
+                "the newest retained id is the last one inserted"
+            );
+        }
+
+        // A still-retained id is not counted again.
+        let before = sub.namespace_mismatch_drops();
+        sub.count_drop(&format!("ctx-ns::guard_event_drop::1::{}", total - 1));
+        assert_eq!(
+            sub.namespace_mismatch_drops(),
+            before,
+            "a retained id must not inflate the counter"
+        );
+
+        // An evicted id may be counted again: the window is bounded, so this
+        // inflates the diagnostic by one rather than hiding a drop.
+        sub.count_drop("ctx-ns::guard_event_drop::1::0");
+        assert_eq!(
+            sub.namespace_mismatch_drops(),
+            before + 1,
+            "an evicted id can be counted again; the window trades a possible +1 for bounded memory"
+        );
     }
 
     /// The evidence is the ack's precondition: when the store cannot take it,

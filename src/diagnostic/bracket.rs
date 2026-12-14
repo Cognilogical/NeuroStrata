@@ -18,8 +18,23 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::time::Duration;
 
 use crate::traits::{SearchResult, VectorStore};
+
+/// Bounded backoff for a retried row read. A persistent failure must not
+/// hot-loop 8 full-namespace reads per snapshot; the cap keeps the total
+/// wait small while giving a transient fault time to clear.
+const ROW_READ_RETRY_BASE_MS: u64 = 25;
+const ROW_READ_RETRY_MAX_MS: u64 = 200;
+
+fn row_read_retry_delay(attempt: usize) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4) as u32;
+    let delay_ms = ROW_READ_RETRY_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(ROW_READ_RETRY_MAX_MS);
+    Duration::from_millis(delay_ms)
+}
 
 /// How a row-read error inside the bracket is treated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,7 +142,12 @@ where
         before.sort();
         row_reads += 1;
         let rows = match read_rows().await {
-            Ok(rows) => rows,
+            Ok(rows) => {
+                // A later successful read means the earlier row-read error did
+                // not cause the terminal outcome; only generation churn can.
+                last_row_error = None;
+                rows
+            }
             Err(error) => {
                 if row_read_retry == RowReadRetry::FailFast {
                     return Err(BracketFailure::RowRead {
@@ -142,6 +162,7 @@ where
                     );
                 }
                 last_row_error = Some(error);
+                tokio::time::sleep(row_read_retry_delay(attempts)).await;
                 continue;
             }
         };
