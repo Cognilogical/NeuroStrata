@@ -226,24 +226,89 @@ fn utc(now: i64) -> String {
         .unwrap_or_else(super::machine::timestamp)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionFileEvidence {
+    /// No session file present (cross-worktree case may fall back to held-claim).
+    Absent,
+    /// File exists but cannot be read/parsed as a JSON object (fail closed, #746 CF1).
+    Unusable,
+    /// File parsed but does not name this session.
+    NotNamed,
+    /// File names this session but lacks a valid attestation for the resolved namespace.
+    NamedButUnattested,
+    /// File names this session and carries a valid daemon attestation.
+    Evidenced,
+}
+
+fn session_file_evidence(
+    root: &Path,
+    expected_namespace: &str,
+    session: &str,
+) -> SessionFileEvidence {
+    let path = root.join(".NeuroStrata").join("active_session.json");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SessionFileEvidence::Absent,
+        Err(_) => return SessionFileEvidence::Unusable,
+    };
+    let Some(obj) = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+    else {
+        return SessionFileEvidence::Unusable;
+    };
+    let top_matches = obj.get("session_id").and_then(Value::as_str) == Some(session);
+    let in_sessions = obj
+        .get("sessions")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key(session));
+    if !top_matches && !in_sessions {
+        return SessionFileEvidence::NotNamed;
+    }
+    let file_namespace = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
+    if expected_namespace.is_empty() || file_namespace != expected_namespace {
+        return SessionFileEvidence::NamedButUnattested;
+    }
+    let canonical_root = super::session_attestation_canonical_root(root);
+    // Prefer per-session attestation when present; fall back to top-level.
+    let presented = if in_sessions {
+        obj.get("sessions")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get(session))
+            .and_then(Value::as_object)
+            .and_then(|e| e.get("attestation"))
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("session_attestation").and_then(Value::as_str))
+    } else {
+        obj.get("session_attestation").and_then(Value::as_str)
+    };
+    let Some(presented) = presented else {
+        return SessionFileEvidence::NamedButUnattested;
+    };
+    if super::verify_session_attestation(expected_namespace, session, &canonical_root, presented) {
+        SessionFileEvidence::Evidenced
+    } else {
+        SessionFileEvidence::NamedButUnattested
+    }
+}
+
 /// The reporting folder names this session in its own session file. This is
 /// the only proof a lifecycle report carries that the session actually ran
 /// here: the folder-authorization gate proves the folder belongs to the
 /// namespace, not that the caller may act on an arbitrary session id.
-fn session_evidenced_in_root(root: &Path, session: &str) -> bool {
-    let Some(obj) = std::fs::read_to_string(root.join(".NeuroStrata").join("active_session.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-    else {
-        return false;
-    };
-    if obj.get("session_id").and_then(Value::as_str) == Some(session) {
-        return true;
-    }
-    obj.get("sessions")
-        .and_then(Value::as_object)
-        .is_some_and(|m| m.contains_key(session))
+/// The file must carry a daemon-issued attestation bound to namespace/session/root;
+/// missing, malformed, or mismatched attestation fails closed (#746).
+/// `expected_namespace` is the mutation's resolved namespace; a file-supplied
+/// namespace is never trusted for verification (prevents cross-namespace replay).
+pub(super) fn session_evidenced_in_root(
+    root: &Path,
+    expected_namespace: &str,
+    session: &str,
+) -> bool {
+    matches!(
+        session_file_evidence(root, expected_namespace, session),
+        SessionFileEvidence::Evidenced
+    )
 }
 
 /// A session may end/compact only when the reporting folder evidences it or
@@ -257,10 +322,29 @@ async fn session_authorized_for_mutation(
     namespace: &str,
     root: &Path,
     session: &str,
+    principal: &str,
     now: i64,
 ) -> Result<bool, String> {
-    if session_evidenced_in_root(root, session) {
-        return Ok(true);
+    // Parse once (#746 P2-8): avoid triple read/parse and duplicated predicate drift.
+    let evidence = session_file_evidence(root, namespace, session);
+    let p = principal.trim();
+    // The authenticated session principal is the holder itself: a legacy,
+    // expired, or unreadable file must not lock it out of the held-claim path
+    // below (the End identity gate accepts it too). Admin/owner are exempt for
+    // the same reason. Anonymous callers still fail closed on a file that names
+    // (or may name) this session (#746 CF1/P2-8, Codex P2).
+    let privileged = p == "admin" || p == "owner" || p == session;
+    // A planted/legacy/cross-namespace or present-but-unusable session file that
+    // names (or may name) this session must fail closed for anonymous callers
+    // (#746 CF1/P2-8). Only the no-file / not-named cross-worktree case may fall
+    // back to the held-claim DB path. Admin/owner/session may still act through
+    // the held-claim path when the file is unusable, merely unattested, or not
+    // named.
+    match evidence {
+        SessionFileEvidence::Unusable | SessionFileEvidence::NamedButUnattested if !privileged => {
+            return Ok(false)
+        }
+        _ => {}
     }
     // Propagate scan failures so the caller returns a retryable store error
     // (503) instead of a skipped 200 that would discard the report.
@@ -269,6 +353,13 @@ async fn session_authorized_for_mutation(
     // named session actually holds an in-progress claim in this namespace so
     // a random session id cannot be ended; cross-worktree claims are still
     // allowed because end is namespace-wide by design.
+    //
+    // This holds on the attested path too: an attestation proves the daemon
+    // wrote the file, not that the claim it names still exists. Restored
+    // bytes re-verify, so without this check an ended, taken-over, or
+    // archived session's old file would authorize End/Compact forever. The
+    // attestation's issue time and TTL bound the bytes; this check binds them
+    // to current claim state (#746 P1/P2).
     Ok(rows
         .into_iter()
         .any(|row| held_claim(&row_task(&row), session).is_some()))
@@ -339,7 +430,9 @@ pub(crate) async fn handle_session_event_at(
     let excerpt = ev.excerpt.as_deref().map(|e| cut(e, EXCERPT_MAX_CHARS));
     let mut did = Outcome::default();
     if matches!(kind, SessionEventKind::End | SessionEventKind::Compact) {
-        match session_authorized_for_mutation(&store, &namespace, &root, session, now).await {
+        match session_authorized_for_mutation(&store, &namespace, &root, session, principal, now)
+            .await
+        {
             Ok(true) => {}
             Ok(false) => return reply(vec![], Some("session not evidenced in reporting folder")),
             Err(e) => {
@@ -360,7 +453,7 @@ pub(crate) async fn handle_session_event_at(
         if p != "admin"
             && p != "owner"
             && p != session
-            && !session_evidenced_in_root(&root, session)
+            && !session_evidenced_in_root(&root, &namespace, session)
         {
             return reply(vec![], Some("caller is not authorized to end this session"));
         }
@@ -1229,14 +1322,18 @@ mod tests {
             // does not.
             let fresh = DeliveredLedger::default();
             begin_recall_epoch(&ev, NS, &fresh);
-            let opened = fresh.open_reply(&json!({"session_id": "s1"}), NS);
+            let opened = fresh.open_reply(&json!({"session_id": "s1"}), NS).unwrap();
             let reported = ev.kind != Some(SessionEventKind::End);
             assert_eq!(opened.is_some(), reported, "{ev:?}");
         }
         // An ended session has nothing left out, even when a later session
         // passes its id by mistake; a resume takes it up where it was.
         let ended = DeliveredLedger::default();
-        let opens = |l: &DeliveredLedger| l.open_reply(&json!({"session_id": "s1"}), NS).is_some();
+        let opens = |l: &DeliveredLedger| {
+            l.open_reply(&json!({"session_id": "s1"}), NS)
+                .unwrap()
+                .is_some()
+        };
         begin_recall_epoch(&report("start", Some("startup")), NS, &ended);
         ended.mark_delivered(&scope, &keys);
         assert!(opens(&ended));
@@ -1256,7 +1353,6 @@ mod tests {
     struct Fixture {
         store: Arc<dyn VectorStore>,
         repo: tempfile::TempDir,
-        _guard: std::sync::MutexGuard<'static, ()>,
     }
 
     impl Fixture {
@@ -1309,11 +1405,10 @@ mod tests {
         let emb: Arc<dyn Embedder> = Arc::new(StubEmbedder);
         crate::registry::cache_project_root(&store, Some(&emb), NS, &repo.path().to_string_lossy())
             .await;
-        Fixture {
-            store,
-            repo,
-            _guard: guard,
-        }
+        // Release before returning: holding this non-reentrant guard across
+        // fixtures deadlocks when a test creates more than one (re-entrancy).
+        drop(guard);
+        Fixture { store, repo }
     }
 
     /// An in-progress task whose claim `holder` (session, agent) took at
@@ -2653,16 +2748,43 @@ mod tests {
     /// #723 P1: a plugin presents its opaque harness session id with the
     /// daemon bearer (anonymous), so an end the reporting folder evidences
     /// is bound to that session's identity, not the caller's principal.
+    fn ensure_test_credential_tokens() {
+        // Shared helper (P2-4): one funnel for daemon.token + operator.token,
+        // so no attested-session test runs with only half the credentials.
+        super::super::tests::ensure_test_credential_tokens();
+    }
+
+    fn write_attested_session_file_at(root: &str, namespace: &str, session: &str, issued_at: i64) {
+        ensure_test_credential_tokens();
+        let ns_dir = Path::new(root).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let canonical_root = super::super::session_attestation_canonical_root(Path::new(root));
+        let att =
+            super::super::session_attestation_at(namespace, session, &canonical_root, issued_at)
+                .expect("test daemon token must exist");
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": namespace,
+                "session_id": session,
+                "session_attestation": att,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn write_attested_session_file(root: &str, namespace: &str, session: &str) {
+        write_attested_session_file_at(root, namespace, session, chrono::Utc::now().timestamp());
+    }
+
     #[tokio::test]
     async fn end_session_authorized_by_folder_evidence_with_anonymous_principal() {
         let f = fixture().await;
-        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
-        std::fs::create_dir_all(&ns_dir).unwrap();
-        std::fs::write(
-            ns_dir.join("active_session.json"),
-            json!({ "namespace": NS, "session_id": "ses-anon" }).to_string(),
-        )
-        .unwrap();
+        // A session with no claim has nothing to end, so authorization now also
+        // requires the claim it names to still be held (see the takeover test).
+        seed(&f.store, "t-anon", ("ses-anon", None), &f.root(), NOW).await;
+        write_attested_session_file(&f.root(), NS, "ses-anon");
         let body = event("end", "ses-anon", &f.root());
         let reply = handle_session_event_at(
             SessionEvent::from_json(&body),
@@ -2677,6 +2799,744 @@ mod tests {
             json!("caller is not authorized to end this session"),
             "an evidenced session end must not be refused: {reply}"
         );
+    }
+
+    /// #746 A2: planted unattested session file must not authorize ending a victim's live claim.
+    #[tokio::test]
+    async fn end_refuses_planted_session_file_without_attestation() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-victim" }).to_string(),
+        )
+        .unwrap();
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-victim").await;
+        assert!(c.ended.is_none(), "victim claim must remain live: {c:?}");
+    }
+
+    /// #746 CF1: present-but-unparseable session file must fail closed (not fall
+    /// back to held-claim DB path for anonymous callers).
+    #[tokio::test]
+    async fn end_refuses_unparseable_session_file_for_anonymous_principal() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim2", ("ses-victim2", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(ns_dir.join("active_session.json"), b"{not json").unwrap();
+        let body = event("end", "ses-victim2", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-victim2").await;
+        assert!(
+            c.ended.is_none(),
+            "victim claim must remain live on unparseable file: {c:?}"
+        );
+    }
+
+    /// #746 A2: legitimate plugin path - daemon-written attested file allows anonymous end.
+    #[tokio::test]
+    async fn end_allows_attested_session_file_for_anonymous_principal() {
+        let f = fixture().await;
+        seed(&f.store, "t-anon", ("ses-anon", None), &f.root(), NOW).await;
+        write_attested_session_file(&f.root(), NS, "ses-anon");
+        let body = event("end", "ses-anon", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        let c = claim_of(&f.store, "t-anon").await;
+        assert!(
+            c.ended.is_some(),
+            "attested anonymous end must end claim: {c:?}"
+        );
+    }
+
+    /// #746 P1: a valid attestation is a snapshot, not a standing grant. Once
+    /// the claim it names is gone (taken over here), the old file must not
+    /// authorize; the successor's claim is untouched either way.
+    #[tokio::test]
+    async fn end_refuses_attested_file_after_claim_taken_over() {
+        let f = fixture().await;
+        // The original held the claim, then the successor took it over: the
+        // attested file still names the original, whose claim is now ended.
+        seed(&f.store, "t-taken", ("ses-original", None), &f.root(), NOW).await;
+        seed(
+            &f.store,
+            "t-taken",
+            ("ses-successor", None),
+            &f.root(),
+            NOW + 1,
+        )
+        .await;
+        write_attested_session_file(&f.root(), NS, "ses-original");
+        let body = event("end", "ses-original", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-taken").await;
+        assert_eq!(c.holder.session_id, "ses-successor");
+        assert!(c.ended.is_none(), "successor claim must stay live: {c:?}");
+    }
+
+    /// #746 P2: a fresh, valid attestation proves the daemon wrote the file,
+    /// not that the claim it names exists. With no claim at all, anonymous End
+    /// and Compact are skipped and nothing is written.
+    #[tokio::test]
+    async fn anonymous_end_and_compact_skip_with_no_claim_even_when_attested() {
+        let f = fixture().await;
+        write_attested_session_file(&f.root(), NS, "ses-ghost");
+        let file = Path::new(&f.root())
+            .join(".NeuroStrata")
+            .join("active_session.json");
+        let before = std::fs::read(&file).unwrap();
+        for kind in ["end", "compact"] {
+            let body = event(kind, "ses-ghost", &f.root());
+            let reply = handle_session_event_at(
+                SessionEvent::from_json(&body),
+                f.store.clone(),
+                "anonymous",
+                NOW,
+            )
+            .await;
+            assert_eq!(reply["ok"], json!(true), "{kind}: {reply}");
+            assert_eq!(
+                reply["skipped"],
+                json!("session not evidenced in reporting folder"),
+                "{kind}: {reply}"
+            );
+            assert_eq!(reply["did"], json!([]), "{kind}: {reply}");
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                before,
+                "{kind}: a skipped report must not rewrite the session file"
+            );
+        }
+    }
+
+    /// #746 P2: privileged callers (admin, or the session itself) bypass only
+    /// the file-evidence gate. A claim that is already dead (taken over here)
+    /// is still refused for End and Compact, and the successor's claim is
+    /// untouched.
+    #[tokio::test]
+    async fn privileged_caller_cannot_mutate_a_dead_claim() {
+        let f = fixture().await;
+        seed(&f.store, "t-dead", ("ses-old", None), &f.root(), NOW).await;
+        seed(&f.store, "t-dead", ("ses-new", None), &f.root(), NOW + 1).await;
+        write_attested_session_file(&f.root(), NS, "ses-old");
+        let file = Path::new(&f.root())
+            .join(".NeuroStrata")
+            .join("active_session.json");
+        let before = std::fs::read(&file).unwrap();
+        for principal in ["admin", "owner", "ses-old"] {
+            for kind in ["end", "compact"] {
+                let body = event(kind, "ses-old", &f.root());
+                let reply = handle_session_event_at(
+                    SessionEvent::from_json(&body),
+                    f.store.clone(),
+                    principal,
+                    NOW + 2,
+                )
+                .await;
+                assert_eq!(reply["ok"], json!(true), "{principal}/{kind}: {reply}");
+                assert_eq!(
+                    reply["skipped"],
+                    json!("session not evidenced in reporting folder"),
+                    "{principal}/{kind}: {reply}"
+                );
+                assert_eq!(reply["did"], json!([]), "{principal}/{kind}: {reply}");
+                assert_eq!(
+                    std::fs::read(&file).unwrap(),
+                    before,
+                    "{principal}/{kind}: a refused report must not rewrite the session file"
+                );
+            }
+        }
+        let c = claim_of(&f.store, "t-dead").await;
+        assert_eq!(c.holder.session_id, "ses-new");
+        assert!(c.ended.is_none(), "successor claim must stay live: {c:?}");
+    }
+
+    /// #746 P1/P2: an attestation past its TTL no longer verifies, even though
+    /// the session still holds a claim and the bytes are otherwise intact.
+    #[tokio::test]
+    async fn end_refuses_expired_attested_file_even_with_held_claim() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
+        let expired =
+            chrono::Utc::now().timestamp() - super::super::SESSION_ATTESTATION_TTL_SECS - 1;
+        write_attested_session_file_at(&f.root(), NS, "ses-victim", expired);
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-victim").await;
+        assert!(c.ended.is_none(), "expired evidence must not end: {c:?}");
+    }
+
+    /// #746 P3: a corrupt file proves nothing, but it must not lock out a
+    /// privileged caller whose session really holds a claim.
+    #[tokio::test]
+    async fn end_allows_admin_through_held_claim_on_unusable_session_file() {
+        let f = fixture().await;
+        seed(&f.store, "t-admin", ("ses-victim", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(ns_dir.join("active_session.json"), b"{not json").unwrap();
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "admin",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
+    }
+
+    /// #746 P2: the authenticated session principal is the holder itself, so an
+    /// unreadable file must not lock it out of ending its own live claim. The
+    /// held-claim check still runs; only the file-evidence gate is bypassed.
+    #[tokio::test]
+    async fn end_allows_session_principal_through_held_claim_on_unusable_session_file() {
+        let f = fixture().await;
+        seed(&f.store, "t-holder", ("ses-holder", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(ns_dir.join("active_session.json"), b"{not json").unwrap();
+        let body = event("end", "ses-holder", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "ses-holder",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        assert!(claim_of(&f.store, "t-holder").await.ended.is_some());
+    }
+
+    /// #746 P2: same fallback for an expired attestation; expiry bounds the
+    /// bytes, not the authenticated holder's live claim.
+    #[tokio::test]
+    async fn end_allows_session_principal_through_held_claim_on_expired_attestation() {
+        let f = fixture().await;
+        seed(&f.store, "t-holder2", ("ses-holder2", None), &f.root(), NOW).await;
+        let expired =
+            chrono::Utc::now().timestamp() - super::super::SESSION_ATTESTATION_TTL_SECS - 1;
+        write_attested_session_file_at(&f.root(), NS, "ses-holder2", expired);
+        let body = event("end", "ses-holder2", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "ses-holder2",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(reply["skipped"], json!(null), "{reply}");
+        assert!(claim_of(&f.store, "t-holder2").await.ended.is_some());
+    }
+
+    /// #746 A2: legacy unattested file fails closed even when victim has a held claim.
+    #[tokio::test]
+    async fn end_refuses_legacy_unattested_file_even_with_held_claim() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-victim", "task_id": "t-victim" })
+                .to_string(),
+        )
+        .unwrap();
+        let body = event("end", "ses-victim", &f.root());
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "{reply}"
+        );
+        let c = claim_of(&f.store, "t-victim").await;
+        assert!(c.ended.is_none(), "victim claim must remain live: {c:?}");
+    }
+
+    /// #746 A2: attestation is bound to session, namespace, and root.
+    #[tokio::test]
+    async fn attestation_is_bound_to_session_namespace_and_root() {
+        let repo = git_repo();
+        let root_s = repo.path().to_string_lossy().into_owned();
+        write_attested_session_file(&root_s, NS, "ses-real");
+        let root = Path::new(&root_s);
+        assert!(super::session_evidenced_in_root(root, NS, "ses-real"));
+        assert!(!super::session_evidenced_in_root(root, NS, "ses-other"));
+        let ns_dir = root.join(".NeuroStrata");
+        let canonical_root = super::super::session_attestation_canonical_root(root);
+        let att = super::super::session_attestation(NS, "ses-real", &canonical_root).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-victim", "session_attestation": att })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(!super::session_evidenced_in_root(root, NS, "ses-victim"));
+        // File claims a different namespace with an attestation minted for NS;
+        // verification must use the trusted expected namespace, not the file's.
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": "Other", "session_id": "ses-real", "session_attestation": att })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(!super::session_evidenced_in_root(root, NS, "ses-real"));
+        // Cross-namespace replay: file and attestation both for "Other", but the
+        // trusted expected namespace is NS — must fail closed.
+        let att_other_ns =
+            super::super::session_attestation("Other", "ses-real", &canonical_root).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": "Other", "session_id": "ses-real", "session_attestation": att_other_ns })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(!super::session_evidenced_in_root(root, NS, "ses-real"));
+        let repo2 = git_repo();
+        let other_root_s = repo2.path().to_string_lossy().into_owned();
+        let other_root = super::super::session_attestation_canonical_root(Path::new(&other_root_s));
+        let att_other = super::super::session_attestation(NS, "ses-real", &other_root).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-real", "session_attestation": att_other })
+                .to_string(),
+        )
+        .unwrap();
+        assert!(!super::session_evidenced_in_root(root, NS, "ses-real"));
+    }
+
+    /// #766 P1 regression: `daemon.token` is the ordinary bearer every plugin
+    /// holds, so it plus folder write access must not forge daemon-issued
+    /// session evidence. The attestation is keyed by the operator-derived
+    /// subkey only; a daemon.token-keyed v2 MAC is rejected with no fallback.
+    #[tokio::test]
+    async fn daemon_token_forged_session_file_cannot_authorize_end_or_compact() {
+        let f = fixture().await;
+        let now = chrono::Utc::now().timestamp();
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), now).await;
+        ensure_test_credential_tokens();
+        let daemon_token = crate::daemon::read_token_file("daemon.token").unwrap();
+        let operator_token = crate::daemon::read_operator_token().unwrap();
+        assert_ne!(
+            daemon_token, operator_token,
+            "the two credentials must be distinct"
+        );
+        let canonical_root = super::super::session_attestation_canonical_root(Path::new(&f.root()));
+        let msg = super::super::session_attestation_message(NS, "ses-victim", &canonical_root, now);
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+
+        // Leg A: two forges an attacker holding the bearer could try. The
+        // first is exactly the pre-delta verifier's key (raw daemon.token), so
+        // it is the one that proves the original exploit is closed; the second
+        // is the narrower "subkey mistakenly derived from daemon.token" case.
+        let forges = [
+            (
+                "raw daemon bearer",
+                hex::encode(super::super::hmac_sha256(daemon_token.as_bytes(), &msg)),
+            ),
+            (
+                "daemon-derived subkey",
+                hex::encode(super::super::hmac_sha256(
+                    &super::super::hmac_sha256(
+                        daemon_token.as_bytes(),
+                        super::super::SESSION_ATTESTATION_KEY_DOMAIN,
+                    ),
+                    &msg,
+                )),
+            ),
+        ];
+        for (label, tag) in &forges {
+            let forged = format!("{now}.{tag}");
+            std::fs::write(
+                ns_dir.join("active_session.json"),
+                json!({
+                    "namespace": NS,
+                    "session_id": "ses-victim",
+                    "session_attestation": forged,
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            assert!(
+                !super::super::verify_session_attestation(
+                    NS,
+                    "ses-victim",
+                    &canonical_root,
+                    &forged
+                ),
+                "{label}: a daemon.token-keyed MAC must not verify"
+            );
+            assert_eq!(
+                super::session_file_evidence(Path::new(&f.root()), NS, "ses-victim"),
+                super::SessionFileEvidence::NamedButUnattested,
+                "{label}"
+            );
+
+            let end = handle_session_event_at(
+                SessionEvent::from_json(&event("end", "ses-victim", &f.root())),
+                f.store.clone(),
+                "anonymous",
+                now,
+            )
+            .await;
+            assert_eq!(
+                end["skipped"],
+                json!("session not evidenced in reporting folder"),
+                "{label}: {end}"
+            );
+
+            let mut compact_body = event("compact", "ses-victim", &f.root());
+            compact_body["reason"] = json!("compacted");
+            let compact = handle_session_event_at(
+                SessionEvent::from_json(&compact_body),
+                f.store.clone(),
+                "anonymous",
+                now,
+            )
+            .await;
+            assert_eq!(
+                compact["skipped"],
+                json!("session not evidenced in reporting folder"),
+                "{label}: {compact}"
+            );
+
+            let c = claim_of(&f.store, "t-victim").await;
+            assert!(
+                c.ended.is_none(),
+                "{label}: victim claim must stay live: {c:?}"
+            );
+            assert_eq!(c.holder.session_id, "ses-victim");
+        }
+
+        // Positive control: the operator-derived key does verify and does
+        // authorize End, so the negative legs above cannot pass by the
+        // attestation path being broken for everyone.
+        let genuine = super::super::session_attestation_at(NS, "ses-victim", &canonical_root, now)
+            .expect("operator token is present");
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({
+                "namespace": NS,
+                "session_id": "ses-victim",
+                "session_attestation": genuine,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(super::super::verify_session_attestation(
+            NS,
+            "ses-victim",
+            &canonical_root,
+            &genuine
+        ));
+        let end = handle_session_event_at(
+            SessionEvent::from_json(&event("end", "ses-victim", &f.root())),
+            f.store.clone(),
+            "anonymous",
+            now,
+        )
+        .await;
+        assert_eq!(end["skipped"], json!(null), "{end}");
+        assert!(claim_of(&f.store, "t-victim").await.ended.is_some());
+    }
+
+    /// #766 P2: the event path must not fall back to a daemon-keyed or
+    /// empty-key tag exactly when `operator.token` is unusable. Each state is
+    /// driven through anonymous End and Compact with every fallback tag
+    /// presented; a fallback that engages only in these states would accept
+    /// one and end the victim's claim.
+    #[test]
+    fn event_path_never_falls_back_when_operator_token_unusable() {
+        crate::daemon::with_isolated_token_dir(|dir| {
+            // The token-dir override is thread-local, so keep the whole async
+            // body on this thread.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let f = fixture().await;
+                let now = chrono::Utc::now().timestamp();
+                seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), now).await;
+                let daemon_bearer = b"readable-daemon-bearer";
+                std::fs::write(dir.join("daemon.token"), daemon_bearer).unwrap();
+                let canonical_root =
+                    super::super::session_attestation_canonical_root(Path::new(&f.root()));
+                let msg = super::super::session_attestation_message(
+                    NS,
+                    "ses-victim",
+                    &canonical_root,
+                    now,
+                );
+                let daemon_subkey = super::super::hmac_sha256(
+                    daemon_bearer,
+                    super::super::SESSION_ATTESTATION_KEY_DOMAIN,
+                );
+                let empty_subkey =
+                    super::super::hmac_sha256(b"", super::super::SESSION_ATTESTATION_KEY_DOMAIN);
+                let tags: [(&str, [u8; 32]); 4] = [
+                    (
+                        "raw daemon bearer",
+                        super::super::hmac_sha256(daemon_bearer, &msg),
+                    ),
+                    (
+                        "daemon-derived subkey",
+                        super::super::hmac_sha256(&daemon_subkey, &msg),
+                    ),
+                    ("empty key", super::super::hmac_sha256(b"", &msg)),
+                    (
+                        "empty-key subkey",
+                        super::super::hmac_sha256(&empty_subkey, &msg),
+                    ),
+                ];
+                let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+                std::fs::create_dir_all(&ns_dir).unwrap();
+                let operator_path = dir.join("operator.token");
+
+                for state in ["missing", "empty", "unreadable"] {
+                    let _ = std::fs::remove_file(&operator_path);
+                    let _ = std::fs::remove_dir_all(&operator_path);
+                    match state {
+                        "empty" => std::fs::write(&operator_path, b"").unwrap(),
+                        "unreadable" => std::fs::create_dir(&operator_path).unwrap(),
+                        _ => {}
+                    }
+                    for (label, tag) in &tags {
+                        std::fs::write(
+                            ns_dir.join("active_session.json"),
+                            json!({
+                                "namespace": NS,
+                                "session_id": "ses-victim",
+                                "session_attestation": format!("{now}.{}", hex::encode(tag)),
+                            })
+                            .to_string(),
+                        )
+                        .unwrap();
+                        for kind in ["end", "compact"] {
+                            let mut body = event(kind, "ses-victim", &f.root());
+                            if kind == "compact" {
+                                body["reason"] = json!("compacted");
+                            }
+                            let reply = handle_session_event_at(
+                                SessionEvent::from_json(&body),
+                                f.store.clone(),
+                                "anonymous",
+                                now,
+                            )
+                            .await;
+                            assert_eq!(
+                                reply["skipped"],
+                                json!("session not evidenced in reporting folder"),
+                                "{state}/{label}/{kind}: {reply}"
+                            );
+                        }
+                    }
+                    if state == "missing" {
+                        assert!(
+                            !operator_path.exists(),
+                            "verification must not create operator.token"
+                        );
+                    }
+                    let c = claim_of(&f.store, "t-victim").await;
+                    assert!(
+                        c.ended.is_none(),
+                        "{state}: victim claim must stay live: {c:?}"
+                    );
+                    assert_eq!(c.holder.session_id, "ses-victim");
+                }
+            });
+        });
+    }
+
+    /// #746 A2: admin/owner paths with attestation and held-claim fallback.
+    #[tokio::test]
+    async fn admin_and_owner_session_event_paths() {
+        // Admin with valid attestation succeeds.
+        {
+            let f = fixture().await;
+            seed(&f.store, "t-admin", ("ses-victim", None), &f.root(), NOW).await;
+            write_attested_session_file(&f.root(), NS, "ses-victim");
+            let body = event("end", "ses-victim", &f.root());
+            let reply = handle_session_event_at(
+                SessionEvent::from_json(&body),
+                f.store.clone(),
+                "admin",
+                NOW,
+            )
+            .await;
+            assert_eq!(reply["ok"], json!(true), "{reply}");
+            assert_eq!(reply["skipped"], json!(null), "{reply}");
+            assert!(claim_of(&f.store, "t-admin").await.ended.is_some());
+        }
+
+        // Admin with planted unattested file follows held-claim path.
+        {
+            let f2 = fixture().await;
+            seed(
+                &f2.store,
+                "t-admin2",
+                ("ses-victim2", None),
+                &f2.root(),
+                NOW,
+            )
+            .await;
+            let ns_dir = Path::new(&f2.root()).join(".NeuroStrata");
+            std::fs::create_dir_all(&ns_dir).unwrap();
+            std::fs::write(
+                ns_dir.join("active_session.json"),
+                json!({ "namespace": NS, "session_id": "ses-victim2" }).to_string(),
+            )
+            .unwrap();
+            let body2 = event("end", "ses-victim2", &f2.root());
+            let reply2 = handle_session_event_at(
+                SessionEvent::from_json(&body2),
+                f2.store.clone(),
+                "owner",
+                NOW,
+            )
+            .await;
+            assert_eq!(reply2["ok"], json!(true), "{reply2}");
+            assert_eq!(reply2["skipped"], json!(null), "{reply2}");
+            assert!(claim_of(&f2.store, "t-admin2").await.ended.is_some());
+        }
+
+        // Non-admin non-session non-evidenced is refused.
+        {
+            let f3 = fixture().await;
+            seed(&f3.store, "t-v", ("ses-v", None), &f3.root(), NOW).await;
+            let body3 = event("end", "ses-v", &f3.root());
+            let reply3 = handle_session_event_at(
+                SessionEvent::from_json(&body3),
+                f3.store.clone(),
+                "anonymous",
+                NOW,
+            )
+            .await;
+            assert_eq!(reply3["ok"], json!(true), "{reply3}");
+            assert_eq!(
+                reply3["skipped"],
+                json!("caller is not authorized to end this session"),
+                "{reply3}"
+            );
+            assert!(claim_of(&f3.store, "t-v").await.ended.is_none());
+        }
+    }
+
+    /// #746 A2: compact requires attestation too (mutation gate).
+    #[tokio::test]
+    async fn compact_requires_attestation() {
+        let f = fixture().await;
+        seed(&f.store, "t-victim", ("ses-victim", None), &f.root(), NOW).await;
+        let ns_dir = Path::new(&f.root()).join(".NeuroStrata");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        std::fs::write(
+            ns_dir.join("active_session.json"),
+            json!({ "namespace": NS, "session_id": "ses-victim" }).to_string(),
+        )
+        .unwrap();
+        let mut body = event("compact", "ses-victim", &f.root());
+        body["reason"] = json!("compacted");
+        let reply = handle_session_event_at(
+            SessionEvent::from_json(&body),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        assert_eq!(
+            reply["skipped"],
+            json!("session not evidenced in reporting folder"),
+            "compact must refuse unattested file: {reply}"
+        );
+        let c = claim_of(&f.store, "t-victim").await;
+        assert!(c.ended.is_none(), "victim claim must remain live: {c:?}");
+
+        write_attested_session_file(&f.root(), NS, "ses-victim");
+        let mut body2 = event("compact", "ses-victim", &f.root());
+        body2["reason"] = json!("compacted");
+        let reply2 = handle_session_event_at(
+            SessionEvent::from_json(&body2),
+            f.store.clone(),
+            "anonymous",
+            NOW,
+        )
+        .await;
+        assert_eq!(reply2["ok"], json!(true), "{reply2}");
+        assert_eq!(reply2["skipped"], json!(null), "{reply2}");
     }
 
     /// #723 P1: an unrelated session id is still refused for a

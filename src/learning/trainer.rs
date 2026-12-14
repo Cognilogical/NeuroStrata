@@ -305,7 +305,7 @@ pub fn build_legacy_two_feature_onnx(weights: [f32; 2], bias: f32) -> Vec<u8> {
 }
 
 /// Width-generic linear graph: `output[1,1] = input[1,width] * W[width,1] + B[1]`.
-fn build_linear_onnx(weights: &[f32], bias: f32) -> Vec<u8> {
+pub(crate) fn build_linear_onnx(weights: &[f32], bias: f32) -> Vec<u8> {
     let width = weights.len() as i64;
     let w_tensor = onnx_tensor_proto("W", &[width, 1], weights);
     let b_tensor = onnx_tensor_proto("B", &[1], &[bias]);
